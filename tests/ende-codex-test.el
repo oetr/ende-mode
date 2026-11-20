@@ -208,13 +208,21 @@
                     (list "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n")))
         (done (ende-test--run-stream-request
                'codex
-               (list "data: {\"type\":\"response.done\",\"response\":{\"output\":[]}}\n\n")))
+               (list (concat "data: {\"type\":\"response.done\",\"response\":{"
+                             "\"output\":[{\"type\":\"reasoning\",\"id\":\"r1\"}],"
+                             "\"usage\":{\"output_tokens\":7}}}\n\n"))))
         (missing (ende-test--run-stream-request
                   'codex
                   (list "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"))))
     (should-not (plist-get completed :error))
     (should (plist-get completed :result))
-    (should (ende-error-p (plist-get done :error)))
+    (should (eq (ende-error-kind (plist-get done :error)) 'protocol))
+    (let* ((event (cl-find :partial-result (plist-get done :events)
+                           :key (lambda (entry) (plist-get entry :type))))
+           (partial (plist-get event :result)))
+      (should (equal (plist-get partial :tokens) 7))
+      (should (equal (ende-protocol-json-get "id" (cadr (plist-get partial :protocol-items)))
+                     "r1")))
     (should (ende-error-p (plist-get missing :error)))))
 
 (ert-deftest ende-codex-catalog-keeps-listed-metadata ()

@@ -71,7 +71,7 @@
 
 (cl-defstruct (ende-codex--session
                (:constructor ende-codex--allocate-session))
-  profile stream tool-calls terminal-event debug-record strict-completion replay-items ws-request)
+  profile stream tool-calls terminal-event debug-record replay-items ws-request)
 
 (defun ende-codex--make-session (&rest arguments)
   "Create a Codex protocol session from ARGUMENTS.
@@ -1463,15 +1463,14 @@ When APPEND is non-nil, append the argument delta to the stored value."
                               :message (error-message-string error))))
 
 (defun ende-codex--completion-error (session)
-  "Return a transport-independent terminal validation error for SESSION."
+  "Return an error unless SESSION received a valid response.completed event."
   (let* ((event (ende-codex--session-terminal-event session))
          (response (ende-protocol-json-get "response" event))
          (status (ende-protocol-json-get "status" response))
          (incomplete (equal (ende-stream-session-finish-reason
                              (ende-codex--session-stream session)) "incomplete")))
-    (unless (and event (not incomplete)
-                 (or (not (ende-codex--session-strict-completion session))
-                     (equal (ende-protocol-json-get "type" event) "response.completed"))
+    (unless (and (equal (ende-protocol-json-get "type" event) "response.completed")
+                 (not incomplete)
                  (or (null status) (equal status "completed"))
                  (null (ende-protocol-json-get "error" response))
                  (not (cl-some
@@ -1739,7 +1738,7 @@ When APPEND is non-nil, append the argument delta to the stored value."
 (defun ende-responses-default (messages callbacks profile)
   "Send MESSAGES using public Responses and PROFILE's explicit authentication."
   (let ((session (ende-codex--make-session
-                  :profile profile :callbacks callbacks :strict-completion t
+                  :profile profile :callbacks callbacks
                   :tool-calls (make-hash-table :test #'eql))))
     (condition-case failure
         (progn
@@ -1990,7 +1989,7 @@ Keep diagnostic timing and identity local to this authentication attempt."
   (let* ((profile (ende-codex--ensure-session-id options))
          (session
           (ende-codex--make-session
-           :profile profile :callbacks callbacks :strict-completion t
+           :profile profile :callbacks callbacks
            :tool-calls (make-hash-table :test #'eql))))
     (condition-case startup-error
         (progn
