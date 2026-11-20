@@ -71,7 +71,18 @@
 
 (cl-defstruct (ende-codex--session
                (:constructor ende-codex--allocate-session))
-  profile stream tool-calls terminal-event debug-record replay-items ws-request)
+  profile stream tool-calls terminal-event debug-record
+  ;; Access these through `ende-codex--output-slot' on live sessions.
+  replay-items ws-request)
+
+(defmacro ende-codex--output-slot (session slot)
+  "Access SLOT (`replay-items' or `ws-request') in a live SESSION."
+  ;; Original filters and cancellers can retain SESSION across `ende-reload'.
+  ;; Older requests have an always-t flag where a new one has its replay table.
+  (let ((index (cl-struct-slot-offset 'ende-codex--session slot)))
+    (macroexp-let2 nil s session
+      `(aref ,s (if (eq (ende-codex--session-replay-items ,s) t)
+                    ,(1+ index) ,index)))))
 
 (defun ende-codex--make-session (&rest arguments)
   "Create a Codex protocol session from ARGUMENTS.
@@ -964,7 +975,7 @@ explicit efforts yields no choices instead of an error."
 (defun ende-codex--ordered-output (session)
   "Return SESSION's replay entries in output-index order."
   (let (items)
-    (when-let* ((table (ende-codex--session-replay-items session)))
+    (when-let* ((table (ende-codex--output-slot session replay-items)))
       (maphash (lambda (index item) (push (cons index item) items)) table))
     (sort items (lambda (a b) (< (car a) (car b))))))
 
@@ -995,7 +1006,7 @@ explicit efforts yields no choices instead of an error."
                          "image_generation_call")))
     (let* ((type (ende-protocol-json-get "type" item))
            (field (pcase type ("message" "content") ("reasoning" "summary")))
-           (table (ende-codex--session-replay-items session))
+           (table (ende-codex--output-slot session replay-items))
            (failure (ende-protocol-output-items-error
                      (+ (if table (hash-table-count table) 0)
                         (if (and table (gethash index table)) 0 1)))))
@@ -1011,7 +1022,7 @@ explicit efforts yields no choices instead of an error."
                       (apply-partially #'ende-codex--fail session) t)))
         (unless table
           (setq table (make-hash-table :test #'eql))
-          (setf (ende-codex--session-replay-items session) table))
+          (setf (ende-codex--output-slot session replay-items) table))
         (puthash index (ende-provider-config-copy item) table)))))
 
 (defun ende-codex--result-fields (session)
@@ -1039,7 +1050,7 @@ explicit efforts yields no choices instead of an error."
   "Settle SESSION once with OUTCOME and VALUE."
   (unless (ende-codex--terminal-p session)
     (ende-transport-session-duration (ende-codex--lifecycle session))
-    (when-let* ((request (ende-codex--session-ws-request session)))
+    (when-let* ((request (ende-codex--output-slot session ws-request)))
       (setf (ende-transport-session-diagnostic-details (ende-codex--lifecycle session))
             (ende-responses-ws--details request))
       (ende-responses-ws-finish
@@ -1050,7 +1061,7 @@ explicit efforts yields no choices instead of an error."
            (ende-codex--request-messages
             (list (list :role "assistant" :protocol-items items))
             (ende-codex--session-profile session)))))
-      (setf (ende-codex--session-ws-request session) nil))
+      (setf (ende-codex--output-slot session ws-request) nil))
     (let ((record (ende-codex--session-debug-record session)))
       (when record
         (condition-case nil
@@ -1070,7 +1081,7 @@ explicit efforts yields no choices instead of an error."
      (ende-codex--session-stream session) outcome value "output_tokens"
      (plist-get (ende-codex--session-profile session) :model) "OpenAI"
      (ende-codex--result-fields session)
-     (ende-codex--session-replay-items session) nil t)))
+     (ende-codex--output-slot session replay-items) nil t)))
 
 (defun ende-codex--fail (session error)
   "Settle SESSION with structured ERROR."
@@ -1842,7 +1853,7 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
           (ende-codex--session-stream session) stream
           (ende-codex--session-tool-calls session) (make-hash-table :test #'eql)
           (ende-codex--session-terminal-event session) nil
-          (ende-codex--session-replay-items session) nil
+          (ende-codex--output-slot session replay-items) nil
           (ende-codex--session-debug-record session) nil)))
 
 (defun ende-codex--websocket-headers (profile auth)
@@ -1856,7 +1867,7 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
 
 (cl-defun ende-codex--retry-auth-ready (session identity attempt continuation auth)
   "Revalidate AUTH and resume SESSION's current ATTEMPT through CONTINUATION."
-  (let ((request (ende-codex--session-ws-request session)))
+  (let ((request (ende-codex--output-slot session ws-request)))
     (unless (and request (ende-responses-ws--preparation-live-p request attempt))
       (cl-return-from ende-codex--retry-auth-ready nil))
     (if (ende-error-p auth)
@@ -1880,7 +1891,7 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
   "Preserve SESSION's interrupted output, then authenticate replacement ATTEMPT."
   (let* ((stream (ende-codex--session-stream session))
          (duration (ende-transport-session-duration (ende-codex--lifecycle session)))
-         (partial (when (ende-stream-has-result-p stream (ende-codex--session-replay-items session))
+         (partial (when (ende-stream-has-result-p stream (ende-codex--output-slot session replay-items))
                     (ende-codex--result session))))
     (when duration
       (ende-codex--emit session (list :type :duration :duration-ms duration))
@@ -1926,7 +1937,7 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
                    (apply-partially #'ende-codex--retry-websocket session
                                     (when auth (ende-codex--account-binding-state auth))))))
     (when (and request (not (ende-codex--terminal-p session)))
-      (setf (ende-codex--session-ws-request session) request
+      (setf (ende-codex--output-slot session ws-request) request
             (ende-responses-ws-request-debug request) debug)
       (ende-responses-ws-prepare
        request

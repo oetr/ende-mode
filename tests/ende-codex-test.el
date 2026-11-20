@@ -32,6 +32,56 @@
 (require 'ende-test-helpers)
 (require 'ende-codex-auth-test)
 
+(ert-deftest ende-codex-cancel-retained-responses-sessions ()
+  ;; A direct caller, unlike a queue job, can keep either layout across reload.
+  (dolist (old-flag '((t) nil))
+    (let ((replay (make-hash-table :test #'eql))
+          (item (ende-protocol-json-read-string "{\"type\":\"reasoning\",\"id\":\"saved\"}"))
+          cancel partials outcomes)
+      (puthash 7 item replay)
+      (cl-letf (((symbol-function 'ende-codex--allocate-session)
+                 (lambda (&rest args)
+                   ;; Use the layouts a pre-reload caller could hold,
+                   ;; independently of today's constructor.
+                   (apply #'record 'ende-codex--session (plist-get args :profile)
+                          nil (plist-get args :tool-calls) nil nil
+                          (append old-flag (list replay nil)))))
+                ((symbol-function 'ende-curl-command) (lambda (&rest _) '("sleep" "30"))))
+        (let* ((process (ende-responses-default
+                         '(("user" . "fixture"))
+                         (list :on-start (lambda (op) (setq cancel op))
+                               :on-event (lambda (event)
+                                           (when (eq (plist-get event :type) :partial-result)
+                                             (push (plist-get event :result) partials)))
+                               :on-error (lambda (err) (push (ende-error-kind err) outcomes))
+                               :on-done (lambda (_) (push 'done outcomes)))
+                         '(:model "fixture" :auth-method none :url "https://example.test/responses"
+                           :request-headers ("X-Fixture: local"))))
+               (processes (list process (process-get process :ende-stderr-process)))
+               (buffers (list (process-get process :ende-response-buffer)
+                              (process-get process :ende-stderr-buffer)))
+               (files (list (process-get process :ende-headers-file)
+                            (process-get process :ende-config-file))))
+          (unwind-protect
+              (progn
+                (should (cl-every #'process-live-p processes))
+                (should (cl-every #'buffer-live-p buffers))
+                (should (cl-every #'file-exists-p files))
+                (funcall cancel)
+                (funcall cancel)
+                (should (equal outcomes '(cancelled)))
+                (should (= (length partials) 1))
+                (should (equal (plist-get (car partials) :protocol-item-keys) '(7)))
+                (should (equal (plist-get (car partials) :protocol-items) (list 'openai-responses item)))
+                (should-not (cl-some #'process-live-p processes))
+                (should-not (cl-some #'buffer-live-p buffers))
+                (should-not (cl-some #'file-exists-p files))
+                (should-not (process-get process :ende-idle-timer)))
+            (when (process-live-p process)
+              (set-process-sentinel process #'ignore)
+              (ende-curl--cancel-idle-timer process))
+            (ende-transport-cleanup-resources buffers files processes)))))))
+
 (ert-deftest ende-codex-arguments-and-summaries-use-fragments ()
   (let* ((transcript (ende-transcript-create))
          (session (ende-codex--make-session
