@@ -1055,7 +1055,8 @@ Use COMMAND for the process, or a silent sleep process by default."
 (ert-deftest ende-test/curl-idle-refresh-reports-timeout-and-cleans-up ()
   (let ((ende-response-idle-timeout 180)
         (ende-codex--refresh-flights (make-hash-table :test #'equal))
-        (ende-codex--refresh-processes nil)
+        (auth '(:auth-method chatgpt-plan-oauth :account default
+                :client-id "issued" :refresh-token "test-refresh"))
         (cancel nil)
         (failure nil))
     (unwind-protect
@@ -1064,10 +1065,9 @@ Use COMMAND for the process, or a silent sleep process by default."
                   ((symbol-function 'process-send-string) #'ignore)
                   ((symbol-function 'process-send-eof) #'ignore)
                   ((symbol-function 'ende-codex--refresh-flight-begin) #'ende-codex--start-refresh-flight))
-          (setq cancel (ende-codex--refresh-auth
-                        '(:auth-method chatgpt-plan-oauth :account default :client-id "issued" :refresh-token "test-refresh")
-                        (lambda (result) (setq failure result))))
-          (let* ((process (car ende-codex--refresh-processes))
+          (setq cancel (ende-codex--refresh-auth auth (lambda (result) (setq failure result))))
+          (let* ((flight (gethash (ende-codex--refresh-key auth) ende-codex--refresh-flights))
+                 (process (ende-codex--refresh-flight-process flight))
                  (buffer (process-buffer process)))
             (should (timerp (process-get process :ende-idle-timer)))
             (process-put process :ende-last-response-time 0)

@@ -48,9 +48,6 @@
 
 (declare-function ende-provider-validate-profile "ende-provider" (profile))
 
-(defvar ende-codex--refresh-processes nil
-  "In-flight OpenAI OAuth refresh processes.")
-
 (cl-defstruct (ende-codex--refresh-waiter
                (:constructor ende-codex--make-refresh-waiter))
   "One callback waiting for a shared OAuth refresh flight."
@@ -267,9 +264,7 @@ An inherited binding, including an unusable one, survives delegation."
                ende-codex--refresh-flights))
     (let ((process (ende-codex--refresh-flight-process flight))
           (waiters (ende-codex--refresh-flight-waiters flight)))
-      (setf (ende-codex--refresh-flight-waiters flight) nil
-            ende-codex--refresh-processes
-            (delq process ende-codex--refresh-processes))
+      (setf (ende-codex--refresh-flight-waiters flight) nil)
       (let ((timer (ende-codex--refresh-flight-timer flight))
             (verification (ende-codex--refresh-flight-verification flight)))
         (setf (ende-codex--refresh-flight-process flight) nil
@@ -489,7 +484,6 @@ PAYLOAD supplies optional updated scopes and earliest refresh time."
                               #'ende-codex--refresh-sentinel flight)))
             (setf (ende-codex--refresh-flight-process flight) process)
             (ende-curl-watch-idle process)
-            (push process ende-codex--refresh-processes)
             (process-send-string
              process
              (let ((auth (ende-codex--refresh-flight-auth flight)))

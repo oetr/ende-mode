@@ -397,7 +397,6 @@
           (old (ende-codex-auth--register 'chatgpt-plan-oauth 'personal credentials))
           (profile (ende-codex-capture-binding (ende-codex-auth-test--profile 'personal)))
           (ende-codex--refresh-flights (make-hash-table :test #'equal))
-          (ende-codex--refresh-processes nil)
           (real-make-process (symbol-function 'make-process))
           process command sent result cancel)
      (cl-letf (((symbol-function 'make-process)

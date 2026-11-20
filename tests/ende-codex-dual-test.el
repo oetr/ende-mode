@@ -407,7 +407,6 @@
 
 (ert-deftest ende-codex-dual-refresh-http-boundary ()
   (let ((ende-codex--refresh-flights (make-hash-table :test #'equal))
-        (ende-codex--refresh-processes nil)
         (real-make-process (symbol-function 'make-process))
         command sent result cancel)
     (dolist (method '(chatgpt-plan-oauth codex-oauth))
