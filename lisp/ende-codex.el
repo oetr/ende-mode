@@ -968,11 +968,6 @@ explicit efforts yields no choices instead of an error."
       (maphash (lambda (index item) (push (cons index item) items)) table))
     (sort items (lambda (a b) (< (car a) (car b))))))
 
-(defun ende-codex--protocol-items (session)
-  "Return provider items in SESSION's wire order."
-  (let ((items (ende-codex--ordered-output session)))
-    (when items (cons 'openai-responses (mapcar #'cdr items)))))
-
 (defun ende-codex--validate-output-item (item)
   "Reject ITEM unless it has Responses output authority and direction."
   (let ((type (ende-protocol-json-get "type" item)))
@@ -1019,14 +1014,19 @@ explicit efforts yields no choices instead of an error."
           (setf (ende-codex--session-replay-items session) table))
         (puthash index (ende-provider-config-copy item) table)))))
 
+(defun ende-codex--result-fields (session)
+  "Return SESSION's tool calls and replay items with their output indices."
+  (let ((entries (ende-codex--ordered-output session)))
+    (list :tool-calls (ende-codex--tool-call-list session)
+          :protocol-items (when entries (cons 'openai-responses (mapcar #'cdr entries)))
+          :protocol-item-keys (mapcar #'car entries))))
+
 (defun ende-codex--result (session)
   "Build a normalized result plist for SESSION."
   (ende-stream-result
    (ende-codex--session-stream session) "output_tokens"
    (plist-get (ende-codex--session-profile session) :model) "OpenAI"
-   (list :tool-calls (ende-codex--tool-call-list session)
-         :protocol-items (ende-codex--protocol-items session)
-         :protocol-item-keys (mapcar #'car (ende-codex--ordered-output session)))))
+   (ende-codex--result-fields session)))
 
 (defun ende-codex--response-status (session)
   "Return SESSION's HTTP response status, or nil."
@@ -1046,7 +1046,7 @@ explicit efforts yields no choices instead of an error."
        request outcome
        (ende-protocol-json-get "id" (ende-protocol-json-get "response" (ende-codex--session-terminal-event session)))
        (when (eq outcome 'success)
-         (when-let* ((items (ende-codex--protocol-items session)))
+         (when-let* ((items (plist-get value :protocol-items)))
            (ende-codex--request-messages
             (list (list :role "assistant" :protocol-items items))
             (ende-codex--session-profile session)))))
@@ -1066,13 +1066,11 @@ explicit efforts yields no choices instead of an error."
              (ende-stream-session-usage (ende-codex--session-stream session))
              (ende-codex--response-status session) value)
           ((error quit) nil))))
-    (let ((tool-calls (ende-codex--tool-call-list session)))
-      (ende-stream-settle-generation
-       (ende-codex--session-stream session) outcome value "output_tokens"
-       (plist-get (ende-codex--session-profile session) :model) "OpenAI"
-       (list :tool-calls tool-calls :protocol-items (ende-codex--protocol-items session)
-             :protocol-item-keys (mapcar #'car (ende-codex--ordered-output session)))
-       (ende-codex--session-replay-items session) nil t))))
+    (ende-stream-settle-generation
+     (ende-codex--session-stream session) outcome value "output_tokens"
+     (plist-get (ende-codex--session-profile session) :model) "OpenAI"
+     (ende-codex--result-fields session)
+     (ende-codex--session-replay-items session) nil t)))
 
 (defun ende-codex--fail (session error)
   "Settle SESSION with structured ERROR."

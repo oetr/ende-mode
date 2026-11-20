@@ -53,7 +53,7 @@
          (ende-codex--handle-event
           session (ende-responses-history-test--json (format event item))))
         (should-not events)
-        (should-not (ende-codex--protocol-items session))))))
+        (should-not (plist-get (ende-codex--result session) :protocol-items))))))
 
 (ert-deftest ende-responses-history-ordered-tool-rounds ()
   (let ((messages nil)
@@ -70,7 +70,7 @@
         (ende-codex--remember-output session reasoning 0)
         (puthash "arguments" "{\"updated\":true}" call)
         (ende-codex--remember-output session call 1)
-        (let ((history (ende-codex--protocol-items session)))
+        (let ((history (plist-get (ende-codex--result session) :protocol-items)))
           (should (equal (json-encode (vconcat (cdr history)))
                          (json-encode (vector reasoning call))))
           (should-not (eq reasoning (cadr history)))
@@ -115,7 +115,7 @@
         (ende-codex--observe-output session item 7))
       (should (eq (ende-error-kind failure) 'resource))
       (should (equal keys (unless snapshot '(3))))
-      (should (equal (mapcar #'car (ende-codex--ordered-output session)) keys))
+      (should (equal (plist-get (ende-codex--result session) :protocol-item-keys) keys))
       (should-not (ende-codex--session-terminal-event session)))))
 
 (ert-deftest ende-responses-history-completed-message-and-phase ()
@@ -123,7 +123,7 @@
                   "{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"first\",\"summary\":[]},{\"type\":\"reasoning\",\"encrypted_content\":\"second\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}]}}"))
          (session (ende-codex--make-session)))
     (ende-codex--handle-event session output)
-    (let* ((history (ende-codex--protocol-items session))
+    (let* ((history (plist-get (ende-codex--result session) :protocol-items))
            (input (ende-codex--request-messages
                    (list (list :role "assistant" :content "answer" :protocol-items history)))))
       (should (= (length input) 3))
@@ -135,7 +135,7 @@
     (ende-codex--handle-event
      session (ende-responses-history-test--json
               "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}}"))
-    (should (= (length (cdr (ende-codex--protocol-items session))) 1)))
+    (should (= (length (cdr (plist-get (ende-codex--result session) :protocol-items))) 1)))
   (let* ((call '(:id "old-call" :name "read_file" :arguments "{}"))
          (input (ende-codex--request-messages
                  (list (list :role "assistant" :content "Checking" :tool-calls (list call))
