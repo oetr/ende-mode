@@ -627,19 +627,8 @@ Return a cancellation function that only removes this callback."
 
 ;;;; Model discovery
 
-(defun ende-codex--catalog-command (url headers-file config-file)
-  "Build the curl GET command for the account model catalog at URL."
-  (append
-   (ende-curl-base-command url)
-   (ende-curl-response-options headers-file)
-   (list "--request" "GET" "--header" "Accept: application/json")
-   (when config-file (list "--config" config-file))
-   (ende-curl-timeout-options ende-request-timeout
-                              ende-provider-max-discovery-bytes)
-   (list "--url" url)))
-
-(defun ende-codex--usage-command (url headers-file config-file)
-  "Build the curl GET command for Codex usage URL."
+(defun ende-codex--probe-command (url headers-file config-file)
+  "Build the curl GET command for a model catalog or quota probe at URL."
   (append
    (ende-curl-base-command url)
    (ende-curl-response-options headers-file)
@@ -776,10 +765,10 @@ Return a cancellation function that only removes this callback."
     (mapconcat #'identity segments " · ")))
 
 (defun ende-codex--probe-catalog
-    (profile callback &optional request-url command parser request-name process-slot usage-p)
+    (profile callback &optional request-url parser request-name process-slot usage-p)
   "Probe PROFILE and call CALLBACK with parsed account-bound JSON.
 CALLBACK receives (VALUE ERROR).  Return a cancellation function.  Optional
-REQUEST-URL, COMMAND, PARSER, REQUEST-NAME, PROCESS-SLOT and USAGE-P customize
+REQUEST-URL, PARSER, REQUEST-NAME, PROCESS-SLOT and USAGE-P customize
 the request while preserving the shared Codex OAuth lifecycle."
   (let ((response-buffer nil)
         (stderr-buffer nil)
@@ -818,9 +807,7 @@ the request while preserving the shared Codex OAuth lifecycle."
                         (ende-codex--usage-headers profile auth)
                       (ende-codex--inference-headers
                        (plist-get profile :auth-method) auth profile))
-                    :command (lambda (headers config)
-                               (funcall (or command #'ende-codex--catalog-command)
-                                        url headers config))
+                    :command (apply-partially #'ende-codex--probe-command url)
                     :filter
                     (lambda (_probe-process chunk)
                       (unless finished
@@ -1781,7 +1768,6 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
         (ende-codex--probe-catalog
          profile callback
          (ende-codex--usage-url profile)
-         #'ende-codex--usage-command
          #'ende-codex--parse-usage
          "ende-codex-usage-probe"
          'ende-codex--usage-probe-processes t))

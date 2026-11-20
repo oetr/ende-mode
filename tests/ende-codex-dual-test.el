@@ -167,7 +167,7 @@
   (let* ((native (ende-provider-config-resolve 'openai-codex nil nil
                                                 '(:auth-method codex-oauth)))
          (url (ende-codex--catalog-request-url native))
-         (command (ende-codex--catalog-command url "headers" "config")))
+         (command (ende-codex--probe-command url "headers" "config")))
     (should (equal (ende-codex--catalog-url native)
                    "https://chatgpt.com/backend-api/codex/models"))
     (should (equal (ende-curl--validated-url (list :url (ende-codex--catalog-url native)))
@@ -208,9 +208,9 @@
                  :client-id "app_EMoamEEZ73f0CkXaXp7hrann"
                  :access-token "native-token" :chatgpt-account-id "workspace"
                  :scope "openid offline_access"))
+         (usage-url "https://chatgpt.com/backend-api/wham/usage")
          (headers nil) (request nil))
-    (should (equal (ende-codex--usage-url native)
-                   "https://chatgpt.com/backend-api/wham/usage"))
+    (should (equal (ende-codex--usage-url native) usage-url))
     (should-error (ende-codex--usage-url siwc))
     (should (equal (ende-codex--usage-headers native auth)
                    '("Authorization: Bearer native-token" "originator: opencode"
@@ -228,7 +228,9 @@
         (should (member "originator: opencode" headers))
         (should (member "Authorization: Bearer native-token" headers))
         (should (member "ChatGPT-Account-Id: workspace" headers))
-        (should (member "--request" (funcall (plist-get request :command) "headers" nil)))
+        (let ((command (funcall (plist-get request :command) "headers" nil)))
+          (should (equal (cadr (member "--request" command)) "GET"))
+          (should (equal (cadr (member "--url" command)) usage-url)))
         (funcall cancel)))))
 
 (ert-deftest ende-codex-dual-usage-parser-and-string ()
