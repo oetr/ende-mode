@@ -9,6 +9,7 @@ Start from the user's agreed goal and constraints. If you cannot tell which plan
 
 ## Implementation
 
+Spawn an agent to implement user request, and wait until it's done before continuing.
 Inspect relevant code, callers, and tests. Within the user's instructions and permissions, make the decisions needed to deliver the outcome. A dependency, UX change, or change in another subsystem need not have been spelled out in the plan. Give reviewers the reason for consequential decisions, including work beyond the plan; leave unrelated work alone.
 
 Favor maintainability above all: use idiomatic, readable code with reasonable cost. Elegance means a direct solution rather than a convoluted one. Update current callers instead of keeping obsolete paths, aliases, or representations for compatibility's sake. Keep help strings accurate; comment only where a non-obvious reason matters. Do not write or edit docs, READMEs, or changelogs unless explicitly asked. Explain the current design, not its history.
@@ -54,4 +55,13 @@ Merge the reviews into one concise Org-mode reply, not a file or separate review
 1. `* Findings` — deduplicate findings and rank them High, Medium, Low, highest first. State the severity, evidence, and consequence of each. If none were found, say so.
 2. `* Commits` — a short list, one short hash and apt description per task commit.
 3. `* Implementor checks` — a list, one item per check. Say what was exercised and how, then give the result: passed, failed (what happened), or not run (why).
-4. `* Scorecard` — one Org subheading per metric, with the score in the heading (for example, `** UX changes — 4/5 impact`). Put its explanation and evidence underneath so they fold away. Preserve material disagreements rather than implying consensus.
+4. `* Scorecard` — one Org subheading per metric, quality metrics first, then impact metrics. Put the explanation and evidence beneath each heading so they fold away. Preserve material disagreements rather than implying consensus.
+
+Pad names with spaces to the width of the longest metric name. Reserve one column for `↓` (impact only; blank for quality), then a space, so all `N/5` scores align. Use no parentheses. Quality headings end at the score. Only impact headings append ` - <extent> impact`, using `no`, `limited`, `moderate`, `broad`, or `far-reaching` for scores 1 through 5 respectively.
+
+```org
+** Correctness       4/5
+** Maintainability   5/5
+** Blast radius    ↓ 2/5 - limited impact
+** UX changes      ↓ 3/5 - moderate impact
+```
