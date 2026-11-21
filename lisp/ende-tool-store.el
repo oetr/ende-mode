@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'ende-file)
 (require 'ende-queue)
 (require 'json)
 (require 'org)
@@ -89,41 +90,6 @@
   (or ende-tool-store--local-file
       (expand-file-name ende-tool-store-file)))
 
-(defun ende-tool-store--files (filename)
-  "Return FILENAME and its SQLite auxiliary filenames."
-  (mapcar (lambda (suffix) (concat filename suffix))
-          '("" "-wal" "-shm" "-journal")))
-
-(defun ende-tool-store--set-modes (file modes)
-  "Ensure FILE has MODES without following a symbolic link.
-Verify Unix permission bits on platforms that support them."
-  (unless (equal (file-modes file 'nofollow) modes)
-    (set-file-modes file modes 'nofollow)
-    (unless (or (memq system-type '(windows-nt ms-dos))
-                (= (logand (file-modes file 'nofollow) #o7777) modes))
-      (error "Cannot enforce tool store permissions on %s" file))))
-
-(defun ende-tool-store--protect-files (filename &optional create)
-  "Validate and protect FILENAME and its sidecars before SQLite uses them.
-CREATE permits making missing directories, but only the dedicated default
-Ende directory has its existing permissions changed."
-  (when (file-remote-p filename)
-    (user-error "Tool payload storage requires a local database: %s" filename))
-  (let ((directory (file-name-directory filename)))
-    (when create
-      (make-directory directory t))
-    (when (and (equal directory (expand-file-name "ende/" user-emacs-directory))
-               (file-directory-p directory))
-      (ende-tool-store--set-modes directory #o700)))
-  (dolist (file (ende-tool-store--files filename))
-    (when (file-symlink-p file)
-      (error "Refusing symbolic link for tool store file: %s" file))
-    (when-let* ((attributes (file-attributes file)))
-      (when (or (file-attribute-type attributes)
-                (> (file-attribute-link-number attributes) 1))
-        (error "Refusing non-regular or linked tool store file: %s" file))
-      (ende-tool-store--set-modes file #o600))))
-
 (defun ende-tool-store--check-sqlite ()
   "Signal an actionable error if this Emacs cannot use SQLite."
   (unless (and (fboundp 'sqlite-available-p) (sqlite-available-p))
@@ -158,7 +124,7 @@ Ende directory has its existing permissions changed."
 (defun ende-tool-store--open (filename create)
   "Open FILENAME for queries.  CREATE allows writing and initializing it."
   (ende-tool-store--check-sqlite)
-  (ende-tool-store--protect-files filename create)
+  (ende-file-protect-sqlite filename create)
   (let ((exists (file-exists-p filename)))
     (when (or exists create)
       (let ((database
@@ -193,7 +159,7 @@ Ende directory has its existing permissions changed."
             (when-let* ((database (nth 2 ende-tool-store--replay)))
               (unwind-protect
                   (sqlite-close database)
-                (ende-tool-store--protect-files filename)))))))))
+                (ende-file-protect-sqlite filename)))))))))
 
 (defun ende-tool-store--call-with-database (create function &optional filename)
   "Call FUNCTION with database FILENAME, creating it when CREATE.
@@ -222,7 +188,7 @@ FILENAME defaults to the current buffer's effective store."
           (unless replay
             (unwind-protect
                 (sqlite-close database)
-              (ende-tool-store--protect-files filename))))))))
+              (ende-file-protect-sqlite filename))))))))
 
 (defun ende-tool-store-put (execution-id kind payload &optional filename)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME."
@@ -526,7 +492,7 @@ Missing, mismatched or corrupt host records are replay errors."
   (let* ((filename (ende-tool-store--filename))
          (files (cl-remove-if-not
                  #'file-exists-p
-                 (ende-tool-store--files filename))))
+                 (ende-file-sqlite-files filename))))
     (list filename
           (mapcar (lambda (file)
                     (cons file (file-attribute-size (file-attributes file))))
@@ -586,10 +552,10 @@ Refuse an unknown destination rather than risk purging an active store."
                  (or (equal filename file) (file-equal-p filename file))))
              (ende-all-live-jobs))
         (user-error "An active Ende job is using tool payload database %s" filename))
-      (ende-tool-store--protect-files filename)
+      (ende-file-protect-sqlite filename)
       (let ((exists (file-exists-p filename))
             removed)
-        (dolist (file (ende-tool-store--files filename))
+        (dolist (file (ende-file-sqlite-files filename))
           (when (file-exists-p file)
             (delete-file file)
             (setq removed t)))
