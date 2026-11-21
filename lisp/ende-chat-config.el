@@ -975,6 +975,33 @@ Copy only group and resource definitions from VISIBLE."
         (lambda (left right)
           (string< (prin1-to-string left) (prin1-to-string right)))))
 
+(defun ende-chat-config-grant-identities (policy selected)
+  "Return storage-safe grant identities for normalized POLICY with SELECTED child.
+Never include literal command rules, paths or resource definitions."
+  (let ((tools (ende-chat-config--capability-set (plist-get policy :active-tools)))
+        (assignments (plist-get policy :tool-resources))
+        (commands (plist-get policy :host-command-policy)))
+    (append
+     (list :tools tools
+           :grants (cl-loop for tool in tools for grant = (assq tool assignments)
+                            when grant collect
+                            (cons tool (ende-chat-config--capability-set (cdr grant)))))
+     (when (memq 'run_host_command tools)
+       (list :host-commands (if (and (listp commands) (plist-get commands :restricted))
+                                'allowlist 'unrestricted)))
+     (when (memq 'spawn_agent tools) (list :spawn-agent-config selected)))))
+
+(defun ende-chat-config-reachable-agents (policy selected registry)
+  "Return named entries of REGISTRY reachable from POLICY's SELECTED child.
+Follow only active delegation and visit each selected config once."
+  (let (agents)
+    (while (and selected (memq 'spawn_agent (plist-get policy :active-tools))
+                (not (assq selected agents)))
+      (setq policy (ende-chat-config--lookup selected registry))
+      (when policy (push (cons selected policy) agents))
+      (setq selected (plist-get policy :spawn-agent-config)))
+    (nreverse agents)))
+
 (defun ende-chat-config--capability-resource (name policy)
   "Return whitelisted data for resource NAME in normalized POLICY."
   (let* ((resource (ende-chat-config--lookup
@@ -998,18 +1025,16 @@ Copy only group and resource definitions from VISIBLE."
 
 (defun ende-chat-config--capability-policy (policy selected)
   "Return whitelisted capability data for POLICY with SELECTED child config."
-  (let ((tools (ende-chat-config--capability-set
-                (plist-get policy :active-tools)))
-        (commands (plist-get policy :host-command-policy))
-        groups referenced)
-    (dolist (grant (plist-get policy :tool-resources))
-      (when (memq (car grant) tools)
-        (let* ((names (ende-chat-config--capability-set (cdr grant)))
-               (group (assoc names groups)))
-          (if group
-              (push (car grant) (cdr group))
-            (push (list names (car grant)) groups))
-          (setq referenced (append names referenced)))))
+  (let* ((identities (ende-chat-config-grant-identities policy selected))
+         (tools (plist-get identities :tools))
+         (commands (plist-get policy :host-command-policy))
+         groups referenced)
+    (dolist (grant (plist-get identities :grants))
+      (let* ((names (cdr grant)) (group (assoc names groups)))
+        (if group
+            (push (car grant) (cdr group))
+          (push (list names (car grant)) groups))
+        (setq referenced (append names referenced))))
     `((tools ,@tools)
       ,@(when (plist-get policy :root)
           `((root ,(plist-get policy :root))))
@@ -1021,9 +1046,9 @@ Copy only group and resource definitions from VISIBLE."
       (resources ,@(mapcar (lambda (name)
                              (ende-chat-config--capability-resource name policy))
                            (ende-chat-config--capability-set referenced)))
-      ,@(when (memq 'run_host_command tools)
+      ,@(when-let* ((mode (plist-get identities :host-commands)))
           (list
-           (if (and (listp commands) (plist-get commands :restricted))
+           (if (eq mode 'allowlist)
                `(host-commands allowlist
                                (open ,@(ende-chat-config--capability-set
                                         (plist-get commands :open)))
@@ -1038,7 +1063,7 @@ Copy only group and resource definitions from VISIBLE."
           `((provider ,(plist-get policy :provider))))
       ,@(when (plist-get policy :model)
           `((model ,(plist-get policy :model))))
-      ,@(when (memq 'spawn_agent tools)
+      ,@(when (plist-member identities :spawn-agent-config)
           `((spawn-agent-config ,selected))))))
 
 (defun ende-chat-config-capabilities (environment)
@@ -1049,18 +1074,11 @@ Copy only group and resource definitions from VISIBLE."
          (policy (plist-get environment :access-policy))
          (registry (plist-get environment :registry))
          (selected (plist-get environment :spawn-agent-config))
-         (next (and (memq 'spawn_agent (plist-get policy :active-tools)) selected))
-         visited agents)
-    (while (and next (not (memq next visited)))
-      (push next visited)
-      (let* ((child (ende-chat-config--lookup next registry))
-             (selected-child (plist-get child :spawn-agent-config)))
-        (when child
-          (push (cons next (ende-chat-config--capability-policy
-                            child selected-child))
-                agents))
-        (setq next (and (memq 'spawn_agent (plist-get child :active-tools))
-                        selected-child))))
+         (agents (mapcar (lambda (entry)
+                           (let ((child (cdr entry)))
+                             (cons (car entry) (ende-chat-config--capability-policy
+                                                child (plist-get child :spawn-agent-config)))))
+                         (ende-chat-config-reachable-agents policy selected registry))))
     (prin1-to-string
      `(capabilities
        (self ,@(ende-chat-config--capability-policy policy selected))

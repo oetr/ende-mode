@@ -51,8 +51,16 @@ Tags never submit tickets."
     (user-error "Factory input/configuration must be a readable local .org file: %s" file))
   (file-truename file))
 
+(defun ende-factory--policy-identity (template policy)
+  "Return POLICY's provider, model and grant identities relative to TEMPLATE."
+  ;; Neither the profile nor the model-facing capabilities are storage formats:
+  ;; one can contain runtime credentials, the other literal access constraints.
+  (let ((profile (ende-agent-profile-from-template template policy)))
+    (append (list :provider (plist-get profile :name) :model (plist-get profile :model))
+            (ende-chat-config-grant-identities policy (plist-get policy :spawn-agent-config)))))
+
 (defun ende-factory--role-identities (environment bindings)
-  "Resolve BINDINGS in ENVIRONMENT without creating jobs or capturing credentials."
+  "Resolve BINDINGS and their reachable delegates in ENVIRONMENT for storage."
   (when bindings
     (let* ((policy (plist-get environment :access-policy))
            (template (ende-provider-profile-for-model (plist-get policy :provider) (plist-get policy :model)))
@@ -60,14 +68,13 @@ Tags never submit tickets."
       (mapcar
        (lambda (binding)
          (let* ((name (cdr binding)) (child (cdr (assq name registry)))
-                (profile (ende-agent-profile-from-template template child)))
-           ;; This is an allowlist.  In particular, never persist PROFILE or
-           ;; an agent family: both can carry process-local credential state.
-           (list (car binding) :config name :provider (plist-get profile :name)
-                 :model (plist-get profile :model)
-                 :capabilities (ende-chat-config-capabilities
-                                (list :access-policy child :registry registry
-                                      :spawn-agent-config (plist-get child :spawn-agent-config))))))
+                (agents (ende-chat-config-reachable-agents
+                         child (plist-get child :spawn-agent-config) registry)))
+           (append (list (car binding) :config name)
+                   (ende-factory--policy-identity template child)
+                   (when agents
+                     (list :agents (cl-loop for (agent . policy) in agents
+                                            collect (cons agent (ende-factory--policy-identity template policy))))))))
        bindings))))
 
 (defun ende-factory--defaults (name config)
@@ -85,7 +92,10 @@ Tags never submit tickets."
         (user-error "Factory name in %s does not match %s" config name))
       (unless (assq 'schedule bindings)
         (user-error "Set (factory-role schedule CONFIG) in the file-level ende block of %s" config))
-      (plist-put (copy-sequence settings) :roles (ende-factory--role-identities env bindings)))))
+      (list :role-format 'grant-identities :name name
+            :roles (ende-factory--role-identities env bindings)
+            :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
+            :pr-target (plist-get settings :pr-target)))))
 
 (defun ende-factory--read-registration ()
   "Prompt for a factory, its explicit configuration, and its approved inputs."
@@ -101,7 +111,8 @@ Tags never submit tickets."
   "Register stopped factory NAME from CONFIG, approving exactly INPUTS.
 CONFIG is an explicit Org file whose document-level ende block binds the
 schedule role.  Work and review may be bound here or in approved inputs.
-Re-register to replace the defaults and input allowlist for future tickets."
+Re-register to replace the defaults and input allowlist for future tickets.
+Existing receipts, including any legacy configuration text, are not scrubbed."
   (interactive (ende-factory--read-registration))
   (unless (and (stringp name) (string-match-p "\\`[[:alnum:]_-]+\\'" name)
                (not (equal name "nil")))
@@ -125,6 +136,10 @@ Re-register to replace the defaults and input allowlist for future tickets."
          (schedule (assq 'schedule roles))
          (bindings (plist-get settings :roles))
          (local-schedule (assq 'schedule bindings)))
+    ;; Legacy defaults contain model-facing capability text.  Don't copy it
+    ;; into new receipts, or reinterpret it against a possibly changed config.
+    (unless (eq (plist-get defaults :role-format) 'grant-identities)
+      (user-error "Factory %s has legacy defaults that may contain secrets; re-register with ende-factory-register before new submissions" name))
     (when (and local-schedule
                (not (and (equal file (plist-get registration :config))
                          (eq (cdr local-schedule) (plist-get (cdr schedule) :config)))))
