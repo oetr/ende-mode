@@ -1,6 +1,6 @@
 ---
 name: implement-plan
-description: Use when the user asks to carry out an already agreed plan, for example "OK, implement it". Implement the whole plan in verified local commits, then obtain an independent scored review.
+description: Use when the user asks to carry out an already agreed plan, for example "OK, implement it". Implement the whole plan in verified local commits, then obtain an independent scored review. For plans to create or change a skill, use improve-skill instead.
 ---
 
 # Implement the agreed plan
