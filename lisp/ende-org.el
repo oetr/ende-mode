@@ -33,6 +33,7 @@
 (require 'subr-x)
 
 (defconst ende-org-duration-property "ENDE_DURATION_MS")
+(defconst ende-org-factory-ticket-property "ENDE_FACTORY_TICKET")
 
 (defconst ende-org-columns-format
   (concat "%45ITEM(Heading) %15ENDE_MODEL(Model)"

@@ -52,6 +52,11 @@ Only the user-wide setting is consulted, never an Org file-local value."
       (with-sqlite-transaction db
         (sqlite-execute db "CREATE TABLE factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
         (sqlite-execute db "CREATE TABLE inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory, path))")
+        (sqlite-execute db (concat "CREATE TABLE tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), "
+                                   "source TEXT NOT NULL, heading TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, "
+                                   "context TEXT NOT NULL, settings TEXT NOT NULL, UNIQUE(source, heading))"))
+        (sqlite-execute db (concat "CREATE TABLE events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, "
+                                   "kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"))
         (sqlite-execute db (format "PRAGMA application_id=%d" ende-factory-store--application-id))
         (sqlite-execute db "PRAGMA user_version=1")))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
@@ -105,6 +110,52 @@ Only the user-wide setting is consulted, never an Org file-local value."
                  (user-error "%s is not an approved input for factory %s" input name))
                (list :config (car row) :defaults (read (nth 1 row)) :state (nth 2 row)))))
       (user-error "Unknown factory %s; register it with ende-factory-register" name)))
+
+(defun ende-factory-store--source-id (db source heading)
+  "Look up the immutable receipt for SOURCE and HEADING in DB."
+  (caar (sqlite-select db "SELECT id FROM tickets WHERE source=? AND heading=?" (list source heading))))
+
+(defun ende-factory-store-source-id (source heading)
+  "Return the previously accepted ticket for SOURCE and HEADING, or nil."
+  (ende-factory-store--call nil (lambda (db) (ende-factory-store--source-id db source heading))))
+
+(defun ende-factory-store-accept (id source heading title snapshot settings)
+  "Accept SNAPSHOT and SETTINGS for ID, SOURCE, HEADING and TITLE exactly once.
+Return the committed ID, which can be the ID of a previous submission."
+  (let ((factory (symbol-name (plist-get settings :factory))))
+    (ende-factory-store--call
+     t (lambda (db)
+         (with-sqlite-transaction db
+           ;; Check approval in the write transaction as well as before capture.
+           (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list factory source))
+             (user-error "%s is no longer approved by factory %s" source factory))
+           (if (= 1 (sqlite-execute
+                     db (concat "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?) "
+                                "ON CONFLICT(source,heading) DO NOTHING")
+                     (list id factory source heading title (plist-get snapshot :request)
+                           (ende-factory-store--encode (plist-get snapshot :context))
+                           (ende-factory-store--encode settings))))
+               (progn
+                 (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)"
+                                 (list id (format-time-string "%FT%T.%6NZ" nil t)))
+                 id)
+             (ende-factory-store--source-id db source heading)))))))
+
+(defun ende-factory-store-tickets ()
+  "List receipt IDs, factory names and request titles, newest first."
+  (ende-factory-store--call
+   nil (lambda (db) (sqlite-select db "SELECT id,factory,title FROM tickets ORDER BY rowid DESC"))))
+
+(defun ende-factory-store-ticket (id)
+  "Load ticket ID and its events, independent of all current sources."
+  (or (ende-factory-store--call
+       nil (lambda (db)
+             (when-let* ((row (car (sqlite-select db (concat "SELECT source,heading,title,request,context,settings "
+                                                             "FROM tickets WHERE id=?") (list id)))))
+               (list :id id :source (nth 0 row) :heading-id (nth 1 row) :title (nth 2 row)
+                     :request (nth 3 row) :context (read (nth 4 row)) :settings (read (nth 5 row))
+                     :events (sqlite-select db "SELECT kind,at FROM events WHERE ticket=? ORDER BY seq" (list id))))))
+      (user-error "No factory ticket with receipt %s" id)))
 
 (provide 'ende-factory-store)
 ;;; ende-factory-store.el ends here

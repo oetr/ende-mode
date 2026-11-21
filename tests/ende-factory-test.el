@@ -141,5 +141,97 @@
       (should-not (ende-factory--git-metadata '(:delivery none :start-ref "missing") nil))
       (should-error (ende-factory--git-metadata '(:delivery git) nil)))))
 
+(defun ende-test--factory-fresh (dir ledger form)
+  "Exercise FORM in a fresh batch Emacs with private DIR and LEDGER."
+  (let ((lisp (file-name-directory (locate-library "ende.el")))
+        (ws (file-name-directory (locate-library "websocket"))))
+    (with-temp-buffer
+      (let ((status (call-process
+                     (expand-file-name invocation-name invocation-directory) nil '(t t) nil
+                     "-Q" "--batch" "-L" ws "-L" lisp "--eval"
+                     (prin1-to-string `(setq user-emacs-directory ,(file-name-as-directory dir)
+                                             load-prefer-newer t auth-sources nil))
+                     "-l" "ende" "--eval"
+                     (prin1-to-string `(let ((ende-factory-store-file ,ledger))
+                                         (cl-letf (((symbol-function 'ende-enqueue)
+                                                    (lambda (&rest _) (error "Unexpected job"))))
+                                           ,form))))))
+        (unless (equal status 0) (ert-fail (buffer-string)))))))
+
+(ert-deftest ende-test/factory-reopens-snapshot-after-changing-branches ()
+  (ende-test--with-factory
+    (let* ((repo (expand-file-name "checkout" dir)) (input (expand-file-name "tasks.org" repo))
+           (request "** Deliver λ\nPreserve the request.  \n*** Child\n\nExact final text.\n")
+           (ende-factory-tag-submitted t) head id)
+      (make-directory repo)
+      (ende-test--factory-git repo "init" "-b" "trunk")
+      (with-temp-file input (insert "* Different branch\n"))
+      (ende-test--factory-git repo "add" "tasks.org")
+      (ende-test--factory-git repo "commit" "-m" "Trunk")
+      (ende-test--factory-git repo "switch" "-c" "requests")
+      (with-temp-file input
+        (insert (ende-test--chat-config-block `((factory studio) (root ,repo) (factory-delivery git)))
+                "* Thread\nPrior conversation.\n" request "** Later\nNot yet in scope.\n"))
+      (ende-test--factory-git repo "commit" "-am" "Request")
+      (setq head (ende-test--factory-git repo "rev-parse" "HEAD"))
+      (ende-factory-register "studio" config (list input))
+      (with-current-buffer (find-file-noselect input)
+        (ende-test--chat-goto "** Deliver λ")
+        (setq id (save-current-buffer (ende-factory-submit)))
+        (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))
+        (should (member "factory_submitted" (org-get-tags nil t)))
+        (kill-buffer (current-buffer)))
+      (ende-test--factory-git repo "commit" "-am" "Receipt")
+      (ende-test--factory-git repo "switch" "trunk")
+      (ende-test--factory-fresh
+       dir ende-factory-store-file
+       `(progn
+          (with-current-buffer (find-file-noselect ,input)
+            (cl-assert (equal (buffer-string) "* Different branch\n")))
+          (let* ((ticket (ende-factory-store-ticket ,id)) (settings (plist-get ticket :settings))
+                 (git (plist-get settings :git)))
+            (cl-assert (equal (plist-get ticket :request) ,request))
+            (cl-assert (equal (plist-get git :start-commit) ,head))
+            (cl-assert (equal (plist-get git :pr-target) "requests")))
+          (ende-factory-open-ticket ,id)
+          (cl-assert (and buffer-read-only (string-search ,id (buffer-string))
+                          (string-search "Prior conversation." (buffer-string))
+                          (not (string-search "Not yet in scope." (buffer-string))))))))))
+
+(ert-deftest ende-test/factory-retries-after-accept-before-ack ()
+  (ende-test--with-factory
+    (let ((id (with-current-buffer (find-file-noselect source)
+                (goto-char (point-max))
+                (prog1 (catch 'interrupted
+                         (cl-letf (((symbol-function 'ende-factory--acknowledge)
+                                    (lambda (_heading receipt) (throw 'interrupted receipt))))
+                           (ende-factory-submit)))
+                  (should (org-entry-get nil ende-chat-id-property))
+                  (should-not (org-entry-get nil ende-org-factory-ticket-property))
+                  (kill-buffer (current-buffer))))))
+      (ende-test--factory-fresh
+       dir ende-factory-store-file
+       `(with-current-buffer (find-file-noselect ,source)
+          (goto-char (point-max))
+          (insert "Unsaved revision.\n")
+          (cl-assert (equal ,id (save-current-buffer (ende-factory-submit))))
+          (cl-assert (and (buffer-modified-p) (string-search "Unsaved revision." (buffer-string))
+                          (not (org-entry-get nil ende-org-factory-ticket-property))))
+          (revert-buffer t t)
+          (goto-char (point-max))
+          (let ((ende-factory-tag-submitted t))
+            (cl-assert (equal ,id (save-current-buffer (ende-factory-submit)))))
+          (cl-assert (equal ,id (org-entry-get nil ende-org-factory-ticket-property)))
+          (cl-assert (member "factory_submitted" (org-get-tags nil t)))
+          (let ((ticket (ende-factory-store-ticket ,id)))
+            (cl-assert (equal (plist-get ticket :request) "* Request\n"))
+            (cl-assert (equal (mapcar #'car (plist-get ticket :events)) '("accepted")))
+            (cl-assert (= 1 (length (ende-factory-store-tickets)))))))
+      ;; In a new installation even a saved source receipt/tag is inert.
+      (let ((empty (expand-file-name "empty.sqlite3" dir)))
+        (ende-test--factory-fresh dir empty
+                                  `(with-current-buffer (find-file-noselect ,source)
+                                     (ende-mode 1) (cl-assert (not (file-exists-p ,empty)))))))))
+
 (provide 'ende-factory-test)
 ;;; ende-factory-test.el ends here
