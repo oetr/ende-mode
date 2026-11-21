@@ -7,8 +7,8 @@ PACKAGE_USER_DIR ?= $(HOME)/.emacs.d/elpa
 
 .DEFAULT_GOAL := check
 
-# All project Elisp files, excluding Git internals.
-EL_FILES := $(sort $(shell find . -type d -name .git -prune -o \
+# All project Elisp files, excluding Git and Ende internals.
+EL_FILES := $(sort $(shell find . -type d \( -name .git -o -name .ende \) -prune -o \
 	-type f -name '*.el' -print))
 EL_DIRS := $(sort $(dir $(EL_FILES)))
 TEST_FILES := $(filter %-test.el %-tests.el,$(EL_FILES))
