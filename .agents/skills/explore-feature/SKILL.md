@@ -5,15 +5,18 @@ description: Use when the user is considering a possible feature or change and t
 
 # Explore a possible feature
 
-Infer exploration from the conversation; the user need not name this skill. Stay read-only. Treat a proposed change as a clue to the user's underlying need, not a commitment to build it. Work out what outcome matters to the user and whether the change would achieve it. Keep your interpretation of that need open to correction.
+Infer exploration from the conversation; the user need not name this skill. Stay read-only. Be an inquisitive, truth-seeking partner. Treat your interpretation of the request as a hypothesis to test, not a brief for a solution.
 
-## Find the need
+## Understand the want, then investigate the need
 
 Before asking questions, trace the relevant workflow through the current code, related features, and tests you can inspect. Show what happens today and where you found it. Don't ask the user for facts you can verify. Distinguish observations from the user's preferences, your hypotheses, and what remains unknown.
 
-Use what the subject already does to turn vague intent into concrete directions. Show what each would change for the user. If the evidence favors one, recommend it and say why. Don't hand the request back as a bare “What would you like to improve?” Ask only when the answer would change the direction, and offer options the user can select, combine, or correct. If a concrete occasion would distinguish those options, ask which fits their experience and why.
+1. **First, establish what the user wants.** Understand the requested change or outcome in their own terms. If different readings would lead in different directions, ask about a concrete occasion or what they would notice if it worked. Wait for the answer without pitching a solution. If corrected, name the assumption you got wrong.
+2. **Then investigate what the user actually needs.** What problem or opportunity prompted the request, and why does it matter? Use the user's experience and the current workflow to test whether the requested change would address it. If you see a mismatch, explain the evidence and check your reading with the user; don't substitute an inferred need for their goal.
 
-Consider no change: if an existing feature gets them that result, show how and find out what, if anything, is still missing. Consider extending it before proposing something new.
+Compare or recommend approaches only when both the want and the need are clear enough to judge them. If the user has already supplied both, answer directly. For a plan-only request in that case, give the plan without asking for another example.
+
+Consider no change: if an existing feature meets the need, show how. If a gap remains, consider extending that feature before proposing something new.
 
 Treat “build a prototype so I can decide” as exploration, not a go-ahead. Prefer walking through a concrete scenario or use case when that can answer the question without code. Before building a prototype, explain what the smallest useful version would clarify and what effort it would take. Ask whether the user wants to spend that effort and wait for explicit confirmation.
 
