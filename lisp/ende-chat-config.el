@@ -686,11 +686,45 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                      tool (delete-dups (append current grants)) assignments)))))
         (plist-put configuration :grants assignments)))))
 
+(defconst ende-chat-config--factory-forms
+  '(factory factory-role factory-delivery factory-start-ref factory-pr-target))
+
+(defun ende-chat-config--factory-form (form configuration)
+  "Apply a scoped factory declaration FORM to CONFIGURATION."
+  (let ((settings (plist-get configuration :factory))
+        (value (cadr form)))
+    (pcase (car form)
+      ('factory
+       (unless (and value (= (length form) 2))
+         (ende-chat-config--error "factory expects one registered factory name"))
+       (setf (plist-get settings :name) (ende-chat-config--name value "factory")))
+      ('factory-role
+       (unless (and (= (length form) 3) (memq value '(schedule work review))
+                    (nth 2 form))
+         (ende-chat-config--error
+          "factory-role expects schedule, work or review and an agent-config name; got %S" form))
+       (setf (plist-get settings :roles)
+             (ende-chat-config--put value (ende-chat-config--name (nth 2 form) "agent config")
+                                    (plist-get settings :roles))))
+      ('factory-delivery
+       (unless (and (= (length form) 2) (memq value '(git none)))
+         (ende-chat-config--error "factory-delivery expects git or none"))
+       (setf (plist-get settings :delivery) value))
+      ((or 'factory-start-ref 'factory-pr-target)
+       (unless (and (= (length form) 2) (stringp value) (not (string-blank-p value))
+                    (not (string-match-p "[[:cntrl:]]" value)))
+         (ende-chat-config--error "%s expects one nonblank Git ref string" (car form)))
+       (setq settings (plist-put settings (if (eq (car form) 'factory-start-ref)
+                                             :start-ref :pr-target) value))))
+    (plist-put configuration :factory settings)))
+
 (defun ende-chat-config--apply-form (form configuration)
   "Apply supported operation FORM to CONFIGURATION."
   (unless (ende-chat-config--proper-list-p form)
     (ende-chat-config--error "configuration form must be a list: %S" form))
   (pcase (car form)
+    ((pred (lambda (op) (memq op ende-chat-config--factory-forms)))
+     (ende-chat-config--factory-form form configuration))
     ('root
      (unless (and (= (length form) 2) (stringp (cadr form)))
        (ende-chat-config--error "root expects one path string"))
@@ -781,9 +815,10 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
   (let* ((form (ende-chat-config--form-value source))
          (operation (car form))
          (key (pcase operation
-                ((or 'group 'resource 'agent-config)
+                ((or 'group 'resource 'agent-config 'factory-role)
                  (cons operation (cadr form)))
-                ((or 'root 'skills 'podman-image 'spawn-agent-config
+                ((or 'factory 'factory-delivery 'factory-start-ref 'factory-pr-target
+                     'root 'skills 'podman-image 'spawn-agent-config
                      'restrict-host-commands)
                  operation))))
     (when key
@@ -810,6 +845,9 @@ Duplicate declarations are local to this evaluation, not inherited state."
                 (ende-chat-config--error
                  "configuration form must be a list: %S" form))
               (ende-chat-config--declare source declarations)
+              (when (and (memq (car form) ende-chat-config--factory-forms)
+                         (not (equal context "block")))
+                (ende-chat-config--error "%s belongs outside agent-config" (car form)))
               (unless (assoc (ende-chat-config--form-file source) sources)
                 (push (cons (ende-chat-config--form-file source)
                             (ende-chat-config--form-line source)) sources))
@@ -1106,9 +1144,13 @@ PARENT-TABLE supplies ancestry.  Parse each relevant block exactly once."
     (when (and active (null selected))
       (ende-chat-config--error
        "active spawn_agent requires spawn-agent-config"))
-    (list :access-policy policy
-          :spawn-agent-config selected
-          :registry registry)))
+    (let ((factory (plist-get configuration :factory)))
+      (dolist (role (plist-get factory :roles))
+        (unless (assq (cdr role) registry)
+          (ende-chat-config--error "factory-role %s selects unknown agent-config %s"
+                                   (car role) (cdr role))))
+      (append (list :access-policy policy :spawn-agent-config selected :registry registry)
+              (when factory (list :factory factory))))))
 
 (defun ende-chat-config-resolve (tree parent-table headline)
   "Resolve chat tool configuration for HEADLINE in parsed Org TREE.
