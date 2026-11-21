@@ -78,30 +78,31 @@
       (error "spawn_agent requires active delegation and a selected policy"))
     (cdr entry)))
 
-(defun ende-agent-profile-from-template (template policy)
-  "Derive a detached inference profile for POLICY using TEMPLATE."
+(defun ende-agent-select-profile (template policy resolve)
+  "Select POLICY's frozen, inherited or overridden profile relative to TEMPLATE.
+For an override, call RESOLVE with the provider and model.  A change of
+provider does not inherit TEMPLATE's model: nil selects the new default."
   (let* ((configured-provider (plist-get policy :provider))
          (provider (or configured-provider (plist-get template :name)))
-         (configured-model (plist-get policy :model))
-         (model (or configured-model
-                    (and (eq provider (plist-get template :name))
-                         (plist-get template :model))))
-         (profile
-          (cond
-           ((plist-get policy :inference-profile) (plist-get policy :inference-profile))
-           ((and (null configured-provider) (null configured-model)) template)
-           (model (ende-provider-profile-for-model provider model))
-           (t (ende-provider-profile-snapshot provider)))))
-    (unless profile
-      (error "configured child provider is unavailable: %s" provider))
-    (let ((clean (ende-provider-config-copy profile)))
-      (setq clean (plist-put clean :job-id nil)
-            clean (plist-put clean :tool-definitions nil))
-      (when (plist-member clean :codex-session-id)
-        (setq clean (plist-put clean :codex-session-id nil)))
-      (when (plist-member clean :codex-session-account)
-        (setq clean (plist-put clean :codex-session-account nil)))
-      clean)))
+         (model (plist-get policy :model)))
+    (or (plist-get policy :inference-profile)
+        (if (or configured-provider model)
+            (funcall resolve provider (or model (and (eq provider (plist-get template :name))
+                                                     (plist-get template :model))))
+          template)
+        (error "configured child provider is unavailable: %s" provider))))
+
+(defun ende-agent-profile-from-template (template policy)
+  "Derive a detached inference profile for POLICY using TEMPLATE."
+  (let* ((profile (ende-agent-select-profile template policy #'ende-provider-profile-for-model))
+         (clean (ende-provider-config-copy profile)))
+    (setq clean (plist-put clean :job-id nil)
+          clean (plist-put clean :tool-definitions nil))
+    (when (plist-member clean :codex-session-id)
+      (setq clean (plist-put clean :codex-session-id nil)))
+    (when (plist-member clean :codex-session-account)
+      (setq clean (plist-put clean :codex-session-account nil)))
+    clean))
 
 (defun ende-agent-profile-for-policy (family policy)
   "Derive a detached inference profile for POLICY in FAMILY."

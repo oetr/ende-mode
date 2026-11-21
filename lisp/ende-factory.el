@@ -51,11 +51,18 @@ Tags never submit tickets."
     (user-error "Factory input/configuration must be a readable local .org file: %s" file))
   (file-truename file))
 
+(defun ende-factory--config-profile (provider model)
+  "Resolve PROVIDER and MODEL for inspection, never consulting accounts.
+With no configured provider, retain MODEL without inventing a default."
+  (if (or provider ende-providers)
+      (ende-provider-config-resolve (or provider (car ende-providers)) model)
+    (list :name nil :model model)))
+
 (defun ende-factory--policy-identity (template policy)
   "Return POLICY's provider, model and grant identities relative to TEMPLATE."
   ;; Neither the profile nor the model-facing capabilities are storage formats:
   ;; one can contain runtime credentials, the other literal access constraints.
-  (let ((profile (ende-agent-profile-from-template template policy)))
+  (let ((profile (ende-agent-select-profile template policy #'ende-factory--config-profile)))
     (append (list :provider (plist-get profile :name) :model (plist-get profile :model))
             (ende-chat-config-grant-identities policy (plist-get policy :spawn-agent-config)))))
 
@@ -63,7 +70,7 @@ Tags never submit tickets."
   "Resolve BINDINGS and their reachable delegates in ENVIRONMENT for storage."
   (when bindings
     (let* ((policy (plist-get environment :access-policy))
-           (template (ende-provider-profile-for-model (plist-get policy :provider) (plist-get policy :model)))
+           (template (ende-factory--config-profile (plist-get policy :provider) (plist-get policy :model)))
            (registry (plist-get environment :registry)))
       (mapcar
        (lambda (binding)

@@ -246,6 +246,81 @@
           (revert-buffer t t)
           (should-not (string-search "Unsaved" (buffer-string))))))))
 
+(defun ende-test--factory-provider-model (identity)
+  "Return the stored provider and model of IDENTITY, including unset fields."
+  (should (plist-member identity :provider))
+  (should (plist-member identity :model))
+  (list (plist-get identity :provider) (plist-get identity :model)))
+
+(ert-deftest ende-test/factory-intake-without-providers ()
+  (ende-test--with-project (dir)
+    (let ((ende-providers nil) (ende-custom-providers nil) (ende-builtin-provider-settings nil)
+          (ende-factory-store-file (expand-file-name "ledger.sqlite3" dir))
+          (file (expand-file-name "inbox.org" dir)))
+      (with-temp-file file
+        (insert (ende-test--chat-config-block
+                 '((factory studio) (agent-config planner) (agent-config critic)
+                   (agent-config worker (model "work-only") (tools spawn_agent) (spawn-agent-config helper))
+                   (agent-config helper) (factory-role schedule planner)
+                   (factory-role work worker) (factory-role review critic)))
+                "* Request\n" (ende-test--chat-config-block '((model "request-model")))))
+      (cl-letf (((symbol-function 'ende-enqueue) (lambda (&rest _) (ert-fail "Unexpected factory job"))))
+        (ende-factory-register "studio" file (list file))
+        (with-current-buffer (find-file-noselect file)
+          (goto-char (point-max))
+          (save-window-excursion (ende-inspect-config-at-point))
+          (let* ((inspection (with-current-buffer "*ende config*"
+                               (goto-char (point-min)) (search-forward "Factory submission:")
+                               (read (current-buffer))))
+                 (registration (ende-factory-store-registration "studio" (file-truename file)))
+                 (defaults (plist-get registration :defaults))
+                 (id (save-current-buffer (ende-factory-submit))))
+            (should (equal (plist-get inspection :state) "stopped"))
+            (dolist (summary (list defaults inspection))
+              (let* ((roles (plist-get summary :roles))
+                     (inherited (and (eq summary inspection) "request-model"))
+                     (agents (plist-get (alist-get 'work roles) :agents)))
+                (should (equal (mapcar (lambda (role) (ende-test--factory-provider-model (alist-get role roles)))
+                                       '(schedule work review))
+                               `((nil nil) (nil "work-only") (nil ,inherited))))
+                ;; Delegates inherit the document template, not the worker's model.
+                (should (equal (ende-test--factory-provider-model (alist-get 'helper agents))
+                               (list nil inherited)))))
+            (should (equal (plist-get (ende-factory-store-ticket id) :settings) inspection))
+            (save-window-excursion
+              (ende-factory-open-ticket id)
+              (search-forward "Configuration at submission:")
+              (should (equal (read (current-buffer)) inspection)))))))))
+
+(ert-deftest ende-test/factory-configured-model-inheritance-needs-no-account ()
+  (ende-test--with-project (dir)
+    (let ((config (expand-file-name "factory.org" dir))
+          (ende-providers '(openai-codex remote))
+          (ende-builtin-provider-settings '((openai-codex :models ("first" "selected"))))
+          (ende-custom-providers (ende-test--custom-profile 'remote :models '("remote-default")))
+          looked-up)
+      (with-temp-file config
+        (insert (ende-test--chat-config-block
+                 '((model "selected") (agent-config planner) (agent-config worker (provider openai-codex))
+                   (agent-config critic (provider remote)) (factory-role schedule planner)
+                   (factory-role work worker) (factory-role review critic)))))
+      (cl-letf (((symbol-function 'ende-codex-auth-lookup) (lambda (&rest _) (setq looked-up t) nil)))
+        (let ((roles (plist-get (ende-factory--defaults 'studio config) :roles)))
+          (should (equal (mapcar (lambda (role) (ende-test--factory-provider-model (alist-get role roles)))
+                                 '(schedule work review))
+                         '((openai-codex "selected") (openai-codex "selected") (remote "remote-default"))))))
+      (should-not looked-up))))
+
+(ert-deftest ende-test/factory-rejects-explicit-unconfigured-provider ()
+  (ende-test--with-project (dir)
+    (let ((config (expand-file-name "factory.org" dir)) (ende-providers nil))
+      (dolist (provider '(openai unknown))
+        (with-temp-file config
+          (insert (ende-test--chat-config-block
+                   `((agent-config planner (provider ,provider)) (factory-role schedule planner)))))
+        (should (string-search "provider expects a configured provider name"
+                               (error-message-string (should-error (ende-factory--defaults 'studio config)))))))))
+
 (ert-deftest ende-test/factory-registration-isolates-input-roles ()
   (ende-test--with-factory
     (should (= #o600 (file-modes ende-factory-store-file)))
@@ -587,12 +662,12 @@
 
 (ert-deftest ende-test/factory-acceptance-is-atomic-and-excludes-runtime-profiles ()
   (ende-test--with-factory
-    (let ((derive (symbol-function 'ende-agent-profile-from-template))
+    (let ((resolve (symbol-function 'ende-provider-config-resolve))
           (secret "SECRET-FACTORY-FIXTURE")
           (execute (symbol-function 'sqlite-execute)))
-      (cl-letf (((symbol-function 'ende-agent-profile-from-template)
-                 (lambda (template policy) (append (funcall derive template policy)
-                                                   (list :api-key secret :process-buffer (current-buffer)))))
+      (cl-letf (((symbol-function 'ende-provider-config-resolve)
+                 (lambda (&rest args) (append (apply resolve args)
+                                              (list :api-key secret :process-buffer (current-buffer)))))
                 ((symbol-function 'ende-credentials-capture)
                  (lambda (&rest _) (error "Unexpected credential capture"))))
         (ende-factory-register "studio" config (list source))
