@@ -213,12 +213,11 @@
 
 (defun ende-test--factory-fresh (dir ledger form)
   "Exercise FORM in a fresh batch Emacs with private DIR and LEDGER."
-  (let ((lisp (file-name-directory (locate-library "ende.el")))
-        (ws (file-name-directory (locate-library "websocket"))))
+  (let ((lisp (file-name-directory (locate-library "ende.el"))))
     (with-temp-buffer
       (let ((status (call-process
                      (expand-file-name invocation-name invocation-directory) nil '(t t) nil
-                     "-Q" "--batch" "-L" ws "-L" lisp "--eval"
+                     "-Q" "--batch" "-L" lisp "--eval"
                      (prin1-to-string `(setq user-emacs-directory ,(file-name-as-directory dir)
                                              load-prefer-newer t auth-sources nil))
                      "-l" "ende" "--eval"

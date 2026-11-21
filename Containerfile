@@ -8,11 +8,4 @@ RUN apt-get update \
       emacs-nox \
  && rm -rf /var/lib/apt/lists/*
 
-# Install the same ELPA package into the directory used by `make test`.
-RUN emacs -Q --batch \
-      --eval '(require (quote package))' \
-      --eval '(setq package-user-dir "/root/.emacs.d/elpa")' \
-      --eval '(package-refresh-contents)' \
-      --eval '(package-install (quote websocket))'
-
 WORKDIR /workspace
