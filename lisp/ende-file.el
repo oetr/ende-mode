@@ -32,25 +32,28 @@
   "Return FILENAME and its SQLite auxiliary filenames."
   (mapcar (lambda (suffix) (concat filename suffix)) '("" "-wal" "-shm" "-journal")))
 
-(defun ende-file--set-modes (file modes)
-  "Ensure FILE has MODES without following a symbolic link."
+(defun ende-file--set-modes (file modes &optional check-only)
+  "Ensure FILE has MODES without following a symbolic link.
+With CHECK-ONLY, never change permissions to enforce them."
   (unless (equal (file-modes file 'nofollow) modes)
-    (set-file-modes file modes 'nofollow)
+    (unless check-only (set-file-modes file modes 'nofollow))
     (unless (or (memq system-type '(windows-nt ms-dos))
                 (= (logand (file-modes file 'nofollow) #o7777) modes))
-      (error "Cannot enforce private storage permissions on %s" file))))
+      (if check-only (user-error "Check private storage permissions on %s (expected %o)" file modes)
+        (error "Cannot enforce private storage permissions on %s" file)))))
 
-(defun ende-file-protect-sqlite (filename &optional create)
+(defun ende-file-protect-sqlite (filename &optional create check-only)
   "Validate and protect local FILENAME and its SQLite sidecars.
 CREATE permits making missing directories.  Only the dedicated default
-Ende directory has its existing permissions changed."
+Ende directory has its existing permissions changed.  CHECK-ONLY validates
+the same files and permissions without creating directories or changing modes."
   (when (file-remote-p filename)
     (user-error "Private SQLite storage requires a local database: %s" filename))
   (let ((directory (file-name-directory filename)))
-    (when create (make-directory directory t))
+    (when (and create (not check-only)) (make-directory directory t))
     (when (and (equal directory (expand-file-name "ende/" user-emacs-directory))
                (file-directory-p directory))
-      (ende-file--set-modes directory #o700)))
+      (ende-file--set-modes directory #o700 check-only)))
   (dolist (file (ende-file-sqlite-files filename))
     (when (file-symlink-p file)
       (error "Refusing symbolic link for SQLite file: %s" file))
@@ -58,7 +61,7 @@ Ende directory has its existing permissions changed."
       (when (or (file-attribute-type attributes)
                 (> (file-attribute-link-number attributes) 1))
         (error "Refusing non-regular or linked SQLite file: %s" file))
-      (ende-file--set-modes file #o600))))
+      (ende-file--set-modes file #o600 check-only))))
 
 (defun ende-file-write-new (path content &optional coding-system mode)
   "Publish complete CONTENT at new PATH without replacing an existing file."

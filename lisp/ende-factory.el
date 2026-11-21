@@ -49,7 +49,12 @@ Tags never submit tickets."
                (string-match-p "\\.org\\'" (downcase file))
                (file-regular-p file) (file-readable-p file))
     (user-error "Factory input/configuration must be a readable local .org file: %s" file))
-  (file-truename file))
+  (let ((true (ende-factory-store--local-truename file)))
+    ;; A selected Org symlink can have a source directory of its own, as
+    ;; well as the directory of its canonical target in the registration.
+    (unless (equal (file-name-directory (expand-file-name file)) (file-name-directory true))
+      (ende-factory-store--file (list file true)))
+    true))
 
 (defun ende-factory--config-profile (provider model)
   "Resolve PROVIDER and MODEL for inspection, never consulting accounts.
@@ -84,8 +89,20 @@ With no configured provider, retain MODEL without inventing a default."
                                             collect (cons agent (ende-factory--policy-identity template policy))))))))
        bindings))))
 
-(defun ende-factory--defaults (name config)
-  "Read factory NAME's defaults from the saved document scope of CONFIG."
+(defun ende-factory--project-roots (env)
+  "Return the explicit project roots of ENV's document and factory roles.
+Use these only to exclude storage locations, not as grants or metadata."
+  (let ((registry (plist-get env :registry)) (policies (list (plist-get env :access-policy))))
+    (dolist (role (plist-get (plist-get env :factory) :roles))
+      (let ((policy (alist-get (cdr role) registry)))
+        (push policy policies)
+        (dolist (child (ende-chat-config-reachable-agents policy (plist-get policy :spawn-agent-config) registry))
+          (push (cdr child) policies))))
+    (delete-dups (delq nil (mapcar (lambda (policy) (plist-get policy :root)) policies)))))
+
+(defun ende-factory--defaults (name config &optional with-roots)
+  "Read factory NAME's defaults from the saved document scope of CONFIG.
+With WITH-ROOTS return (DEFAULTS . ROOTS); the roots are never archived."
   (with-temp-buffer
     (setq default-directory (file-name-directory config)
           buffer-file-name config)
@@ -99,10 +116,11 @@ With no configured provider, retain MODEL without inventing a default."
         (user-error "Factory name in %s does not match %s" config name))
       (unless (assq 'schedule bindings)
         (user-error "Set (factory-role schedule CONFIG) in the file-level ende block of %s" config))
-      (list :role-format 'grant-identities :name name
-            :roles (ende-factory--role-identities env bindings)
-            :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
-            :pr-target (plist-get settings :pr-target)))))
+      (let ((defaults (list :role-format 'grant-identities :name name
+                            :roles (ende-factory--role-identities env bindings)
+                            :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
+                            :pr-target (plist-get settings :pr-target))))
+        (if with-roots (cons defaults (ende-factory--project-roots env)) defaults)))))
 
 (defun ende-factory--read-registration ()
   "Prompt for a factory, its explicit configuration, and its approved inputs."
@@ -126,9 +144,9 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
     (user-error "Expected a nonempty symbolic factory name"))
   (unless inputs (user-error "Approve at least one Org input file"))
   (let* ((config (ende-factory--org-file config))
-         (defaults (ende-factory--defaults (intern name) config))
+         (data (ende-factory--defaults (intern name) config t))
          (paths (delete-dups (mapcar #'ende-factory--org-file inputs))))
-    (ende-factory-store-register name config defaults paths)
+    (ende-factory-store-register name config (car data) paths (cdr data))
     (message "Registered stopped factory %s with %d approved input(s)" name (length paths))))
 
 (defun ende-factory-inspection (environment)
@@ -137,7 +155,7 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
          (name (or (plist-get settings :name)
                    (user-error "Select a factory with (factory NAME) in an ende block")))
          (file (ende-factory--org-file buffer-file-name))
-         (registration (ende-factory-store-registration (symbol-name name) file))
+         (registration (ende-factory-store-registration (symbol-name name) file (ende-factory--project-roots environment)))
          (defaults (plist-get registration :defaults))
          (roles (plist-get defaults :roles))
          (schedule (assq 'schedule roles))
@@ -354,6 +372,7 @@ after an unsaved deletion."
       (let* ((doc (ende-chat--conversation-document)) (node (ende-chat--headline-at-point doc))
              (env (ende-chat-config-resolve-environment
                    (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
+             (roots (ende-factory--project-roots env))
              (settings (ende-factory-inspection env))
              (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
              (snapshot (save-excursion (ende-factory-snapshot doc node))))
@@ -363,7 +382,7 @@ after an unsaved deletion."
         (setq heading (ende-factory--establish-id file heading)
               id (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
                                             (org-element-property :raw-value node) snapshot
-                                            (if git (plist-put settings :git git) settings)))))
+                                            (if git (plist-put settings :git git) settings) roots))))
     (condition-case err (ende-factory--acknowledge heading id)
       (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
     id))

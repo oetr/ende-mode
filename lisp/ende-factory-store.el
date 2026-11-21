@@ -30,13 +30,27 @@
 ;;; Code:
 
 (require 'ende-file)
+(require 'ende-project)
 (require 'sqlite)
 (require 'subr-x)
 
+(defcustom ende-factory-store-directory nil
+  "Dedicated private directory allowed to contain the factory ledger.
+Nil means the `ende/' directory under the user-wide `user-emacs-directory'.
+For private storage elsewhere, set this and `ende-factory-store-file'
+user-wide.  Neither an Org document nor its tool grants select storage."
+  :type '(choice (const :tag "Default Ende state directory" nil) directory)
+  :group 'ende :risky t)
+
 (defcustom ende-factory-store-file
   (expand-file-name "ende/factories.sqlite3" user-emacs-directory)
-  "Private, absolute local factory database outside source checkouts.
-Only the user-wide setting is consulted, never an Org file-local value."
+  "Absolute local factory database in `ende-factory-store-directory'.
+Keep private state outside source directories and authorized checkouts.
+Relocate a misplaced existing ledger using a consistent SQLite backup;
+Ende never moves it or discards its sidecars.
+Only the user-wide setting is consulted, never an Org file-local value.
+Intake checks an existing ledger without repairing it: use the factory's
+normal, private rollback-journal database, not an externally enabled WAL."
   :type 'file :group 'ende :risky t)
 
 (defconst ende-factory-store--application-id #x454e4446)
@@ -81,27 +95,120 @@ Only the user-wide setting is consulted, never an Org file-local value."
         (sqlite-execute db "PRAGMA user_version=1")))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
 
-(defun ende-factory-store--call (create function)
-  "Call FUNCTION with the private database; allow creation only when CREATE."
-  (let ((file (default-value 'ende-factory-store-file)))
-    (unless (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file)))
-      (user-error "ende-factory-store-file must name an absolute local file"))
-    (setq file (expand-file-name file))
-    (when (locate-dominating-file (file-name-directory (file-truename file)) ".git")
-      (user-error "Keep ende-factory-store-file outside Git checkouts"))
+(defun ende-factory-store--local-truename (path)
+  "Resolve local PATH without dispatching through a symlink to a remote handler."
+  (when (file-remote-p path) (user-error "Factory storage requires local paths"))
+  (let ((true (let ((file-name-handler-alist nil)) (file-truename path))))
+    (when (file-remote-p true) (user-error "Factory storage requires local paths"))
+    true))
+
+(defun ende-factory-store--checkout-p (directory)
+  "Check DIRECTORY for commonplace checkout metadata without running a VCS.
+This is an additional refusal, not the private storage boundary."
+  (locate-dominating-file
+   directory (lambda (dir) (cl-some (lambda (name) (file-exists-p (expand-file-name name dir)))
+                                    '(".git" ".hg" ".svn")))))
+
+(defun ende-factory-store--file (&optional sources roots)
+  "Return the user-wide ledger path, without touching storage.
+SOURCES are input/config files, ROOTS explicit project directories.  They
+can rule out a location, never grant one.  Receipt reads need neither."
+  (let* ((process-environment (default-value 'process-environment))
+         (emacs-dir (default-value 'user-emacs-directory))
+         (state (or (default-value 'ende-factory-store-directory)
+                    (expand-file-name "ende/" emacs-dir)))
+         (file (default-value 'ende-factory-store-file)))
+    (dolist (path (list state file))
+      (unless (and (stringp path) (file-name-absolute-p path) (not (file-remote-p path)))
+        (user-error "Factory storage requires an absolute local directory and file")))
+    (let* ((state (directory-file-name (expand-file-name state)))
+           ;; Resolve the parent, not the final component.  Redirecting the
+           ;; dedicated directory itself must not redefine the boundary.
+           (boundary (expand-file-name (file-name-nondirectory state)
+                                       (ende-factory-store--local-truename (file-name-directory state))))
+           (file (expand-file-name file))
+           (directory (ende-factory-store--local-truename (file-name-directory file)))
+           (home (ende-factory-store--local-truename (expand-file-name "~/"))))
+      (when (or (directory-name-p file) (and (file-exists-p file) (not (file-regular-p file))))
+        (user-error "ende-factory-store-file must name a regular file"))
+      (unless (and (not (file-symlink-p state))
+                   (not (file-equal-p boundary home)) (file-name-parent-directory boundary)
+                   (ende-project--contains-p directory boundary (file-name-case-insensitive-p boundary)))
+        (user-error "Keep ende-factory-store-file inside its dedicated private ende-factory-store-directory; relocate a misplaced ledger"))
+      (when (and (default-value 'ende-factory-store-directory) (file-exists-p state)
+                 (not (memq system-type '(ms-dos windows-nt)))
+                 (not (and (file-directory-p state)
+                           (equal (file-attribute-user-id (file-attributes state)) (user-uid))
+                           (zerop (logand (file-modes state) #o077)))))
+        (user-error "Use a user-owned private ende-factory-store-directory (0700); relocate unsafe storage"))
+      (when (or (ende-factory-store--checkout-p directory)
+                (cl-some (lambda (root) (and root (not (file-remote-p root))
+                                             (file-in-directory-p directory root))) roots)
+                (cl-some (lambda (source)
+                           (let ((parent (ende-factory-store--local-truename
+                                          (file-name-directory (expand-file-name source)))))
+                             ;; A document directly in home does not turn
+                             ;; its dedicated private state into a checkout.
+                             (and (not (file-equal-p parent home))
+                                  (file-in-directory-p directory parent)))) sources))
+        (user-error "Keep factory storage outside source directories and authorized checkouts; relocate the ledger"))
+      ;; Do not resolve the leaf away: the SQLite protector rejects symlinks
+      ;; and hard links for it and each sidecar, before opening the database.
+      (expand-file-name (file-name-nondirectory file) directory))))
+
+(defun ende-factory-store--check-probe (file)
+  "Refuse FILE if a preliminary lookup could modify storage.
+Approval and retry queries precede resolution of the input's policy.  Do
+not repair permissions, recover a journal or bootstrap WAL sidecars there."
+  (condition-case failure
+      (ende-file-protect-sqlite file nil t)
+    (user-error (user-error "%s; verify the location and relocate unsafe storage" (error-message-string failure))))
+  (unless (and (not (cl-some #'file-exists-p (cdr (ende-file-sqlite-files file))))
+               ;; A clean rollback-mode ledger (the factory default) needs
+               ;; no journal for SELECT.  Even a read-only WAL connection
+               ;; can create -wal/-shm when neither exists yet.
+               (equal (with-temp-buffer
+                        (set-buffer-multibyte nil)
+                        (insert-file-contents-literally file nil 18 20)
+                        (buffer-string)) "\1\1"))
+    (user-error "Cannot safely probe factory storage: retry after other transactions close, or relocate with a consistent rollback-mode backup; do not discard sidecars")))
+
+(defun ende-factory-store--call (create function &optional sources roots)
+  "Call FUNCTION with private storage, checked against SOURCES and ROOTS.
+Allow creation only when CREATE."
+  (let* ((process-environment (default-value 'process-environment))
+         (file (ende-factory-store--file sources roots))
+         (emacs-dir (default-value 'user-emacs-directory))
+         (user-emacs-directory (if (file-remote-p emacs-dir) emacs-dir
+                                 (ende-factory-store--local-truename emacs-dir))))
     (unless (sqlite-available-p) (user-error "Factory storage requires SQLite support in Emacs"))
     (with-file-modes #o700
-      (ende-file-protect-sqlite file create)
+      (when (and (not (file-exists-p file))
+                 (cl-some (lambda (name) (or (file-symlink-p name) (file-exists-p name)))
+                          (ende-file-sqlite-files file)))
+        (user-error "Refusing an orphaned or linked factory ledger; check its location before use"))
       (when (or create (file-exists-p file))
-        (let ((db (sqlite-open file)))
+        (let* ((probe (and sources (file-exists-p file)
+                           (not (and create (zerop (file-attribute-size (file-attributes file)))))))
+               (protect (not probe))
+               (db (progn
+                     (if probe (ende-factory-store--check-probe file) (ende-file-protect-sqlite file create))
+                     (sqlite-open file))))
           (unwind-protect
               (progn
                 (sqlite-execute db "PRAGMA foreign_keys=ON")
                 (if create (sqlite-execute db "PRAGMA synchronous=FULL")
                   (sqlite-execute db "PRAGMA query_only=ON"))
                 (ende-factory-store--schema db create)
+                ;; A legacy ledger may have been copied into a different
+                ;; registered input/configuration tree.  Approval probes are
+                ;; passive until those original canonical paths are known.
+                (when sources
+                  (ende-factory-store--file
+                   (mapcar #'car (sqlite-select db "SELECT config FROM factories UNION SELECT path FROM inputs"))))
+                (when create (setq protect t))
                 (funcall function db))
-            (unwind-protect (sqlite-close db) (ende-file-protect-sqlite file))))))))
+            (unwind-protect (sqlite-close db) (ende-file-protect-sqlite file nil (not protect)))))))))
 
 (defun ende-factory-store--encode (data)
   "Print plain snapshot DATA without truncation for private storage."
@@ -109,8 +216,8 @@ Only the user-wide setting is consulted, never an Org file-local value."
         (print-escape-newlines t) (print-gensym nil))
     (prin1-to-string data)))
 
-(defun ende-factory-store-register (name config defaults inputs)
-  "Atomically register stopped factory NAME with CONFIG, DEFAULTS and INPUTS."
+(defun ende-factory-store-register (name config defaults inputs &optional roots)
+  "Register NAME with CONFIG, DEFAULTS and INPUTS, outside project ROOTS."
   (ende-factory-store--call
    t (lambda (db)
        (ende-factory-store--with-transaction db
@@ -119,21 +226,24 @@ Only the user-wide setting is consulted, never an Org file-local value."
                          (list name config (ende-factory-store--encode defaults)))
          (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
          (dolist (file inputs)
-           (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name file)))))))
+           (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name file)))))
+   (cons config inputs) roots))
 
 (defun ende-factory-store-approved-p (file)
   "Whether canonical input FILE is approved by any registered factory."
   (ende-factory-store--call
-   nil (lambda (db) (sqlite-select db "SELECT 1 FROM inputs WHERE path=? LIMIT 1" (list file)))))
+   nil (lambda (db) (sqlite-select db "SELECT 1 FROM inputs WHERE path=? LIMIT 1" (list file)))
+   (list file)))
 
-(defun ende-factory-store-registration (name input)
-  "Return registered factory NAME's defaults if INPUT is approved, else error."
+(defun ende-factory-store-registration (name input &optional roots)
+  "Return registered NAME's defaults if INPUT is approved, checking ROOTS."
   (or (ende-factory-store--call
        nil (lambda (db)
              (when-let* ((row (car (sqlite-select db "SELECT config,defaults,state FROM factories WHERE name=?" (list name)))))
                (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list name input))
                  (user-error "%s is not an approved input for factory %s" input name))
-               (list :config (car row) :defaults (read (nth 1 row)) :state (nth 2 row)))))
+               (list :config (car row) :defaults (read (nth 1 row)) :state (nth 2 row))))
+       (list input) roots)
       (user-error "Unknown factory %s; register it with ende-factory-register" name)))
 
 (defun ende-factory-store--source-id (db source heading)
@@ -142,11 +252,13 @@ Only the user-wide setting is consulted, never an Org file-local value."
 
 (defun ende-factory-store-source-id (source heading)
   "Return the previously accepted ticket for SOURCE and HEADING, or nil."
-  (ende-factory-store--call nil (lambda (db) (ende-factory-store--source-id db source heading))))
+  (ende-factory-store--call nil (lambda (db) (ende-factory-store--source-id db source heading))
+                            (list source)))
 
-(defun ende-factory-store-accept (id source heading title snapshot settings)
+(defun ende-factory-store-accept (id source heading title snapshot settings &optional roots)
   "Accept SNAPSHOT and SETTINGS for ID, SOURCE, HEADING and TITLE exactly once.
-Return the committed ID, which can be the ID of a previous submission."
+Return the committed ID, which can be the ID of a previous submission.
+ROOTS are project directories to exclude, not part of the receipt."
   (let ((factory (symbol-name (plist-get settings :factory))))
     (ende-factory-store--call
      t (lambda (db)
@@ -168,7 +280,8 @@ Return the committed ID, which can be the ID of a previous submission."
                  (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)"
                                  (list id (format-time-string "%FT%T.%6NZ" nil t)))
                  id)
-             (ende-factory-store--source-id db source heading)))))))
+             (ende-factory-store--source-id db source heading))))
+     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots))))
 
 (defun ende-factory-store-tickets ()
   "List receipt IDs, factory names and request titles, newest first."

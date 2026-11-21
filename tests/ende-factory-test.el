@@ -35,15 +35,18 @@
 (defmacro ende-test--with-factory (&rest body)
   "Run BODY with a temporary ledger and a registered rootless inbox."
   (declare (indent 0) (debug body))
-  `(ende-test--with-project (dir)
-     (let ((ende-factory-store-file (expand-file-name "private/ledger.sqlite3" dir))
-           (config (expand-file-name "factory.org" dir))
-           (source (expand-file-name "requests.org" dir))
-           (other (expand-file-name "other.org" dir))
-           (ende-providers '(local remote))
-           (ende-custom-providers
-            (append (ende-test--custom-profile 'local :models '("scheduler" "baseline" "one"))
-                    (ende-test--custom-profile 'remote :models '("reviewer" "two" "not-the-scheduler")))))
+  `(ende-test--with-project (fixture)
+     (let* ((dir (expand-file-name "source" fixture))
+            (ende-factory-store-directory (expand-file-name "private" fixture))
+            (ende-factory-store-file (expand-file-name "ledger.sqlite3" ende-factory-store-directory))
+            (config (expand-file-name "factory.org" dir))
+            (source (expand-file-name "requests.org" dir))
+            (other (expand-file-name "other.org" dir))
+            (ende-providers '(local remote))
+            (ende-custom-providers
+             (append (ende-test--custom-profile 'local :models '("scheduler" "baseline" "one"))
+                     (ende-test--custom-profile 'remote :models '("reviewer" "two" "not-the-scheduler")))))
+       (make-directory dir)
        (with-temp-file config
          (insert (ende-test--chat-config-block
                   '((agent-config planner (provider local) (model "scheduler"))
@@ -55,6 +58,114 @@
          (with-temp-file file (insert (ende-test--chat-config-block '((factory studio))) "* Request\n")))
        (ende-factory-register "studio" config (list source other))
        ,@body)))
+
+(defmacro ende-test--without-factory-io (&rest body)
+  "Run BODY expecting location refusal before protection or SQLite access."
+  (declare (indent 0) (debug body))
+  `(let ((protect (symbol-function 'ende-file-protect-sqlite)))
+     (cl-letf (((symbol-function 'ende-file-protect-sqlite)
+                (lambda (path &optional create check-only)
+                  (unless check-only (ert-fail "Touched the misplaced ledger or its sidecars"))
+                  (funcall protect path create check-only)))
+               ((symbol-function 'sqlite-open) (lambda (&rest _) (ert-fail "Opened the misplaced ledger"))))
+       ,@body)))
+
+(ert-deftest ende-test/factory-storage-refuses-non-git-source-and-config-trees ()
+  (ende-test--with-factory
+    (let* ((config-dir (expand-file-name "configuration" fixture))
+           (separate (expand-file-name "factory.org" config-dir)))
+      (make-directory config-dir)
+      (copy-file config separate)
+      (dolist (parent (list dir config-dir))
+        (set-file-modes parent #o700)
+        (let* ((ende-factory-store-file (expand-file-name "ledger.sqlite3" parent))
+               (state ende-factory-store-directory))
+          (ende-test--without-factory-io
+            (dolist (ende-factory-store-directory (list state parent))
+              (should-error (ende-factory-register "studio" separate (list source)) :type 'user-error)))
+          (dolist (file (ende-file-sqlite-files ende-factory-store-file)) (should-not (file-exists-p file)))
+          (let ((ende-factory-store-file (expand-file-name "missing/deep/ledger.sqlite3" parent))
+                (ende-factory-store-directory parent))
+            (should-error (ende-factory-register "studio" separate (list source)) :type 'user-error)
+            (should-not (file-exists-p (expand-file-name "missing" parent)))))))))
+
+(ert-deftest ende-test/factory-storage-refuses-redirected-parent-and-preserves-old-files ()
+  (ende-test--with-factory
+    (let* ((link (expand-file-name "nested" ende-factory-store-directory))
+           (old (expand-file-name "old.sqlite3" dir)))
+      (make-symbolic-link dir link)
+      (dolist (file (ende-file-sqlite-files old))
+        (with-temp-file file (insert "Old contents"))
+        (set-file-modes file #o644))
+      (let ((ende-factory-store-file (expand-file-name "old.sqlite3" link)))
+        (ende-test--without-factory-io
+          (should (string-match-p "relocate" (error-message-string (should-error (ende-factory-store-tickets)))))
+          (with-current-buffer (find-file-noselect source)
+            (goto-char (point-max))
+            (should-error (ende-factory-submit) :type 'user-error)
+            (should-not (org-entry-get nil ende-chat-id-property)))))
+      (dolist (file (ende-file-sqlite-files old))
+        (should (= (file-modes file) #o644))
+        (should (equal (with-temp-buffer (insert-file-contents-literally file) (buffer-string)) "Old contents"))))))
+
+(ert-deftest ende-test/factory-storage-excludes-separate-explicit-checkout ()
+  (ende-test--with-factory
+    (let* ((checkout (expand-file-name "checkout" fixture))
+           (ende-factory-store-directory (expand-file-name "private" checkout))
+           (ende-factory-store-file (expand-file-name "ledger.sqlite3" ende-factory-store-directory)))
+      (make-directory checkout)
+      (dolist (role-only '(nil t))
+        (with-temp-file config
+          (insert (ende-test--chat-config-block
+                   `(,@(unless role-only `((root ,checkout)))
+                     (agent-config planner ,@(when role-only `((root ,checkout))))
+                     (factory-role schedule planner)))))
+        (ende-test--without-factory-io
+          (should-error (ende-factory-register "studio" config (list source)) :type 'user-error))
+        (should-not (file-exists-p ende-factory-store-directory))))))
+
+(ert-deftest ende-test/factory-storage-does-not-repair-on-preliminary-intake-lookups ()
+  (ende-test--with-factory
+    (with-temp-file source
+      (insert (ende-test--chat-config-block `((factory studio) (root ,ende-factory-store-directory))) "* Request\n"))
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      ;; This input now claims the private state directory as its checkout.
+      ;; Even looking up approval, before interpreting the input, must not
+      ;; chmod an old ledger or let SQLite bootstrap WAL sidecars there.
+      (set-file-modes ende-factory-store-file #o644)
+      (ende-test--without-factory-io (should-error (ende-factory-submit) :type 'user-error))
+      (should (= #o644 (file-modes ende-factory-store-file)))
+      (set-file-modes ende-factory-store-file #o600)
+      (let ((bytes (ende-test--factory-ledger-bytes)))
+        (should-error (ende-factory-submit) :type 'user-error)
+        (should (equal bytes (ende-test--factory-ledger-bytes))))
+      (let ((db (sqlite-open ende-factory-store-file)))
+        (unwind-protect (sqlite-select db "PRAGMA journal_mode=WAL") (sqlite-close db)))
+      (ende-test--without-factory-io (should-error (ende-factory-submit) :type 'user-error))
+      (dolist (file (cdr (ende-file-sqlite-files ende-factory-store-file))) (should-not (file-exists-p file)))
+      (should-not (org-entry-get nil ende-chat-id-property)))))
+
+(ert-deftest ende-test/factory-storage-refuses-old-ledger-under-registered-config ()
+  (ende-test--with-factory
+    (let* ((external (expand-file-name "inbox/requests.org" fixture))
+           (original ende-factory-store-file))
+      (make-directory (file-name-directory external))
+      (copy-file source external)
+      (ende-factory-register "studio" config (list external))
+      (let* ((ende-factory-store-directory (expand-file-name "old-state" dir))
+             (ende-factory-store-file (expand-file-name "ledger.sqlite3" ende-factory-store-directory)))
+        (make-directory ende-factory-store-directory)
+        (set-file-modes ende-factory-store-directory #o700)
+        (copy-file original ende-factory-store-file)
+        (set-file-modes ende-factory-store-file #o600)
+        (let ((bytes (ende-test--factory-ledger-bytes)))
+          (with-current-buffer (find-file-noselect external)
+            (goto-char (point-max))
+            (should (string-search "relocate" (error-message-string (should-error (ende-factory-submit)))))
+            (should-not (org-entry-get nil ende-chat-id-property)))
+          (should (equal bytes (ende-test--factory-ledger-bytes)))
+          (dolist (file (cdr (ende-file-sqlite-files ende-factory-store-file))) (should-not (file-exists-p file))))))))
 
 (defun ende-test--factory-expect-blocked-commit (function)
   "Call FUNCTION with a second ledger connection blocking its commit."
@@ -73,7 +184,8 @@
 
 (ert-deftest ende-test/factory-schema-requires-confirmed-commit ()
   (ende-test--with-project (dir)
-    (let ((ende-factory-store-file (expand-file-name "empty.sqlite3" dir)))
+    (let ((ende-factory-store-directory dir)
+          (ende-factory-store-file (expand-file-name "empty.sqlite3" dir)))
       (ende-test--factory-expect-blocked-commit
        (lambda () (ende-factory-store-register "studio" "config" nil '("input"))))
       (let ((db (sqlite-open ende-factory-store-file)))
@@ -255,8 +367,10 @@
 (ert-deftest ende-test/factory-intake-without-providers ()
   (ende-test--with-project (dir)
     (let ((ende-providers nil) (ende-custom-providers nil) (ende-builtin-provider-settings nil)
-          (ende-factory-store-file (expand-file-name "ledger.sqlite3" dir))
-          (file (expand-file-name "inbox.org" dir)))
+          (ende-factory-store-directory (expand-file-name "private" dir))
+          (ende-factory-store-file (expand-file-name "private/ledger.sqlite3" dir))
+          (file (expand-file-name "source/inbox.org" dir)))
+      (make-directory (file-name-directory file))
       (with-temp-file file
         (insert (ende-test--chat-config-block
                  '((factory studio) (agent-config planner) (agent-config critic)
@@ -566,11 +680,44 @@
                      (prin1-to-string `(setq user-emacs-directory ,(file-name-as-directory dir)
                                              load-prefer-newer t auth-sources nil))
                      "-l" "ende" "--eval"
-                     (prin1-to-string `(let ((ende-factory-store-file ,ledger))
+                     (prin1-to-string `(let ((ende-factory-store-file ,ledger)
+                                             (ende-factory-store-directory ,ende-factory-store-directory))
                                          (cl-letf (((symbol-function 'ende-enqueue)
                                                     (lambda (&rest _) (error "Unexpected job"))))
                                            ,form))))))
         (unless (equal status 0) (ert-fail (buffer-string)))))))
+
+(ert-deftest ende-test/factory-storage-reopens-without-the-source-directory ()
+  (ende-test--with-factory
+    (let ((id (with-current-buffer (find-file-noselect source)
+                (goto-char (point-max))
+                (prog1 (save-current-buffer (ende-factory-submit)) (kill-buffer (current-buffer))))))
+      (delete-directory dir t)
+      (ende-test--factory-fresh
+       fixture ende-factory-store-file
+       `(let ((default-directory ,(file-name-as-directory dir)))
+          (cl-letf (((symbol-function 'process-file) (lambda (&rest _) (error "Unexpected VCS process")))
+                    ((symbol-function 'call-process) (lambda (&rest _) (error "Unexpected VCS process"))))
+            (ende-factory-open-ticket ,id)
+            (cl-assert (string-search "* Request" (buffer-string)))))))))
+
+(ert-deftest ende-test/factory-storage-default-with-documents-directly-in-home ()
+  (ende-test--with-project (home)
+    (let* ((process-environment (copy-sequence process-environment))
+           (user-emacs-directory (expand-file-name ".emacs.d/" home))
+           (ende-factory-store-directory nil)
+           (ende-factory-store-file (expand-file-name "ende/factories.sqlite3" user-emacs-directory))
+           (config (expand-file-name "factory.org" home)))
+      (setenv "HOME" home)
+      (with-temp-file config
+        (insert (ende-test--chat-config-block '((agent-config planner) (factory-role schedule planner)))))
+      (ende-factory-register "studio" config (list config))
+      (should (= #o600 (file-modes ende-factory-store-file)))
+      (with-temp-buffer
+        (setq-local ende-factory-store-file (expand-file-name "ledger.sqlite3" home))
+        (setq-local ende-factory-store-directory home)
+        (should (ende-factory-store-approved-p config))
+        (should-not (file-exists-p ende-factory-store-file))))))
 
 (ert-deftest ende-test/factory-reopens-snapshot-after-changing-branches ()
   (ende-test--with-factory
