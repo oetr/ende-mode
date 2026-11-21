@@ -78,10 +78,9 @@
       (error "spawn_agent requires active delegation and a selected policy"))
     (cdr entry)))
 
-(defun ende-agent-profile-for-policy (family policy)
-  "Derive a detached inference profile for POLICY in FAMILY."
-  (let* ((template (ende-job-family-inference-template family))
-         (configured-provider (plist-get policy :provider))
+(defun ende-agent-profile-from-template (template policy)
+  "Derive a detached inference profile for POLICY using TEMPLATE."
+  (let* ((configured-provider (plist-get policy :provider))
          (provider (or configured-provider (plist-get template :name)))
          (configured-model (plist-get policy :model))
          (model (or configured-model
@@ -103,6 +102,10 @@
       (when (plist-member clean :codex-session-account)
         (setq clean (plist-put clean :codex-session-account nil)))
       clean)))
+
+(defun ende-agent-profile-for-policy (family policy)
+  "Derive a detached inference profile for POLICY in FAMILY."
+  (ende-agent-profile-from-template (ende-job-family-inference-template family) policy))
 
 (defun ende-agent-freeze-registry (family registry)
   "Capture inference profiles for FAMILY's complete delegation REGISTRY."
