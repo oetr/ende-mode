@@ -40,6 +40,9 @@
 Tags never submit tickets."
   :type 'boolean :group 'ende)
 
+(defvar-local ende-factory--receipt-p nil
+  "Non-nil in a buffer owned by the factory receipt viewer.")
+
 (defun ende-factory--org-file (file)
   "Return the canonical, readable local Org FILE for registration or intake."
   (unless (and (stringp file) (not (file-remote-p file))
@@ -226,9 +229,9 @@ Re-register to replace the defaults and input allowlist for future tickets."
 This consults only private ticket storage; it does not visit or run the source."
   (interactive (list (ende-factory--read-ticket)))
   (let* ((ticket (ende-factory-store-ticket id))
-         (buffer (get-buffer-create (format "*ende factory %s*" id))))
+         (buffer (ende-owned-buffer nil (format "*ende factory %s*" id)
+                                    'ende-factory--receipt-p #'special-mode)))
     (with-current-buffer buffer
-      (special-mode)
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format "Receipt: %s\nSource: %s\nHeading ID: %s\n"
@@ -274,43 +277,52 @@ Never save unrelated edits to establish an identity."
   (when (and (ende-factory--clean-source-p) (equal heading (org-entry-get nil ende-chat-id-property)))
     (let ((receipt (org-entry-get nil ende-org-factory-ticket-property))
           (tag (and ende-factory-tag-submitted (not (member "factory_submitted" (org-get-tags nil t))))))
-      (unless (equal receipt id)
-        (when receipt (user-error "Source already records a different receipt: %s" receipt)))
+      (when (and receipt (not (equal receipt id)))
+        (user-error "Source already records a different receipt: %s" receipt))
       (when (or (not receipt) tag)
         (atomic-change-group
           (org-entry-put nil ende-org-factory-ticket-property id)
           (when tag (org-toggle-tag "factory_submitted" 'on))
           (save-buffer))))))
 
+(defun ende-factory--heading-id ()
+  "Return the local chat ID at point, rejecting ambiguous identity in this file."
+  (when-let* ((id (org-entry-get nil ende-chat-id-property)))
+    (let ((pos (point)))
+      (org-map-entries
+       (lambda ()
+         (when (and (/= pos (point)) (equal id (org-entry-get nil ende-chat-id-property)))
+           (user-error "Ambiguous ENDE_CHAT_ID %s; assign a unique ID before submitting" id)))))
+    id))
+
 (defun ende-factory--submit-heading ()
   "Snapshot the current heading and return its durable receipt ID."
+  (org-back-to-heading t)
   (let* ((file (ende-factory--org-file buffer-file-name))
-         (doc (ende-chat--build-document)) (node (ende-chat--headline-at-point doc))
-         (heading (ende-chat--property doc node :id))
-         (old (and heading (ende-factory-store-source-id file heading))))
-    (goto-char (org-element-property :begin node))
-    (when (and heading (> (cl-count-if (lambda (h) (equal heading (ende-chat--property doc h :id)))
-                                       (ende-chat--document-headlines doc)) 1))
-      (user-error "Ambiguous ENDE_CHAT_ID %s; assign a unique ID before submitting" heading))
-    (let ((id
-           (or old
-               (progn
-                 (when (org-entry-get nil ende-org-factory-ticket-property)
-                   (user-error "Source has a receipt but no matching ticket in this ledger"))
-                 (let* ((env (ende-chat-config-resolve-environment
-                              (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
-                        (settings (ende-factory-inspection env))
-                        (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
-                        (snapshot (ende-factory-snapshot doc node)))
-                   ;; The original request and context precede *all* source edits.
-                   ;; The durable identity precedes acceptance; the receipt follows it.
-                   (setq heading (ende-factory--establish-id file heading))
-                   (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
-                                              (org-element-property :raw-value node) snapshot
-                                              (if git (plist-put settings :git git) settings)))))))
-      (condition-case err (ende-factory--acknowledge heading id)
-        (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
-      id)))
+         (heading (ende-factory--heading-id))
+         (id (and heading (ende-factory-store-source-id file heading))))
+    ;; A retry needs no current config, valid chat history, assets, or Git refs.
+    (unless id
+      (when (org-entry-get nil ende-org-factory-ticket-property)
+        (user-error "Source has a receipt but no matching ticket in this ledger"))
+      (unless (ende-factory-store-approved-p file)
+        (user-error "Approve %s with ende-factory-register before submitting" file))
+      (let* ((doc (ende-chat--conversation-document)) (node (ende-chat--headline-at-point doc))
+             (env (ende-chat-config-resolve-environment
+                   (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
+             (settings (ende-factory-inspection env))
+             (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
+             (snapshot (save-excursion (ende-factory-snapshot doc node))))
+        ;; Capture before source edits, save the identity before acceptance,
+        ;; and publish a receipt only after committing the whole snapshot.
+        (goto-char (org-element-property :begin node))
+        (setq heading (ende-factory--establish-id file heading)
+              id (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
+                                            (org-element-property :raw-value node) snapshot
+                                            (if git (plist-put settings :git git) settings)))))
+    (condition-case err (ende-factory--acknowledge heading id)
+      (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
+    id))
 
 ;;;###autoload
 (defun ende-factory-submit ()

@@ -106,6 +106,11 @@ Only the user-wide setting is consulted, never an Org file-local value."
          (dolist (file inputs)
            (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name file)))))))
 
+(defun ende-factory-store-approved-p (file)
+  "Whether canonical input FILE is approved by any registered factory."
+  (ende-factory-store--call
+   nil (lambda (db) (sqlite-select db "SELECT 1 FROM inputs WHERE path=? LIMIT 1" (list file)))))
+
 (defun ende-factory-store-registration (name input)
   "Return registered factory NAME's defaults if INPUT is approved, else error."
   (or (ende-factory-store--call

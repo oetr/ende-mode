@@ -214,6 +214,8 @@
        `(with-current-buffer (find-file-noselect ,source)
           (goto-char (point-max))
           (insert "Unsaved revision.\n")
+          ;; An old receipt must not depend on the revised source being valid.
+          (org-entry-put nil ende-chat-role-property "unfinished-role")
           (cl-assert (equal ,id (save-current-buffer (ende-factory-submit))))
           (cl-assert (and (buffer-modified-p) (string-search "Unsaved revision." (buffer-string))
                           (not (org-entry-get nil ende-org-factory-ticket-property))))
@@ -285,6 +287,34 @@
           (search-forward "Archived records:") (forward-line 1)
           (button-activate (point))
           (cl-assert (member (buffer-string) '(,request-json ,result-json))))))))
+
+(ert-deftest ende-test/factory-acceptance-is-atomic-and-excludes-runtime-profiles ()
+  (ende-test--with-factory
+    (let ((derive (symbol-function 'ende-agent-profile-from-template))
+          (secret "SECRET-FACTORY-FIXTURE")
+          (execute (symbol-function 'sqlite-execute)))
+      (cl-letf (((symbol-function 'ende-agent-profile-from-template)
+                 (lambda (template policy) (append (funcall derive template policy)
+                                                   (list :api-key secret :process-buffer (current-buffer)))))
+                ((symbol-function 'ende-credentials-capture)
+                 (lambda (&rest _) (error "Unexpected credential capture"))))
+        (ende-factory-register "studio" config (list source))
+        (with-current-buffer (find-file-noselect source)
+          (goto-char (point-max))
+          (cl-letf (((symbol-function 'sqlite-execute)
+                     (lambda (db sql &optional values)
+                       (when (string-prefix-p "INSERT INTO events" sql) (error "Interrupted transaction"))
+                       (funcall execute db sql values))))
+            (should-error (ende-factory-submit)))
+          (should-not (ende-factory-store-tickets))
+          (should-not (org-entry-get nil ende-org-factory-ticket-property))
+          (let ((id (save-current-buffer (ende-factory-submit))))
+            (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally ende-factory-store-file)
+          (should-not (string-search secret (buffer-string)))
+          (should-not (string-search ":process-buffer" (buffer-string))))))))
 
 (provide 'ende-factory-test)
 ;;; ende-factory-test.el ends here
