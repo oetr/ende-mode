@@ -5,7 +5,7 @@ description: Use when the user is considering a possible feature or change and t
 
 # Explore a possible feature
 
-Infer exploration from the conversation; the user need not name this skill. Stay read-only. Treat a suggested solution as a clue to what the user wants, not a commitment to build it.
+Infer exploration from the conversation; the user need not name this skill. Stay read-only. Treat a proposed change as a clue to the user's underlying need, not a commitment to build it. Work out what outcome matters to the user and whether the change would achieve it. Keep your interpretation of that need open to correction.
 
 ## Find the need
 
