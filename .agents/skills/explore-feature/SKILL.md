@@ -22,9 +22,13 @@ Treat “build a prototype so I can decide” as exploration, not a go-ahead. Pr
 
 ## Resolve the choices that matter
 
-Ask about every unsettled preference that affects the direction. Say what would change with the answer; if nothing would, skip the question. Don't silently pick a default. If one answer eliminates a branch, say so up front and settle that fork first. Don't design the discarded branch.
+Ask together all the questions you already know you need answered. Say what would change with the answer; if nothing would, skip the question. Don't silently pick a default. If a known question applies only to one choice, label it “Only if …”; defer a question when an earlier answer is needed to know what to ask. Don't design branches that the answer could rule out. After an answer, say what it settles in the user's scenario and follow up only on what still matters.
 
-Group independent questions by decision under Org headings in chat, such as `* Scope of the choice`. After an answer, say what it settles in the user's scenario and follow up on what still matters. Don't press for decisions that can wait.
+Present the evidence, what it settles, and the shared record first. If you need input, end the reply with exactly one Org section titled `* REQUIRED: Questions for you`. Put every question for the user there, once. If no answer is needed, omit the section.
+
+- For simple questions, use a numbered list directly under the required heading. In a mixed reply, put this list before the topic headings so it doesn't nest under the last option.
+- For a question needing explanation, use `** <topic>`, give the context needed to answer, and state the question explicitly.
+- When there are reasonable options, give each a `*** <option>` heading and explain what choosing it would mean. Use `*** Recommended: <option>` when you can say why you prefer it. Include `*** Other` so the user can combine options or give a different answer. Don't force options onto an open question.
 
 Walk the user's scenario through each credible option. Explain how it would work, what the user would do differently, and which parts of the system would have to change. Trace dependencies and other affected workflows. Point out conflicts between requirements or with a current guarantee. Explain the trade-offs, what might regress, and how to check it.
 
