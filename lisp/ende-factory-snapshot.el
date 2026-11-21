@@ -60,6 +60,38 @@
     (unless (gethash path images)
       (puthash path (ende-artifact-snapshot path expected) images))))
 
+(defun ende-factory-snapshot--link-alias (path)
+  "Return the redirected name if local PATH introduces a symlink.
+Ancestors of the approved Org file are already resolved by the source visit."
+  (let ((base (and buffer-file-name (file-name-directory buffer-file-name)))
+        ;; A local symlink's spelling must never dispatch to a remote handler.
+        (file-name-handler-alist nil))
+    (while (and base (not (string-prefix-p base path)))
+      (setq base (file-name-parent-directory base)))
+    (let ((true (file-truename path))
+          (named (if base (concat (file-truename base) (substring path (length base))) path)))
+      (unless (equal true named) true))))
+
+(defun ende-factory-snapshot--request-images (request images)
+  "Archive active image references in exact REQUEST without adding to context."
+  (let (aliases)
+    (dolist (ref (ende-artifact--references request nil t))
+      (let ((target (or (plist-get ref :path)
+                        (user-error "Artifact %s needs its file link" (plist-get ref :name)))))
+        (if (not (plist-get ref :attachment))
+            (ende-factory-snapshot--image images target)
+          (when-let* ((media (let ((file-name-handler-alist nil))
+                               (ende-artifact--image-media target t)))
+                      (path (ende-artifact--local-name target)))
+            (if-let* ((alias (ende-factory-snapshot--link-alias path)))
+                (push (cons path alias) aliases)
+              (ende-factory-snapshot--image images path media))))))
+    ;; A link may duplicate a captured image, but cannot bring in a new
+    ;; image through a symlink.  Check after explicit references in any order.
+    (dolist (alias aliases)
+      (unless (gethash (cdr alias) images)
+        (user-error "Refusing to archive image through a symlink: %s" (car alias))))))
+
 (defun ende-factory-snapshot--message (message images)
   "Capture MESSAGE's image parts in IMAGES and detach lazy store references."
   (unless (stringp (ende-content-body message))
@@ -90,11 +122,7 @@
                (goto-char begin)
                (mapcar (lambda (message) (ende-factory-snapshot--message message images))
                        (ende-content-resolve-messages (ende-chat-context-at-point doc))))))))
-    (let ((case-fold-search t))
-      (when (string-match-p "#\\+ENDE_ARTIFACT:" request)
-        (dolist (ref (ende-artifact--references request))
-          (ende-factory-snapshot--image images (or (plist-get ref :path)
-                                                   (user-error "Artifact %s needs its file link" (plist-get ref :name)))))))
+    (ende-factory-snapshot--request-images request images)
     (list :request request :context (car capture) :records (cadr capture) :artifacts (hash-table-values images))))
 
 (provide 'ende-factory-snapshot)

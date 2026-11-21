@@ -649,11 +649,94 @@
                                   `(with-current-buffer (find-file-noselect ,source)
                                      (ende-mode 1) (cl-assert (not (file-exists-p ,empty)))))))))
 
+(defconst ende-test--factory-png
+  (base64-decode-string
+   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVQI12NkYPjPwMDAxMDAgKAAEkIBBbnAb5QAAAAASUVORK5CYII="))
+
+(ert-deftest ende-test/factory-archives-marker-free-images-in-hidden-children ()
+  (ende-test--with-factory
+    (let* ((image (expand-file-name "diagram.png" (file-truename dir)))
+           (request (concat "** Request\nVisible question.\n"
+                            "*** Details\n:PROPERTIES:\n:ENDE_VISIBILITY: hidden\n:END:\n"
+                            "[[file:./diagram.png]] and [[file:diagram.png][same diagram]].\n"
+                            "[[file:unrelated.txt]]\n"
+                            "#+begin_src org\n[[file:in-code.png]]\n#+end_src\n"
+                            "#+begin_example\nfile:./literal.svg\n#+end_example\n"
+                            "~[[file:inline.jpg]]~\n"))
+           context id)
+      (ende-file-write-new image ende-test--factory-png 'no-conversion)
+      (with-current-buffer (find-file-noselect source)
+        (erase-buffer)
+        (insert (ende-test--chat-config-block '((factory studio))) "* Thread\n" request
+                "** Later sibling\n[[file:outside.png]]\n")
+        (save-buffer)
+        (ende-test--chat-goto "** Request")
+        (setq context (ende-chat-context-at-point))
+        (should-not (string-search "diagram" (prin1-to-string context)))
+        (setq id (save-current-buffer (ende-factory-submit)))
+        (kill-buffer (current-buffer)))
+      (delete-file image)
+      (delete-file source)
+      (let ((ticket (ende-factory-store-ticket id)))
+        (should (equal (plist-get ticket :request) request))
+        (should (equal (plist-get ticket :context) context))
+        (should (equal (plist-get ticket :artifacts)
+                       (list (list image "image/png" (length ende-test--factory-png)))))
+        (should (equal (secure-hash 'sha256 (ende-factory-store-artifact id image))
+                       (secure-hash 'sha256 ende-test--factory-png)))))))
+
+(ert-deftest ende-test/factory-requires-valid-hidden-image-before-acceptance ()
+  (ende-test--with-factory
+    (let ((image (expand-file-name "diagram.png" dir)) (ende-factory-tag-submitted t))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (insert "** Details\n:PROPERTIES:\n:ENDE_VISIBILITY: hidden\n:END:\n[[file:./diagram.png]]\n")
+        (save-buffer)
+        (ende-test--chat-goto "* Request")
+        (dolist (state '(missing invalid))
+          (if (eq state 'missing)
+              (should (string-search "diagram.png" (error-message-string (should-error (ende-factory-submit)))))
+            (with-temp-file image (insert "Not a PNG"))
+            (should-error (ende-factory-submit) :type 'ende-artifact-validation-error))
+          (should-not (ende-factory-store-tickets))
+          (should-not (org-entry-get nil ende-org-factory-ticket-property))
+          (should-not (member "factory_submitted" (org-get-tags nil t))))))))
+
+(ert-deftest ende-test/factory-raw-image-links-do-not-authorize-new-targets ()
+  (ende-test--with-project (dir)
+    (with-temp-buffer
+      (let* ((buffer-file-name (expand-file-name "inbox.org" dir))
+             (image (expand-file-name "diagram.png" dir))
+             (images (make-hash-table :test #'equal)) touches)
+        (ende-file-write-new image ende-test--factory-png 'no-conversion)
+        (make-symbolic-link image (expand-file-name "alias.png" dir))
+        (make-symbolic-link dir (expand-file-name "alias-dir" dir))
+        (with-temp-file (expand-file-name "notes.txt" dir) (insert "Not an image."))
+        (let ((file-name-handler-alist
+               (cons (cons "\\`/test-remote:"
+                           (lambda (op &rest _)
+                             (if (eq op 'file-remote-p) "/test-remote:"
+                               (push op touches) (error "Unexpected remote operation: %s" op))))
+                     file-name-handler-alist)))
+          (cl-letf (((symbol-function 'ende-artifact--read-bytes)
+                     (lambda (path) (push path touches) (error "Unexpected read: %s" path))))
+            (dolist (path '("alias.png" "alias-dir/diagram.png" "/test-remote:/diagram.png"))
+              (should-error (ende-factory-snapshot--request-images (format "[[file:%s]]" path) images)))
+            (ende-factory-snapshot--request-images "[[file:notes.txt]] [[file:/test-remote:/note.org]]" images)))
+        (should-not touches)
+        (should (zerop (hash-table-count images)))
+        ;; The explicit marker still authorizes its image.  Its earlier
+        ;; ordinary alias must neither veto that capture nor add another copy.
+        (ende-factory-snapshot--request-images
+         "[[file:alias-dir/diagram.png]]\n#+ENDE_ARTIFACT: alias.png\nfile:./alias.png\n" images)
+        (should (equal (hash-table-values images)
+                       (list (list (file-truename image) "image/png" ende-test--factory-png))))))))
+
 (ert-deftest ende-test/factory-keeps-exact-records-and-artifacts-without-their-sources ()
   (ende-test--with-factory
     (let* ((history (expand-file-name "history.sqlite3" dir))
            (image (expand-file-name "prior.png" dir)) (hidden (expand-file-name "hidden.png" dir))
-           (bytes (base64-decode-string "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVQI12NkYPjPwMDAxMDAgKAAEkIBBbnAb5QAAAAASUVORK5CYII="))
+           (bytes ende-test--factory-png)
            (args "{ \"path\" : \"exact.el\" }") (result "Original λ result.\n")
            execution request-json result-json id)
       (ende-file-write-new image bytes 'no-conversion)

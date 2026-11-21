@@ -244,8 +244,8 @@ Check containment even when intermediate directories are symlinks."
               (setq offset end))))))
       (error "JPEG has no supported frame header"))))
 
-(defun ende-artifact--local-path (path)
-  "Resolve local PATH against the source Org file and check readability."
+(defun ende-artifact--local-name (path)
+  "Expand local PATH against the source Org file without accessing the target."
   (when (or (file-remote-p path)
             (and buffer-file-name (file-remote-p buffer-file-name)
                  (not (file-name-absolute-p path))))
@@ -257,6 +257,11 @@ Check containment even when intermediate directories are symlinks."
                              (file-name-directory buffer-file-name)))))
     (when (file-remote-p absolute)
       (error "Remote file attachments are unsupported: %s" path))
+    absolute))
+
+(defun ende-artifact--local-path (path)
+  "Resolve local PATH against the source Org file and check readability."
+  (let ((absolute (ende-artifact--local-name path)))
     (unless (and (file-regular-p absolute) (file-readable-p absolute))
       (error "Attachment is not a readable regular local file: %s" path))
     (file-truename absolute)))
@@ -318,12 +323,15 @@ Check containment even when intermediate directories are symlinks."
                    (setq oldest path tick (plist-get entry :used)))) ende-artifact--cache)
       (remhash oldest ende-artifact--cache))))
 
-(defun ende-artifact--image-media (path)
-  "Return PATH's supported image media type, without reading its contents."
-  (or (cdr (assoc (downcase (or (file-name-extension path) ""))
-                  '(("png" . "image/png") ("jpg" . "image/jpeg")
-                    ("jpeg" . "image/jpeg") ("svg" . "image/svg+xml"))))
-      (error "Unsupported image format: %s" path)))
+(defconst ende-artifact--image-media-types
+  '(("png" . "image/png") ("jpg" . "image/jpeg")
+    ("jpeg" . "image/jpeg") ("svg" . "image/svg+xml")))
+
+(defun ende-artifact--image-media (path &optional noerror)
+  "Return PATH's supported image media type without reading its contents.
+If unsupported, return nil when NOERROR is non-nil, otherwise signal an error."
+  (or (cdr (assoc (downcase (or (file-name-extension path) "")) ende-artifact--image-media-types))
+      (unless noerror (error "Unsupported image format: %s" path))))
 
 (defun ende-artifact--validate-image (path bytes)
   "Validate image BYTES for PATH and return path-based metadata."
@@ -742,7 +750,7 @@ DEFER-THRESHOLD captures images and larger text files for worker validation."
           (error "Artifact %s needs a following file link" (plist-get reference :name)))
         (setf (plist-get reference :part)
               (if (or (not (plist-get reference :attachment))
-                      (member extension '("png" "jpg" "jpeg" "svg")))
+                      (assoc extension ende-artifact--image-media-types))
                   (if defer-threshold (ende-artifact--image-source path)
                     (ende-artifact--load-image path))
                 (progn
