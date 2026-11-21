@@ -41,6 +41,21 @@ Only the user-wide setting is consulted, never an Org file-local value."
 
 (defconst ende-factory-store--application-id #x454e4446)
 
+(defmacro ende-factory-store--with-transaction (db &rest body)
+  "Return the value of BODY only after SQLite confirms its commit on DB."
+  (declare (indent 1) (debug (form body)))
+  ;; `with-sqlite-transaction' returns the body value even if COMMIT fails.
+  (let ((connection (make-symbol "connection"))
+        (committed (make-symbol "committed")))
+    `(let ((,connection ,db) ,committed)
+       (unless (sqlite-transaction ,connection)
+         (user-error "Cannot start factory ledger transaction; check database access and retry"))
+       (unwind-protect
+           (prog1 (progn ,@body)
+             (unless (setq ,committed (sqlite-commit ,connection))
+               (user-error "Cannot commit factory ledger; check for open transactions and available disk space, then retry")))
+         (unless ,committed (sqlite-rollback ,connection))))))
+
 (defun ende-factory-store--schema (db create)
   "Validate DB, creating the schema in an empty database only when CREATE."
   (let ((id (caar (sqlite-select db "PRAGMA application_id")))
@@ -49,7 +64,7 @@ Only the user-wide setting is consulted, never an Org file-local value."
      ((and (= id ende-factory-store--application-id) (= version 1)))
      ((and create (zerop id) (zerop version)
            (not (sqlite-select db "SELECT 1 FROM sqlite_master LIMIT 1")))
-      (with-sqlite-transaction db
+      (ende-factory-store--with-transaction db
         (sqlite-execute db "CREATE TABLE factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
         (sqlite-execute db "CREATE TABLE inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory, path))")
         (sqlite-execute db (concat "CREATE TABLE tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), "
@@ -98,7 +113,7 @@ Only the user-wide setting is consulted, never an Org file-local value."
   "Atomically register stopped factory NAME with CONFIG, DEFAULTS and INPUTS."
   (ende-factory-store--call
    t (lambda (db)
-       (with-sqlite-transaction db
+       (ende-factory-store--with-transaction db
          (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
                                     "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
                          (list name config (ende-factory-store--encode defaults)))
@@ -135,7 +150,7 @@ Return the committed ID, which can be the ID of a previous submission."
   (let ((factory (symbol-name (plist-get settings :factory))))
     (ende-factory-store--call
      t (lambda (db)
-         (with-sqlite-transaction db
+         (ende-factory-store--with-transaction db
            ;; Check approval in the write transaction as well as before capture.
            (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list factory source))
              (user-error "%s is no longer approved by factory %s" source factory))

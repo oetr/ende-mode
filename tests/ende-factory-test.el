@@ -56,6 +56,73 @@
        (ende-factory-register "studio" config (list source other))
        ,@body)))
 
+(defun ende-test--factory-expect-blocked-commit (function)
+  "Call FUNCTION with a second ledger connection blocking its commit."
+  (let ((reader (sqlite-open ende-factory-store-file)))
+    (unwind-protect
+        (progn
+          ;; In rollback-journal mode a read transaction permits the writes,
+          ;; but prevents their commit.  BEGIN alone does not take the lock.
+          (sqlite-select reader "PRAGMA journal_mode=DELETE")
+          (sqlite-execute reader "BEGIN")
+          (sqlite-select reader "SELECT count(*) FROM sqlite_master")
+          (let ((message (error-message-string (should-error (funcall function) :type 'user-error))))
+            (should (string-match-p "commit" message))
+            (should (string-match-p "retry" message))))
+      (sqlite-close reader))))
+
+(ert-deftest ende-test/factory-schema-requires-confirmed-commit ()
+  (ende-test--with-project (dir)
+    (let ((ende-factory-store-file (expand-file-name "empty.sqlite3" dir)))
+      (ende-test--factory-expect-blocked-commit
+       (lambda () (ende-factory-store-register "studio" "config" nil '("input"))))
+      (let ((db (sqlite-open ende-factory-store-file)))
+        (unwind-protect (should-not (sqlite-select db "SELECT name FROM sqlite_master"))
+          (sqlite-close db)))
+      (ende-factory-store-register "studio" "config" nil '("input"))
+      (should (equal "config" (plist-get (ende-factory-store-registration "studio" "input") :config))))))
+
+(ert-deftest ende-test/factory-registration-requires-confirmed-commit ()
+  (ende-test--with-factory
+    (let* ((old (ende-factory-store-registration "studio" (file-truename source)))
+           (replacement (expand-file-name "replacement.org" dir)))
+      (with-temp-file replacement
+        (insert (ende-test--chat-config-block
+                 '((agent-config alternate (provider remote) (model "two"))
+                   (factory-role schedule alternate)))))
+      (ende-test--factory-expect-blocked-commit
+       (lambda () (ende-factory-register "studio" replacement (list other))))
+      (dolist (input (list source other))
+        (should (equal old (ende-factory-store-registration "studio" (file-truename input)))))
+      (ende-factory-register "studio" replacement (list other))
+      (let ((new (ende-factory-store-registration "studio" (file-truename other))))
+        (should (equal (plist-get new :config) (file-truename replacement)))
+        (should-not (equal (plist-get old :defaults) (plist-get new :defaults)))
+        (should-not (ende-factory-store-approved-p (file-truename source)))))))
+
+(ert-deftest ende-test/factory-submit-requires-confirmed-commit ()
+  (ende-test--with-factory
+    (let ((ende-factory-tag-submitted t))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (ende-test--factory-expect-blocked-commit #'ende-factory-submit)
+        (should-not (org-entry-get nil ende-org-factory-ticket-property))
+        (should-not (member "factory_submitted" (org-get-tags nil t)))
+        (should-not (ende-factory-store-tickets))
+        (should-not (ende-factory-store--call nil (lambda (db) (sqlite-select db "SELECT 1 FROM events"))))
+        ;; Retry from the on-disk heading, which may have gained only its ID.
+        (revert-buffer t t)
+        (goto-char (point-max))
+        (should (org-entry-get nil ende-chat-id-property))
+        (should-not (org-entry-get nil ende-org-factory-ticket-property))
+        (should-not (member "factory_submitted" (org-get-tags nil t)))
+        (let ((id (save-current-buffer (ende-factory-submit))))
+          (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))
+          (should (member "factory_submitted" (org-get-tags nil t)))
+          (should (equal id (save-current-buffer (ende-factory-submit))))
+          (should (equal (mapcar #'car (ende-factory-store-tickets)) (list id)))
+          (should (equal (mapcar #'car (plist-get (ende-factory-store-ticket id) :events)) '("accepted"))))))))
+
 (ert-deftest ende-test/factory-registration-isolates-input-roles ()
   (ende-test--with-factory
     (should (= #o600 (file-modes ende-factory-store-file)))
