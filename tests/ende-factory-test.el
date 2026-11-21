@@ -377,6 +377,48 @@
       (should (string-match-p "Only the registered factory" (error-message-string
                                                              (should-error (ende-inspect-config-at-point))))))))
 
+(ert-deftest ende-test/factory-narrowed-inspection-matches-submission ()
+  (ende-test--with-factory
+    (with-temp-file source
+      (insert (ende-test--chat-config-block
+               '((factory studio) (provider remote)
+                 (resource docs :type url (include "https://docs.example/**"))))
+              "* Project\n" (ende-test--chat-config-block
+                              '((model "reviewer")
+                                (agent-config builder (tools web_fetch)
+                                              (set-tool-resources web_fetch :resources docs))
+                                (factory-role work builder)))
+              "** Queue\n*** Sibling\n" (ende-test--chat-config-block '((agent-config builder)))
+              "*** Chosen\n" (ende-test--chat-config-block '((model "two")))
+              "Inspect here.\n** Outside queue\n"))
+    (save-window-excursion
+      (let ((input (find-file source)))
+        (ende-test--chat-goto "** Queue")
+        (org-narrow-to-subtree)
+        (search-forward "Inspect here")
+        (let ((location (list (point-min) (point) (point-max))))
+          (ende-inspect-config-at-point)
+          (should (eq (current-buffer) (get-buffer "*ende config*")))
+          (should (eq (window-buffer) (current-buffer)))
+          (goto-char (point-min))
+          (let ((policy (read (current-buffer))))
+            (should (eq (plist-get policy :provider) 'remote))
+            (should (equal (plist-get policy :model) "two")))
+          (search-forward "Factory submission:")
+          (let* ((summary (read (current-buffer)))
+                 (work (alist-get 'work (plist-get summary :roles))))
+            (should (eq (plist-get summary :factory) 'studio))
+            (should (eq (plist-get work :config) 'builder))
+            (should (equal (ende-test--factory-provider-model work) '(remote "two")))
+            (should (equal (plist-get work :tools) '(about_thinking web_fetch)))
+            (should (equal (plist-get work :grants) '((web_fetch docs))))
+            (with-current-buffer input
+              (should (buffer-narrowed-p))
+              (should (equal (list (point-min) (point) (point-max)) location))
+              (let ((ticket (ende-factory-store-ticket (ende-factory-submit))))
+                (should (equal (plist-get ticket :title) "Chosen"))
+                (should (equal (plist-get ticket :settings) summary))))))))))
+
 (defun ende-test--factory-ledger-bytes ()
   "Read the disposable ledger as raw bytes after connections have closed."
   (with-temp-buffer

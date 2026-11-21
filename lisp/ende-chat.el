@@ -2391,14 +2391,14 @@ reference would obscure the inherited source at the reply destination."
 
 ;;;###autoload
 (defun ende-inspect-config-at-point ()
-  "Show the effective resolved Ende configuration at point."
+  "Show the effective Ende configuration at point, regardless of narrowing."
   (interactive)
-  (let* ((document (ende-chat--build-document))
-         (headline (ende-chat--headline-at-point document))
-         (environment
-          (ende-chat-config-resolve-environment
-           (ende-chat--document-tree document)
-           (ende-chat--document-parent document) headline))
+  (let* ((environment
+          (org-with-wide-buffer
+           (let ((document (ende-chat--build-document)))
+             (ende-chat-config-resolve-environment
+              (ende-chat--document-tree document) (ende-chat--document-parent document)
+              (ende-chat--headline-at-point document)))))
          (factory (when (plist-get environment :factory)
                     (require 'ende-factory)
                     (ende-factory-inspection environment)))
