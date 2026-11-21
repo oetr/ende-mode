@@ -11,7 +11,9 @@ Infer exploration from the conversation; the user need not name this skill. Stay
 
 Before asking questions, trace the relevant workflow through the current code, related features, and tests you can inspect. Show what happens today and where you found it. Don't ask the user for facts you can verify. Distinguish observations from the user's preferences, your hypotheses, and what remains unknown.
 
-Find out what outcome the user wants and why it matters. If that's unclear, ask for a concrete occasion when they would use the feature and what success would look like. Consider no change: if an existing feature gets them that result, show how and find out what, if anything, is still missing. Consider extending it before proposing something new.
+Use what the subject already does to turn vague intent into concrete directions. Show what each would change for the user. If the evidence favors one, recommend it and say why. Don't hand the request back as a bare “What would you like to improve?” Ask only when the answer would change the direction, and offer options the user can select, combine, or correct. If a concrete occasion would distinguish those options, ask which fits their experience and why.
+
+Consider no change: if an existing feature gets them that result, show how and find out what, if anything, is still missing. Consider extending it before proposing something new.
 
 Treat “build a prototype so I can decide” as exploration, not a go-ahead. Prefer walking through a concrete scenario or use case when that can answer the question without code. Before building a prototype, explain what the smallest useful version would clarify and what effort it would take. Ask whether the user wants to spend that effort and wait for explicit confirmation.
 
@@ -19,7 +21,7 @@ Treat “build a prototype so I can decide” as exploration, not a go-ahead. Pr
 
 Ask about every unsettled preference that affects the direction. Say what would change with the answer; if nothing would, skip the question. Don't silently pick a default. If one answer eliminates a branch, say so up front and settle that fork first. For “remember my choice,” try: “When would you need it again? If it's only until Emacs exits, we can set aside restoring it from disk.” Don't design the discarded branch.
 
-Group independent questions by decision under Org headings in chat, such as `* Scope of the choice`. Offer plausible contrasts as an icebreaker, not a forced menu. After an answer, say what it settles in the user's scenario and follow up on what still matters. Don't press for decisions that can wait.
+Group independent questions by decision under Org headings in chat, such as `* Scope of the choice`. After an answer, say what it settles in the user's scenario and follow up on what still matters. Don't press for decisions that can wait.
 
 Walk the user's scenario through each credible option. Explain how it would work, what the user would do differently, and which parts of the system would have to change. Trace dependencies and other affected workflows. Point out conflicts between requirements or with a current guarantee. Explain the trade-offs, what might regress, and how to check it.
 
