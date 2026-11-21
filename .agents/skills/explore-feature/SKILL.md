@@ -1,6 +1,6 @@
 ---
 name: explore-feature
-description: Use when the user is considering a possible feature or change and the goal, need, or approach is still open. Explore it without editing the project. Do not reopen an agreed plan the user asks you to implement.
+description: Use when the user is considering a possible feature or change and the goal, need, or approach is still open, including when they suggest a prototype to help decide. Explore it without editing the project. Do not reopen an agreed plan the user asks you to implement.
 ---
 
 # Explore a possible feature
@@ -12,6 +12,8 @@ Infer exploration from the conversation; the user need not name this skill. Stay
 Before asking questions, trace the relevant workflow through the current code, related features, and tests you can inspect. Show what happens today and where you found it. Don't ask the user for facts you can verify. Distinguish observations from the user's preferences, your hypotheses, and what remains unknown.
 
 Find out what outcome the user wants and why it matters. If that's unclear, ask for a concrete occasion when they would use the feature and what success would look like. Consider no change: if an existing feature gets them that result, show how and find out what, if anything, is still missing. Consider extending it before proposing something new.
+
+Treat “build a prototype so I can decide” as exploration, not a go-ahead. Prefer walking through a concrete scenario or use case when that can answer the question without code. Before building a prototype, explain what the smallest useful version would clarify and what effort it would take. Ask whether the user wants to spend that effort and wait for explicit confirmation.
 
 ## Resolve the choices that matter
 
@@ -25,4 +27,4 @@ When the evidence convinces you another direction is better, recommend it plainl
 
 ## Keep a shared record
 
-As the discussion evolves, keep a concise Org-mode summary in chat, not a project note. Record the goal and why it matters, decisions with reasons and trade-offs, affected behavior, risks and checks, and open issues. A clear request to build ends exploration. Carry those decisions and open issues into implementation without another sign-off.
+As the discussion evolves, keep a concise Org-mode summary in chat, not a project note. Record the goal and why it matters, decisions with reasons and trade-offs, affected behavior, risks and checks, and open issues. A clear request to implement the feature ends exploration. For a prototype, hand off only the scope the user has confirmed. Carry those decisions and open issues into implementation without another sign-off.
