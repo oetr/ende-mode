@@ -131,5 +131,46 @@ Re-register to replace the defaults and input allowlist for future tickets."
             :start-ref (or (plist-get settings :start-ref) (plist-get defaults :start-ref))
             :pr-target (or (plist-get settings :pr-target) (plist-get defaults :pr-target))))))
 
+(defun ende-factory--git-value (directory purpose &rest args)
+  "Read a single, unambiguous Git value for PURPOSE in DIRECTORY using ARGS."
+  (let ((default-directory directory)
+        (process-environment (copy-sequence process-environment)))
+    (dolist (variable '("GIT_DIR" "GIT_WORK_TREE" "GIT_COMMON_DIR" "GIT_INDEX_FILE"
+                        "GIT_OBJECT_DIRECTORY" "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_NAMESPACE"))
+      (setenv variable nil))
+    (setenv "GIT_NO_LAZY_FETCH" "1")
+    (setenv "GIT_TERMINAL_PROMPT" "0")
+    (with-temp-buffer
+      (let* ((status (apply #'call-process "git" nil '(t t) nil "--no-optional-locks"
+                            "-c" "core.warnAmbiguousRefs=true" args))
+             (text (string-trim-right (buffer-string))))
+        ;; Include stderr: rev-parse can succeed *and* warn a ref is ambiguous.
+        (unless (and (equal status 0) (not (string-empty-p text))
+                     (not (string-match-p "[\n\r]" text)))
+          (user-error "Cannot resolve %s in %s%s" purpose directory
+                      (if (string-empty-p text) "" (concat ": " text))))
+        text))))
+
+(defun ende-factory--git-metadata (settings root)
+  "Resolve optional Git delivery SETTINGS using only the explicit policy ROOT."
+  (when (eq (plist-get settings :delivery) 'git)
+    (unless (and root (not (file-remote-p root)) (file-directory-p root))
+      (user-error "Git delivery requires an explicit local (root CHECKOUT)"))
+    (unless (file-equal-p root (ende-factory--git-value root "project checkout" "rev-parse" "--show-toplevel"))
+      (user-error "Git delivery root must be the authorized checkout root: %s" root))
+    (let* ((start (plist-get settings :start-ref)) (target (plist-get settings :pr-target))
+           (branch (unless (and start target)
+                     (ende-factory--git-value root "current branch; set both factory-start-ref and factory-pr-target if detached"
+                                              "symbolic-ref" "--quiet" "HEAD")))
+           (start (or start branch)) (target (or target branch))
+           (commit (ende-factory--git-value root (format "start ref %S" start) "rev-parse" "--verify"
+                                            "--end-of-options" (concat start "^{commit}")))
+           (base (ende-factory--git-value root (format "PR target %S" target) "rev-parse" "--verify"
+                                          "--symbolic-full-name" "--end-of-options" target)))
+      (unless (string-match "\\`refs/\\(?:heads\\|remotes\\)/\\(.+\\)\\'" base)
+        (user-error "PR target %s must resolve to a local or remote-tracking branch" target))
+      (list :checkout root :start-ref start :start-commit commit
+            :pr-target (match-string 1 base) :pr-target-ref base))))
+
 (provide 'ende-factory)
 ;;; ende-factory.el ends here

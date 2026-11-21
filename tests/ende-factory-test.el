@@ -106,5 +106,40 @@
       (should (string-match-p "Only the registered factory" (error-message-string
                                                              (should-error (ende-inspect-config-at-point))))))))
 
+(defun ende-test--factory-git (dir &rest args)
+  "Run Git ARGS in the disposable fixture DIR."
+  (let ((default-directory dir))
+    (with-temp-buffer
+      (unless (zerop (apply #'call-process "git" nil t nil "-c" "user.name=Fixture"
+                            "-c" "user.email=fixture@example.invalid" "-c" "commit.gpgsign=false" args))
+        (error "Fixture git %S failed: %s" args (buffer-string)))
+      (string-trim (buffer-string)))))
+
+(ert-deftest ende-test/factory-git-defaults-are-independent-and-fail-closed ()
+  (ende-test--with-project (root)
+    (ende-test--factory-git root "init" "-b" "source")
+    (should-error (ende-factory--git-metadata '(:delivery git) root)) ; unborn branch
+    (ende-test--factory-git root "commit" "--allow-empty" "-m" "Start")
+    (ende-test--factory-git root "branch" "release")
+    (let ((first (ende-test--factory-git root "rev-parse" "HEAD")))
+      (ende-test--factory-git root "commit" "--allow-empty" "-m" "Now")
+      (let ((now (ende-test--factory-git root "rev-parse" "HEAD")))
+        (dolist (case `(((:delivery git) ,now "source")
+                        ((:delivery git :start-ref "release") ,first "source")
+                        ((:delivery git :pr-target "release") ,now "release")))
+          (let ((metadata (ende-factory--git-metadata (car case) root)))
+            (should (equal (plist-get metadata :start-commit) (nth 1 case)))
+            (should (equal (plist-get metadata :pr-target) (nth 2 case))))))
+      (should-error (ende-factory--git-metadata '(:delivery git :start-ref "missing") root))
+      (should-error (ende-factory--git-metadata '(:delivery git :pr-target "missing") root))
+      (ende-test--factory-git root "switch" "--detach" "HEAD")
+      (should-error (ende-factory--git-metadata '(:delivery git :start-ref "release") root))
+      (should-error (ende-factory--git-metadata '(:delivery git :pr-target "release") root))
+      (should (equal first (plist-get (ende-factory--git-metadata
+                                       '(:delivery git :start-ref "release" :pr-target "source") root)
+                                      :start-commit)))
+      (should-not (ende-factory--git-metadata '(:delivery none :start-ref "missing") nil))
+      (should-error (ende-factory--git-metadata '(:delivery git) nil)))))
+
 (provide 'ende-factory-test)
 ;;; ende-factory-test.el ends here
