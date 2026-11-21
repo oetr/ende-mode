@@ -403,6 +403,15 @@ Check containment even when intermediate directories are symlinks."
   "Load PATH through the shared cache, optionally requiring EXPECTED media type."
   (copy-sequence (plist-get (ende-artifact--image-entry path expected) :info)))
 
+(defun ende-artifact-snapshot (path &optional expected)
+  "Capture validated original PATH as (PATH MEDIA BYTES), checking EXPECTED.
+Do not rasterize SVG or depend on the source remaining present."
+  (let* ((entry (ende-artifact--image-entry path expected))
+         (info (plist-get entry :info)) (path (plist-get info :path))
+         (bytes (or (plist-get entry :data) (ende-artifact--read-bytes path))))
+    (ende-artifact--check-signature path (plist-get entry :signature))
+    (list path (plist-get info :media-type) bytes)))
+
 (defun ende-artifact--image-data (path &optional expected)
   "Return validated raster bytes for PATH and EXPECTED at the provider boundary."
   (let* ((entry (ende-artifact--image-entry path expected))

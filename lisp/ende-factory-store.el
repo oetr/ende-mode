@@ -57,6 +57,11 @@ Only the user-wide setting is consulted, never an Org file-local value."
                                    "context TEXT NOT NULL, settings TEXT NOT NULL, UNIQUE(source, heading))"))
         (sqlite-execute db (concat "CREATE TABLE events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, "
                                    "kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"))
+        (sqlite-execute db (concat "CREATE TABLE records (ticket TEXT NOT NULL REFERENCES tickets(id), "
+                                   "id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT, item_kind TEXT, "
+                                   "payload TEXT NOT NULL, PRIMARY KEY(ticket,id,kind))"))
+        (sqlite-execute db (concat "CREATE TABLE artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), "
+                                   "path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"))
         (sqlite-execute db (format "PRAGMA application_id=%d" ende-factory-store--application-id))
         (sqlite-execute db "PRAGMA user_version=1")))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
@@ -136,6 +141,10 @@ Return the committed ID, which can be the ID of a previous submission."
                            (ende-factory-store--encode (plist-get snapshot :context))
                            (ende-factory-store--encode settings))))
                (progn
+                 (dolist (record (plist-get snapshot :records))
+                   (sqlite-execute db "INSERT INTO records VALUES(?,?,?,?,?,?)" (cons id record)))
+                 (dolist (artifact (plist-get snapshot :artifacts))
+                   (sqlite-execute db "INSERT INTO artifacts VALUES(?,?,?,CAST(? AS BLOB))" (cons id artifact)))
                  (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)"
                                  (list id (format-time-string "%FT%T.%6NZ" nil t)))
                  id)
@@ -154,8 +163,22 @@ Return the committed ID, which can be the ID of a previous submission."
                                                              "FROM tickets WHERE id=?") (list id)))))
                (list :id id :source (nth 0 row) :heading-id (nth 1 row) :title (nth 2 row)
                      :request (nth 3 row) :context (read (nth 4 row)) :settings (read (nth 5 row))
+                     :records (sqlite-select db "SELECT id,kind,provider,item_kind FROM records WHERE ticket=? ORDER BY id,kind" (list id))
+                     :artifacts (sqlite-select db "SELECT path,media,length(data) FROM artifacts WHERE ticket=? ORDER BY path" (list id))
                      :events (sqlite-select db "SELECT kind,at FROM events WHERE ticket=? ORDER BY seq" (list id))))))
       (user-error "No factory ticket with receipt %s" id)))
+
+(defun ende-factory-store-record (ticket id kind)
+  "Read TICKET's original JSON payload for record ID and KIND."
+  (ende-factory-store--call
+   nil (lambda (db) (caar (sqlite-select db "SELECT payload FROM records WHERE ticket=? AND id=? AND kind=?"
+                                         (list ticket id kind))))))
+
+(defun ende-factory-store-artifact (ticket path)
+  "Read TICKET's archived bytes for PATH, without accessing that path."
+  (ende-factory-store--call
+   nil (lambda (db) (caar (sqlite-select db "SELECT data FROM artifacts WHERE ticket=? AND path=?"
+                                         (list ticket path))))))
 
 (provide 'ende-factory-store)
 ;;; ende-factory-store.el ends here

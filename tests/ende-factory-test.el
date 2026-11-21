@@ -233,5 +233,58 @@
                                   `(with-current-buffer (find-file-noselect ,source)
                                      (ende-mode 1) (cl-assert (not (file-exists-p ,empty)))))))))
 
+(ert-deftest ende-test/factory-keeps-exact-records-and-artifacts-without-their-sources ()
+  (ende-test--with-factory
+    (let* ((history (expand-file-name "history.sqlite3" dir))
+           (image (expand-file-name "prior.png" dir)) (hidden (expand-file-name "hidden.png" dir))
+           (bytes (base64-decode-string "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVQI12NkYPjPwMDAxMDAgKAAEkIBBbnAb5QAAAAASUVORK5CYII="))
+           (args "{ \"path\" : \"exact.el\" }") (result "Original λ result.\n")
+           execution request-json result-json id)
+      (ende-file-write-new image bytes 'no-conversion)
+      (with-current-buffer (find-file-noselect source)
+        (erase-buffer)
+        (insert "#+ENDE_TOOL_STORE_FILE: history.sqlite3\n" (ende-test--chat-config-block '((factory studio)))
+                "* Thread\n#+ENDE_ARTIFACT: prior.png\nfile:./prior.png\n\n** Question\nInspect.\n")
+        (ende-tool-store--initialize-buffer)
+        (setq execution (plist-get (car (ende-test--stored-tool-history
+                                         (list (cons (list :id "original-call" :name "read_file" :arguments args) result))))
+                                   :execution-id)
+              request-json (ende-tool-store-get execution 'request)
+              result-json (ende-tool-store-get execution 'result))
+        (ende-tool-store-create-execution "unrelated" "read_file" "{}")
+        (insert "** Submit\nCurrent request.\n*** Hidden\n:PROPERTIES:\n:ENDE_VISIBILITY: hidden\n:END:\n"
+                "#+ENDE_ARTIFACT: hidden.png\nfile:./hidden.png\n"
+                "** Later\n#+ENDE_ARTIFACT: irrelevant.png\nfile:./absent.png\n")
+        (save-buffer)
+        (kill-buffer (current-buffer)))
+      (with-current-buffer (find-file-noselect source)
+        (ende-test--chat-goto "** Submit")
+        ;; Even hidden artifacts owned by the request must exist to acknowledge it.
+        (should-error (ende-factory-submit))
+        (should-not (ende-factory-store-tickets))
+        (should-not (org-entry-get nil ende-org-factory-ticket-property))
+        (ende-file-write-new hidden bytes 'no-conversion)
+        (setq id (save-current-buffer (ende-factory-submit)))
+        (kill-buffer (current-buffer)))
+      (mapc #'delete-file (list image hidden source history config))
+      (ende-test--factory-fresh
+       dir ende-factory-store-file
+       `(let* ((ticket (ende-factory-store-ticket ,id)) (messages (plist-get ticket :context))
+               (call (cl-find-if (lambda (msg) (plist-get msg :tool-calls)) messages))
+               (tool (cl-find "tool" messages :test #'equal :key #'ende-content-role)))
+          (cl-assert (equal ,args (plist-get (car (plist-get call :tool-calls)) :arguments)))
+          (cl-assert (equal ,result (plist-get tool :content)))
+          (cl-assert (= 2 (length (plist-get ticket :records))))
+          (cl-assert (equal ,request-json (ende-factory-store-record ,id ,execution "request")))
+          (cl-assert (equal ,result-json (ende-factory-store-record ,id ,execution "result")))
+          (cl-assert (= 2 (length (plist-get ticket :artifacts))))
+          (dolist (path '(,image ,hidden))
+            (cl-assert (equal ,(secure-hash 'sha256 bytes) (secure-hash 'sha256 (ende-factory-store-artifact ,id path)))))
+          (ende-factory-open-ticket ,id)
+          (cl-assert (string-search "Archived artifacts:" (buffer-string)))
+          (search-forward "Archived records:") (forward-line 1)
+          (button-activate (point))
+          (cl-assert (member (buffer-string) '(,request-json ,result-json))))))))
+
 (provide 'ende-factory-test)
 ;;; ende-factory-test.el ends here

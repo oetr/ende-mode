@@ -54,34 +54,29 @@
   "Initialize the current Org document's tool store setting."
   (when (derived-mode-p 'org-mode)
     (add-hook 'org-mode-hook #'ende-tool-store--initialize-buffer nil t))
-  (setq ende-tool-store--local-file
-        (when (derived-mode-p 'org-mode)
-          (let (values)
-            (org-with-wide-buffer
-             (goto-char (point-min))
-             (let ((case-fold-search t))
-               (while (re-search-forward
-                       (org-make-options-regexp '("ENDE_TOOL_STORE_FILE")) nil t)
-                 (let ((element (org-element-at-point)))
-                   (when (eq (org-element-type element) 'keyword)
-                     (push (org-element-property :value element) values))))))
-            (when (cdr values)
-              (user-error "Duplicate ENDE_TOOL_STORE_FILE declarations"))
-            (when values
-              (let ((value (string-trim (car values))))
-                (when (string-empty-p value)
-                  (user-error "ENDE_TOOL_STORE_FILE must not be empty"))
-                (unless (or buffer-file-name (file-name-absolute-p value))
-                  (user-error "Relative ENDE_TOOL_STORE_FILE requires an Org file"))
-                (let ((filename
-                       (expand-file-name
-                        value (and buffer-file-name
-                                   (file-name-directory buffer-file-name)))))
-                  (when (or (string-match-p "[\0\r\n]" filename)
-                            (directory-name-p filename)
-                            (file-directory-p filename))
-                    (user-error "ENDE_TOOL_STORE_FILE must name a file"))
-                  filename)))))))
+  (setq ende-tool-store--local-file (ende-tool-store-document-file)))
+
+(defun ende-tool-store-document-file ()
+  "Read the current Org document's declared store without changing the buffer."
+  (when (derived-mode-p 'org-mode)
+    (let (values)
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (let ((case-fold-search t))
+         (while (re-search-forward (org-make-options-regexp '("ENDE_TOOL_STORE_FILE")) nil t)
+           (let ((element (org-element-at-point)))
+             (when (eq (org-element-type element) 'keyword)
+               (push (org-element-property :value element) values))))))
+      (when (cdr values) (user-error "Duplicate ENDE_TOOL_STORE_FILE declarations"))
+      (when values
+        (let ((value (string-trim (car values))))
+          (when (string-empty-p value) (user-error "ENDE_TOOL_STORE_FILE must not be empty"))
+          (unless (or buffer-file-name (file-name-absolute-p value))
+            (user-error "Relative ENDE_TOOL_STORE_FILE requires an Org file"))
+          (let ((filename (expand-file-name value (and buffer-file-name (file-name-directory buffer-file-name)))))
+            (when (or (string-match-p "[\0\r\n]" filename) (directory-name-p filename) (file-directory-p filename))
+              (user-error "ENDE_TOOL_STORE_FILE must name a file"))
+            filename))))))
 
 (put 'ende-tool-store--initialize-buffer 'permanent-local-hook t)
 
@@ -190,6 +185,24 @@ FILENAME defaults to the current buffer's effective store."
                 (sqlite-close database)
               (ende-file-protect-sqlite filename))))))))
 
+(defvar ende-tool-store--captured-records nil
+  "Dynamically scoped table of raw records needed for a durable snapshot.")
+
+(defun ende-tool-store-capture (function)
+  "Call FUNCTION in a replay scope, returning (VALUE RECORDS).
+Capture only records actually read.  Unlike best-effort chat replay, a
+missing referenced payload is an error when building a durable archive."
+  (let ((ende-tool-store--captured-records (make-hash-table :test #'equal)))
+    (list (ende-tool-store-call-with-replay function)
+          (hash-table-values ende-tool-store--captured-records))))
+
+(defun ende-tool-store--capture (id kind payload &optional provider item-kind)
+  "Optionally archive ID's KIND and PAYLOAD with its PROVIDER and ITEM-KIND."
+  (when ende-tool-store--captured-records
+    (unless payload (user-error "Missing referenced %s payload for %s" kind id))
+    (puthash (cons id kind) (list id kind provider item-kind payload) ende-tool-store--captured-records))
+  payload)
+
 (defun ende-tool-store-put (execution-id kind payload &optional filename)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
@@ -217,14 +230,14 @@ FILENAME defaults to the current buffer's effective store."
   "Return EXECUTION-ID's KIND payload from FILENAME, or nil if absent."
   (unless (and (stringp execution-id) (member kind '(request result)))
     (error "Invalid tool payload identity"))
-  (ende-tool-store--call-with-database
-   nil
-   (lambda (database)
-     (caar (sqlite-select
-            database
-            "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = ?"
-            (vector execution-id (symbol-name kind)))))
-   filename))
+  (let ((type (symbol-name kind)))
+    (ende-tool-store--capture
+     execution-id type
+     (ende-tool-store--call-with-database
+      nil (lambda (database)
+            (caar (sqlite-select database
+                                 "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = ?"
+                                 (vector execution-id type)))) filename))))
 
 (defun ende-tool-store--encode-payload (&rest fields)
   "Encode string-keyed FIELDS as the existing durable JSON representation."
@@ -323,18 +336,9 @@ returned plist, and provider call IDs are checked when both records exist."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id)))
     (error "Invalid tool execution identity"))
   (let* ((payloads
-          (ende-tool-store--call-with-database
-           nil
-           (lambda (database)
-             (list
-              (caar (sqlite-select
-                     database
-                     "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = 'request'"
-                     (vector execution-id)))
-              (caar (sqlite-select
-                     database
-                     "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = 'result'"
-                     (vector execution-id)))))
+          (ende-tool-store-call-with-replay
+           (lambda () (list (ende-tool-store-get execution-id 'request filename)
+                            (ende-tool-store-get execution-id 'result filename)))
            filename))
          (request-payload (car payloads))
          (result-payload (cadr payloads))
@@ -396,6 +400,7 @@ Return nil if the database or item is missing."
                   "SELECT provider, kind, payload FROM protocol_items WHERE id = ?"
                   (vector id))))
           filename)))
+    (ende-tool-store--capture id "protocol" (nth 2 record) (car record) (nth 1 record))
     (when record
       (let ((stored-provider (nth 0 record))
             (stored-kind (nth 1 record))

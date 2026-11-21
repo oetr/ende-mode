@@ -57,6 +57,39 @@
 
 ;;;; Org-backed chat
 
+(defun ende-test--stored-tool-history (entries &optional normalized)
+  "Insert completed tool ENTRIES with optional NORMALIZED assistant content."
+  (let* ((question-id "question-tool-store")
+         (request-id "request-tool-store")
+         (calls (mapcar (lambda (entry)
+                          (ende-chat--prepare-tool-call (car entry)))
+                        entries))
+         (normalized (or normalized '(:content "Checking both sources.")))
+         (job (ende--make-job
+               :type 'chat
+               :target (ende-target-create :buffer (current-buffer)
+                                           :review-policy 'ignore)
+               :instruction (list :response-level 2 :question-id question-id
+                                  :request-id request-id
+                                  :tool-store-file (ende-tool-store--filename)))))
+    (cl-letf (((symbol-function 'ende-chat--checkpoint-transcript) #'ignore))
+      (ende-chat--record-response
+       job (list :content (plist-get normalized :content)) calls
+       (list :normalized normalized))
+      (cl-mapc (lambda (call entry)
+                 (ende-chat--record-tool-result job call (cdr entry)))
+               calls entries)
+      (ende-transcript-begin-response (ende-job-transcript job))
+      (ende-chat--record-response
+       job '(:content "Final stored answer.") nil nil t))
+    (insert (ende-chat--render-transcript job))
+    (save-excursion
+      (goto-char (point-min))
+      (re-search-forward "^\\*\\* Agent: Work")
+      (org-back-to-heading t)
+      (org-entry-delete nil ende-chat-state-property))
+    calls))
+
 (defun ende-test--chat-goto (heading)
   "Move point to the Org headline HEADING, ignoring trailing tags."
   (goto-char (point-min))

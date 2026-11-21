@@ -33,6 +33,7 @@
 (require 'ende-agent)
 (require 'ende-chat)
 (require 'ende-factory-store)
+(require 'ende-factory-snapshot)
 
 (defcustom ende-factory-tag-submitted nil
   "When non-nil, also mark safely acknowledged headings :factory_submitted:.
@@ -184,6 +185,41 @@ Re-register to replace the defaults and input allowlist for future tickets."
     (unless choices (user-error "No factory tickets have been accepted"))
     (cdr (assoc (completing-read "Open factory receipt: " choices nil t) choices))))
 
+(defun ende-factory--show-payload (title data &optional image)
+  "Show archived DATA in a read-only buffer for TITLE, optionally as an IMAGE."
+  (unless data (user-error "Missing archived %s" title))
+  (let ((buffer (generate-new-buffer (format "*ende %s*" title))))
+    (with-current-buffer buffer
+      (when image (set-buffer-multibyte nil))
+      (insert data)
+      (goto-char (point-min))
+      (if (and image (display-images-p)) (image-mode) (special-mode))
+      (set-buffer-modified-p nil)
+      (setq buffer-read-only t))
+    (pop-to-buffer buffer)))
+
+(defun ende-factory--insert-attachments (ticket)
+  "Insert buttons to inspect archived records and images from TICKET."
+  (let ((id (plist-get ticket :id)))
+    (when-let* ((records (plist-get ticket :records)))
+      (insert "\nArchived records:\n")
+      (dolist (row records)
+        (pcase-let ((`(,key ,kind ,provider ,item-kind) row))
+          (insert-text-button
+           (string-join (delq nil (list key kind provider item-kind)) "  ")
+           'follow-link t 'action (lambda (_) (ende-factory--show-payload
+                                               (concat kind " " key) (ende-factory-store-record id key kind))))
+          (insert "\n"))))
+    (when-let* ((images (plist-get ticket :artifacts)))
+      (insert "\nArchived artifacts:\n")
+      (dolist (row images)
+        (pcase-let ((`(,path ,media ,size) row))
+          (insert-text-button
+           (format "%s  [%s, %d bytes]" path media size)
+           'follow-link t 'action (lambda (_) (ende-factory--show-payload
+                                               (file-name-nondirectory path) (ende-factory-store-artifact id path) t)))
+          (insert "\n"))))))
+
 ;;;###autoload
 (defun ende-factory-open-ticket (id)
   "Open ID's immutable receipt, submitted Org subtree and context.
@@ -203,6 +239,7 @@ This consults only private ticket storage; it does not visit or run the source."
                 "\nConversation at submission:\n\n" (ende-chat--render-context (plist-get ticket :context))
                 "\nConfiguration at submission:\n")
         (pp (plist-get ticket :settings) (current-buffer))
+        (ende-factory--insert-attachments ticket)
         (goto-char (point-min))))
     (pop-to-buffer buffer)))
 
@@ -264,10 +301,7 @@ Never save unrelated edits to establish an identity."
                               (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
                         (settings (ende-factory-inspection env))
                         (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
-                        (snapshot
-                         (list :request (buffer-substring-no-properties (org-element-property :begin node)
-                                                                       (org-element-property :end node))
-                               :context (ende-chat-context-at-point doc))))
+                        (snapshot (ende-factory-snapshot doc node)))
                    ;; The original request and context precede *all* source edits.
                    ;; The durable identity precedes acceptance; the receipt follows it.
                    (setq heading (ende-factory--establish-id file heading))
