@@ -251,30 +251,62 @@ This consults only private ticket storage; it does not visit or run the source."
   (and (not buffer-read-only) (not (buffer-modified-p))
        (verify-visited-file-modtime (current-buffer)) (file-writable-p buffer-file-name)))
 
-(defun ende-factory--establish-id (file id)
-  "Return a durable question identity for the current heading in FILE.
-If ID exists in an edited buffer, confirm that it already exists on disk.
-Never save unrelated edits to establish an identity."
+(defun ende-factory--check-source-modtime ()
+  "Refuse intake from a stale visiting buffer."
   (unless (verify-visited-file-modtime (current-buffer))
-    (user-error "Factory input changed on disk; reconcile it before submitting"))
-  (if id
-      (progn
-        (when (and (buffer-modified-p)
-                   (not (with-temp-buffer
-                          (insert-file-contents file)
-                          (delay-mode-hooks (org-mode))
-                          (org-find-property ende-chat-id-property id))))
-          (user-error "Save the input first to make its ENDE_CHAT_ID durable"))
-        id)
+    (user-error "Factory input changed on disk; reconcile it before submitting")))
+
+(defun ende-factory--id-location (id &optional with-outline)
+  "Locate the unique heading with local ID in the whole buffer, or return nil.
+Return its ordinal, paired with the heading lines when WITH-OUTLINE is set.
+Body and property edits can shift file offsets.  Compare outlines instead:
+even a matching title and ordinal alone can identify a different sibling
+after an unsaved deletion."
+  (org-with-wide-buffer
+   (let ((ordinal 0) owner outline)
+     (org-map-region
+      (lambda ()
+        (cl-incf ordinal)
+        (when with-outline
+          (push (buffer-substring-no-properties (point) (line-end-position)) outline))
+        (when (equal id (org-entry-get nil ende-chat-id-property nil))
+          (when owner (user-error "Ambiguous ENDE_CHAT_ID %s; assign a unique ID and save the input" id))
+          (setq owner ordinal)))
+      (point-min) (point-max))
+     (and owner (cons owner outline)))))
+
+(defun ende-factory--heading-id (file)
+  "Return the local ID of this heading if its saved owner in FILE agrees."
+  (ende-factory--check-source-modtime)
+  (when-let* ((id (org-entry-get nil ende-chat-id-property nil)))
+    (when (string-match-p "\\`[[:space:]]*\\'" id)
+      (user-error "Blank ENDE_CHAT_ID; assign a unique ID or remove the property and save"))
+    (let ((location (ende-factory--id-location id t)))
+      (unless (and location
+                   (equal location (with-temp-buffer
+                                     (insert-file-contents file)
+                                     (delay-mode-hooks (org-mode))
+                                     (ende-factory--id-location id t))))
+        (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first")))
+    id))
+
+(defun ende-factory--establish-id (file id)
+  "Keep validated ID or safely assign a fresh ID to the current heading in FILE."
+  (ende-factory--check-source-modtime)
+  (if id id
     (unless (ende-factory--clean-source-p)
       (user-error "Save the input first so Ende can durably assign ENDE_CHAT_ID"))
     (let ((new (ende-chat--new-id "question")))
+      (when (or (ende-factory--id-location new) (ende-factory-store-source-id file new))
+        (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
       (atomic-change-group (org-entry-put nil ende-chat-id-property new) (save-buffer))
+      (unless (equal new (ende-factory--heading-id file))
+        (user-error "The source did not retain its assigned ENDE_CHAT_ID; check and save the input"))
       new)))
 
 (defun ende-factory--acknowledge (heading id)
   "Optionally acknowledge committed ID on HEADING, never replacing source text."
-  (when (and (ende-factory--clean-source-p) (equal heading (org-entry-get nil ende-chat-id-property)))
+  (when (and (ende-factory--clean-source-p) (equal heading (org-entry-get nil ende-chat-id-property nil)))
     (let ((receipt (org-entry-get nil ende-org-factory-ticket-property))
           (tag (and ende-factory-tag-submitted (not (member "factory_submitted" (org-get-tags nil t))))))
       (when (and receipt (not (equal receipt id)))
@@ -285,21 +317,11 @@ Never save unrelated edits to establish an identity."
           (when tag (org-toggle-tag "factory_submitted" 'on))
           (save-buffer))))))
 
-(defun ende-factory--heading-id ()
-  "Return the local chat ID at point, rejecting ambiguous identity in this file."
-  (when-let* ((id (org-entry-get nil ende-chat-id-property)))
-    (let ((pos (point)))
-      (org-map-entries
-       (lambda ()
-         (when (and (/= pos (point)) (equal id (org-entry-get nil ende-chat-id-property)))
-           (user-error "Ambiguous ENDE_CHAT_ID %s; assign a unique ID before submitting" id)))))
-    id))
-
 (defun ende-factory--submit-heading ()
   "Snapshot the current heading and return its durable receipt ID."
   (org-back-to-heading t)
   (let* ((file (ende-factory--org-file buffer-file-name))
-         (heading (ende-factory--heading-id))
+         (heading (ende-factory--heading-id file))
          (id (and heading (ende-factory-store-source-id file heading))))
     ;; A retry needs no current config, valid chat history, assets, or Git refs.
     (unless id
