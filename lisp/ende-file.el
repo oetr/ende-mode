@@ -76,16 +76,20 @@ the same files and permissions without creating directories or changing modes."
   (dolist (file (ende-file-sqlite-files filename))
     (when (file-symlink-p file)
       (error "Refusing symbolic link for SQLite file: %s" file))
-    (when-let* ((attributes (file-attributes file)))
+    (when-let* ((attributes (file-attributes file 'integer)))
       (when (or (file-attribute-type attributes)
                 (> (file-attribute-link-number attributes) 1))
         (error "Refusing non-regular or linked SQLite file: %s" file))
+      (when (and check-only
+                 (not (and (file-regular-p file)
+                           (or (memq system-type '(windows-nt ms-dos))
+                               (= (file-attribute-user-id attributes) (user-uid))))))
+        (user-error "Expected a private, user-owned SQLite file: %s" file))
       (ende-file--set-modes file #o600 check-only))))
 
-(defun ende-file-write-new (path content &optional coding-system mode before-publish)
+(defun ende-file-write-new (path content &optional coding-system mode)
   "Publish complete CONTENT at new PATH without replacing an existing file.
-If non-nil, call BEFORE-PUBLISH on the completed, still private staging
-file.  Its inode, not a later copy, is linked at PATH on success."
+Write with CODING-SYSTEM and permissions MODE when given."
   (let ((stage (make-temp-file
                 (expand-file-name ".ende-stage-" (file-name-directory path)))))
     (unwind-protect
@@ -93,7 +97,6 @@ file.  Its inode, not a later copy, is linked at PATH on success."
           (let ((coding-system-for-write (or coding-system 'utf-8-unix)))
             (write-region content nil stage nil 'silent))
           (set-file-modes stage (or mode (logand #o666 (default-file-modes))))
-          (when before-publish (funcall before-publish stage))
           (add-name-to-file stage path)
           path)
       (ignore-errors (delete-file stage)))))

@@ -49,12 +49,8 @@ Tags never submit tickets."
                (string-match-p "\\.org\\'" (downcase file))
                (file-regular-p file) (file-readable-p file))
     (user-error "Factory input/configuration must be a readable local .org file: %s" file))
-  (let ((true (ende-factory-store--local-truename file)))
-    ;; A selected Org symlink can have a source directory of its own, as
-    ;; well as the directory of its canonical target in the registration.
-    (unless (equal (file-name-directory (expand-file-name file)) (file-name-directory true))
-      (let ((sources (list file true)))
-        (ende-factory-store--recovery-area (ende-factory-store--file sources) sources nil)))
+  (let ((true (ende-factory-placement-true file)))
+    (funcall (ende-factory-store--input-guard) file true)
     true))
 
 (defun ende-factory--config-profile (provider model)
@@ -90,8 +86,6 @@ With no configured provider, retain MODEL without inventing a default."
                                             collect (cons agent (ende-factory--policy-identity template policy))))))))
        bindings))))
 
-(defalias 'ende-factory--project-roots #'ende-factory-placement-roots)
-
 (defun ende-factory--environment-defaults (name config env)
   "Extract factory NAME's receipt defaults from CONFIG's document ENV."
   (let* ((settings (plist-get env :factory)) (bindings (plist-get settings :roles)))
@@ -99,15 +93,9 @@ With no configured provider, retain MODEL without inventing a default."
       (user-error "Factory name in %s does not match %s" config name))
     (unless (assq 'schedule bindings)
       (user-error "Set (factory-role schedule CONFIG) in the file-level ende block of %s" config))
-    (list :role-format 'grant-identities :name name :roles (ende-factory--role-identities env bindings)
+    (list :name name :roles (ende-factory--role-identities env bindings)
           :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
           :pr-target (plist-get settings :pr-target))))
-
-(defun ende-factory--defaults (name config)
-  "Read factory NAME's defaults from the saved document scope of CONFIG."
-  (let ((ende-chat-config--check-input (ende-factory-store--input-guard)) defaults)
-    (ende-factory-placement--inspect config nil (lambda (env) (setq defaults (ende-factory--environment-defaults name config env))))
-    defaults))
 
 (defun ende-factory--read-registration ()
   "Prompt for a factory, its explicit configuration, and its approved inputs."
@@ -124,21 +112,20 @@ With no configured provider, retain MODEL without inventing a default."
 CONFIG is an explicit Org file whose document-level ende block binds the
 schedule role.  Work and review may be bound here or in approved inputs.
 Re-register to replace the defaults and input allowlist for future tickets.
-Existing receipts, including any legacy configuration text, are not scrubbed."
+Existing receipts remain unchanged.  Only this command creates the ledger."
   (interactive (ende-factory--read-registration))
   (unless (and (stringp name) (string-match-p "\\`[[:alnum:]_-]+\\'" name)
                (not (equal name "nil")))
     (user-error "Expected a nonempty symbolic factory name"))
   (unless inputs (user-error "Approve at least one Org input file"))
-  (cl-flet ((binding (path) (ende-factory-placement-binding path (ende-factory--org-file path))))
-    (let* ((cfg (binding config)) (selected (mapcar #'binding inputs))
-           (ende-chat-config--check-input (ende-factory-store--input-guard))
-           (paths (delete-dups (mapcar #'cadr selected))) defaults
-           (placement (ende-factory-placement-collect
-                       cfg selected (lambda (env) (setq defaults (ende-factory--environment-defaults (intern name) config env))))))
-      (let ((cleanup (ende-factory-store-register name (cadr cfg) defaults paths nil placement)))
-        (message "Registered stopped factory %s with %d approved input(s)%s" name (length paths)
-                 (if cleanup (format "; approval committed, cleanup incomplete: %s" cleanup) ""))))))
+  (let* ((cfg (ende-factory--org-file config)) (paths (delete-dups (mapcar #'ende-factory--org-file inputs)))
+         (ende-chat-config--check-input (ende-factory-store--input-guard)) defaults)
+    (cl-flet ((check (env) (ende-factory-store--file nil (ende-factory-placement-roots env))))
+      (ende-factory-placement-visit config nil (lambda (env) (check env)
+                                                 (setq defaults (ende-factory--environment-defaults (intern name) config env))))
+      (dolist (path (delete-dups (copy-sequence inputs))) (ende-factory-placement-visit path t #'check)))
+    (ende-factory-store-register name cfg defaults paths)
+    (message "Registered stopped factory %s with %d approved input(s)" name (length paths))))
 
 (defun ende-factory--selected-name (environment)
   "Return the factory selected by ENVIRONMENT, or report the missing choice."
@@ -149,7 +136,7 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
   "Return effective factory and role identities for ENVIRONMENT in this input."
   (let* ((name (ende-factory--selected-name environment))
          (file (ende-factory--org-file buffer-file-name))
-         (registration (ende-factory-store-registration (symbol-name name) file (ende-factory--project-roots environment))))
+         (registration (ende-factory-store-registration (symbol-name name) file (ende-factory-placement-roots environment))))
     (ende-factory--settings environment file name registration)))
 
 (defun ende-factory--settings (environment file name registration)
@@ -160,10 +147,6 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
          (schedule (assq 'schedule roles))
          (bindings (plist-get settings :roles))
          (local-schedule (assq 'schedule bindings)))
-    ;; Legacy defaults contain model-facing capability text.  Don't copy it
-    ;; into new receipts, or reinterpret it against a possibly changed config.
-    (unless (eq (plist-get defaults :role-format) 'grant-identities)
-      (user-error "Factory %s has legacy defaults that may contain secrets; re-register with ende-factory-register before new submissions" name))
     (when (and local-schedule
                (not (and (equal file (plist-get registration :config))
                          (eq (cdr local-schedule) (plist-get (cdr schedule) :config)))))
@@ -413,11 +396,11 @@ whole input, including archived headings, regardless of narrowing."
              (node (ende-chat--headline-at-point doc))
              (env (ende-chat-config-resolve-environment
                    (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
-             (roots (ende-factory--project-roots env))
+             (roots (ende-factory-placement-roots env))
              (name (ende-factory--selected-name env))
              (registration (or (cdr (assoc (symbol-name name) (plist-get admission :registrations)))
                                (user-error "%s is not an approved input for factory %s" file name))))
-        (ende-factory-store--check-view-location (plist-get admission :view) (list file) roots)
+        (ende-factory-store--file (list file (plist-get registration :config)) roots)
         (let* ((settings (ende-factory--settings env file name registration))
                (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
                (snapshot (save-excursion (ende-factory-snapshot doc node))))
@@ -426,7 +409,7 @@ whole input, including archived headings, regardless of narrowing."
           (setq heading (ende-factory--establish-id file heading candidate)
                 ticket (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
                                                   (org-element-property :raw-value node) snapshot
-                                                  (if git (plist-put settings :git git) settings) roots admission)))))
+                                                  (if git (plist-put settings :git git) settings) roots registration)))))
     (let ((id (plist-get ticket :id)))
       (condition-case err (ende-factory--acknowledge heading id)
         (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err)))))

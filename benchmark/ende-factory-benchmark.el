@@ -6,10 +6,9 @@
 ;;; Commentary:
 
 ;; Batch-only development harness; use the ERT suite's disposable factory,
-;; real crash writer and SQLite instrumentation.  Run against either revision:
-;; emacs -Q --batch -L REVISION/lisp -L tests -L benchmark \
+;; real crash writer.  Run from the checkout being measured:
+;; emacs -Q --batch -L lisp -L tests -L benchmark \
 ;;   -l ende-factory-benchmark -f ende-factory-benchmark-run
-;; Use the SAME tests/ and benchmark/ from the updated checkout for both.
 ;; Registration, seeding, crash injection, GC and validation are not timed.
 ;; Each timed command includes the actual Org submission/receipt display.
 
@@ -27,8 +26,6 @@
     (archived    10  1 8388608       0)
     (capture     10  1       0 1048576)
     (combined  1000 32 8388608 1048576)
-    (persist     10  1       0       0 persist)
-    (persist   1000 32 8388608 1048576 persist)
     (rollback    10  1       0       0 hot)
     (rollback  1000 32 8388608 1048576 hot)))
 
@@ -75,11 +72,10 @@
         (with-current-buffer (find-file-noselect source)
           (goto-char (point-max))
           (cl-flet ((run (function)
-                      (pcase (car mode)
-                        ('hot (ende-test--factory-crash-writer))
-                        ('persist (ende-test--factory-inactive-journal)))
+                      (when (eq (car mode) 'hot) (ende-test--factory-crash-writer))
                       (garbage-collect)
-                      (ende-test--factory-measure function)))
+                      (let* ((start (current-time)) (value (funcall function)))
+                        (list :value value :seconds (float-time (time-since start))))))
             (let* ((submit (lambda () (save-current-buffer (ende-factory-submit))))
                    (fresh (run submit)) (retry (run submit)) (id (plist-get fresh :value))
                    (known (run (lambda () (save-current-buffer (ende-factory-open-ticket id)))))
@@ -92,22 +88,19 @@
               (list fresh retry known))))))))
 
 (defun ende-factory-benchmark-run (&optional samples cases)
-  "Report median milliseconds and actual SQLite IO over SAMPLES per CASES."
+  "Report median elapsed milliseconds over SAMPLES per CASES."
   (let ((samples (or samples 3)) (inhibit-message t))
     ;; Warm common Org/SQLite/receipt code once, not the measured fixtures.
     (ende-factory-benchmark--sample '(warmup 2 1 0 0))
     (princ (format "Emacs %s; SQLite %s; %d independent fixtures per row\n" emacs-version (sqlite-version) samples))
-    (princ "(case headings factories prior_B capture_B) command (original_opens copies scratch_opens raw_helpers) median_ms\n")
+    (princ "(case headings factories prior_B capture_B) command median_ms\n")
     (dolist (case (or cases ende-factory-benchmark--cases))
       (let ((runs (cl-loop repeat samples collect (ende-factory-benchmark--sample case))))
         (cl-loop for phase in '(fresh retry known) for index from 0 do
           (let* ((results (mapcar (lambda (run) (nth index run)) runs))
-                 (counts (delete-dups (mapcar (lambda (r) (mapcar (lambda (k) (plist-get r k))
-                                                                   '(:opens :copies :scratch-opens :helpers))) results)))
                  (times (sort (mapcar (lambda (r) (plist-get r :seconds)) results) #'<))
                  (ms (* 500.0 (+ (nth (/ samples 2) times) (nth (/ (1- samples) 2) times)))))
-            (cl-assert (= 1 (length counts)))
-            (princ (format "%S %s %S %.2f\n" (seq-take case 5) phase (car counts) ms))))))))
+            (princ (format "%S %s %.2f\n" (seq-take case 5) phase ms))))))))
 
 (provide 'ende-factory-benchmark)
 ;;; ende-factory-benchmark.el ends here
