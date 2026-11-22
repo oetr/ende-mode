@@ -468,10 +468,11 @@ a replaced ledger must not receive the snapshot made for its predecessor."
         (user-error "Factory intake identity or approval changed; retry"))
       (when (equal old stamp) view))))
 
-(defun ende-factory-store--write (operation function sources roots &optional factory admission)
+(defun ende-factory-store--write (operation function sources roots &optional factory heading admission)
   "Call FUNCTION on checked storage for OPERATION, either register or intake.
 Only register may initialize.  Intake requires FACTORY to approve the
-first of SOURCES in the committed view.  ROOTS are forbidden directories.
+first of SOURCES unless HEADING already has a committed receipt there.
+ROOTS are forbidden directories.
 Reuse a current ADMISSION from the command's already closed read scope."
   (unless (memq operation '(register intake)) (error "Invalid factory write operation"))
   (let* ((register (eq operation 'register))
@@ -484,23 +485,29 @@ Reuse a current ADMISSION from the command's already closed read scope."
         (make-directory (file-name-directory file) t)
         (ende-factory-store--check-location file sources roots)
         (ende-file-write-new file "" 'no-conversion #o600))
-      (ende-factory-store--check-write-view
-       (or (ende-factory-store--admitted-view admission file (car sources) factory)
-           (ende-factory-store--view file sources roots
-                                     (lambda (db view)
-                                       (unless register (ende-factory-store--require-approval db factory (car sources)))
-                                       view) initialize))
-       sources roots initialize)
-      (cl-labels ((write-db (db)
+      (cl-labels ((probe (db view)
+                    (unless register
+                      (when-let* ((winner (ende-factory-store--source-id db (car sources) heading)))
+                        ;; This receipt is already committed, even if the
+                        ;; source was subsequently removed from the allowlist.
+                        (throw 'ende-factory-receipt (ende-factory-store--ticket db winner)))
+                      (ende-factory-store--require-approval db factory (car sources)))
+                    view)
+                  (write-db (db)
                     (sqlite-execute db "PRAGMA foreign_keys=ON")
                     (sqlite-execute db (if register "PRAGMA synchronous=FULL" "PRAGMA ledger.synchronous=FULL"))
                     (ende-factory-store--schema db initialize (not register))
                     (funcall function db)))
-        (condition-case nil
-            (if (not register) (ende-factory-store--attached file "rw" #'write-db)
-              (let ((db (sqlite-open file)))
-                (unwind-protect (write-db db) (sqlite-close db))))
-          (sqlite-locked-error (user-error "Factory ledger locked; retry after the other transaction closes")))))))
+        (catch 'ende-factory-receipt
+          (ende-factory-store--check-write-view
+           (or (ende-factory-store--admitted-view admission file (car sources) factory)
+               (ende-factory-store--view file sources roots #'probe initialize))
+           sources roots initialize)
+          (condition-case nil
+              (if (not register) (ende-factory-store--attached file "rw" #'write-db)
+                (let ((db (sqlite-open file)))
+                  (unwind-protect (write-db db) (sqlite-close db))))
+            (sqlite-locked-error (user-error "Factory ledger locked; retry after the other transaction closes"))))))))
 
 (defun ende-factory-store--encode (data)
   "Print plain snapshot DATA without truncation for private storage."
@@ -610,7 +617,7 @@ ROOTS exclude project directories; ADMISSION is the pre-capture decision."
              (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)"
                              (list id (format-time-string "%FT%T.%6NZ" nil t))))
            (ende-factory-store--ticket db (or winner id)))))
-     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots) factory admission)))
+     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots) factory heading admission)))
 
 (defun ende-factory-store-tickets ()
   "List receipt IDs, factory names and request titles, newest first."

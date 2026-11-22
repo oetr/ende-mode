@@ -245,7 +245,8 @@
     (let ((ende-factory-tag-submitted t))
       (with-current-buffer (find-file-noselect source)
         (goto-char (point-max))
-        (ende-test--factory-expect-blocked-commit #'ende-factory-submit)
+        (cl-letf (((symbol-function 'ende-factory--show-ticket) (lambda (&rest _) (ert-fail "Displayed an uncommitted receipt"))))
+          (ende-test--factory-expect-blocked-commit #'ende-factory-submit))
         (should-not (org-entry-get nil ende-org-factory-ticket-property))
         (should-not (member "factory_submitted" (org-get-tags nil t)))
         (should-not (ende-factory-store-tickets))
@@ -738,6 +739,39 @@ Count opens of the copied ledger separately from opens of the original."
         (should-error (ende-factory-submit) :type 'user-error))
       (should-not (org-entry-get nil ende-chat-id-property))
       (should (equal '("prior") (mapcar #'car (ende-factory-store-tickets)))))))
+
+(ert-deftest ende-test/factory-refreshed-receipt-precedes-revocation-during-capture ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (dolist (outcome '(revoked winner hot-winner))
+    (ende-test--with-factory
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max)) (org-entry-put nil ende-chat-id-property "shared") (save-buffer)
+        (let ((capture (symbol-function 'ende-factory-snapshot)) files before)
+          (cl-letf (((symbol-function 'ende-factory-snapshot)
+                     (lambda (&rest args)
+                       (ende-test--factory-fresh
+                        fixture ende-factory-store-file
+                        `(progn
+                           ,@(unless (eq outcome 'revoked)
+                               `((ende-factory-store-accept "won" ,source "shared" "Earlier"
+                                                            '(:request "* Already accepted") '(:factory studio))))
+                           (ende-factory-store-register "studio" ,config
+                                                        (plist-get (ende-factory-store-registration "studio" ,source) :defaults)
+                                                        '(,other))))
+                       (when (eq outcome 'hot-winner)
+                         (setq files (list ende-factory-store-file (ende-test--factory-crash-writer))
+                               before (mapcar #'ende-test--factory-ledger-bytes files)))
+                       (apply capture args))))
+            (if (eq outcome 'revoked)
+                (progn (should-error (ende-factory-submit) :type 'user-error)
+                       (should-not (org-entry-get nil ende-org-factory-ticket-property))
+                       (should-not (ende-factory-store-tickets)))
+              (should (equal "won" (save-current-buffer (ende-factory-submit))))
+              (should (equal "won" (org-entry-get nil ende-org-factory-ticket-property)))
+              (with-current-buffer "*ende factory won*" (should (string-search "* Already accepted" (buffer-string))))
+              (should (equal '("won") (mapcar #'car (ende-factory-store-tickets))))
+              (should (equal '("accepted") (mapcar #'car (plist-get (ende-factory-store-ticket "won") :events))))
+              (when before (should (equal before (mapcar #'ende-test--factory-ledger-bytes files)))))))))))
 
 (ert-deftest ende-test/factory-persists-only-effective-grant-identities ()
   (ende-test--with-factory
