@@ -835,10 +835,16 @@
                     (ende-chat--headline-at-point doc))))))))))
 
 (ert-deftest ende-test/chat-config-inspector-displays-resolved-policy ()
-  (let ((root (make-temp-file "ende-config-inspector-" t)))
+  (let* ((root (make-temp-file "ende-config-inspector-" t))
+         (ende-factory-store-directory (expand-file-name "state" root))
+         (ende-factory-store-file (expand-file-name "factories.sqlite3" ende-factory-store-directory)))
     (unwind-protect
         (with-temp-buffer
           (org-mode)
+          ;; A user's Emacs directory can itself be a checkout.  With no
+          ;; ledger, ordinary inspection does not require moving it.
+          (make-directory (expand-file-name ".git" root))
+          (setq buffer-file-name (expand-file-name "ordinary.org" root))
           (insert
            (ende-test--chat-config-block
             `((root ,root)
@@ -859,6 +865,7 @@
               (should buffer-read-only)
               (goto-char (point-min))
               (should (equal (read (current-buffer)) expected))))
+          (should-not (file-exists-p ende-factory-store-directory))
           (when (get-buffer "*ende config*")
             (kill-buffer "*ende config*")))
       (delete-directory root t))))

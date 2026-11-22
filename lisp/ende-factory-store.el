@@ -1,7 +1,26 @@
 ;;; ende-factory-store.el --- Private factory ledger -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Peter Samarin
+;;
+;; Author: Peter Samarin <peter.samarin@gmail.com>
+;; Maintainer: Peter Samarin <peter.samarin@gmail.com>
+;; Keywords: convenience, tools
+;; URL: https://github.com/oetr/ende-mode
 ;; SPDX-License-Identifier: AGPL-3.0-only
+
+;; This file is part of Ende.
+
+;; Ende is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU Affero General Public License as published
+;; by the Free Software Foundation, version 3 of the License.
+;;
+;; Ende is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU Affero General Public License for more details.
+;;
+;; You should have received a copy of the GNU Affero General Public License
+;; along with Ende.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
 
@@ -194,8 +213,14 @@ Each binding is (CANONICAL . SELECTED), checked together at registration."
                              JOIN factories f ON f.name=i.factory JOIN documents d ON d.path=i.path WHERE i.path=?" (list source))))
 
 (defun ende-factory-store-registrations (source)
-  "Return the approvals for canonical SOURCE, without interpreting its content."
-  (ende-factory-store--call 'read (lambda (db) (ende-factory-store--registrations db source))))
+  "Return the approvals for canonical SOURCE, without interpreting its content.
+Ordinary chat inspection needs no suitable factory location when no ledger
+exists.  Validate all private storage before opening an existing ledger."
+  (let ((file (default-value 'ende-factory-store-file))
+        (process-environment (default-value 'process-environment)))
+    (when (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file))
+               (let ((file-name-handler-alist nil)) (file-attributes file)))
+      (ende-factory-store--call 'read (lambda (db) (ende-factory-store--registrations db source))))))
 
 (defun ende-factory-store--ticket (db id)
   "Load receipt ID, including attachment metadata, from DB."
