@@ -718,6 +718,36 @@ Count opens of the copied ledger separately from opens of the original."
           (list :value value :opens opens :copies (length destinations) :destinations destinations
                 :scratch-opens scratch :helpers helpers :seconds seconds))))))
 
+(defun ende-test--factory-inactive-journal ()
+  "Leave a real, inactive PERSIST journal without changing registrations."
+  (let ((db (sqlite-open ende-factory-store-file)) (journal (concat ende-factory-store-file "-journal")))
+    (unwind-protect
+        (progn
+          (should (equal '(("persist")) (sqlite-select db "PRAGMA journal_mode=PERSIST")))
+          (sqlite-execute db "BEGIN IMMEDIATE")
+          (sqlite-execute db "UPDATE factories SET state='fixture' WHERE state='stopped'")
+          (sqlite-execute db "UPDATE factories SET state='stopped' WHERE state='fixture'")
+          (should (sqlite-commit db)))
+      (sqlite-close db))
+    (should (> (file-attribute-size (file-attributes journal)) 512))
+    (should (equal (make-string 8 0) (substring (ende-test--factory-ledger-bytes journal) 0 8)))))
+
+(ert-deftest ende-test/factory-inactive-journal-needs-no-recovery-copies ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (let (id)
+        (dolist (phase '(fresh retry known))
+          (ende-test--factory-inactive-journal)
+          (let ((run (ende-test--factory-measure (lambda ()
+                                                   (save-current-buffer
+                                                     (if (eq phase 'known) (ende-factory-open-ticket id) (ende-factory-submit)))))))
+            (should (zerop (plist-get run :copies)))
+            (pcase phase
+              ('fresh (setq id (plist-get run :value)))
+              ('retry (should (equal id (plist-get run :value))))
+              ('known (with-current-buffer (plist-get run :value) (should (string-search id (buffer-string))))))))))))
+
 (ert-deftest ende-test/factory-submit-bounds-real-ledger-opens-and-copies ()
   (ende-test--with-factory
     (with-current-buffer (find-file-noselect source)

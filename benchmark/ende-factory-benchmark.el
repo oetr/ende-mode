@@ -27,7 +27,10 @@
     (archived    10  1 8388608       0)
     (capture     10  1       0 1048576)
     (combined  1000 32 8388608 1048576)
-    (rollback  1000 32 8388608 1048576 t)))
+    (persist     10  1       0       0 persist)
+    (persist   1000 32 8388608 1048576 persist)
+    (rollback    10  1       0       0 hot)
+    (rollback  1000 32 8388608 1048576 hot)))
 
 (defun ende-factory-benchmark--image (directory name bytes)
   "Create a valid SVG of exactly BYTES in DIRECTORY as NAME."
@@ -37,8 +40,8 @@
                          (concat head (make-string (- bytes (length head) (length tail)) ?\s) tail) 'us-ascii)))
 
 (defun ende-factory-benchmark--sample (case)
-  "Measure a fresh submit and retry on a new fixture for CASE."
-  (pcase-let ((`(,_ ,headings ,registrations ,prior ,new . ,hot) case))
+  "Measure a fresh submit, retry and known receipt on a new fixture for CASE."
+  (pcase-let ((`(,_ ,headings ,registrations ,prior ,new . ,mode) case))
     (ende-test--with-factory
       (let ((make-backup-files nil) (auto-save-default nil)
             (user-emacs-directory (expand-file-name "emacs/" fixture))
@@ -71,18 +74,22 @@
           (insert "* Benchmark request\nBody.\n" (if (> new 0) "[[file:./new.svg]]\n" "")))
         (with-current-buffer (find-file-noselect source)
           (goto-char (point-max))
-          (cl-flet ((run ()
-                      (when hot (ende-test--factory-crash-writer))
+          (cl-flet ((run (function)
+                      (pcase (car mode)
+                        ('hot (ende-test--factory-crash-writer))
+                        ('persist (ende-test--factory-inactive-journal)))
                       (garbage-collect)
-                      (ende-test--factory-measure (lambda () (save-current-buffer (ende-factory-submit))))))
-            (let* ((fresh (run)) (retry (run)) (id (plist-get fresh :value))
+                      (ende-test--factory-measure function)))
+            (let* ((submit (lambda () (save-current-buffer (ende-factory-submit))))
+                   (fresh (run submit)) (retry (run submit)) (id (plist-get fresh :value))
+                   (known (run (lambda () (save-current-buffer (ende-factory-open-ticket id)))))
                    (ticket (ende-factory-store-ticket id)))
               (cl-assert (equal id (plist-get retry :value)))
               (cl-assert (equal id (org-entry-get nil ende-org-factory-ticket-property)))
               (cl-assert (equal '("accepted") (mapcar #'car (plist-get ticket :events))))
               (cl-assert (= new (or (nth 2 (car (plist-get ticket :artifacts))) 0)))
               (kill-buffer (format "*ende factory %s*" id))
-              (list fresh retry))))))))
+              (list fresh retry known))))))))
 
 (defun ende-factory-benchmark-run (&optional samples cases)
   "Report median milliseconds and actual SQLite IO over SAMPLES per CASES."
@@ -90,13 +97,13 @@
     ;; Warm common Org/SQLite/receipt code once, not the measured fixtures.
     (ende-factory-benchmark--sample '(warmup 2 1 0 0))
     (princ (format "Emacs %s; SQLite %s; %d independent fixtures per row\n" emacs-version (sqlite-version) samples))
-    (princ "(case headings factories prior_B capture_B) command (original_opens copies scratch_opens) median_ms\n")
+    (princ "(case headings factories prior_B capture_B) command (original_opens copies scratch_opens raw_helpers) median_ms\n")
     (dolist (case (or cases ende-factory-benchmark--cases))
       (let ((runs (cl-loop repeat samples collect (ende-factory-benchmark--sample case))))
-        (dolist (phase '(fresh retry))
-          (let* ((results (mapcar (if (eq phase 'fresh) #'car #'cadr) runs))
+        (cl-loop for phase in '(fresh retry known) for index from 0 do
+          (let* ((results (mapcar (lambda (run) (nth index run)) runs))
                  (counts (delete-dups (mapcar (lambda (r) (mapcar (lambda (k) (plist-get r k))
-                                                                   '(:opens :copies :scratch-opens))) results)))
+                                                                   '(:opens :copies :scratch-opens :helpers))) results)))
                  (times (sort (mapcar (lambda (r) (plist-get r :seconds)) results) #'<))
                  (ms (* 500.0 (+ (nth (/ samples 2) times) (nth (/ (1- samples) 2) times)))))
             (cl-assert (= 1 (length counts)))
