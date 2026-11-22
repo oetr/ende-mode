@@ -746,7 +746,7 @@ Reuse a current ADMISSION from the command's already closed read scope."
         (ende-factory-store--reserve-initial file nil))
       (cl-labels ((probe (db view)
                     (unless register
-                      (when-let* ((winner (ende-factory-store--source-id db (car sources) heading)))
+                      (when-let* ((winner (ende-factory-store--intake-winner db (car sources) heading admission)))
                         ;; This receipt is already committed, even if the
                         ;; source was subsequently removed from the allowlist.
                         (throw 'ende-factory-receipt (ende-factory-store--ticket db winner)))
@@ -851,6 +851,10 @@ spellings; never synthesize them from existing canonical membership rows."
            (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
            (sqlite-execute db "INSERT OR REPLACE INTO factory_placement VALUES(?,?)" (list name digest))
            (sqlite-execute db "DELETE FROM factory_witness")
+           ;; A receipt can win just before re-registration.  Keep the
+           ;; predecessor in the same commit, not in restorable path metadata.
+           (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_ancestors (generation TEXT PRIMARY KEY)")
+           (sqlite-execute db "INSERT OR IGNORE INTO factory_ancestors VALUES(?)" (list (car transition)))
            (sqlite-execute db "UPDATE factory_generation SET active=? WHERE id=1" (cdr transition)))
          ;; The candidate is durable and SQLite confirmed the decision.  An
          ;; obsolete-proof cleanup failure is NOT a registration refusal.
@@ -883,6 +887,30 @@ spellings; never synthesize them from existing canonical membership rows."
   "Look up the immutable receipt for SOURCE and HEADING in DB."
   (caar (sqlite-select db "SELECT id FROM tickets WHERE source=? AND heading=?" (list source heading))))
 
+(defun ende-factory-store--admission-generation (db)
+  "Return the unique active generation of attached DB, if it has one."
+  (when (equal '((4)) (sqlite-select db "PRAGMA ledger.user_version"))
+    (let ((generation (ende-factory-store--generation db)))
+      (when (ende-factory-store--digest-p generation) generation))))
+
+(defun ende-factory-store--intake-winner (db source heading admission)
+  "Find the winning receipt for SOURCE and HEADING in this snapshot of DB.
+Before using either the receipt or ADMISSION's captured settings, establish
+continuity with its registration and append-only receipt history."
+  (let ((winner (ende-factory-store--source-id db source heading)))
+    (when admission
+      (let ((generation (plist-get admission :generation)) (last (plist-get admission :last-ticket))
+            (view (plist-get admission :view)))
+        (unless (and (if (not generation)
+                         ;; Legacy ledgers have no unique registration nonce.
+                         (equal (plist-get view :stamp) (ende-factory-store--recovery-stamp (plist-get view :file)))
+                       (or (equal generation (ende-factory-store--admission-generation db))
+                           (and winner (sqlite-select db "SELECT 1 FROM ledger.sqlite_master WHERE name='factory_ancestors'")
+                                (sqlite-select db "SELECT 1 FROM factory_ancestors WHERE generation=?" (list generation)))))
+                     (or (not last) (sqlite-select db "SELECT 1 FROM tickets WHERE rowid=? AND id=?" last)))
+          (user-error "Factory ledger no longer matches admission; retry submission"))))
+    winner))
+
 (defun ende-factory-store-source-id (source heading &optional roots)
   "Look up SOURCE and HEADING, excluding project ROOTS."
   (ende-factory-store--read (lambda (db) (ende-factory-store--source-id db source heading))
@@ -903,7 +931,8 @@ saved owner after close; no source policy has yet been interpreted."
                (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
            (when-let* ((rows (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state FROM factories f
 JOIN inputs i ON i.factory=f.name WHERE i.path=?" (list source))))
-             (list :source source :view view :registrations
+             (list :source source :view view :generation (ende-factory-store--admission-generation db)
+                   :last-ticket (car (sqlite-select db "SELECT rowid,id FROM tickets ORDER BY rowid DESC LIMIT 1")) :registrations
                    (mapcar (lambda (row) (cons (car row) (ende-factory-store--registration-row (cdr row)))) rows)))))))))
 
 (defun ende-factory-store-accept (id source heading title snapshot settings &optional roots admission)
@@ -915,7 +944,7 @@ ROOTS exclude project directories; ADMISSION is the pre-capture decision."
      'intake
      (lambda (db)
        (ende-factory-store--with-transaction db
-         (let ((winner (ende-factory-store--source-id db source heading)))
+         (let ((winner (ende-factory-store--intake-winner db source heading admission)))
            (unless winner
              (ende-factory-store--require-approval db factory source)
              (sqlite-execute db "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?)"

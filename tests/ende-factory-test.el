@@ -797,6 +797,33 @@ Count opens of the copied ledger separately from opens of the original."
       (should-not (org-entry-get nil ende-chat-id-property))
       (should (equal '("prior") (mapcar #'car (ende-factory-store-tickets)))))))
 
+(ert-deftest ende-test/factory-admission-rejects-in-place-restore ()
+  (dolist (image '(older-generation foreign-winner lost-receipt))
+    (ende-test--with-factory
+      (let* ((file ende-factory-store-file) (identity (file-attribute-file-identifier (file-attributes file)))
+             (bytes (pcase image
+                      ('foreign-winner
+                       (let ((ende-factory-store-file (expand-file-name "foreign" ende-factory-store-directory)))
+                         (ende-factory-register "studio" config (list source))
+                         (ende-factory-store-accept "foreign" source "shared" "Earlier" '(:request "Other ledger") '(:factory studio))
+                         (ende-test--factory-ledger-bytes)))
+                      (_ (ende-test--factory-ledger-bytes))))
+             (capture (symbol-function 'ende-factory-snapshot)))
+        (pcase image
+          ('older-generation (ende-factory-register "studio" config (list source)))
+          ('lost-receipt (ende-factory-store-accept "prior" other "prior" "Earlier" '(:request "Earlier") '(:factory studio))))
+        (with-current-buffer (find-file-noselect source)
+          (goto-char (point-max)) (org-entry-put nil ende-chat-id-property "shared") (save-buffer)
+          (cl-letf (((symbol-function 'ende-factory-snapshot)
+                     (lambda (&rest args)
+                       ;; Both SQLite scopes are closed at this point.
+                       (let ((coding-system-for-write 'no-conversion)) (write-region bytes nil file nil 'silent))
+                       (should (equal identity (file-attribute-file-identifier (file-attributes file))))
+                       (apply capture args))))
+            (should-error (ende-factory-submit) :type 'user-error))
+          (should-not (org-entry-get nil ende-org-factory-ticket-property))
+          (should (equal bytes (ende-test--factory-ledger-bytes))))))))
+
 (ert-deftest ende-test/factory-refreshed-receipt-precedes-revocation-during-capture ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (dolist (outcome '(revoked winner hot-winner))
