@@ -83,14 +83,13 @@ on a clean ledger to renew that proof before crash recovery is needed."
                (user-error "Cannot commit factory ledger; check for open transactions and available disk space, then retry")))
          (unless ,committed (sqlite-rollback ,connection))))))
 
-(defun ende-factory-store--schema (db create &optional attached)
-  "Validate DB, or its ATTACHED ledger.  Bootstrap only at path CREATE.
+(defun ende-factory-store--schema (db create)
+  "Validate DB's attached ledger.  Bootstrap only at path CREATE.
 With CREATE :probe, merely return :empty for an initializable database."
-  (let* ((id (caar (sqlite-select db (if attached "PRAGMA ledger.application_id" "PRAGMA application_id"))))
-         (version (caar (sqlite-select db (if attached "PRAGMA ledger.user_version" "PRAGMA user_version"))))
+  (let* ((id (caar (sqlite-select db "PRAGMA ledger.application_id")))
+         (version (caar (sqlite-select db "PRAGMA ledger.user_version")))
          (empty (and create (eql id 0) (eql version 0)
-                     (equal '((0)) (sqlite-select db (if attached "SELECT count(*) FROM ledger.sqlite_master"
-                                                       "SELECT count(*) FROM sqlite_master"))))))
+                     (equal '((0)) (sqlite-select db "SELECT count(*) FROM ledger.sqlite_master")))))
     (cond
      ((and (eql id ende-factory-store--application-id) (memq version '(1 2 3 4))))
      ((and empty (eq create :probe)) :empty)
@@ -98,19 +97,19 @@ With CREATE :probe, merely return :empty for an initializable database."
       (let ((reserved (ende-factory-store--before-first-transaction create)))
         (ende-factory-store--with-transaction db
           (ende-factory-store--begin-initialization create reserved)
-          (sqlite-execute db "CREATE TABLE factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
-          (sqlite-execute db "CREATE TABLE inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory, path))")
-          (sqlite-execute db (concat "CREATE TABLE tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), "
+          (sqlite-execute db "CREATE TABLE ledger.factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
+          (sqlite-execute db "CREATE TABLE ledger.inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory, path))")
+          (sqlite-execute db (concat "CREATE TABLE ledger.tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), "
                                      "source TEXT NOT NULL, heading TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, "
                                      "context TEXT NOT NULL, settings TEXT NOT NULL, UNIQUE(source, heading))"))
-          (sqlite-execute db (concat "CREATE TABLE events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, "
+          (sqlite-execute db (concat "CREATE TABLE ledger.events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, "
                                      "kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"))
-          (sqlite-execute db (concat "CREATE TABLE records (ticket TEXT NOT NULL REFERENCES tickets(id), "
+          (sqlite-execute db (concat "CREATE TABLE ledger.records (ticket TEXT NOT NULL REFERENCES tickets(id), "
                                      "id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT, item_kind TEXT, "
                                      "payload TEXT NOT NULL, PRIMARY KEY(ticket,id,kind))"))
-          (sqlite-execute db (concat "CREATE TABLE artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), "
+          (sqlite-execute db (concat "CREATE TABLE ledger.artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), "
                                      "path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"))
-          (sqlite-execute db (format "PRAGMA application_id=%d" ende-factory-store--application-id))
+          (sqlite-execute db (format "PRAGMA ledger.application_id=%d" ende-factory-store--application-id))
           (ende-factory-store--generation-schema db))))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
 
@@ -234,9 +233,9 @@ ambiguous alone; SQLite itself handles locks and journal removal."
     (unless (equal (pop rows) '(nil)) (user-error "Cannot read factory registrations; check the database and retry"))
     (mapcar #'car rows)))
 
-(defun ende-factory-store--probe-registrations (db create &optional attached)
+(defun ende-factory-store--probe-registrations (db create)
   "Read registered paths without bootstrapping an empty DB, even for CREATE."
-  (unless (eq :empty (ende-factory-store--schema db (and create :probe) attached))
+  (unless (eq :empty (ende-factory-store--schema db (and create :probe)))
     (ende-factory-store--registrations db)))
 
 (defun ende-factory-store--check-location (file sources &optional roots)
@@ -522,8 +521,8 @@ writable read.  Only reserve a new inode if the name is actually absent."
 
 (defun ende-factory-store--page-proof (db file table)
   "Measure TABLE's opaque nonce page in committed FILE while DB serializes writers."
-  (let* ((page (caar (sqlite-select db "SELECT rootpage FROM sqlite_master WHERE name=?" (list table))))
-         (size (caar (sqlite-select db "PRAGMA page_size")))
+  (let* ((page (caar (sqlite-select db "SELECT rootpage FROM ledger.sqlite_master WHERE name=?" (list table))))
+         (size (caar (sqlite-select db "PRAGMA ledger.page_size")))
          (hash (ende-factory-store--witness-page file page size)))
     (unless hash (user-error "Cannot certify committed factory nonce page; retry"))
     (list page size hash)))
@@ -575,13 +574,13 @@ LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p O
 
 (defun ende-factory-store--generation-schema (db)
   "Install generation tables in DB's initialization or approval transaction."
-  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
-  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
-  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_witness (nonce BLOB NOT NULL)")
-  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_prepared (nonce TEXT NOT NULL)")
-  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_generation (id INTEGER PRIMARY KEY CHECK(id=1), active TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS ledger.factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS ledger.factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS ledger.factory_witness (nonce BLOB NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS ledger.factory_prepared (nonce TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS ledger.factory_generation (id INTEGER PRIMARY KEY CHECK(id=1), active TEXT NOT NULL)")
   (sqlite-execute db "INSERT OR IGNORE INTO factory_generation VALUES(1,'legacy')")
-  (sqlite-execute db "PRAGMA user_version=4"))
+  (sqlite-execute db "PRAGMA ledger.user_version=4"))
 
 (defun ende-factory-store--settle (db file active &optional replacing)
   "Settle an already confirmed ACTIVE transition on DB for FILE.
@@ -693,7 +692,7 @@ SOURCES and ROOTS further restrict the pre-certified copy destination."
             (check t) (ende-factory-store--check-scratch-journal journal)
             ;; Only SQLite rolls back, only on the existing verified pair.
             (check t)
-            (ende-factory-store--attached copy "rw" (lambda (db) (ende-factory-store--schema db nil t)))
+            (ende-factory-store--attached copy "rw" (lambda (db) (ende-factory-store--schema db nil)))
             (check nil)
             (ende-factory-store--attached copy "ro" function))
         ;; SQLite may have deleted the journal.  Never follow a replacement
@@ -719,7 +718,7 @@ ALLOW-EMPTY is only for the explicit registration probe."
   (let ((stamp (ende-factory-store--recovery-stamp file)))
     (cl-labels ((visit (db hot)
                   (sqlite-execute db "BEGIN")
-                  (let ((registered (ende-factory-store--probe-registrations db allow-empty t)))
+                  (let ((registered (ende-factory-store--probe-registrations db allow-empty)))
                     (ende-factory-store--check-location file (append sources registered) roots)
                     (ende-factory-store--recovery-stamp file stamp)
                     (funcall function db (list :file file :registered registered :stamp stamp :hot hot)))))
@@ -810,8 +809,8 @@ Reuse a current ADMISSION from the command's already closed read scope."
                     view)
                   (write-db (db)
                     (sqlite-execute db "PRAGMA foreign_keys=ON")
-                    (sqlite-execute db (if register "PRAGMA synchronous=FULL" "PRAGMA ledger.synchronous=FULL"))
-                    (ende-factory-store--schema db (and initialize file) (not register))
+                    (sqlite-execute db "PRAGMA ledger.synchronous=FULL")
+                    (ende-factory-store--schema db (and initialize file))
                     (funcall function db)))
         (catch 'ende-factory-receipt
           (ende-factory-store--check-write-view
@@ -819,9 +818,7 @@ Reuse a current ADMISSION from the command's already closed read scope."
                (ende-factory-store--view file sources roots #'probe initialize))
            sources roots initialize)
           (condition-case nil
-              (if (not register) (ende-factory-store--attached file "rw" #'write-db)
-                (let ((db (sqlite-open file)))
-                  (unwind-protect (write-db db) (sqlite-close db))))
+              (ende-factory-store--attached file "rw" #'write-db)
             (sqlite-locked-error (user-error "Factory ledger locked; retry after the other transaction closes"))))))))
 
 (defun ende-factory-store--encode (data)
@@ -834,7 +831,7 @@ Reuse a current ADMISSION from the command's already closed read scope."
   "Prepare only a fresh inactive nonce; return (PREDECESSOR CANDIDATE) on DB.
 Before reusing the staging page, finish any interrupted settlement for FILE.
 A numeric predecessor is a legacy schema: do not upgrade it before approval."
-  (let ((before (caar (sqlite-select db "PRAGMA user_version"))) (next (caar (sqlite-select db "SELECT lower(hex(randomblob(32)))"))))
+  (let ((before (caar (sqlite-select db "PRAGMA ledger.user_version"))) (next (caar (sqlite-select db "SELECT lower(hex(randomblob(32)))"))))
     (when (eql before 4)
       (setq before (ende-factory-store--generation db))
       (ende-factory-store--settle db file before t)
@@ -854,7 +851,7 @@ A numeric predecessor is a legacy schema: do not upgrade it before approval."
 ROW is the candidate certification.  Check FILE and AREA against SOURCES
 and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
   (when (integerp (car transition))
-    (unless (equal (list (list (car transition))) (sqlite-select db "PRAGMA user_version"))
+    (unless (equal (list (list (car transition))) (sqlite-select db "PRAGMA ledger.user_version"))
       (user-error "Concurrent factory migration; retry"))
     (ende-factory-store--generation-schema db)
     (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (cdr transition)))
@@ -929,7 +926,7 @@ Return nil on success, or a cleanup diagnostic if approval already committed."
                (sqlite-execute db "DELETE FROM factory_witness")
                ;; A receipt can win just before re-registration.  Keep the
                ;; predecessor in the same commit, not in restorable path metadata.
-               (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_ancestors (generation TEXT PRIMARY KEY)")
+               (sqlite-execute db "CREATE TABLE IF NOT EXISTS ledger.factory_ancestors (generation TEXT PRIMARY KEY)")
                (sqlite-execute db "INSERT OR IGNORE INTO factory_ancestors VALUES(?)" (list (car transition)))
                (sqlite-execute db "UPDATE factory_generation SET active=? WHERE id=1" (cdr transition)))
              (setq committed t)

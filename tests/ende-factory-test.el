@@ -1058,7 +1058,8 @@ Normally require successful exit; KILLED expects termination by signal."
       (cl-letf (((symbol-function 'sqlite-execute)
                  (lambda (db sql &optional values)
                    (prog1 (funcall execute db sql values)
-                     (when (equal sql ,ende-test--factory-first-ddl) (signal-process (emacs-pid) 9))))))
+                     (when (equal (string-replace "ledger.factories" "factories" sql) ,ende-test--factory-first-ddl)
+                       (signal-process (emacs-pid) 9))))))
         ,form)) t))
 
 (defun ende-test--factory-initial-files ()
@@ -1685,11 +1686,23 @@ Normally require successful exit; KILLED expects termination by signal."
       (should-not (equal old winner)) (should (equal (mapcar #'cadddr winner) (list other)))
       (should (equal winner (ende-test--factory-membership))))))
 
+(ert-deftest ende-test/factory-registration-does-not-recreate-missing-checked-ledger ()
+  (ende-test--with-factory
+    (let ((check (symbol-function 'ende-factory-store--check-write-view)) (file ende-factory-store-file)
+          (bytes (ende-test--factory-ledger-bytes)))
+      (cl-letf (((symbol-function 'ende-factory-store--check-write-view)
+                 (lambda (&rest args) (prog1 (apply check args) (rename-file file (concat file ".saved"))))))
+        (should-error (ende-factory-register "studio" config (list other))))
+      (should-not (file-attributes file))
+      (should (equal bytes (ende-test--factory-ledger-bytes (concat file ".saved")))))))
+
 (ert-deftest ende-test/factory-registration-reports-approval-after-close-error ()
   (ende-test--with-factory
-    (let ((open (symbol-function 'sqlite-open)) (close (symbol-function 'sqlite-close)) writer)
-      (cl-letf (((symbol-function 'sqlite-open)
-                 (lambda (&rest args) (let ((db (apply open args))) (when (equal (car args) ende-factory-store-file) (setq writer db)) db)))
+    (let ((execute (symbol-function 'sqlite-execute)) (close (symbol-function 'sqlite-close)) writer)
+      (cl-letf (((symbol-function 'sqlite-execute)
+                 (lambda (db sql &optional args)
+                   (when (and (string-prefix-p "ATTACH" sql) (string-suffix-p "?mode=rw" (car args))) (setq writer db))
+                   (funcall execute db sql args)))
                 ((symbol-function 'sqlite-close)
                  (lambda (db) (prog1 (funcall close db) (when (eq db writer) (error "Close fixture"))))))
         (let ((report (ende-factory-register "studio" config (list other))))
@@ -1769,12 +1782,12 @@ Normally require successful exit; KILLED expects termination by signal."
                 (ende-providers ',ende-providers) (ende-custom-providers ',ende-custom-providers) armed)
             (cl-letf (((symbol-function 'sqlite-execute)
                        (lambda (db sql &optional values)
-                         (when (string-prefix-p "INSERT INTO factories VALUES" sql) (funcall execute db "PRAGMA cache_size=1"))
+                         (when (string-prefix-p "INSERT INTO factories VALUES" sql) (funcall execute db "PRAGMA ledger.cache_size=1"))
                          (prog1 (funcall execute db sql values)
                            (when (string-prefix-p "UPDATE factory_generation" sql)
                              ;; A real spill may expose provisional rows.  Never
                              ;; use those to choose the destination or approval.
-                             (funcall execute db "CREATE TABLE boundary_fixture(v BLOB)")
+                             (funcall execute db "CREATE TABLE ledger.boundary_fixture(v BLOB)")
                              (funcall execute db "INSERT INTO boundary_fixture VALUES(zeroblob(65536))")
                              (setq armed t)))))
                       ((symbol-function 'sqlite-commit)
