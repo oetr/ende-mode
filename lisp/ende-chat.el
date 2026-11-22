@@ -2387,26 +2387,23 @@ reference would obscure the inherited source at the reply destination."
         (special-mode)))
     (pop-to-buffer buffer)))
 
-(declare-function ende-factory-inspection "ende-factory" (environment))
+(declare-function ende-factory-configuration "ende-factory" (doc node &optional file registrations))
 
 ;;;###autoload
 (defun ende-inspect-config-at-point ()
   "Show the selected conversation's effective configuration, even if narrowed."
   (interactive)
-  (let* ((environment
+  (require 'ende-factory)
+  (let* ((configuration
           (org-with-wide-buffer
            (let ((document (ende-chat--conversation-document)))
-             (ende-chat-config-resolve-environment
-              (ende-chat--document-tree document) (ende-chat--document-parent document)
-              (ende-chat--headline-at-point document)))))
-         (factory (when (plist-get environment :factory)
-                    (require 'ende-factory)
-                    (ende-factory-inspection environment)))
+             (ende-factory-configuration document (ende-chat--headline-at-point document)))))
+         (factory (plist-get configuration :settings))
          (buffer (get-buffer-create "*ende config*")))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (pp (plist-get environment :access-policy) (current-buffer))
+        (pp (plist-get configuration :policy) (current-buffer))
         (when factory
           (insert "\nFactory submission:\n")
           (pp factory (current-buffer)))

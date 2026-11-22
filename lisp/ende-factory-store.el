@@ -31,7 +31,7 @@ Only the user-wide setting is consulted, never a file-local value."
   :type 'file :group 'ende :risky t)
 
 (defconst ende-factory-store--application-id #x454e4446)
-(defconst ende-factory-store--version 6)
+(defconst ende-factory-store--version 7)
 
 (defun ende-factory-store--directory ()
   "Return the user-wide private directory spelling."
@@ -98,8 +98,9 @@ Only the user-wide setting is consulted, never a file-local value."
   "Create the schema on FRESH DB or validate the existing ledger."
   (if fresh
       (progn
-        (dolist (sql '("CREATE TABLE ledger.factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)"
-                       "CREATE TABLE ledger.inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory,path))"
+        (dolist (sql '("CREATE TABLE ledger.documents (path TEXT PRIMARY KEY, selected TEXT NOT NULL)"
+                       "CREATE TABLE ledger.factories (name TEXT PRIMARY KEY, config TEXT NOT NULL REFERENCES documents(path), defaults TEXT NOT NULL, state TEXT NOT NULL)"
+                       "CREATE TABLE ledger.inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL REFERENCES documents(path), PRIMARY KEY(factory,path))"
                        "CREATE TABLE ledger.tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), source TEXT NOT NULL,
                          title TEXT NOT NULL, request TEXT NOT NULL, context TEXT NOT NULL, settings TEXT NOT NULL)"
                        "CREATE TABLE ledger.events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"
@@ -117,7 +118,6 @@ Only the user-wide setting is consulted, never a file-local value."
   "Call FUNCTION with the private database for OPERATION: read, register or accept.
 SOURCES and ROOTS exclude storage locations.  Reads see one snapshot; writes
 check their full transaction including COMMIT.  No connection spans Org I/O."
-  (unless (sqlite-available-p) (user-error "Factory storage requires SQLite support in Emacs"))
   (let* ((file (ende-factory-store--file sources roots))
          (exists (file-exists-p file)))
     (ende-file-protect-sqlite file nil t)
@@ -125,6 +125,7 @@ check their full transaction including COMMIT.  No connection spans Org I/O."
       (user-error "Orphaned factory SQLite sidecars; preserve them and check the ledger location"))
     (when (and (not exists) (eq operation 'accept)) (user-error "Register the factory before submitting"))
     (when (or exists (eq operation 'register))
+      (unless (sqlite-available-p) (user-error "Factory storage requires SQLite support in Emacs"))
       (with-file-modes #o700
         (unless exists
           (make-directory (file-name-directory file) t)
@@ -158,30 +159,43 @@ check their full transaction including COMMIT.  No connection spans Org I/O."
   (let ((print-length nil) (print-level nil) (print-circle nil) (print-escape-newlines t) (print-gensym nil))
     (prin1-to-string data)))
 
+(defun ende-factory-store--document (db binding name)
+  "Save canonical and selected paths in BINDING for factory NAME on DB.
+An explicit replacement may change a base only if no other factory uses it."
+  (pcase-let* ((`(,path . ,selected) binding)
+               (previous (caar (sqlite-select db "SELECT selected FROM documents WHERE path=?" (list path)))))
+    (when (and previous (not (equal (file-name-directory previous) (file-name-directory selected)))
+               (sqlite-select db "SELECT name FROM factories WHERE config=? AND name<>?
+                                  UNION SELECT factory FROM inputs WHERE path=? AND factory<>? LIMIT 1" (list path name path name)))
+      (user-error "Conflicting factory resolution bases for %s: %s and %s; register one base" path
+                  (file-name-directory previous) (file-name-directory selected)))
+    (sqlite-execute db "INSERT INTO documents VALUES(?,?) ON CONFLICT(path) DO UPDATE SET selected=excluded.selected" (list path selected))))
+
 (defun ende-factory-store-register (name config defaults inputs)
-  "Save explicitly checked CONFIG, DEFAULTS and approved INPUTS for NAME."
+  "Save NAME's CONFIG and INPUTS bindings, with its resolved DEFAULTS.
+Each binding is (CANONICAL . SELECTED), checked together at registration."
   (ende-factory-store--call
    'register
    (lambda (db)
+     (dolist (binding (cons config inputs)) (ende-factory-store--document db binding name))
      (sqlite-execute db "INSERT INTO factories VALUES(?,?,?,'stopped')
                          ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults"
-                     (list name config (ende-factory-store--encode defaults)))
+                     (list name (car config) (ende-factory-store--encode defaults)))
      (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
-     (dolist (input inputs) (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input))))
-   (cons config inputs)))
+     (dolist (path (delete-dups (mapcar #'car inputs))) (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name path)))
+     (sqlite-execute db "DELETE FROM documents WHERE path NOT IN (SELECT path FROM inputs UNION SELECT config FROM factories)"))
+   (mapcar #'car (cons config inputs))))
 
 (defun ende-factory-store--registrations (db source)
   "Return approved factories and their receipt defaults for SOURCE in DB."
-  (mapcar (pcase-lambda (`(,name ,config ,defaults ,state))
-            (cons name (list :config config :defaults (read defaults) :state state)))
-          (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state FROM factories f
-                             JOIN inputs i ON i.factory=f.name WHERE i.path=?" (list source))))
+  (mapcar (pcase-lambda (`(,name ,config ,defaults ,state ,selected))
+            (cons name (list :config config :defaults (read defaults) :state state :selected selected)))
+          (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state,d.selected FROM inputs i
+                             JOIN factories f ON f.name=i.factory JOIN documents d ON d.path=i.path WHERE i.path=?" (list source))))
 
-(defun ende-factory-store-registration (name source &optional roots)
-  "Return registered NAME's defaults if SOURCE is approved, checking ROOTS."
-  (or (ende-factory-store--call 'read (lambda (db) (cdr (assoc name (ende-factory-store--registrations db source))))
-                                (list source) roots)
-      (user-error "%s is not an approved input for factory %s; use ende-factory-register" source name)))
+(defun ende-factory-store-registrations (source)
+  "Return the approvals for canonical SOURCE, without interpreting its content."
+  (ende-factory-store--call 'read (lambda (db) (ende-factory-store--registrations db source))))
 
 (defun ende-factory-store--ticket (db id)
   "Load receipt ID, including attachment metadata, from DB."

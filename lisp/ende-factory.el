@@ -44,10 +44,10 @@ Tags never submit tickets."
 (defvar-local ende-factory--receipt-p nil
   "Non-nil in a buffer owned by the factory receipt viewer.")
 
-(defun ende-factory--org-file (file)
-  "Return the canonical, readable local Org FILE for registration or intake."
+(defun ende-factory--org-file (file &optional register)
+  "Return the canonical local FILE.  REGISTER requires an explicit .org name."
   (unless (and (stringp file) (not (file-remote-p file))
-               (string-match-p "\\.org\\'" (downcase file))
+               (or (not register) (string-suffix-p ".org" file t))
                (file-regular-p file) (file-readable-p file))
     (user-error "Factory input/configuration must be a readable local .org file: %s" file))
   (let ((true (ende-factory-placement-true file)))
@@ -107,11 +107,23 @@ With no configured provider, retain MODEL without inventing a default."
                   (y-or-n-p "Approve another input? ")))
     (list name config (nreverse inputs))))
 
+(defun ende-factory--document-bindings (paths)
+  "Pair each canonical document in PATHS with its selected absolute spelling."
+  (let (bindings)
+    (dolist (path paths (nreverse bindings))
+      (let* ((selected (expand-file-name path)) (true (ende-factory--org-file selected t)) (old (cdr (assoc true bindings))))
+        (when (and old (not (equal (file-name-directory old) (file-name-directory selected))))
+          (user-error "Conflicting factory resolution bases for %s: %s and %s; select one base" true
+                      (file-name-directory old) (file-name-directory selected)))
+        (push (cons true selected) bindings)))))
+
 ;;;###autoload
 (defun ende-factory-register (name config inputs)
   "Register stopped factory NAME from CONFIG, approving exactly INPUTS.
 CONFIG is an explicit Org file whose document-level ende block binds the
 schedule role.  Work and review may be bound here or in approved inputs.
+The selected path fixes the base for relative imports and roots, including
+when visiting a symlink target.  Use one base per document across factories.
 Re-register to replace the defaults and input allowlist for future tickets.
 Existing receipts remain unchanged.  Only this command creates the ledger."
   (interactive (ende-factory--read-registration))
@@ -119,26 +131,43 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
                (not (equal name "nil")))
     (user-error "Expected a nonempty symbolic factory name"))
   (unless inputs (user-error "Approve at least one Org input file"))
-  (let* ((cfg (ende-factory--org-file config)) (paths (delete-dups (mapcar #'ende-factory--org-file inputs)))
-         (ende-chat-config--check-input (ende-factory-store--input-guard)) defaults)
+  (let* ((bindings (ende-factory--document-bindings (cons config inputs))) (cfg (car bindings))
+         (approved (cl-remove-duplicates (cdr bindings) :key #'car :test #'equal))
+         (guard (ende-factory-store--input-guard)) defaults)
     (cl-flet ((check (env) (ende-factory-store--file nil (ende-factory-placement-roots env))))
-      (ende-factory-placement-visit config nil (lambda (env) (check env)
-                                                 (setq defaults (ende-factory--environment-defaults (intern name) config env))))
-      (dolist (path (delete-dups (copy-sequence inputs))) (ende-factory-placement-visit path t #'check)))
-    (ende-factory-store-register name cfg defaults paths)
-    (message "Registered stopped factory %s with %d approved input(s)" name (length paths))))
+      (ende-factory-placement-visit cfg guard nil (lambda (env) (check env)
+                                                    (setq defaults (ende-factory--environment-defaults (intern name) config env))))
+      (dolist (binding approved) (ende-factory-placement-visit binding guard t #'check)))
+    (ende-factory-store-register name cfg defaults approved)
+    (message "Registered stopped factory %s with %d approved input(s)" name (length approved))))
 
 (defun ende-factory--selected-name (environment)
   "Return the factory selected by ENVIRONMENT, or report the missing choice."
   (or (plist-get (plist-get environment :factory) :name)
       (user-error "Select a factory with (factory NAME) in an ende block")))
 
-(defun ende-factory-inspection (environment)
-  "Return effective factory and role identities for ENVIRONMENT in this input."
-  (let* ((name (ende-factory--selected-name environment))
-         (file (ende-factory--org-file buffer-file-name))
-         (registration (ende-factory-store-registration (symbol-name name) file (ende-factory-placement-roots environment))))
-    (ende-factory--settings environment file name registration)))
+(defun ende-factory-configuration (doc node &optional file registrations)
+  "Resolve policy and optional factory settings for DOC's NODE.
+Intake supplies canonical FILE and its REGISTRATIONS from the admission read.
+Inspection discovers approval before resolving even the first relative import."
+  (unless file
+    (when (and buffer-file-name (not (file-remote-p buffer-file-name)))
+      (setq file (ende-factory-placement-true buffer-file-name)
+            registrations (ende-factory-store-registrations file))
+      (when registrations (ende-factory--org-file buffer-file-name))))
+  (let* ((tree (ende-chat--document-tree doc)) (parents (ende-chat--document-parent doc))
+         ;; All approvals join to the same canonical document row.
+         (selected (plist-get (cdar registrations) :selected))
+         (env (if selected
+                  (ende-factory-placement-resolve (cons file selected) (ende-factory-store--input-guard) tree parents node)
+                (ende-chat-config-resolve-environment tree parents node)))
+         (name (when (plist-get env :factory) (ende-factory--selected-name env)))
+         (registration (when name (or (cdr (assoc (symbol-name name) registrations))
+                                      (user-error "%s is not an approved input for factory %s; use ende-factory-register" (or file "Buffer") name))))
+         (roots (when registration (ende-factory-placement-roots env))))
+    (when registration (ende-factory-store--file (list file selected (plist-get registration :config)) roots))
+    (list :policy (plist-get env :access-policy) :registration registration :roots roots
+          :settings (when registration (ende-factory--settings env file name registration)))))
 
 (defun ende-factory--settings (environment file name registration)
   "Combine ENVIRONMENT for FILE with factory NAME's approved REGISTRATION."
@@ -344,24 +373,18 @@ This consults only private ticket storage; it does not visit or run the source."
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
       (unless saved (ende-factory--require-clean-source))
-      (let* ((ende-chat-config--check-input (ende-factory-store--input-guard))
-             (doc (ende-chat--conversation-document))
+      (let* ((doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
-             (env (ende-chat-config-resolve-environment
-                   (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
-             (roots (ende-factory-placement-roots env))
-             (name (ende-factory--selected-name env))
-             (registration (or (cdr (assoc (symbol-name name) (plist-get admission :registrations)))
-                               (user-error "%s is not an approved input for factory %s" file name))))
-        (ende-factory-store--file (list file (plist-get registration :config)) roots)
-        (let* ((settings (ende-factory--settings env file name registration))
-               (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
-               (snapshot (save-excursion (ende-factory-snapshot doc node))))
-          ;; No ledger connection spans parsing, capture, or saving the ID.
-          (goto-char (org-element-property :begin node))
-          (ende-factory--establish-id file id (not saved))
-          (setq ticket (ende-factory-store-accept id file (org-element-property :raw-value node) snapshot
-                                                  (if git (plist-put settings :git git) settings) roots registration)))))
+             (config (ende-factory-configuration doc node file (plist-get admission :registrations)))
+             (settings (or (plist-get config :settings) (user-error "Select a factory with (factory NAME) in an ende block")))
+             (git (ende-factory--git-metadata settings (plist-get (plist-get config :policy) :root)))
+             (snapshot (save-excursion (ende-factory-snapshot doc node))))
+        ;; No ledger connection spans parsing, capture, or saving the ID.
+        (goto-char (org-element-property :begin node))
+        (ende-factory--establish-id file id (not saved))
+        (setq ticket (ende-factory-store-accept id file (org-element-property :raw-value node) snapshot
+                                                (if git (plist-put settings :git git) settings)
+                                                (plist-get config :roots) (plist-get config :registration)))))
     (condition-case err (ende-factory--acknowledge id)
       (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
     ticket))

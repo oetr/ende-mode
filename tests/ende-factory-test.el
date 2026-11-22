@@ -104,7 +104,7 @@
       (with-temp-file config (insert (ende-test--chat-config-block '((agent-config planner) (factory-role schedule planner)))))
       (ende-factory-register "studio" config (list config))
       (should (= #o600 (file-modes ende-factory-store-file)))
-      (should (equal config (plist-get (ende-factory-store-registration "studio" config) :config))))))
+      (should (equal config (plist-get (cdr (assoc "studio" (ende-factory-store-registrations config))) :config))))))
 
 (ert-deftest ende-test/factory-passive-org-inspection-does-not-read-setupfiles ()
   (ende-test--with-factory
@@ -199,13 +199,13 @@
 
 (ert-deftest ende-test/factory-registration-replaces-retired-inputs-without-reading-them ()
   (ende-test--with-factory
-    (let ((cfg (expand-file-name "replacement.org" dir)) (old (ende-factory-store-registration "studio" source)))
+    (let ((cfg (expand-file-name "replacement.org" dir)) (old (ende-factory-store-registrations source)))
       (rename-file config cfg) (delete-file source)
       (ende-test--factory-expect-blocked-commit (lambda () (ende-factory-register "studio" cfg (list other))))
-      (should (equal old (ende-factory-store-registration "studio" source)))
+      (should (equal old (ende-factory-store-registrations source)))
       (ende-factory-register "studio" cfg (list other))
-      (should (equal cfg (plist-get (ende-factory-store-registration "studio" other) :config)))
-      (should-error (ende-factory-store-registration "studio" source)))))
+      (should (equal cfg (plist-get (cdr (assoc "studio" (ende-factory-store-registrations other))) :config)))
+      (should-not (ende-factory-store-registrations source)))))
 
 (ert-deftest ende-test/factory-submit-requires-confirmed-commit ()
   (ende-test--with-factory
@@ -337,6 +337,73 @@
     (ende-inspect-config-at-point)
     (goto-char (point-min)) (search-forward "Factory submission:") (read (current-buffer))))
 
+(ert-deftest ende-test/factory-uses-selected-base-for-registration-inspection-and-intake ()
+  (ende-test--with-factory
+    (let* ((selected (expand-file-name "selected" fixture)) (library (expand-file-name "library" fixture))
+           (input (expand-file-name "input.org" selected)) (cfg (expand-file-name "factory.org" selected))
+           (roles (expand-file-name "roles.ende" selected)) (entry (expand-file-name "entry.ende" library))
+           (root (expand-file-name "project" selected)))
+      (dolist (d (list selected library root (expand-file-name "project" dir))) (make-directory d))
+      (make-symbolic-link source input) (make-symbolic-link config cfg)
+      (make-symbolic-link entry roles)
+      (with-temp-file entry (insert "(config \"workers.ende\")"))
+      (cl-flet ((workers (file provider model grant)
+                  (with-temp-file file
+                    (dolist (form `((resource ,grant :type url (include "https://example.test/**"))
+                                    (agent-config planner (provider ,provider) (model ,model))
+                                    (agent-config builder (provider ,provider) (model ,model) (tools web_fetch)
+                                                  (set-tool-resources web_fetch :resources ,grant))))
+                      (prin1 form (current-buffer)) (insert "\n")))))
+        (workers (expand-file-name "workers.ende" selected) 'local "one" 'approved)
+        (workers (expand-file-name "workers.ende" library) 'remote "two" 'wrong-nested)
+        (workers (expand-file-name "roles.ende" dir) 'remote "two" 'wrong-document))
+      (with-temp-file config
+        (insert (ende-test--chat-config-block '((config "roles.ende") (factory-role schedule planner) (factory-role review planner)))))
+      (with-temp-file source
+        (insert (ende-test--chat-config-block '((factory studio) (config "roles.ende") (root "project") (factory-role work builder)))
+                "* Link visit\n* Canonical visit\n* Not submitted\n"))
+      (ende-factory-register "studio" cfg (list input))
+      (dolist (visit '(nil t))
+        (let ((find-file-visit-truename visit))
+          (with-current-buffer (find-file-noselect input)
+            (should (equal buffer-file-name (if visit source input)))
+            (setq-local default-directory (file-name-as-directory library))
+            (ende-test--chat-goto (if visit "* Canonical visit" "* Link visit"))
+            (let* ((summary (ende-test--factory-inspect)) (roles (plist-get summary :roles)) (work (alist-get 'work roles)))
+              (with-current-buffer "*ende config*"
+                (goto-char (point-min)) (should (file-equal-p root (plist-get (read (current-buffer)) :root))))
+              (should (equal (plist-get (alist-get 'schedule roles) :model) "one"))
+              (should (equal (plist-get work :model) "one")) (should (equal (plist-get work :grants) '((web_fetch approved))))
+              (should (equal summary (plist-get (ende-factory-store-ticket (save-current-buffer (ende-factory-submit))) :settings))))
+            (kill-buffer (current-buffer)))))
+      (delete-file roles) (make-symbolic-link ende-factory-store-file roles)
+      (with-current-buffer (find-file-noselect source)
+        (ende-test--chat-goto "* Not submitted")
+        (let ((read-file (symbol-function 'insert-file-contents-literally)))
+          (cl-letf (((symbol-function 'insert-file-contents-literally)
+                     (lambda (path &rest args) (when (file-equal-p path ende-factory-store-file) (ert-fail "Read private import"))
+                       (apply read-file path args))))
+            (dolist (command '(ende-inspect-config-at-point ende-factory-submit))
+              (should (string-search "private factory storage" (error-message-string (should-error (funcall command))))))))))))
+
+(ert-deftest ende-test/factory-rejects-conflicting-document-bases ()
+  (ende-test--with-factory
+    (let* ((aliases (expand-file-name "aliases" fixture)) (alias (expand-file-name "input.org" aliases))
+           (cfg (expand-file-name "config.org" aliases)) (before (ende-factory-store-registrations source)))
+      (make-directory aliases) (make-symbolic-link source alias) (make-symbolic-link config cfg)
+      (copy-file config source t)
+      ;; Same proposal (input/input and config/input), then conflicts with other live registrations.
+      (dolist (args `(("studio" ,config (,source ,alias)) ("studio" ,cfg (,config))
+                      ("second" ,config (,alias)) ("second" ,alias (,other)) ("second" ,cfg (,other))))
+        (should (string-search "Conflicting factory resolution bases" (error-message-string (should-error (apply #'ende-factory-register args)))))
+        (should (equal before (ende-factory-store-registrations source))))
+      ;; Sharing a base is unambiguous, but changing it requires releasing every conflicting approval.
+      (ende-factory-register "second" config (list source))
+      (should-error (ende-factory-register "studio" config (list alias)))
+      (ende-factory-register "second" config (list other))
+      (ende-factory-register "studio" config (list alias))
+      (should (equal alias (plist-get (cdr (assoc "studio" (ende-factory-store-registrations source))) :selected))))))
+
 (ert-deftest ende-test/factory-registration-isolates-input-roles ()
   (ende-test--with-factory
     (dolist (case `((,source local "one" first) (,other remote "two" second)))
@@ -407,7 +474,7 @@
                    (factory-role work worker) (factory-role review critic)))))
       (cl-letf (((symbol-function 'ende-codex-auth-lookup) (lambda (&rest _) (ert-fail "Read account"))))
         (ende-factory-register "studio" config (list source))
-        (let ((roles (plist-get (plist-get (ende-factory-store-registration "studio" source) :defaults) :roles)))
+        (let ((roles (plist-get (plist-get (cdr (assoc "studio" (ende-factory-store-registrations source))) :defaults) :roles)))
           (should (equal (mapcar (lambda (role) (list (plist-get (alist-get role roles) :provider)
                                                      (plist-get (alist-get role roles) :model))) '(schedule work review))
                          '((openai-codex "selected") (openai-codex "selected") (remote "remote-default"))))))

@@ -37,24 +37,33 @@
   (cl-letf (((symbol-function 'org-file-contents) #'ignore))
     (delay-mode-hooks (org-mode))))
 
-(defun ende-factory-placement-visit (file all visit)
-  "Call VISIT with the saved document environment of selected FILE.
+(defun ende-factory-placement-resolve (binding guard tree parents node &optional blocks)
+  "Resolve NODE in TREE and PARENTS from BINDING's selected spelling.
+BINDING is (CANONICAL . SELECTED).  Use GUARD before reading any import;
+BLOCKS is an optional shared index of authored configuration blocks."
+  (let ((default-directory (file-name-directory (cdr binding)))
+        (process-environment (default-value 'process-environment))
+        (ende-chat-config--check-input guard))
+    (funcall guard (cdr binding) (car binding))
+    (ende-chat-config-resolve-environment tree parents node blocks)))
+
+(defun ende-factory-placement-visit (binding guard all visit)
+  "Call VISIT with the saved document environment of BINDING, applying GUARD.
 With ALL, also visit each heading that introduces a configuration block."
   (with-temp-buffer
-    (setq default-directory (file-name-directory (expand-file-name file)))
-    (funcall ende-chat-config--check-input file (ende-factory-placement-true file))
-    (insert-file-contents file)
+    (funcall guard (cdr binding) (car binding))
+    (insert-file-contents (car binding))
     (let ((org-element-use-cache nil) (org-inhibit-startup t))
       (ende-factory-placement-org-mode)
       (let* ((tree (org-element-parse-buffer 'element)) (blocks (ende-chat-config--local-blocks tree))
              (parents (make-hash-table :test #'eq)))
-        (funcall visit (ende-chat-config-resolve-environment tree parents nil blocks))
+        (funcall visit (ende-factory-placement-resolve binding guard tree parents nil blocks))
         (when all
           (org-element-map tree 'headline
             (lambda (node)
               (puthash node (org-element-lineage node '(headline)) parents)
               (when (gethash node blocks)
-                (funcall visit (ende-chat-config-resolve-environment tree parents node blocks))))))))))
+                (funcall visit (ende-factory-placement-resolve binding guard tree parents node blocks))))))))))
 
 (provide 'ende-factory-placement)
 ;;; ende-factory-placement.el ends here
