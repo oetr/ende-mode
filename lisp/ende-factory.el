@@ -296,24 +296,58 @@ This consults only private ticket storage; it does not visit or run the source."
   (unless (verify-visited-file-modtime (current-buffer))
     (user-error "Factory input changed on disk; reconcile it before submitting")))
 
-(defun ende-factory--id-location (id &optional with-outline)
-  "Locate the unique heading with local ID in the whole buffer, or return nil.
-Return its ordinal, paired with the heading lines when WITH-OUTLINE is set.
-Body and property edits can shift file offsets.  Compare outlines instead:
-even a matching title and ordinal alone can identify a different sibling
-after an unsaved deletion."
+(defun ende-factory--subtree-digest ()
+  "Digest the current heading's subtree text for a same-title comparison."
+  (let ((coding-system-for-write 'utf-8-unix))
+    (secure-hash 'sha256 (current-buffer) (point) (save-excursion (org-end-of-subtree t) (point)))))
+
+(defun ende-factory--owner-step ()
+  "Describe this heading's slot among its actual siblings.
+Return (SLOT OWN PEERS).  SLOT records the literal heading line and how
+many same-title siblings precede and follow it.  Only for repeated titles,
+retain subtree digests of the candidate and its competing siblings."
+  (let ((title (org-get-heading t t t t)) (level (org-outline-level))
+        (line (buffer-substring-no-properties (point) (line-end-position))))
+    (cl-flet ((peers (step)
+                (save-excursion
+                  (let (matches)
+                    (while (and (funcall step) (= level (org-outline-level)))
+                      (when (equal title (org-get-heading t t t t))
+                        (push (ende-factory--subtree-digest) matches)))
+                    matches))))
+      (let ((before (peers #'org-get-previous-sibling)) (after (peers #'org-get-next-sibling)))
+        (list (list line (length before) (length after))
+              (when (or before after) (ende-factory--subtree-digest))
+              (append before after))))))
+
+(defun ende-factory--same-owner-p (live saved)
+  "Whether LIVE and SAVED owner paths identify the same outline entry."
+  (and live (= (length live) (length saved))
+       ;; A removed owner and a newly inserted twin can preserve *both*
+       ;; rank and count.  In a repeated-title group require either this
+       ;; subtree or all its competing siblings to have stayed intact.
+       (cl-every (lambda (a b)
+                   (pcase-let ((`(,slot ,own ,peers) a) (`(,old-slot ,old-own ,old-peers) b))
+                     (and (equal slot old-slot) (or (equal own old-own) (equal peers old-peers)))))
+                 live saved)))
+
+(defun ende-factory--id-location (id &optional with-path)
+  "Return the position of the unique heading with local ID, or nil.
+With WITH-PATH, return its root-to-heading address instead.  Check the
+whole input, including archived headings, regardless of narrowing."
   (org-with-wide-buffer
-   (let ((ordinal 0) owner outline)
+   (let (owner)
      (org-map-region
       (lambda ()
-        (cl-incf ordinal)
-        (when with-outline
-          (push (buffer-substring-no-properties (point) (line-end-position)) outline))
         (when (equal id (org-entry-get nil ende-chat-id-property nil))
           (when owner (user-error "Ambiguous ENDE_CHAT_ID %s; assign a unique ID and save the input" id))
-          (setq owner ordinal)))
+          (setq owner (point))))
       (point-min) (point-max))
-     (and owner (cons owner outline)))))
+     (if (not (and owner with-path)) owner
+       (goto-char owner)
+       (let ((path (list (ende-factory--owner-step))))
+         (while (org-up-heading-safe) (push (ende-factory--owner-step) path))
+         path)))))
 
 (defun ende-factory--heading-id (file)
   "Return the local ID of this heading if its saved owner in FILE agrees."
@@ -321,12 +355,11 @@ after an unsaved deletion."
   (when-let* ((id (org-entry-get nil ende-chat-id-property nil)))
     (when (string-match-p "\\`[[:space:]]*\\'" id)
       (user-error "Blank ENDE_CHAT_ID; assign a unique ID or remove the property and save"))
-    (let ((location (ende-factory--id-location id t)))
-      (unless (and location
-                   (equal location (with-temp-buffer
-                                     (insert-file-contents file)
-                                     (delay-mode-hooks (org-mode))
-                                     (ende-factory--id-location id t))))
+    (let ((path (ende-factory--id-location id t)))
+      (unless (with-temp-buffer
+                (insert-file-contents file)
+                (delay-mode-hooks (org-mode))
+                (ende-factory--same-owner-p path (ende-factory--id-location id t)))
         (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first")))
     id))
 

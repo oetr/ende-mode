@@ -306,6 +306,12 @@
         (org-entry-put nil ende-chat-id-property id)
         (should (string-match-p "[Ss]ave" (error-message-string
                                          (should-error (ende-factory-submit) :type 'user-error))))
+        ;; Replacing the missing twin restores even the owner's rank and the
+        ;; size of its cohort, but neither request in that cohort is the same.
+        (save-excursion
+          (goto-char (point-max))
+          (insert "* Request\nA new request.\n"))
+        (should-error (ende-factory-submit) :type 'user-error)
         (should (buffer-modified-p))
         (should-not (org-entry-get nil ende-org-factory-ticket-property))
         (should (equal (mapcar #'car (ende-factory-store-tickets)) (list receipt)))
@@ -313,6 +319,53 @@
         (ende-test--chat-goto "* Request")
         (should (equal id (org-entry-get nil ende-chat-id-property)))
         (should (equal receipt (org-entry-get nil ende-org-factory-ticket-property)))))))
+
+(ert-deftest ende-test/factory-retry-ignores-distinct-sibling-edits ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (insert "* Later\nSaved sibling.\n* Request\nA separate request.\n")
+      (save-buffer)
+      (ende-test--chat-goto "* Request")
+      (let* ((id (save-current-buffer (ende-factory-submit)))
+             (saved (buffer-string)))
+        (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))
+        ;; Move and rename a distinct saved sibling, changing the selected
+        ;; heading's absolute ordinal, then append the user's unsaved note.
+        (ende-test--chat-goto "* Later")
+        (org-move-subtree-up 1)
+        (org-edit-headline "Earlier")
+        (goto-char (point-max))
+        ;; Even revising the other Request's metadata is harmless when the
+        ;; selected Request stays intact in the same slot among its twins.
+        (org-entry-put nil ende-chat-role-property "unfinished-role")
+        (goto-char (point-max))
+        (insert "* Unrelated unsaved note\nMy note\n")
+        (ende-test--chat-goto "* Request")
+        (let ((live (buffer-string)))
+          (should (equal id (save-current-buffer (ende-factory-submit))))
+          (should (and (buffer-modified-p) (equal live (buffer-string))))
+          (should (equal saved (with-temp-buffer (insert-file-contents source) (buffer-string)))))
+        (should (equal "* Request\n" (plist-get (ende-factory-store-ticket id) :request)))
+        (should (equal (list id) (mapcar #'car (ende-factory-store-tickets))))))))
+
+(ert-deftest ende-test/factory-rejects-transfer-between-same-title-parents ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (insert "** Child\n:PROPERTIES:\n:ENDE_CHAT_ID: child\n:END:\nOriginal.\n* Request\n")
+      (save-buffer)
+      (ende-test--chat-goto "** Child")
+      (let ((id (save-current-buffer (ende-factory-submit))))
+        ;; Only one Request/Child exists in either outline.  Even with all
+        ;; its text and properties intact, it is now under the *other* Request.
+        (let ((child (delete-and-extract-region (point) (progn (org-end-of-subtree t t) (point)))))
+          (goto-char (point-max))
+          (insert child))
+        (should (equal (org-entry-get nil ende-chat-id-property) "child"))
+        (should-error (ende-factory-submit) :type 'user-error)
+        (should (buffer-modified-p))
+        (should (equal (list id) (mapcar #'car (ende-factory-store-tickets))))))))
 
 (ert-deftest ende-test/factory-checks-that-first-time-id-was-saved ()
   (ende-test--with-factory
@@ -872,7 +925,16 @@
        dir ende-factory-store-file
        `(with-current-buffer (find-file-noselect ,source)
           (goto-char (point-max))
-          (insert "Unsaved revision.\n")
+          ;; No source receipt and no in-process state from the acceptance.
+          (let ((saved (buffer-string)))
+            (insert "* Unrelated unsaved note\nMy note\n")
+            (re-search-backward "^\\* Request$")
+            (let ((live (buffer-string)))
+              (cl-assert (equal ,id (save-current-buffer (ende-factory-submit))))
+              (cl-assert (and (buffer-modified-p) (equal live (buffer-string))))
+              (cl-assert (not (org-entry-get nil ende-org-factory-ticket-property)))
+              (cl-assert (equal saved (with-temp-buffer (insert-file-contents ,source) (buffer-string))))))
+          (save-excursion (org-end-of-meta-data t) (insert "Unsaved revision.\n"))
           ;; An old receipt must not depend on the revised source being valid.
           (org-entry-put nil ende-chat-role-property "unfinished-role")
           (cl-assert (equal ,id (save-current-buffer (ende-factory-submit))))
