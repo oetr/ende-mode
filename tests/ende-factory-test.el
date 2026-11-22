@@ -1541,6 +1541,29 @@ Normally require successful exit; KILLED expects termination by signal."
           (ende-test--factory-fresh fixture ende-factory-store-file
                                     `(cl-assert (equal ',old (ende-factory-store--read (lambda (db) (sqlite-select db ,ende-test--factory-membership-sql)))))))))))
 
+(ert-deftest ende-test/factory-renews-incomplete-placement-proofs-on-clean-ledger ()
+  (ende-test--with-factory
+    (let* ((selected (expand-file-name "selected/input.org" fixture)) (file ende-factory-store-file)
+           (area (ende-factory-store--recovery-area file nil nil)))
+      (make-directory (file-name-directory selected)) (make-symbolic-link other selected)
+      (ende-factory-register "second" config (list selected))
+      ;; Historical alias certificates kept both paths but resolved just the
+      ;; canonical document.  Do not carry their digest forward as authority.
+      (let ((db (sqlite-open file)))
+        (unwind-protect
+            (let* ((hash (caar (sqlite-select db "SELECT digest FROM factory_placement WHERE factory='second'")))
+                   (legacy (cddr (ende-factory-store--placement file hash))))
+              (setcar (assoc selected (plist-get legacy :documents)) other)
+              (sqlite-execute db "UPDATE factory_placement SET digest=? WHERE factory='second'"
+                              (list (ende-factory-store--save-placement file legacy))))
+          (sqlite-close db)))
+      (ende-factory-register "studio" config (list source))
+      (should-not (ende-factory-store--sealed-p file area))
+      (should (ende-factory-store-approved-p other))
+      (ende-factory-register "second" config (list selected))
+      (ende-test--factory-crash-writer)
+      (should (ende-factory-store-approved-p other)))))
+
 (ert-deftest ende-test/factory-schema-migration-commits-only-with-approval ()
   (dolist (version '(1 2 3))
     (ende-test--with-factory

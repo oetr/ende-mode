@@ -329,19 +329,23 @@ SOURCES and ROOTS can only exclude this location."
     (unless (equal text (ende-factory-store--proof-text path)) (user-error "Damaged factory placement proof"))
     hash))
 
+(defun ende-factory-store--placement (file hash)
+  "Read the certified placement HASH for FILE, or nil for missing evidence."
+  (when-let* ((text (ende-factory-store--proof-text (ende-factory-store--placement-file file hash))))
+    (unless (equal hash (secure-hash 'sha256 text)) (user-error "Damaged factory placement; re-register"))
+    (read text)))
+
 (defun ende-factory-store--check-placements (file area hashes &optional live)
   "Check FILE and AREA against certificates HASHES, never against raw DB rows.
 With LIVE also check the current documents outside any SQLite transaction."
   (let ((ende-chat-config--check-input (and live (ende-factory-store--input-guard))) sources roots)
     (dolist (hash (delete-dups (copy-sequence hashes)))
-      (let ((text (ende-factory-store--proof-text (ende-factory-store--placement-file file hash))))
-        (unless (and text (equal hash (secure-hash 'sha256 text))) (user-error "Missing or stale factory placement; re-register"))
-        (let ((placement (read text)))
-          (when live
-            (condition-case failure (ende-factory-placement-check placement)
-              (file-error (user-error "Unavailable factory placement evidence; re-register (%s)" (error-message-string failure)))))
-          (setq sources (nconc (ende-factory-placement-names placement :paths) sources)
-                roots (nconc (ende-factory-placement-names placement :roots) roots)))))
+      (let ((placement (or (ende-factory-store--placement file hash) (user-error "Missing factory placement; re-register"))))
+        (when live
+          (condition-case failure (ende-factory-placement-check placement)
+            (file-error (user-error "Unavailable factory placement evidence; re-register (%s)" (error-message-string failure)))))
+        (setq sources (nconc (ende-factory-placement-names placement :paths) sources)
+              roots (nconc (ende-factory-placement-names placement :roots) roots))))
     (ende-factory-store--check-location file sources roots)
     (unless (equal area (ende-factory-store--recovery-area file sources roots))
       (user-error "Factory recovery location changed; re-register"))))
@@ -558,8 +562,9 @@ LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p O
   "Return digests for FILE's ROWS at KEY; mark missing evidence :uncertified."
   (delete-dups (mapcar (lambda (row)
                          (let ((digest (nth 2 row)))
-                           (if (and (equal key (cadr row)) (ende-factory-store--digest-p digest)
-                                    (file-exists-p (ende-factory-store--private-leaf (ende-factory-store--placement-file file digest))))
+                           (if-let* (((equal key (cadr row))) ((ende-factory-store--digest-p digest))
+                                     (placement (ende-factory-store--placement file digest))
+                                     ((ende-factory-placement-current-p placement)))
                                digest :uncertified))) rows)))
 
 (defun ende-factory-store--generation (db)
