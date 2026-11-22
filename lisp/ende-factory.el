@@ -53,7 +53,8 @@ Tags never submit tickets."
     ;; A selected Org symlink can have a source directory of its own, as
     ;; well as the directory of its canonical target in the registration.
     (unless (equal (file-name-directory (expand-file-name file)) (file-name-directory true))
-      (ende-factory-store--file (list file true)))
+      (let ((sources (list file true)))
+        (ende-factory-store--recovery-area (ende-factory-store--file sources) sources nil)))
     true))
 
 (defun ende-factory--config-profile (provider model)

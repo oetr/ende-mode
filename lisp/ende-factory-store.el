@@ -229,8 +229,9 @@ ambiguous alone; SQLite itself handles locks and journal removal."
 (defun ende-factory-store--recovery-area (file sources roots)
   "Return FILE's independently configured recovery area, without creating it.
 SOURCES and ROOTS can only exclude this location."
-  (let ((base (or (default-value 'ende-factory-store-recovery-directory)
-                  (expand-file-name "ende-factory-recovery" (default-value 'user-emacs-directory)))))
+  (let* ((process-environment (default-value 'process-environment))
+         (base (or (default-value 'ende-factory-store-recovery-directory)
+                   (expand-file-name "ende-factory-recovery" (default-value 'user-emacs-directory)))))
     (unless (and (stringp base) (file-name-absolute-p base) (not (file-remote-p base)))
       (user-error "Set an absolute local factory recovery directory"))
     (setq base (directory-file-name (expand-file-name base)))

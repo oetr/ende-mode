@@ -1021,6 +1021,26 @@ Normally require successful exit; KILLED expects termination by signal."
       (should (>= (length destinations) 2))
       (dolist (to destinations) (should (file-in-directory-p to area)) (should-not (file-in-directory-p to second))))))
 
+(ert-deftest ende-test/factory-storage-recovery-excludes-named-org-alias-and-buffer-local-home ()
+  (ende-test--with-factory
+    (let* ((named (expand-file-name "named-source" fixture))
+           (alias (expand-file-name "selected.org" named)) (before (ende-test--factory-ledger-bytes)))
+      (make-directory named)
+      (let ((ende-factory-store-recovery-directory (expand-file-name "scratch" named)))
+        (dolist (target (list source config))
+          (make-symbolic-link target alias)
+          (should-error (if (equal target source) (ende-factory-register "studio" config (list alias))
+                          (ende-factory-register "studio" alias (list source))) :type 'user-error)
+          (delete-file alias)
+          (should-not (file-exists-p ende-factory-store-recovery-directory))))
+      (let ((ende-factory-store-recovery-directory (expand-file-name "scratch" dir)))
+        (with-temp-buffer
+          (setq-local process-environment (copy-sequence (default-value 'process-environment)))
+          (setenv "HOME" dir)
+          (should-error (ende-factory-register "studio" config (list source)) :type 'user-error))
+        (should-not (file-exists-p ende-factory-store-recovery-directory)))
+      (should (equal before (ende-test--factory-ledger-bytes))))))
+
 (ert-deftest ende-test/factory-storage-stale-reservation-refuses-before-copy ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (ende-test--with-factory
