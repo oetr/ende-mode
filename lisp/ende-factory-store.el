@@ -30,6 +30,7 @@
 ;;; Code:
 
 (require 'ende-file)
+(require 'ende-factory-placement)
 (require 'ende-project)
 (require 'sqlite)
 (require 'subr-x)
@@ -91,7 +92,7 @@ With CREATE :probe, merely return :empty for an initializable database."
                      (equal '((0)) (sqlite-select db (if attached "SELECT count(*) FROM ledger.sqlite_master"
                                                        "SELECT count(*) FROM sqlite_master"))))))
     (cond
-     ((and (eql id ende-factory-store--application-id) (memq version '(1 2))))
+     ((and (eql id ende-factory-store--application-id) (memq version '(1 2 3))))
      ((and empty (eq create :probe)) :empty)
      (empty
       (ende-factory-store--with-transaction db
@@ -111,12 +112,7 @@ With CREATE :probe, merely return :empty for an initializable database."
         (sqlite-execute db "PRAGMA user_version=1")))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
 
-(defun ende-factory-store--local-truename (path)
-  "Resolve local PATH without dispatching through a symlink to a remote handler."
-  (when (file-remote-p path) (user-error "Factory storage requires local paths"))
-  (let ((true (let ((file-name-handler-alist nil)) (file-truename path))))
-    (when (file-remote-p true) (user-error "Factory storage requires local paths"))
-    true))
+(defalias 'ende-factory-store--local-truename #'ende-factory-placement-true)
 
 (defun ende-factory-store--checkout-p (directory)
   "Check DIRECTORY for commonplace checkout metadata without running a VCS.
@@ -263,16 +259,62 @@ SOURCES and ROOTS can only exclude this location."
       (ende-factory-store--check-source-trees area sources roots home)
       area)))
 
+(defun ende-factory-store--private-leaf (seal)
+  "Return checked proof path SEAL.  Never repair an unsafe leaf."
+  (when-let* ((attrs (file-attributes seal 'integer)))
+    (unless (and (null (file-attribute-type attrs)) (file-regular-p seal)
+                 (= 1 (file-attribute-link-number attrs))
+                 (or (memq system-type '(windows-nt ms-dos))
+                     (and (= (user-uid) (file-attribute-user-id attrs)) (= #o600 (file-modes seal)))))
+      (user-error "Refusing unsafe factory recovery seal; relocate storage")))
+  seal)
+
 (defun ende-factory-store--seal-file (area)
-  "Return the checked proof path in independent AREA.  Never repair a seal."
-  (let ((seal (expand-file-name "registration" area)))
-    (when-let* ((attrs (file-attributes seal 'integer)))
-      (unless (and (null (file-attribute-type attrs)) (file-regular-p seal)
-                   (= 1 (file-attribute-link-number attrs))
-                   (or (memq system-type '(windows-nt ms-dos))
-                       (and (= (user-uid) (file-attribute-user-id attrs)) (= #o600 (file-modes seal)))))
-        (user-error "Refusing unsafe factory recovery seal; relocate storage")))
-    seal))
+  "Return the checked proof path in independent AREA."
+  (ende-factory-store--private-leaf (expand-file-name "registration" area)))
+
+(defun ende-factory-store--digest-p (value)
+  "Whether VALUE can name a content-addressed factory certificate."
+  (and (stringp value) (string-match-p "\\`[0-9a-f]\\{64\\}\\'" value)))
+
+(defun ende-factory-store--proof-text (path)
+  "Read a bounded, private proof from PATH."
+  (when-let* ((attrs (file-attributes (ende-factory-store--private-leaf path))))
+    (when (> (file-attribute-size attrs) (* 4 1024 1024)) (user-error "Oversized factory placement proof"))
+    (with-temp-buffer
+      (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents path))
+      (buffer-string))))
+
+(defun ende-factory-store--placement-file (file hash)
+  "Name the immutable placement certificate HASH beside private FILE."
+  (unless (ende-factory-store--digest-p hash) (user-error "Missing factory placement certificate; re-register"))
+  (concat file ".placement-" hash))
+
+(defun ende-factory-store--save-placement (file placement)
+  "Store independent PLACEMENT for FILE.  The ledger receives only its digest."
+  (let* ((text (ende-factory-store--encode placement)) (hash (secure-hash 'sha256 text))
+         (path (ende-factory-store--placement-file file hash)))
+    (unless (file-exists-p (ende-factory-store--private-leaf path))
+      (ende-file-write-new path text 'utf-8-unix #o600))
+    (unless (equal text (ende-factory-store--proof-text path)) (user-error "Damaged factory placement proof"))
+    hash))
+
+(defun ende-factory-store--check-placements (file area hashes &optional live)
+  "Check FILE and AREA against certificates HASHES, never against raw DB rows.
+With LIVE also check the current documents outside any SQLite transaction."
+  (let (sources roots)
+    (dolist (hash (delete-dups (copy-sequence hashes)))
+      (let ((text (ende-factory-store--proof-text (ende-factory-store--placement-file file hash))))
+        (unless (and text (equal hash (secure-hash 'sha256 text))) (user-error "Missing or stale factory placement; re-register"))
+        (let ((placement (read text)))
+          (when live
+            (condition-case failure (ende-factory-placement-check placement)
+              (file-error (user-error "Unavailable factory placement evidence; re-register (%s)" (error-message-string failure)))))
+          (setq sources (nconc (ende-factory-placement-names placement :paths) sources)
+                roots (nconc (ende-factory-placement-names placement :roots) roots)))))
+    (ende-factory-store--check-location file sources roots)
+    (unless (equal area (ende-factory-store--recovery-area file sources roots))
+      (user-error "Factory recovery location changed; re-register"))))
 
 (defun ende-factory-store--witness-page (file page size)
   "Hash one opaque SQLite PAGE of SIZE bytes in FILE, or return nil.
@@ -291,20 +333,23 @@ parse provisional rows, and never read or allocate an unbounded range."
                   (list file (file-attribute-file-identifier (file-attributes file))
                         area (file-attribute-file-identifier (file-attributes area)) witness)))))
 
-(defun ende-factory-store--sealed-p (file area)
-  "Whether registration certified this exact FILE and reserved AREA."
-  (let ((seal (ende-factory-store--seal-file area)))
-    (when (and (file-exists-p seal) (< (file-attribute-size (file-attributes seal)) 100))
-      (let ((text (with-temp-buffer (insert-file-contents-literally seal) (buffer-string))))
-        (when (string-match "\\`\\([0-9]+\\) \\([0-9]+\\) \\([[:xdigit:]]\\{64\\}\\)\\'" text)
-          (let ((page (string-to-number (match-string 1 text))) (size (string-to-number (match-string 2 text)))
-                (expected (match-string 3 text)))
-            (equal expected (ende-factory-store--seal file area (ende-factory-store--witness-page file page size)))))))))
+(defun ende-factory-store--sealed-p (file area &optional live)
+  "Whether registration certified this FILE and AREA; with LIVE check every scope."
+  (when-let* ((text (ende-factory-store--proof-text (ende-factory-store--seal-file area))))
+    (pcase (read text)
+      (`(placement ,(and (pred integerp) page) ,(and (pred integerp) size) ,hashes ,expected)
+       (when-let* ((page-hash (ende-factory-store--witness-page file page size)))
+         (when (equal expected (ende-factory-store--seal file area (list page-hash hashes)))
+           (when live (ende-factory-store--check-placements file area hashes t))
+           t))))))
 
-(defun ende-factory-store--all-certified-p (db key)
-  "Whether every factory in DB checked its checkout roots for location KEY."
-  (equal '((0)) (sqlite-select db "SELECT count(*) FROM factories f LEFT JOIN factory_recovery r
-ON r.factory=f.name WHERE r.location IS NULL OR r.location<>?" (list key))))
+(defun ende-factory-store--certificates (db key)
+  "Return certificate digests if every factory in DB certified location KEY."
+  (let ((rows (nreverse (sqlite-select db "SELECT 0,r.location,p.digest FROM factories f
+LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p ON p.factory=f.name UNION ALL SELECT 1,NULL,NULL"))))
+    (unless (equal (pop rows) '(1 nil nil)) (user-error "Incomplete factory placement read"))
+    (when (cl-every (lambda (row) (and (equal key (cadr row)) (ende-factory-store--digest-p (nth 2 row)))) rows)
+      (mapcar #'caddr rows))))
 
 (defun ende-factory-store--reserve (db file area key)
   "Publish FILE's proof in a stable, committed registration view of DB.
@@ -316,18 +361,20 @@ AREA.  A legacy multi-factory ledger needs each registration refreshed."
          (witness (ende-factory-store--witness-page file page size)))
     (sqlite-execute db "BEGIN IMMEDIATE")
     (unwind-protect
-        (when (ende-factory-store--all-certified-p db key)
+        (when-let* ((hashes (ende-factory-store--certificates db key)))
           (ende-factory-store--recovery-stamp file stamp)
           (unless witness (user-error "Cannot certify factory witness; retry registration"))
           (let ((registered (ende-factory-store--registrations db)))
             (ende-factory-store--check-location file registered)
             (unless (equal area (ende-factory-store--recovery-area file registered nil))
               (user-error "Factory recovery location changed; re-register"))
+            (ende-factory-store--check-placements file area hashes)
             (make-directory area t)
             (ende-factory-store--recovery-area file registered nil)
             (let ((seal (ende-factory-store--seal-file area)))
               (when (file-exists-p seal) (delete-file seal))
-              (ende-file-write-new seal (format "%d %d %s" page size (ende-factory-store--seal file area witness))
+              (ende-file-write-new seal (ende-factory-store--encode
+                                         (list 'placement page size hashes (ende-factory-store--seal file area (list witness hashes))))
                                    'us-ascii #o600))))
       (sqlite-rollback db))))
 
@@ -373,7 +420,7 @@ SOURCES and ROOTS further restrict the pre-certified copy destination."
          (scratch (progn
                     (ende-factory-store--check-location file sources roots)
                     (ende-factory-store--recovery-stamp file stamp)
-                    (unless (ende-factory-store--sealed-p file area)
+                    (unless (ende-factory-store--sealed-p file area t)
                       (user-error "Missing or stale factory recovery proof; relocate with a consistent backup and re-register"))
                     (make-temp-file (expand-file-name "probe-" area) t)))
          (copy (expand-file-name "ledger" scratch))
@@ -515,9 +562,11 @@ Reuse a current ADMISSION from the command's already closed read scope."
         (print-escape-newlines t) (print-gensym nil))
     (prin1-to-string data)))
 
-(defun ende-factory-store-register (name config defaults inputs &optional roots)
-  "Register NAME with CONFIG, DEFAULTS and INPUTS, outside project ROOTS."
-  (let* ((sources (cons config inputs))
+(defun ende-factory-store-register (name config defaults inputs &optional roots placement)
+  "Register NAME with CONFIG, DEFAULTS and INPUTS, outside project ROOTS.
+Only explicitly collected PLACEMENT can certify hot recovery."
+  (let* ((sources (append (list config) inputs (ende-factory-placement-names placement :paths)))
+         (roots (append roots (ende-factory-placement-names placement :roots)))
          (file (ende-factory-store--file sources roots))
          (area (ende-factory-store--recovery-area file sources roots))
          ;; Store certification, not the role policies or their literal roots.
@@ -534,6 +583,10 @@ Reuse a current ADMISSION from the command's already closed read scope."
            (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
          (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
          (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
+         (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+         (sqlite-execute db "DELETE FROM factory_placement WHERE factory=?" (list name))
+         (when placement
+           (sqlite-execute db "INSERT INTO factory_placement VALUES(?,?)" (list name (ende-factory-store--save-placement file placement))))
          ;; One small, dedicated page changes with EVERY registration,
          ;; atomically with its roots/allowlist, but never during intake.
          ;; An in-place restore can preserve a ledger's pathname and inode.
@@ -541,7 +594,7 @@ Reuse a current ADMISSION from the command's already closed read scope."
          (sqlite-execute db "DELETE FROM factory_witness")
          (sqlite-execute db "INSERT INTO factory_witness VALUES(randomblob(32))")
          ;; Older writers must not change the allowlist behind a seal.
-         (sqlite-execute db "PRAGMA user_version=2")
+         (sqlite-execute db "PRAGMA user_version=3")
          (ende-factory-store--recovery-area file (ende-factory-store--registrations db) roots))
        (ende-factory-store--reserve db file area key))
      sources roots)))

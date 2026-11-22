@@ -37,6 +37,8 @@
 (require 'ende-url)
 (require 'ende-tools)
 
+(declare-function ende-provider-names "ende-provider" ())
+
 (cl-defstruct (ende-chat-config--form
                (:constructor ende-chat-config--make-form))
   value file line parent)
@@ -52,6 +54,11 @@
 
 (defvar ende-chat-config--import-bytes-left 0
   "Remaining source budget for the current resolution.")
+
+(defvar ende-chat-config--placement-observer nil
+  "During explicit certification, observe imports and retain root spellings.
+The observer receives importer (nil for the document), (authored path base),
+canonical path and digest of the actual imported bytes, even for empty files.")
 
 (defun ende-chat-config--location (form)
   "Describe FORM's source and inclusion chain."
@@ -261,8 +268,9 @@ PARENT identifies the importing form, if any."
           (ende-chat-config--error "nested agent-config definitions are not allowed"))))
     (cons name body)))
 
-(defun ende-chat-config--read-config-file (file)
-  "Read UTF-8 configuration or a single whole-file Ende block from FILE."
+(defun ende-chat-config--read-config-file (file &optional selected importer)
+  "Read UTF-8 configuration or a single whole-file Ende block from FILE.
+SELECTED and IMPORTER describe the edge being expanded."
   (let ((parent ende-chat-config--current-form))
     (with-temp-buffer
       (let ((ende-chat-config--current-form
@@ -274,6 +282,9 @@ PARENT identifies the importing form, if any."
         (when (< ende-chat-config--import-bytes-left 0)
           (ende-chat-config--error "config imports exceed the %d-byte limit"
                                    ende-chat-config--max-import-bytes))
+        (when ende-chat-config--placement-observer
+          (funcall ende-chat-config--placement-observer importer selected file
+                   (secure-hash 'sha256 (current-buffer))))
         (decode-coding-region (point-min) (point-max) 'utf-8)
         (goto-char (point-min))
         (skip-chars-forward " \t\r\n")
@@ -311,7 +322,7 @@ PARENT identifies the importing form, if any."
             (ende-chat-config--error "config import depth exceeds %d"
                                      ende-chat-config--max-import-depth))
           (ende-chat-config--expand-body
-           (ende-chat-config--read-config-file file)
+           (ende-chat-config--read-config-file file (list path directory) (car stack))
            (file-name-directory file) (cons file stack)))
       (file-error
        (ende-chat-config--error "cannot read config %s: %s"
@@ -728,6 +739,8 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
     ('root
      (unless (and (= (length form) 2) (stringp (cadr form)))
        (ende-chat-config--error "root expects one path string"))
+     (when ende-chat-config--placement-observer
+       (setq configuration (plist-put configuration :selected-root (list (cadr form) default-directory))))
      (plist-put configuration :root
                 (ende-chat-config--canonical-root (cadr form))))
     ('skills
@@ -881,7 +894,8 @@ Duplicate declarations are local to this evaluation, not inherited state."
              (plist-get configuration :active-targets) configuration)
             (plist-get configuration :excluded-tools))))
          (configured-policy (plist-get configuration :host-command-policy)))
-    (list :root (plist-get configuration :root)
+    (append (when-let* ((selected (plist-get configuration :selected-root))) (list :selected-root selected))
+            (list :root (plist-get configuration :root)
           :skills (plist-get configuration :skills)
           :provider (plist-get configuration :provider)
           :model (plist-get configuration :model)
@@ -896,7 +910,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :tool-resources
           (mapcar (lambda (entry)
                     (cons (car entry) (delete-dups (mapcar #'car (cdr entry)))))
-                  (plist-get configuration :grants)))))
+                  (plist-get configuration :grants))))))
 
 (defun ende-chat-config--validate-access (normalized configuration)
   "Check active tools in NORMALIZED using CONFIGURATION for diagnostics."

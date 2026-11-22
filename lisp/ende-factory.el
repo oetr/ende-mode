@@ -90,62 +90,24 @@ With no configured provider, retain MODEL without inventing a default."
                                             collect (cons agent (ende-factory--policy-identity template policy))))))))
        bindings))))
 
-(defun ende-factory--project-roots (env)
-  "Return ENV's explicit document, role and reachable delegate roots.
-Use these only to exclude storage locations, not as grants or metadata."
-  (let* ((registry (plist-get env :registry))
-         (policies (cons (plist-get env :access-policy)
-                         (mapcar (lambda (role) (alist-get (cdr role) registry)) (plist-get (plist-get env :factory) :roles))))
-         roots)
-    (dolist (policy policies)
-      (push (plist-get policy :root) roots)
-      (dolist (child (ende-chat-config-reachable-agents policy (plist-get policy :spawn-agent-config) registry))
-        (push (plist-get (cdr child) :root) roots)))
-    (delete-dups (delq nil roots))))
+(defalias 'ende-factory--project-roots #'ende-factory-placement-roots)
 
-(defun ende-factory--input-roots (file)
-  "Collect placement exclusions from every distinct policy scope in saved FILE."
-  (with-temp-buffer
-    (setq default-directory (file-name-directory file))
-    (insert-file-contents file)
-    ;; This scratch parser must not become a second Org visitor to FILE or
-    ;; read/publish persistent element positions for a live visiting buffer.
-    (let ((org-element-use-cache nil))
-      (delay-mode-hooks (org-mode))
-      (let* ((tree (org-element-parse-buffer 'element))
-             (blocks (ende-chat-config--local-blocks tree))
-             (parents (make-hash-table :test #'eq)) roots)
-        (org-element-map tree 'headline (lambda (node) (puthash node (org-element-lineage node '(headline)) parents)))
-        ;; Nodes without a block can only inherit.  Index their ancestry
-        ;; above, but do not repeat the resolver for every such heading.
-        (maphash (lambda (node _blocks)
-                   (setq roots (nconc (ende-factory--project-roots
-                                       (ende-chat-config-resolve-environment tree parents (unless (eq node tree) node) blocks))
-                                      roots)))
-                 blocks)
-        (delete-dups roots)))))
+(defun ende-factory--environment-defaults (name config env)
+  "Extract factory NAME's receipt defaults from CONFIG's document ENV."
+  (let* ((settings (plist-get env :factory)) (bindings (plist-get settings :roles)))
+    (when (and (plist-get settings :name) (not (eq name (plist-get settings :name))))
+      (user-error "Factory name in %s does not match %s" config name))
+    (unless (assq 'schedule bindings)
+      (user-error "Set (factory-role schedule CONFIG) in the file-level ende block of %s" config))
+    (list :role-format 'grant-identities :name name :roles (ende-factory--role-identities env bindings)
+          :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
+          :pr-target (plist-get settings :pr-target))))
 
-(defun ende-factory--defaults (name config &optional with-roots)
-  "Read factory NAME's defaults from the saved document scope of CONFIG.
-With WITH-ROOTS return (DEFAULTS . ROOTS); the roots are never archived."
-  (with-temp-buffer
-    (setq default-directory (file-name-directory config)
-          buffer-file-name config)
-    (insert-file-contents config)
-    (delay-mode-hooks (org-mode))
-    (let* ((tree (org-element-parse-buffer 'element))
-           (env (ende-chat-config-resolve-environment tree nil nil))
-           (settings (plist-get env :factory))
-           (bindings (plist-get settings :roles)))
-      (when (and (plist-get settings :name) (not (eq name (plist-get settings :name))))
-        (user-error "Factory name in %s does not match %s" config name))
-      (unless (assq 'schedule bindings)
-        (user-error "Set (factory-role schedule CONFIG) in the file-level ende block of %s" config))
-      (let ((defaults (list :role-format 'grant-identities :name name
-                            :roles (ende-factory--role-identities env bindings)
-                            :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
-                            :pr-target (plist-get settings :pr-target))))
-        (if with-roots (cons defaults (ende-factory--project-roots env)) defaults)))))
+(defun ende-factory--defaults (name config)
+  "Read factory NAME's defaults from the saved document scope of CONFIG."
+  (let (defaults)
+    (ende-factory-placement--inspect config nil (lambda (env) (setq defaults (ende-factory--environment-defaults name config env))))
+    defaults))
 
 (defun ende-factory--read-registration ()
   "Prompt for a factory, its explicit configuration, and its approved inputs."
@@ -168,12 +130,13 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
                (not (equal name "nil")))
     (user-error "Expected a nonempty symbolic factory name"))
   (unless inputs (user-error "Approve at least one Org input file"))
-  (let* ((config (ende-factory--org-file config))
-         (data (ende-factory--defaults (intern name) config t))
-         (paths (delete-dups (mapcar #'ende-factory--org-file inputs))))
-    (ende-factory-store-register name config (car data) paths
-                                 (delete-dups (append (cdr data) (mapcan #'ende-factory--input-roots paths))))
-    (message "Registered stopped factory %s with %d approved input(s)" name (length paths))))
+  (cl-flet ((binding (path) (ende-factory-placement-binding path (ende-factory--org-file path))))
+    (let* ((cfg (binding config)) (selected (mapcar #'binding inputs))
+           (paths (delete-dups (mapcar #'cadr selected))) defaults
+           (placement (ende-factory-placement-collect
+                       cfg selected (lambda (env) (setq defaults (ende-factory--environment-defaults (intern name) config env))))))
+      (ende-factory-store-register name (cadr cfg) defaults paths nil placement)
+      (message "Registered stopped factory %s with %d approved input(s)" name (length paths)))))
 
 (defun ende-factory--selected-name (environment)
   "Return the factory selected by ENVIRONMENT, or report the missing choice."

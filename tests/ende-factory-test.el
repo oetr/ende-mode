@@ -806,9 +806,10 @@ Count opens of the copied ledger separately from opens of the original."
                            ,@(unless (eq outcome 'revoked)
                                `((ende-factory-store-accept "won" ,source "shared" "Earlier"
                                                             '(:request "* Already accepted") '(:factory studio))))
-                           (ende-factory-store-register "studio" ,config
-                                                        (plist-get (ende-factory-store-registration "studio" ,source) :defaults)
-                                                        '(,other))))
+                           ;; The concurrent administrator explicitly certifies
+                           ;; the new allowlist, including its selected names.
+                           (let ((ende-providers ',ende-providers) (ende-custom-providers ',ende-custom-providers))
+                             (ende-factory-register "studio" ,config '(,other)))))
                        (when (eq outcome 'hot-winner)
                          (setq files (list ende-factory-store-file (ende-test--factory-crash-writer))
                                before (mapcar #'ende-test--factory-ledger-bytes files)))
@@ -1155,6 +1156,89 @@ Normally require successful exit; KILLED expects termination by signal."
         (should-not (file-exists-p ende-factory-store-recovery-directory)))
       (should (equal before (ende-test--factory-ledger-bytes))))))
 
+(defun ende-test--factory-refuses-before-scratch (function)
+  "Require FUNCTION to refuse before scratch creation or the first copied byte."
+  (let ((temp (symbol-function 'make-temp-file)) (dd (symbol-function 'ende-factory-store--dd)))
+    (cl-letf (((symbol-function 'make-temp-file)
+               (lambda (prefix &rest args)
+                 (when (string-prefix-p "probe-" (file-name-nondirectory prefix)) (ert-fail "Created recovery scratch"))
+                 (apply temp prefix args)))
+              ((symbol-function 'ende-factory-store--dd)
+               (lambda (file &rest args)
+                 (when (seq-some (lambda (arg) (string-prefix-p "of=" arg)) args) (ert-fail "Copied recovery bytes"))
+                 (apply dd file args))))
+      (should-error (funcall function) :type 'user-error))))
+
+(ert-deftest ende-test/factory-hot-proof-rechecks-authored-expansions ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (dolist (kind '(root import))
+    (ende-test--with-factory
+      (let* ((process-environment (copy-sequence (default-value 'process-environment))) (default-directory (file-name-as-directory fixture))
+             (h1 (expand-file-name "home1" fixture)) (h2 (expand-file-name "home2" fixture))
+             (checkout (expand-file-name "checkout" h2)) (outsider (expand-file-name "role" h2))
+             (ende-factory-store-recovery-directory (expand-file-name "scratch" checkout)))
+        (make-directory (expand-file-name "checkout" h1) t) (make-directory checkout t)
+        (setenv "HOME" h1)
+        (with-temp-file (expand-file-name "role" h1) (insert "(agent-config planner)"))
+        (with-temp-file outsider (insert (format "(agent-config planner (root %S))" checkout)))
+        (with-temp-file config
+          (insert (ende-test--chat-config-block (list (if (eq kind 'root) '(agent-config planner (root "~/checkout")) '(config "~/role"))
+                                                      '(factory-role schedule planner)))))
+        (ende-factory-register "studio" config (list source other))
+        (ende-test--factory-crash-writer)
+        (setenv "HOME" h2)
+        (let ((true (symbol-function 'ende-factory-placement-true)))
+          (cl-letf (((symbol-function 'ende-factory-placement-true)
+                     (lambda (path) (when (equal path outsider) (ert-fail "Followed an uncertified expansion")) (funcall true path))))
+            (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets)))
+        (setenv "HOME" h1) (should (ende-factory-store-approved-p source))))))
+
+(ert-deftest ende-test/factory-hot-proof-checks-other-factories-before-scratch ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((tree (expand-file-name "second" fixture)) (alias (expand-file-name "selected" fixture))
+           (input (expand-file-name "input.org" tree)) (named (expand-file-name "input.org" alias))
+           (root (expand-file-name "root" tree)) (safe (expand-file-name "checkout" tree))
+           (import (expand-file-name "roles" tree)) (nested (expand-file-name "delegate" tree))
+           (empty (expand-file-name "empty" tree)) (outside (expand-file-name "never-read" fixture))
+           (body (concat "* Parent\n** Scoped\n" (ende-test--chat-config-block `((config ,import) (factory-role work runner)))))
+           (leaf (format "(agent-config leaf (root %S))" root)))
+      (make-directory safe t) (make-symbolic-link tree alias) (make-symbolic-link safe root)
+      (with-temp-file input (insert body))
+      (with-temp-file empty) (with-temp-file outside (insert "not policy"))
+      (with-temp-file nested (insert leaf))
+      (with-temp-file import
+        (insert (format "(config %S %S)\n(agent-config runner (tools spawn_agent) (spawn-agent-config leaf))" nested empty)))
+      ;; Keep BOTH selected spellings of one canonical approved row.
+      (ende-factory-register "second" config (list input named))
+      (let* ((journal (ende-test--factory-crash-writer)) (files (list ende-factory-store-file journal))
+             (before (mapcar #'ende-test--factory-ledger-bytes files)))
+        (cl-flet ((refuse () (ende-test--factory-refuses-before-scratch (lambda () (ende-factory-store-approved-p source)))))
+          ;; Retarget the selected parent into the destination, leaving the
+          ;; final target, canonical registration and witness page unchanged.
+          (make-symbolic-link input (expand-file-name "input.org" ende-factory-store-recovery-directory))
+          (delete-file alias) (make-symbolic-link ende-factory-store-recovery-directory alias)
+          (refuse) (delete-file alias) (make-symbolic-link tree alias)
+          (delete-file root) (make-symbolic-link ende-factory-store-recovery-directory root)
+          (refuse) (delete-file root) (make-symbolic-link safe root)
+          (with-temp-file nested (insert (format "(agent-config leaf (root %S))" ende-factory-store-recovery-directory)))
+          (refuse) (with-temp-file nested (insert leaf))
+          (with-temp-file input (insert body "*** More\n" (ende-test--chat-config-block `((root ,ende-factory-store-recovery-directory)))))
+          (refuse) (with-temp-file input (insert body))
+          ;; Even an originally empty nested import has an edge and a digest.
+          (with-temp-file empty (insert (format "(config %S)" outside)))
+          (let ((read-file (symbol-function 'insert-file-contents-literally)))
+            (cl-letf (((symbol-function 'insert-file-contents-literally)
+                       (lambda (file &rest args)
+                         (when (equal file outside) (ert-fail "Followed a new import"))
+                         (apply read-file file args)))) (refuse)))
+          (with-temp-file empty)
+          (should (equal before (mapcar #'ende-test--factory-ledger-bytes files)))
+          ;; Only body/heading metadata changed; no saved resolver or provider
+          ;; setup is needed to read the committed registration in a new Emacs.
+          (with-temp-file input (insert "Unrelated\n" body "*** New heading\n:PROPERTIES:\n:ENDE_CHAT_ID: id\n:END:\n"))
+          (ende-test--factory-fresh fixture ende-factory-store-file `(cl-assert (ende-factory-store-approved-p ,source))))))))
+
 (ert-deftest ende-test/factory-storage-stale-reservation-refuses-before-copy ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (ende-test--with-factory
@@ -1164,6 +1248,8 @@ Normally require successful exit; KILLED expects termination by signal."
       ;; Even at the certified pathname, a replacement directory has no proof.
       (rename-file area (concat area "-old"))
       (with-file-modes #o700 (make-directory area))
+      (copy-file (ende-factory-store--seal-file (concat area "-old")) (ende-factory-store--seal-file area))
+      (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets)
       (should (zerop (plist-get (ende-test--factory-measure
                                  (lambda () (should-error (ende-factory-register "studio" config (list other)) :type 'user-error)))
                                 :copies)))
