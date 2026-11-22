@@ -486,7 +486,7 @@ Keep generated filenames contained in their output directory."
                                (error-message-string failure)))))))))
 
 (defun ende-artifact--store (base chat-id media writer &optional bytes)
-  "Store MEDIA under BASE and CHAT-ID using WRITER; return its filename.
+  "Store MEDIA under BASE and CHAT-ID using WRITER; return final metadata.
 WRITER receives the destination and returns validated metadata.
 BYTES, when supplied, seed the bounded source cache."
   (let* ((extension (cdr (assoc media '(("image/png" . "png")
@@ -514,7 +514,7 @@ BYTES, when supplied, seed the bounded source cache."
           (when ende-artifact--record-stored-file
             (funcall ende-artifact--record-stored-file path))
           (setq complete t)
-          name)
+          info)
       (unless complete
         (remhash path ende-artifact--cache)
         (when (and written (file-exists-p path) (not (file-symlink-p path)))
@@ -522,21 +522,22 @@ BYTES, when supplied, seed the bounded source cache."
 
 (defun ende-artifact-store (base chat-id bytes media)
   "Validate and exclusively store BYTES of MEDIA under BASE and CHAT-ID."
-  (ende-artifact--store
-   base chat-id media
-   (lambda (path)
-     (let ((info (condition-case failure (ende-artifact--validate-image path bytes)
-                   (error
-                    (signal 'ende-artifact-validation-error
-                            (list (format "Artifact %s in conversation %s: %s"
-                                          (file-name-nondirectory path) chat-id
-                                          (error-message-string failure))))))))
-       (ende-file-write-new path bytes 'no-conversion)
-       info))
-   bytes))
+  (let ((info (ende-artifact--store
+               base chat-id media
+               (lambda (path)
+                 (let ((validated (condition-case failure (ende-artifact--validate-image path bytes)
+                                    (error
+                                     (signal 'ende-artifact-validation-error
+                                             (list (format "Artifact %s in conversation %s: %s"
+                                                           (file-name-nondirectory path) chat-id
+                                                           (error-message-string failure))))))))
+                   (ende-file-write-new path bytes 'no-conversion)
+                   validated))
+               bytes)))
+    (file-name-nondirectory (plist-get info :path))))
 
 (defun ende-artifact-import (base chat-id source info)
-  "Move validated SOURCE with metadata INFO under BASE and CHAT-ID."
+  "Move validated SOURCE with INFO under BASE and CHAT-ID; return final metadata."
   (ende-artifact--store
    base chat-id (plist-get info :media-type)
    (lambda (path)

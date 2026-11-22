@@ -1191,6 +1191,11 @@
       (should-error (ende-image--request-body '(:prompt "Draw" :model "untrusted") profile))
       (should-error (ende-image--response (make-hash-table) profile)))))
 
+(defun ende-artifact-test--publish-png (base id)
+  "Publish a synthetic PNG under BASE and ID as the image worker would."
+  (let ((name (ende-artifact-store base id ende-artifact-test-png "image/png")))
+    (plist-put (ende-artifact-resolve base id name) :sha256 (secure-hash 'sha256 ende-artifact-test-png))))
+
 (ert-deftest ende-artifact-caption-lifecycle ()
   (ende-test--reset)
   (unwind-protect
@@ -1228,8 +1233,7 @@
                          (should (equal (ende-tools--argument request-arguments "prompt")
                                         "Draw a box."))
                          (funcall callback
-                                  (list (ende-artifact-store base id ende-artifact-test-png "image/png")
-                                        (ende-artifact-store base id ende-artifact-test-png "image/png")) nil))))
+                                  (list (ende-artifact-test--publish-png base id) (ende-artifact-test--publish-png base id)) nil))))
               (let ((job (ende-ask)))
                 (ende-test--complete-call (car ende-test--calls))
                 (let* ((descriptors (list (list :name "image-001.png" :caption normalized)
@@ -1247,6 +1251,15 @@
                   (should (equal (gethash "artifacts" result)
                                  ["image-001.png" "image-002.png"]))
                   (should (= 2 (hash-table-count result)))
+                  (let* ((entry (cl-find 'tool-result (ende-transcript-entries (ende-job-transcript job)) :key #'ende-transcript-entry-kind))
+                         (call (plist-get (ende-transcript-entry-data entry) :call))
+                         (record (json-parse-string (ende-tool-store-get (plist-get call :execution-id) 'result (plist-get call :store-file)))))
+                    (cl-mapc (lambda (publication name)
+                               (should (equal (gethash "path" publication) (expand-file-name name (expand-file-name "generated" base))))
+                               (should (equal (gethash "sha256" publication) (secure-hash 'sha256 ende-artifact-test-png)))
+                               (should (equal (gethash "media" publication) "image/png")))
+                             (gethash "artifacts" record) (gethash "artifacts" result))
+                    (should (= 2 (length (gethash "artifacts" record)))))
                   (should-not (plist-get (ende-job-instruction job) :generated-artifacts))
                   (should (equal descriptors (plist-get (ende-job-instruction job) :reply-artifacts)))
                   (should (= 2 (cl-count :image body :key (lambda (part) (plist-get part :type)))))
@@ -1319,7 +1332,7 @@
                        (lambda (_arguments profile base id callback _register &optional _current-p)
                          (should (equal profile settings))
                          (funcall callback
-                                  (list (ende-artifact-store base id ende-artifact-test-png "image/png")) nil))))
+                                  (list (ende-artifact-test--publish-png base id)) nil))))
               (ende-test--complete-call (car ende-test--calls))
               (ende-test--complete-call (cadr ende-test--calls)))
             (should (eq (ende-job-state job) 'completed))))
@@ -1394,8 +1407,8 @@
                                            (ende-artifact-directory (ende-artifact-base) "generated")))))
             ('unsupported (should (string-match-p "unsupported.*PNG or JPEG" failure)))
             (_ (should-not failure)
-               (should (equal (ende-content-image-data
-                               (ende-artifact-resolve (ende-artifact-base) "generated" (car parts)))
+               (should (equal (plist-get (car parts) :sha256) (secure-hash 'sha256 bytes)))
+               (should (equal (ende-content-image-data (car parts))
                               (cons (if (eq scenario 'jpeg) "image/jpeg" "image/png") bytes)))))
           (should-not cancel)
           (should-not (buffer-live-p (plist-get request :response-buffer)))

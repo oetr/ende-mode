@@ -3898,6 +3898,7 @@ COMPACT marks the completed response as a context fence."
           :protocol-provider (plist-get execution :protocol-provider)
           :protocol-item (plist-get execution :protocol-item)
           :execution-id (plist-get execution :execution-id)
+          :publications nil
           :store-file store-file)))
 
 (defun ende-chat--store-tool-result (call content)
@@ -3905,7 +3906,7 @@ COMPACT marks the completed response as a context fence."
   (let ((execution-id (ende-tools-call-value call :execution-id))
         (id (ende-tools-call-value call :id)))
     (ende-tool-store-store-result
-     execution-id id content (ende-tools-call-value call :store-file))))
+     execution-id id content (ende-tools-call-value call :store-file) (ende-tools-call-value call :publications))))
 
 (defun ende-chat--tool-section-properties
     (request-id execution-id tool-name kind)
@@ -4855,7 +4856,11 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
         :apply-compaction #'ende-chat-apply-compaction
         :tool-calls #'ende-agent--tool-call-list
         :tool-name (lambda (call) (ende-tools-call-value call :name))
-        :execute-tool #'ende-tools-call-async
+        :execute-tool (lambda (call policy callback)
+                        (let ((ende-image--record-publications
+                               (when (and (listp call) (plist-get call :execution-id))
+                                 (lambda (images) (setf (plist-get call :publications) images)))))
+                          (ende-tools-call-async call policy callback)))
         :execute-spawn-batch #'ende-agent--spawn-batch
         :assistant-message
         (lambda (job result calls)

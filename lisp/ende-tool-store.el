@@ -316,16 +316,18 @@ Retain optional PROTOCOL-ITEM and its PROTOCOL-PROVIDER for exact replay."
           :content nil)))
 
 (defun ende-tool-store-store-result
-    (execution-id provider-call-id content &optional filename)
-  "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME."
+    (execution-id provider-call-id content &optional filename publications)
+  "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME.
+Optional PUBLICATIONS are host metadata, not part of the model's content."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (stringp provider-call-id) (not (string-empty-p provider-call-id))
                (stringp content))
     (error "Malformed tool result for execution %s" execution-id))
   (ende-tool-store-put
    execution-id 'result
-   (ende-tool-store--encode-payload
-    "provider_call_id" provider-call-id "content" content)
+   (apply #'ende-tool-store--encode-payload
+          "provider_call_id" provider-call-id "content" content
+          (when publications (list "artifacts" publications)))
    filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)

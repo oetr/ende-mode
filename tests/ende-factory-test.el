@@ -718,9 +718,11 @@
                           (not (string-search "Not yet in scope." (buffer-string))))))))))
 
 (ert-deftest ende-test/factory-archives-typed-image-results-without-markers ()
-  (dolist (raw-only '(nil t))
+  (dolist (case '(visible hidden legacy))
     (ende-test--with-factory
       (let* ((image (expand-file-name "output/thread/painted.png" dir))
+             (replacement (expand-file-name "changed/thread/painted.png" dir))
+             (different (base64-decode-string "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
              (result (lambda (name) (ende-tools--json-encode-tool-result
                                      (list :ok t :tool "generate_image" :result (list :ok t :artifacts (vector name))))))
              id)
@@ -731,24 +733,32 @@
                   "* Thread\n:PROPERTIES:\n:ENDE_CHAT_ID: thread\n:END:\n")
           (ende-tool-store--initialize-buffer)
           (ende-test--stored-tool-history
-           (list (cons '(:id "paint" :name "generate_image" :arguments "{}") (funcall result "painted.png"))
+           (list (cons (list :id "paint" :name "generate_image" :arguments "{}"
+                             :publications (unless (eq case 'legacy)
+                                             (vector (list :path image :media "image/png" :sha256 (secure-hash 'sha256 ende-test--factory-png)))))
+                       (funcall result "painted.png"))
                  (cons '(:id "read" :name "read_file" :arguments "{}") (funcall result "not-generated.png"))))
           (insert "** Submit\nNow.\n")
-          (when raw-only
+          (when (eq case 'hidden)
             (ende-test--chat-goto "** Agent: Work")
             (org-entry-put nil ende-chat-visibility-property "hidden"))
-          (save-buffer)
-          (ende-test--chat-goto (if raw-only "* Thread" "** Submit"))
-          (should (string-search "painted.png" (error-message-string (should-error (ende-factory-submit)))))
+          (goto-char (point-min)) (search-forward "BASE_PATH: output") (replace-match "BASE_PATH: changed" t t) (save-buffer)
+          (ende-test--chat-goto (if (eq case 'hidden) "* Thread" "** Submit"))
+          (dolist (path (list replacement image))
+            (make-directory (file-name-directory path) t) (ende-file-write-new path different 'no-conversion))
+          (should (equal "image/png" (nth 1 (ende-artifact-snapshot replacement))))
+          (should (string-search (if (eq case 'legacy) "Missing image provenance" "Published image changed")
+                                 (error-message-string (should-error (ende-factory-submit)))))
           (should-not (ende-factory-store-tickets))
-          (make-directory (file-name-directory image) t)
-          (ende-file-write-new image ende-test--factory-png 'no-conversion)
-          (setq id (save-current-buffer (ende-factory-submit)))
+          (unless (eq case 'legacy)
+            (delete-file image) (ende-file-write-new image ende-test--factory-png 'no-conversion)
+            (setq id (save-current-buffer (ende-factory-submit))))
           (kill-buffer (current-buffer)))
         (delete-directory dir t)
-        (let ((ticket (ende-factory-store-ticket id)))
-          (should (equal (plist-get ticket :artifacts) (list (list image "image/png" (length ende-test--factory-png)))))
-          (should (equal (ende-factory-store-artifact id image) ende-test--factory-png)))))))
+        (when id
+          (let ((ticket (ende-factory-store-ticket id)))
+            (should (equal (plist-get ticket :artifacts) (list (list image "image/png" (length ende-test--factory-png)))))
+            (should (equal (ende-factory-store-artifact id image) ende-test--factory-png))))))))
 
 (ert-deftest ende-test/factory-keeps-exact-records-and-artifacts-without-their-sources ()
   (ende-test--with-factory

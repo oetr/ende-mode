@@ -77,6 +77,7 @@
        job (list :content (plist-get normalized :content)) calls
        (list :normalized normalized))
       (cl-mapc (lambda (call entry)
+                 (setf (plist-get call :publications) (plist-get (car entry) :publications))
                  (ende-chat--record-tool-result job call (cdr entry)))
                calls entries)
       (ende-transcript-begin-response (ende-job-transcript job))

@@ -45,6 +45,9 @@
   "Image generation."
   :group 'ende-artifact)
 
+(defvar ende-image--record-publications nil
+  "Function attaching host-only image provenance to the executing chat call.")
+
 (defcustom ende-image-api 'openai
   "API used to encode image requests and decode responses."
   :type '(choice (const :tag "OpenAI-compatible" openai)
@@ -308,13 +311,13 @@
     (ende-image--response
      body (list :image-api api)
      (lambda (part)
-       (let ((name (ende-artifact-store directory "images" (plist-get part :bytes)
-                                        (plist-get part :media-type))))
-         (ende-artifact-resolve directory "images" name))))))
+       (let* ((bytes (plist-get part :bytes))
+              (name (ende-artifact-store directory "images" bytes (plist-get part :media-type))))
+         (plist-put (ende-artifact-resolve directory "images" name) :sha256 (secure-hash 'sha256 bytes)))))))
 
 (defun ende-image--request (arguments profile base id callback register &optional current-p)
   "Generate from ARGUMENTS using PROFILE into BASE and ID.
-Call CALLBACK with artifact names or an error.
+Call CALLBACK with final artifact metadata or an error.
 REGISTER attaches cancellation to the existing tool lifecycle.
 CURRENT-P optionally rejects stale worker results before publication."
   (let* ((url (plist-get profile :url))
@@ -386,13 +389,14 @@ CURRENT-P optionally rejects stale worker results before publication."
 
 (defun ende-image--generate (arguments _root callback)
   "Generate only into the current conversation; never accept model paths."
-  (let* ((caption (ende-artifact--caption (ende-tools--argument arguments "caption")))
+  (let* ((record ende-image--record-publications)
+         (caption (ende-artifact--caption (ende-tools--argument arguments "caption")))
          (job (and ende-tools--execution-owner
                    (ende-queue-live-job-by-id ende-tools--execution-owner)))
          (buffer (and job (ende-target-buffer (ende-job-target job))))
          (generation (and job (ende-job-execution-generation job))))
-    (unless (and job (eq (ende-job-type job) 'chat) (buffer-live-p buffer))
-      (error "generate_image requires an active Org conversation"))
+    (unless (and job (eq (ende-job-type job) 'chat) (buffer-live-p buffer) record)
+      (error "generate_image requires a stored tool execution in an active Org conversation"))
     (with-current-buffer buffer
       (let* ((instruction (ende-job-instruction job))
              (document (ende-chat--build-document))
@@ -402,12 +406,17 @@ CURRENT-P optionally rejects stale worker results before publication."
              (base (ende-artifact-base)))
         (ende-image--request
          arguments (plist-get (ende-job-profile job) :image-profile) base id
-         (lambda (names error)
+         (lambda (images error)
            (if error (funcall callback nil error)
              (when (ende-job-execution-current-p job generation)
                (condition-case nil
-                   (let* ((instruction (ende-job-instruction job))
+                   (let* ((publications (mapcar (lambda (info)
+                                                  (list :path (file-truename (plist-get info :path))
+                                                        :media (plist-get info :media-type) :sha256 (plist-get info :sha256))) images))
+                          (names (mapcar (lambda (image) (file-name-nondirectory (plist-get image :path))) publications))
+                          (instruction (ende-job-instruction job))
                           (artifacts (mapcar (lambda (name) (list :name name :caption caption)) names)))
+                     (funcall record (vconcat publications))
                      (setf (ende-job-instruction job)
                            (plist-put instruction :generated-artifacts
                                       (append (plist-get instruction :generated-artifacts) artifacts)))
