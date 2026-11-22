@@ -205,12 +205,7 @@ ambiguous alone; SQLite itself handles locks and journal removal."
 
 (defun ende-factory-store--check-probe (file &optional initialize)
   "Check FILE without modifying it.  Only INITIALIZE permits a zero-byte DB."
-  (condition-case failure
-      (ende-file-protect-sqlite file nil t)
-    (user-error (user-error "%s; verify the location and relocate unsafe storage" (error-message-string failure))))
-  (let ((journal (concat file "-journal")))
-    (when (and (file-exists-p journal) (not (file-regular-p journal)))
-      (user-error "Refusing a non-regular factory rollback journal")))
+  (mapc #'ende-factory-store--private-leaf (ende-file-sqlite-files file))
   (unless (and (not (file-exists-p (concat file "-wal"))) (not (file-exists-p (concat file "-shm")))
                ;; Even a read-only WAL connection can create -wal/-shm.
                (let ((size (file-attribute-size (file-attributes file))) (journal (concat file "-journal")))
@@ -289,15 +284,15 @@ SOURCES and ROOTS can only exclude this location."
                          trees))
         (user-error "Do not use private factory storage or a hard-linked file as factory input: %s" named)))))
 
-(defun ende-factory-store--private-leaf (seal)
-  "Return checked proof path SEAL.  Never repair an unsafe leaf."
-  (when-let* ((attrs (file-attributes seal 'integer)))
-    (unless (and (null (file-attribute-type attrs)) (file-regular-p seal)
+(defun ende-factory-store--private-leaf (path)
+  "Return PATH if absent or a private regular factory file; never repair it."
+  (when-let* ((attrs (file-attributes path 'integer)))
+    (unless (and (null (file-attribute-type attrs)) (file-regular-p path)
                  (= 1 (file-attribute-link-number attrs))
                  (or (memq system-type '(windows-nt ms-dos))
-                     (and (= (user-uid) (file-attribute-user-id attrs)) (= #o600 (file-modes seal)))))
-      (user-error "Refusing unsafe factory recovery seal; relocate storage")))
-  seal)
+                     (and (= (user-uid) (file-attribute-user-id attrs)) (= #o600 (file-modes path 'nofollow)))))
+      (user-error "Expected a private, user-owned factory file (0600) at %s; relocate unsafe storage" path)))
+  path)
 
 (defun ende-factory-store--seal-file (area)
   "Return the checked proof path in independent AREA."

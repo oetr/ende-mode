@@ -217,6 +217,21 @@
       (dolist (file (cdr (ende-file-sqlite-files ende-factory-store-file))) (should-not (file-exists-p file)))
       (should-not (org-entry-get nil ende-chat-id-property)))))
 
+(ert-deftest ende-test/factory-requires-private-owners-before-opening-ledger ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (ende-test--factory-inactive-journal)
+    (dolist (foreign (list ende-factory-store-file (concat ende-factory-store-file "-journal")))
+      (let ((attributes (symbol-function 'file-attributes)) (bytes (ende-test--factory-ledger-bytes foreign)))
+        ;; No privilege is needed to exercise a different stat owner.
+        (cl-letf (((symbol-function 'file-attributes)
+                   (lambda (path &optional format)
+                     (let ((attrs (funcall attributes path format)))
+                       (when (and (equal path foreign) (eq format 'integer)) (setf (nth 2 attrs) (1+ (user-uid))))
+                       attrs))))
+          (ende-test--without-factory-io (should-error (ende-factory-store-tickets) :type 'user-error)))
+        (should (equal bytes (ende-test--factory-ledger-bytes foreign))) (should (= #o600 (file-modes foreign)))))))
+
 (ert-deftest ende-test/factory-storage-refuses-old-ledger-under-registered-config ()
   (ende-test--with-factory
     (let* ((external (expand-file-name "inbox/requests.org" fixture))
