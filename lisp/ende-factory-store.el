@@ -56,6 +56,15 @@ ledger, not an externally enabled WAL."
 
 (defconst ende-factory-store--application-id #x454e4446)
 
+(defcustom ende-factory-store-recovery-directory nil
+  "Separate private directory for disposable factory rollback views.
+Nil uses `ende-factory-recovery/' under the user-wide Emacs directory.
+Explicit registration reserves a location outside all registered source
+trees and project roots.  After moving storage, re-register the factories
+on a clean ledger to renew that proof before crash recovery is needed."
+  :type '(choice (const :tag "Default recovery directory" nil) directory)
+  :group 'ende :risky t)
+
 (defmacro ende-factory-store--with-transaction (db &rest body)
   "Return the value of BODY only after SQLite confirms its commit on DB."
   (declare (indent 1) (debug (form body)))
@@ -80,7 +89,7 @@ With CREATE :probe, merely return :empty for an initializable database."
                      (equal '((0)) (sqlite-select db (if attached "SELECT count(*) FROM ledger.sqlite_master"
                                                        "SELECT count(*) FROM sqlite_master"))))))
     (cond
-     ((and (eql id ende-factory-store--application-id) (eql version 1)))
+     ((and (eql id ende-factory-store--application-id) (memq version '(1 2))))
      ((and empty (eq create :probe)) :empty)
      (empty
       (ende-factory-store--with-transaction db
@@ -117,12 +126,16 @@ This is an additional refusal, not the private storage boundary."
 (defun ende-factory-store--check-source-trees (directory sources roots home)
   "Exclude checkouts, ROOTS and parent trees of SOURCES from DIRECTORY.
 A document directly in HOME does not make its private state a checkout."
-  (when (or (ende-factory-store--checkout-p directory)
-            (cl-some (lambda (root) (and root (not (file-remote-p root)) (file-in-directory-p directory root))) roots)
-            (cl-some (lambda (source)
-                       (let ((parent (ende-factory-store--local-truename (file-name-directory (expand-file-name source)))))
-                         (and (not (file-equal-p parent home)) (file-in-directory-p directory parent)))) sources))
-    (user-error "Keep factory storage outside source directories and authorized checkouts; relocate the ledger")))
+  (let ((ignore-case (file-name-case-insensitive-p directory)))
+    (when (or (ende-factory-store--checkout-p directory)
+              (cl-some (lambda (root)
+                         (and root (not (file-remote-p root))
+                              (ende-project--contains-p directory (ende-factory-store--local-truename root) ignore-case))) roots)
+              (cl-some (lambda (dir)
+                         (let ((parent (ende-factory-store--local-truename dir)))
+                           (and (not (file-equal-p parent home)) (ende-project--contains-p directory parent ignore-case))))
+                       (delete-dups (mapcar (lambda (source) (file-name-directory (expand-file-name source))) sources))))
+      (user-error "Keep factory storage outside source directories and authorized checkouts; relocate the ledger"))))
 
 (defun ende-factory-store--file (&optional sources roots)
   "Return the user-wide ledger path, without touching storage.
@@ -191,6 +204,74 @@ can rule out a location, never grant one.  Receipt reads need neither."
   (unless (equal file (ende-factory-store--file sources roots))
     (user-error "Factory ledger location changed; check the private directory and retry")))
 
+(defun ende-factory-store--recovery-area (file sources roots)
+  "Return FILE's independently configured recovery area, without creating it.
+SOURCES and ROOTS can only exclude this location."
+  (let ((base (or (default-value 'ende-factory-store-recovery-directory)
+                  (expand-file-name "ende-factory-recovery" (default-value 'user-emacs-directory)))))
+    (unless (and (stringp base) (file-name-absolute-p base) (not (file-remote-p base)))
+      (user-error "Set an absolute local factory recovery directory"))
+    (setq base (directory-file-name (expand-file-name base)))
+    (ende-file-check-private-directory base base)
+    (let* ((base (ende-factory-store--local-truename base))
+           (dir (file-name-directory file))
+           (home (ende-factory-store--local-truename (expand-file-name "~/")))
+           (area (expand-file-name (secure-hash 'sha256 file) base)))
+      (when (or (file-equal-p base home) (not (file-name-parent-directory base))
+                (ende-project--contains-p dir base (file-name-case-insensitive-p base))
+                (ende-project--contains-p base dir (file-name-case-insensitive-p dir)))
+        (user-error "Keep the factory recovery directory separate from the ledger; relocate storage"))
+      (ende-file-check-private-directory area base)
+      (ende-factory-store--check-source-trees area sources roots home)
+      area)))
+
+(defun ende-factory-store--seal-file (file)
+  "Return FILE's checked registration seal path.  Never repair a seal."
+  (let ((seal (concat file ".recovery")))
+    (when-let* ((attrs (file-attributes seal 'integer)))
+      (unless (and (null (file-attribute-type attrs)) (file-regular-p seal)
+                   (= 1 (file-attribute-link-number attrs))
+                   (or (memq system-type '(windows-nt ms-dos))
+                       (and (= (user-uid) (file-attribute-user-id attrs)) (= #o600 (file-modes seal)))))
+        (user-error "Refusing unsafe factory recovery seal; relocate storage")))
+    seal))
+
+(defun ende-factory-store--seal (file area)
+  "Bind the canonical names and filesystem identities of FILE and AREA."
+  (when (and (file-regular-p file) (file-directory-p area))
+    (secure-hash 'sha256
+                 (prin1-to-string (list file (file-attribute-file-identifier (file-attributes file))
+                                        area (file-attribute-file-identifier (file-attributes area)))))))
+
+(defun ende-factory-store--sealed-p (file area)
+  "Whether registration certified this exact FILE and reserved AREA."
+  (let ((seal (ende-factory-store--seal-file file)))
+    (and (file-exists-p seal) (= 64 (file-attribute-size (file-attributes seal)))
+         (equal (ende-factory-store--seal file area)
+                (with-temp-buffer (insert-file-contents-literally seal) (buffer-string))))))
+
+(defun ende-factory-store--all-certified-p (db key)
+  "Whether every factory in DB checked its checkout roots for location KEY."
+  (equal '((0)) (sqlite-select db "SELECT count(*) FROM factories f LEFT JOIN factory_recovery r
+ON r.factory=f.name WHERE r.location IS NULL OR r.location<>?" (list key))))
+
+(defun ende-factory-store--reserve (db file area key)
+  "Publish FILE's proof in a stable, committed registration view of DB.
+All registered config/input trees and every factory's roots must exclude
+AREA.  A legacy multi-factory ledger needs each registration refreshed."
+  (sqlite-execute db "BEGIN IMMEDIATE")
+  (unwind-protect
+      (when (and (ende-factory-store--all-certified-p db key) (not (ende-factory-store--sealed-p file area)))
+        (let ((registered (ende-factory-store--registrations db)))
+          (ende-factory-store--check-location file registered)
+          (unless (equal area (ende-factory-store--recovery-area file registered nil))
+            (user-error "Factory recovery location changed; re-register"))
+          (make-directory area t)
+          (ende-factory-store--recovery-area file registered nil)
+          (ende-file-write-new (ende-factory-store--seal-file file)
+                               (ende-factory-store--seal file area) 'us-ascii #o600)))
+    (sqlite-rollback db)))
+
 (defun ende-factory-store--recovery-stamp (file &optional expected)
   "Identify FILE and sidecars.  Refuse a change from EXPECTED during probing."
   (let ((stamp (mapcar (lambda (name)
@@ -239,15 +320,13 @@ for an unknown input, which cannot authorize modifying the original."
   (let* ((preliminary (functionp roots))
          ;; Check current policy before doing any recovery, even on scratch.
          (roots (if preliminary (funcall roots) roots))
-         (tmp (ende-factory-store--local-truename (default-value 'temporary-file-directory)))
+         (area (ende-factory-store--recovery-area file sources roots))
          (scratch (progn
                     (ende-factory-store--check-location file sources roots)
                     (ende-factory-store--recovery-stamp file stamp)
-                    (when (file-in-directory-p tmp (file-name-directory file))
-                      (user-error "Use a temporary directory separate from provisional factory storage"))
-                    (ende-factory-store--check-source-trees tmp sources roots
-                                                           (ende-factory-store--local-truename (expand-file-name "~/")))
-                    (make-temp-file (expand-file-name "ende-factory-probe-" tmp) t)))
+                    (unless (ende-factory-store--sealed-p file area)
+                      (user-error "Missing or stale factory recovery proof; relocate with a consistent backup and re-register"))
+                    (make-temp-file (expand-file-name "probe-" area) t)))
          (copy (expand-file-name "ledger" scratch))
          (copy-journal (concat copy "-journal")) registered known)
     (unwind-protect
@@ -325,16 +404,33 @@ with a function, or specify :unknown to forbid in-place recovery."
 
 (defun ende-factory-store-register (name config defaults inputs &optional roots)
   "Register NAME with CONFIG, DEFAULTS and INPUTS, outside project ROOTS."
-  (ende-factory-store--call
-   t (lambda (db)
-       (ende-factory-store--with-transaction db
-         (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
-                                    "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
-                         (list name config (ende-factory-store--encode defaults)))
-         (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
-         (dolist (file inputs)
-           (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name file)))))
-   (cons config inputs) roots))
+  (let* ((sources (cons config inputs))
+         (file (ende-factory-store--file sources roots))
+         (area (ende-factory-store--recovery-area file sources roots))
+         ;; Store certification, not the role policies or their literal roots.
+         (key (secure-hash 'sha256 area)))
+    (ende-factory-store--call
+     t (lambda (db)
+         (let (reserve)
+           (ende-factory-store--with-transaction db
+             (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
+                                        "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
+                             (list name config (ende-factory-store--encode defaults)))
+             (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
+             (dolist (input inputs)
+               (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
+             (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
+             (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
+             ;; Older writers must not change the allowlist behind a seal.
+             (sqlite-execute db "PRAGMA user_version=2")
+             (ende-factory-store--recovery-area file (ende-factory-store--registrations db) roots)
+             (unless (and (ende-factory-store--all-certified-p db key) (ende-factory-store--sealed-p file area))
+               ;; Invalidate before commit, while other registrars are locked
+               ;; out.  A crash can leave no proof, never an unsafe old one.
+               (when-let* ((seal (ende-factory-store--seal-file file)) ((file-exists-p seal))) (delete-file seal))
+               (setq reserve t)))
+           (when reserve (ende-factory-store--reserve db file area key))))
+     sources roots)))
 
 (defun ende-factory-store-approved-p (file &optional recovery-roots)
   "Whether FILE is approved.  Defer input-policy RECOVERY-ROOTS until needed."

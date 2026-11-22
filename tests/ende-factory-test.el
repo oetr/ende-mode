@@ -38,6 +38,7 @@
   `(ende-test--with-project (fixture)
      (let* ((dir (expand-file-name "source" fixture))
             (ende-factory-store-directory (expand-file-name "private" fixture))
+            (ende-factory-store-recovery-directory (expand-file-name "recovery" fixture))
             (ende-factory-store-file (expand-file-name "ledger.sqlite3" ende-factory-store-directory))
             (config (expand-file-name "factory.org" dir))
             (source (expand-file-name "requests.org" dir))
@@ -207,9 +208,12 @@
       (sqlite-close reader))))
 
 (ert-deftest ende-test/factory-schema-requires-confirmed-commit ()
-  (ende-test--with-project (dir)
-    (let ((ende-factory-store-directory dir)
-          (ende-factory-store-file (expand-file-name "empty.sqlite3" dir)))
+  (ende-test--with-project (fixture)
+    (let* ((dir (expand-file-name "private" fixture))
+           (ende-factory-store-directory dir)
+           (ende-factory-store-recovery-directory (expand-file-name "recovery" fixture))
+           (ende-factory-store-file (expand-file-name "empty.sqlite3" dir)))
+      (with-file-modes #o700 (make-directory dir))
       (ende-test--factory-expect-blocked-commit
        (lambda () (ende-factory-store-register "studio" "config" nil '("input"))))
       (let ((db (sqlite-open ende-factory-store-file)))
@@ -445,6 +449,7 @@
   (ende-test--with-project (dir)
     (let ((ende-providers nil) (ende-custom-providers nil) (ende-builtin-provider-settings nil)
           (ende-factory-store-directory (expand-file-name "private" dir))
+          (ende-factory-store-recovery-directory (expand-file-name "recovery" dir))
           (ende-factory-store-file (expand-file-name "private/ledger.sqlite3" dir))
           (file (expand-file-name "source/inbox.org" dir)))
       (make-directory (file-name-directory file))
@@ -758,6 +763,7 @@
                                              load-prefer-newer t auth-sources nil))
                      "-l" "ende" "--eval"
                      (prin1-to-string `(let ((ende-factory-store-file ,ledger)
+                                             (ende-factory-store-recovery-directory ,ende-factory-store-recovery-directory)
                                              (ende-factory-store-directory ,ende-factory-store-directory))
                                          (cl-letf (((symbol-function 'ende-enqueue)
                                                     (lambda (&rest _) (error "Unexpected job"))))
@@ -844,6 +850,58 @@
           (should-not (org-entry-get nil ende-chat-id-property)))
         (should (equal (ende-test--factory-ledger-bytes) (ende-test--factory-ledger-bytes original)))
         (should (equal (ende-test--factory-ledger-bytes copy-journal) (ende-test--factory-ledger-bytes journal)))))))
+
+(ert-deftest ende-test/factory-storage-copies-only-to-certified-recovery-area ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((second (expand-file-name "different-source" fixture))
+           (external (expand-file-name "other.org" second))
+           (area (ende-factory-store--recovery-area ende-factory-store-file nil nil))
+           (copy (symbol-function 'copy-file)) destinations)
+      (make-directory second)
+      (copy-file other external)
+      (ende-factory-register "second" config (list external))
+      (ende-test--factory-crash-writer)
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (let ((temporary-file-directory (file-name-as-directory second)))
+          (cl-letf (((symbol-function 'copy-file)
+                     (lambda (from to &rest args)
+                       (when (member from (ende-file-sqlite-files ende-factory-store-file))
+                         (push to destinations))
+                       (apply copy from to args))))
+            (save-current-buffer (ende-factory-submit)))))
+      (should (>= (length destinations) 2))
+      (dolist (to destinations) (should (file-in-directory-p to area)) (should-not (file-in-directory-p to second))))))
+
+(ert-deftest ende-test/factory-storage-stale-reservation-refuses-before-copy ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((area (ende-factory-store--recovery-area ende-factory-store-file nil nil))
+           (journal (ende-test--factory-crash-writer))
+           (before (mapcar #'ende-test--factory-ledger-bytes (list ende-factory-store-file journal))))
+      ;; Even at the certified pathname, a replacement directory has no proof.
+      (rename-file area (concat area "-old"))
+      (with-file-modes #o700 (make-directory area))
+      (cl-letf (((symbol-function 'copy-file) (lambda (&rest _) (ert-fail "Copied bytes before proof"))))
+        (should-error (ende-factory-register "studio" config (list other)) :type 'user-error))
+      (should (equal before (mapcar #'ende-test--factory-ledger-bytes (list ende-factory-store-file journal)))))))
+
+(ert-deftest ende-test/factory-storage-recertifies-all-roots-on-clean-migration ()
+  (ende-test--with-factory
+    (let* ((old-area (ende-factory-store--recovery-area ende-factory-store-file nil nil))
+           (next (expand-file-name "next" fixture)))
+      ;; Even a root that does not exist yet excludes a later recovery area.
+      (ende-factory-store-register "second" config nil (list other) (list next))
+      (let ((ende-factory-store-recovery-directory (expand-file-name "private" next)))
+        (ende-factory-register "studio" config (list source))
+        (should-not (file-exists-p next))
+        (should-not (ende-factory-store--sealed-p ende-factory-store-file old-area))
+        (should-error (ende-factory-store-register "second" config nil (list other) (list next)) :type 'user-error)
+        (should-not (file-exists-p next))
+        (ende-factory-register "second" config (list other))
+        (should (ende-factory-store--sealed-p ende-factory-store-file
+                                              (ende-factory-store--recovery-area ende-factory-store-file nil nil)))))))
 
 (ert-deftest ende-test/factory-storage-retries-after-live-writer ()
   (ende-test--with-factory
