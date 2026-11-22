@@ -86,7 +86,7 @@ that resolver: EXPECTED is (TEXT-HASH SCOPE-HASH) from certification."
 (defun ende-factory-placement-collect (config inputs config-env)
   "Collect placement evidence from explicit CONFIG and INPUTS bindings.
 CONFIG-ENV is called with the very document environment used for certification."
-  (let* ((paths (cons config inputs)) (current (cadr config)) documents imports roots
+  (let* ((paths (cons config inputs)) current documents imports roots
          (ende-chat-config--placement-observer
           (lambda (from spelling true digest)
             (let ((binding (ende-factory-placement-binding (car spelling) true nil (cadr spelling))))
@@ -96,9 +96,17 @@ CONFIG-ENV is called with the very document environment used for certification."
                 (scan (file all callback)
                   (setq current file)
                   (push (cons file (cons all (ende-factory-placement--inspect file all callback))) documents)))
-      (scan (cadr config) nil (lambda (env) (visit env) (funcall config-env env)))
-      (dolist (file (delete-dups (mapcar #'cadr inputs))) (scan file t #'visit)))
-    (list :paths paths :documents documents :imports imports :roots (delete-dups roots))))
+      (scan (car config) nil (lambda (env) (visit env) (funcall config-env env)))
+      (dolist (file (delete-dups (mapcar #'car inputs))) (scan file t #'visit)))
+    (list :selected-bases t :paths paths :documents documents :imports imports :roots (delete-dups roots))))
+
+(defun ende-factory-placement-current-p (placement)
+  "Whether PLACEMENT accounts for every selected resolver base."
+  (or (plist-get placement :selected-bases)
+      ;; Older certificates used the target directory even for a selected
+      ;; symlink.  Unaliased evidence still describes the same resolution.
+      (cl-every (lambda (b) (equal (file-name-directory (car b)) (file-name-directory (cadr b))))
+                (plist-get placement :paths))))
 
 (defun ende-factory-placement-names (placement key)
   "Return selected and canonical names from PLACEMENT's bindings under KEY."
@@ -106,6 +114,8 @@ CONFIG-ENV is called with the very document environment used for certification."
 
 (defun ende-factory-placement-check (placement)
   "Revalidate registered PLACEMENT, without resolving any config imports."
+  (unless (ende-factory-placement-current-p placement)
+    (user-error "Factory certificate lacks selected path bases; re-register"))
   (let ((process-environment (default-value 'process-environment)))
     (dolist (key '(:paths :roots))
       (dolist (b (plist-get placement key))

@@ -306,7 +306,7 @@ SELECTED and IMPORTER describe the edge being expanded."
 
 (defun ende-chat-config--expand-file (path directory stack)
   "Expand PATH relative to DIRECTORY, checking the active import STACK."
-  (let ((file (expand-file-name path directory)))
+  (let* ((named (expand-file-name path directory)) (file named))
     (when (file-remote-p file)
       (ende-chat-config--error "config files must be local: %s" file))
     (condition-case failure
@@ -323,7 +323,9 @@ SELECTED and IMPORTER describe the edge being expanded."
                                      ende-chat-config--max-import-depth))
           (ende-chat-config--expand-body
            (ende-chat-config--read-config-file file (list path directory) (car stack))
-           (file-name-directory file) (cons file stack)))
+           ;; Cycles use canonical identities; a relative import uses the
+           ;; directory by which its author selected the including file.
+           (file-name-directory named) (cons file stack)))
       (file-error
        (ende-chat-config--error "cannot read config %s: %s"
                                 file (error-message-string failure))))))

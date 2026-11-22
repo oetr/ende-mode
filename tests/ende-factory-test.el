@@ -170,6 +170,30 @@
         (should-not (ende-factory-store-approved-p input))
         (should (ende-factory-store-approved-p source))))))
 
+(ert-deftest ende-test/factory-resolves-each-selected-document-and-import-base ()
+  (ende-test--with-factory
+    (let* ((selected (expand-file-name "selected" fixture)) (library (expand-file-name "library" fixture))
+           (cfg (expand-file-name "config.org" selected)) (input (expand-file-name "requests.org" selected))
+           (entry (expand-file-name "entry" library)) (role (expand-file-name "role" selected))
+           (checkout (expand-file-name "project" selected)) (safe (expand-file-name "safe" fixture)))
+      (dolist (d (list selected library safe (expand-file-name "project" dir))) (make-directory d))
+      (make-symbolic-link config cfg) (make-symbolic-link source input) (make-symbolic-link safe checkout)
+      (make-symbolic-link entry (expand-file-name "entry" selected))
+      (with-temp-file config (insert (ende-test--chat-config-block '((config "entry") (factory-role schedule planner)))))
+      (with-temp-file entry (insert "(config \"role\")"))
+      (with-temp-file role (insert "(agent-config planner (provider local) (model \"one\"))"))
+      (with-temp-file source (insert "* Scoped\n" (ende-test--chat-config-block '((root "project")))))
+      (ende-factory-register "studio" cfg (list source input))
+      (let ((defaults (plist-get (ende-factory-store-registration "studio" source) :defaults)))
+        (should (equal "one" (plist-get (alist-get 'schedule (plist-get defaults :roles)) :model))))
+      (ende-test--factory-crash-writer)
+      (should (ende-factory-store-approved-p source))
+      (delete-file checkout) (make-symbolic-link ende-factory-store-recovery-directory checkout)
+      (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets)
+      (delete-file checkout) (make-symbolic-link safe checkout)
+      (with-temp-file role (insert "(agent-config planner (model \"changed\"))"))
+      (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets))))
+
 (ert-deftest ende-test/factory-storage-does-not-repair-on-preliminary-intake-lookups ()
   (ende-test--with-factory
     (with-temp-file source
