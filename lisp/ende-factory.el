@@ -364,7 +364,7 @@ whole input, including archived headings, regardless of narrowing."
         (coding buffer-file-coding-system))
     (unless (and path (with-temp-buffer
                         (let ((coding-system-for-read coding)) (insert-file-contents file))
-                        (delay-mode-hooks (org-mode))
+                        (ende-factory-placement-org-mode)
                         (ende-factory--same-owner-p path (ende-factory--id-location id t))))
       (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first"))))
 

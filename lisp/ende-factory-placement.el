@@ -48,6 +48,13 @@ Only during certification also retain their selected spellings."
                   root) roots))))
     (delete-dups roots)))
 
+(defun ende-factory-placement-org-mode ()
+  "Initialize a temporary inspection buffer using only its own Org options."
+  ;; `org-collect-keywords' follows SETUPFILE even with startup inhibited
+  ;; and mode hooks delayed.  Keep local heading/tag syntax, not external IO.
+  (cl-letf (((symbol-function 'org-file-contents) #'ignore))
+    (delay-mode-hooks (org-mode))))
+
 (defun ende-factory-placement--inspect (file all &optional visit expected)
   "Fingerprint the document scope, or ALL scopes, of saved FILE.
 At registration VISIT each distinct environment.  At recovery never run
@@ -59,7 +66,7 @@ that resolver: EXPECTED is (TEXT-HASH SCOPE-HASH) from certification."
           (org-element-use-cache nil) (org-inhibit-startup t))
       (if (and expected (equal text (car expected))) expected
         ;; Not a visiting buffer: no file-local policy or shared Org cache.
-        (delay-mode-hooks (org-mode))
+        (ende-factory-placement-org-mode)
         (let* ((tree (org-element-parse-buffer 'element)) (blocks (ende-chat-config--local-blocks tree))
                (parents (make-hash-table :test #'eq)) (indices (make-hash-table :test #'eq))
                nodes (index 0) scopes)

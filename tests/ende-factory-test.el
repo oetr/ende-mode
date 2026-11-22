@@ -1327,6 +1327,29 @@ Normally require successful exit; KILLED expects termination by signal."
                  (apply dd file args))))
       (should-error (funcall function) :type 'user-error))))
 
+(ert-deftest ende-test/factory-passive-org-inspection-does-not-read-setupfiles ()
+  (ende-test--with-factory
+    (let* ((setup (expand-file-name "options" dir)) (body (concat "#+SETUPFILE: " setup "\n* Request\n"))
+           (read-file (symbol-function 'insert-file-contents)) (reads 0))
+      (with-temp-file setup (insert "#+FILETAGS: :fixture:\n"))
+      (with-temp-file source (insert body))
+      (cl-letf (((symbol-function 'insert-file-contents)
+                 (lambda (path &rest args)
+                   (when (equal path setup) (cl-incf reads))
+                   (apply read-file path args))))
+        ;; The user's ordinary Org visit still sees the harmless local setup.
+        (with-current-buffer (find-file-noselect source)
+          (should (member "fixture" org-file-tags)) (should (> reads 0))
+          (goto-char (point-max)) (org-entry-put nil ende-chat-id-property "saved") (save-buffer)
+          (setq reads 0)
+          (ende-factory--validate-owner source "saved"))
+        (ende-factory-register "studio" config (list source))
+        (ende-test--factory-crash-writer)
+        ;; Change the text hash so the passive check inspects the Org scopes.
+        (write-region "More body\n" nil source t 'silent)
+        (should (ende-factory-store-approved-p source))
+        (should (zerop reads))))))
+
 (ert-deftest ende-test/factory-hot-proof-rechecks-authored-expansions ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (dolist (kind '(root import))
