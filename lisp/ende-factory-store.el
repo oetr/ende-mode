@@ -837,7 +837,8 @@ and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
 (defun ende-factory-store-register (name config defaults inputs &optional roots placement)
   "Register NAME with CONFIG, DEFAULTS and INPUTS, outside project ROOTS.
 Without precollected PLACEMENT, CONFIG and INPUTS are the explicit selected
-spellings; never synthesize them from existing canonical membership rows."
+spellings; never synthesize them from existing canonical membership rows.
+Return nil on success, or a cleanup diagnostic if approval already committed."
   (unless placement
     (cl-flet ((binding (path) (ende-factory-placement-binding path (ende-factory-placement-true path))))
       (let ((cfg (binding config)) (selected (mapcar #'binding inputs))
@@ -854,32 +855,33 @@ spellings; never synthesize them from existing canonical membership rows."
          (file (ende-factory-store--file sources roots))
          (area (ende-factory-store--recovery-area file sources roots))
          ;; Store certification, not the role policies or their literal roots.
-         (key (secure-hash 'sha256 area)))
-    (ende-factory-store--write
-     'register
-     (lambda (db)
-       (let ((transition (ende-factory-store--prepare db file))
-             (digest (ende-factory-store--save-placement file placement)))
-         (ende-factory-store--with-transaction db
-           (ende-factory-store--candidate db file area (list name key digest) transition sources roots)
-           (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
-                                    "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
-                         (list name config (ende-factory-store--encode defaults)))
-           (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
-           (dolist (input inputs) (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
-           (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
-           (sqlite-execute db "INSERT OR REPLACE INTO factory_placement VALUES(?,?)" (list name digest))
-           (sqlite-execute db "DELETE FROM factory_witness")
-           ;; A receipt can win just before re-registration.  Keep the
-           ;; predecessor in the same commit, not in restorable path metadata.
-           (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_ancestors (generation TEXT PRIMARY KEY)")
-           (sqlite-execute db "INSERT OR IGNORE INTO factory_ancestors VALUES(?)" (list (car transition)))
-           (sqlite-execute db "UPDATE factory_generation SET active=? WHERE id=1" (cdr transition)))
-         ;; The candidate is durable and SQLite confirmed the decision.  An
-         ;; obsolete-proof cleanup failure is NOT a registration refusal.
-         (condition-case err (ende-factory-store--settle db file (cadr transition))
-           ((error quit) (message "Factory registration committed; proof settlement pending: %s" (error-message-string err))))))
-     sources roots)))
+         (key (secure-hash 'sha256 area)) committed)
+    (condition-case err
+        (ende-factory-store--write
+         'register
+         (lambda (db)
+           (let ((transition (ende-factory-store--prepare db file))
+                 (digest (ende-factory-store--save-placement file placement)))
+             (ende-factory-store--with-transaction db
+               (ende-factory-store--candidate db file area (list name key digest) transition sources roots)
+               (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
+                                          "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
+                               (list name config (ende-factory-store--encode defaults)))
+               (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
+               (dolist (input inputs) (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
+               (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
+               (sqlite-execute db "INSERT OR REPLACE INTO factory_placement VALUES(?,?)" (list name digest))
+               (sqlite-execute db "DELETE FROM factory_witness")
+               ;; A receipt can win just before re-registration.  Keep the
+               ;; predecessor in the same commit, not in restorable path metadata.
+               (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_ancestors (generation TEXT PRIMARY KEY)")
+               (sqlite-execute db "INSERT OR IGNORE INTO factory_ancestors VALUES(?)" (list (car transition)))
+               (sqlite-execute db "UPDATE factory_generation SET active=? WHERE id=1" (cdr transition)))
+             (setq committed t)
+             (ende-factory-store--settle db file (cadr transition))
+             nil))
+         sources roots)
+      ((error quit) (if committed (error-message-string err) (signal (car err) (cdr err)))))))
 
 (defun ende-factory-store-approved-p (file &optional roots)
   "Whether FILE is an approved input, excluding project ROOTS."

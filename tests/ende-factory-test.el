@@ -1554,6 +1554,17 @@ Normally require successful exit; KILLED expects termination by signal."
       (should-not (equal old winner)) (should (equal (mapcar #'cadddr winner) (list other)))
       (should (equal winner (ende-test--factory-membership))))))
 
+(ert-deftest ende-test/factory-registration-reports-approval-after-close-error ()
+  (ende-test--with-factory
+    (let ((open (symbol-function 'sqlite-open)) (close (symbol-function 'sqlite-close)) writer)
+      (cl-letf (((symbol-function 'sqlite-open)
+                 (lambda (&rest args) (let ((db (apply open args))) (when (equal (car args) ende-factory-store-file) (setq writer db)) db)))
+                ((symbol-function 'sqlite-close)
+                 (lambda (db) (prog1 (funcall close db) (when (eq db writer) (error "Close fixture"))))))
+        (let ((report (ende-factory-register "studio" config (list other))))
+          (should (string-search "committed" report)) (should (string-search "Close fixture" report))))
+      (should-not (ende-factory-store-approved-p source)) (should (ende-factory-store-approved-p other)))))
+
 (ert-deftest ende-test/factory-registration-postcommit-cleanup-and-preactivation-restore ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (ende-test--with-factory

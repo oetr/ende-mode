@@ -136,8 +136,9 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
            (paths (delete-dups (mapcar #'cadr selected))) defaults
            (placement (ende-factory-placement-collect
                        cfg selected (lambda (env) (setq defaults (ende-factory--environment-defaults (intern name) config env))))))
-      (ende-factory-store-register name (cadr cfg) defaults paths nil placement)
-      (message "Registered stopped factory %s with %d approved input(s)" name (length paths)))))
+      (let ((cleanup (ende-factory-store-register name (cadr cfg) defaults paths nil placement)))
+        (message "Registered stopped factory %s with %d approved input(s)%s" name (length paths)
+                 (if cleanup (format "; approval committed, cleanup incomplete: %s" cleanup) ""))))))
 
 (defun ende-factory--selected-name (environment)
   "Return the factory selected by ENVIRONMENT, or report the missing choice."
