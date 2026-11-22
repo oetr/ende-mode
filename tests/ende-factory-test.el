@@ -1034,6 +1034,29 @@ Normally require successful exit; KILLED expects termination by signal."
         (should-error (ende-factory-register "studio" config (list other)) :type 'user-error))
       (should (equal before (mapcar #'ende-test--factory-ledger-bytes (list ende-factory-store-file journal)))))))
 
+(ert-deftest ende-test/factory-storage-in-place-restore-cannot-reuse-recovery-proof ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((original ende-factory-store-file) (journal (concat original "-journal"))
+           (identity (file-attribute-file-identifier (file-attributes original)))
+           (area (ende-factory-store--recovery-area original nil nil))
+           (different-input (expand-file-name "inbox.org" area))
+           (second (expand-file-name "second.sqlite3" ende-factory-store-directory)))
+      (with-temp-file different-input (insert "* Other\n"))
+      (let ((ende-factory-store-file second))
+        ;; The other ledger explicitly approves the first ledger's reserved
+        ;; area as a SOURCE.  Its own recovery area is a separate directory.
+        (ende-factory-register "second" config (list different-input))
+        (copy-file (ende-test--factory-crash-writer) journal))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region (ende-test--factory-ledger-bytes second) nil original nil 'silent))
+      (should (equal identity (file-attribute-file-identifier (file-attributes original))))
+      (let ((files (list original journal)) (print-level 1) (print-length 1))
+        (let ((before (mapcar #'ende-test--factory-ledger-bytes files)))
+          (cl-letf (((symbol-function 'copy-file) (lambda (&rest _) (ert-fail "Copied on a stale proof"))))
+            (should-error (ende-factory-store-tickets) :type 'user-error))
+          (should (equal before (mapcar #'ende-test--factory-ledger-bytes files))))))))
+
 (ert-deftest ende-test/factory-storage-recertifies-all-roots-on-clean-migration ()
   (ende-test--with-factory
     (let* ((old-area (ende-factory-store--recovery-area ende-factory-store-file nil nil))

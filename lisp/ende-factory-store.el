@@ -247,9 +247,9 @@ SOURCES and ROOTS can only exclude this location."
       (ende-factory-store--check-source-trees area sources roots home)
       area)))
 
-(defun ende-factory-store--seal-file (file)
-  "Return FILE's checked registration seal path.  Never repair a seal."
-  (let ((seal (concat file ".recovery")))
+(defun ende-factory-store--seal-file (area)
+  "Return the checked proof path in independent AREA.  Never repair a seal."
+  (let ((seal (expand-file-name "registration" area)))
     (when-let* ((attrs (file-attributes seal 'integer)))
       (unless (and (null (file-attribute-type attrs)) (file-regular-p seal)
                    (= 1 (file-attribute-link-number attrs))
@@ -258,19 +258,34 @@ SOURCES and ROOTS can only exclude this location."
         (user-error "Refusing unsafe factory recovery seal; relocate storage")))
     seal))
 
-(defun ende-factory-store--seal (file area)
-  "Bind the canonical names and filesystem identities of FILE and AREA."
-  (when (and (file-regular-p file) (file-directory-p area))
+(defun ende-factory-store--witness-page (file page size)
+  "Hash one opaque SQLite PAGE of SIZE bytes in FILE, or return nil.
+Clean registration obtains its coordinates from SQLite itself.  Never
+parse provisional rows, and never read or allocate an unbounded range."
+  (when (and (> page 1) (<= 512 size 65536) (zerop (logand size (1- size)))
+             (<= (* page size) (file-attribute-size (file-attributes file))))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally file nil (* (1- page) size) (* page size))
+      (and (= size (buffer-size)) (secure-hash 'sha256 (current-buffer))))))
+
+(defun ende-factory-store--seal (file area witness)
+  "Bind names and identities of FILE and AREA to the registration WITNESS."
+  (when witness
     (secure-hash 'sha256
-                 (prin1-to-string (list file (file-attribute-file-identifier (file-attributes file))
-                                        area (file-attribute-file-identifier (file-attributes area)))))))
+                 (ende-factory-store--encode
+                  (list file (file-attribute-file-identifier (file-attributes file))
+                        area (file-attribute-file-identifier (file-attributes area)) witness)))))
 
 (defun ende-factory-store--sealed-p (file area)
   "Whether registration certified this exact FILE and reserved AREA."
-  (let ((seal (ende-factory-store--seal-file file)))
-    (and (file-exists-p seal) (= 64 (file-attribute-size (file-attributes seal)))
-         (equal (ende-factory-store--seal file area)
-                (with-temp-buffer (insert-file-contents-literally seal) (buffer-string))))))
+  (let ((seal (ende-factory-store--seal-file area)))
+    (when (and (file-exists-p seal) (< (file-attribute-size (file-attributes seal)) 100))
+      (let ((text (with-temp-buffer (insert-file-contents-literally seal) (buffer-string))))
+        (when (string-match "\\`\\([0-9]+\\) \\([0-9]+\\) \\([[:xdigit:]]\\{64\\}\\)\\'" text)
+          (let ((page (string-to-number (match-string 1 text))) (size (string-to-number (match-string 2 text)))
+                (expected (match-string 3 text)))
+            (equal expected (ende-factory-store--seal file area (ende-factory-store--witness-page file page size)))))))))
 
 (defun ende-factory-store--all-certified-p (db key)
   "Whether every factory in DB checked its checkout roots for location KEY."
@@ -281,18 +296,27 @@ ON r.factory=f.name WHERE r.location IS NULL OR r.location<>?" (list key))))
   "Publish FILE's proof in a stable, committed registration view of DB.
 All registered config/input trees and every factory's roots must exclude
 AREA.  A legacy multi-factory ledger needs each registration refreshed."
-  (sqlite-execute db "BEGIN IMMEDIATE")
-  (unwind-protect
-      (when (and (ende-factory-store--all-certified-p db key) (not (ende-factory-store--sealed-p file area)))
-        (let ((registered (ende-factory-store--registrations db)))
-          (ende-factory-store--check-location file registered)
-          (unless (equal area (ende-factory-store--recovery-area file registered nil))
-            (user-error "Factory recovery location changed; re-register"))
-          (make-directory area t)
-          (ende-factory-store--recovery-area file registered nil)
-          (ende-file-write-new (ende-factory-store--seal-file file)
-                               (ende-factory-store--seal file area) 'us-ascii #o600)))
-    (sqlite-rollback db)))
+  (let* ((stamp (ende-factory-store--recovery-stamp file))
+         (page (caar (sqlite-select db "SELECT rootpage FROM sqlite_master WHERE name='factory_witness'")))
+         (size (caar (sqlite-select db "PRAGMA page_size")))
+         ;; Open and close the raw file *outside* our SQLite transaction.
+         (witness (ende-factory-store--witness-page file page size)))
+    (sqlite-execute db "BEGIN IMMEDIATE")
+    (unwind-protect
+        (when (ende-factory-store--all-certified-p db key)
+          (ende-factory-store--recovery-stamp file stamp)
+          (unless witness (user-error "Cannot certify factory witness; retry registration"))
+          (let ((registered (ende-factory-store--registrations db)))
+            (ende-factory-store--check-location file registered)
+            (unless (equal area (ende-factory-store--recovery-area file registered nil))
+              (user-error "Factory recovery location changed; re-register"))
+            (make-directory area t)
+            (ende-factory-store--recovery-area file registered nil)
+            (let ((seal (ende-factory-store--seal-file area)))
+              (when (file-exists-p seal) (delete-file seal))
+              (ende-file-write-new seal (format "%d %d %s" page size (ende-factory-store--seal file area witness))
+                                   'us-ascii #o600))))
+      (sqlite-rollback db))))
 
 (defun ende-factory-store--recovery-stamp (file &optional expected)
   "Identify FILE and sidecars.  Refuse a change from EXPECTED during probing."
@@ -365,7 +389,7 @@ SOURCES and ROOTS further restrict the pre-certified copy destination."
   "Check availability and sidecars, returning non-nil if FILE exists."
   (unless (sqlite-available-p) (user-error "Factory storage requires SQLite support in Emacs"))
   (or (file-exists-p file)
-      (when (cl-some #'file-attributes (cons (concat file ".recovery") (ende-file-sqlite-files file)))
+      (when (cl-some #'file-attributes (ende-file-sqlite-files file))
         (user-error "Refusing an orphaned or linked factory ledger; check its location before use"))))
 
 (defun ende-factory-store--view (file sources roots function &optional allow-empty)
@@ -479,26 +503,27 @@ Reuse a current ADMISSION from the command's already closed read scope."
          ;; Store certification, not the role policies or their literal roots.
          (key (secure-hash 'sha256 area)))
     (ende-factory-store--write
-     'register (lambda (db)
-         (let (reserve)
-           (ende-factory-store--with-transaction db
-             (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
-                                        "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
-                             (list name config (ende-factory-store--encode defaults)))
-             (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
-             (dolist (input inputs)
-               (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
-             (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
-             (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
-             ;; Older writers must not change the allowlist behind a seal.
-             (sqlite-execute db "PRAGMA user_version=2")
-             (ende-factory-store--recovery-area file (ende-factory-store--registrations db) roots)
-             (unless (and (ende-factory-store--all-certified-p db key) (ende-factory-store--sealed-p file area))
-               ;; Invalidate before commit, while other registrars are locked
-               ;; out.  A crash can leave no proof, never an unsafe old one.
-               (when-let* ((seal (ende-factory-store--seal-file file)) ((file-exists-p seal))) (delete-file seal))
-               (setq reserve t)))
-           (when reserve (ende-factory-store--reserve db file area key))))
+     'register
+     (lambda (db)
+       (ende-factory-store--with-transaction db
+         (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
+                                    "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
+                         (list name config (ende-factory-store--encode defaults)))
+         (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
+         (dolist (input inputs)
+           (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
+         (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
+         (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
+         ;; One small, dedicated page changes with EVERY registration,
+         ;; atomically with its roots/allowlist, but never during intake.
+         ;; An in-place restore can preserve a ledger's pathname and inode.
+         (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_witness (nonce BLOB NOT NULL)")
+         (sqlite-execute db "DELETE FROM factory_witness")
+         (sqlite-execute db "INSERT INTO factory_witness VALUES(randomblob(32))")
+         ;; Older writers must not change the allowlist behind a seal.
+         (sqlite-execute db "PRAGMA user_version=2")
+         (ende-factory-store--recovery-area file (ende-factory-store--registrations db) roots))
+       (ende-factory-store--reserve db file area key))
      sources roots)))
 
 (defun ende-factory-store-approved-p (file &optional roots)
