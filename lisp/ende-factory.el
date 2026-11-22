@@ -330,14 +330,14 @@ after an unsaved deletion."
         (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first")))
     id))
 
-(defun ende-factory--establish-id (file id)
-  "Keep validated ID or safely assign a fresh ID to the current heading in FILE."
+(defun ende-factory--establish-id (file id input-roots)
+  "Keep validated ID or assign a fresh ID in FILE, checking INPUT-ROOTS."
   (ende-factory--check-source-modtime)
   (if id id
     (unless (ende-factory--clean-source-p)
       (user-error "Save the input first so Ende can durably assign ENDE_CHAT_ID"))
     (let ((new (ende-chat--new-id "question")))
-      (when (or (ende-factory--id-location new) (ende-factory-store-source-id file new))
+      (when (or (ende-factory--id-location new) (ende-factory-store-source-id file new input-roots))
         (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
       (atomic-change-group (org-entry-put nil ende-chat-id-property new) (save-buffer))
       (unless (equal new (ende-factory--heading-id file))
@@ -362,24 +362,31 @@ after an unsaved deletion."
   (org-back-to-heading t)
   (let* ((file (ende-factory--org-file buffer-file-name))
          (heading (ende-factory--heading-id file))
-         (id (and heading (ende-factory-store-source-id file heading))))
-    ;; A retry needs no current config, valid chat history, assets, or Git refs.
+         doc node env
+         ;; An ordinary retry needs no current config or valid chat history.
+         ;; If SQLite needs to modify the ledger for recovery, first exclude
+         ;; every checkout selected by this input, even for a receipt lookup.
+         (input-roots (lambda ()
+                        (unless env
+                          (setq doc (ende-chat--conversation-document)
+                                node (ende-chat--headline-at-point doc)
+                                env (ende-chat-config-resolve-environment
+                                     (ende-chat--document-tree doc) (ende-chat--document-parent doc) node)))
+                        (ende-factory--project-roots env)))
+         (id (and heading (ende-factory-store-source-id file heading input-roots))))
     (unless id
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
-      (unless (ende-factory-store-approved-p file)
+      (unless (ende-factory-store-approved-p file input-roots)
         (user-error "Approve %s with ende-factory-register before submitting" file))
-      (let* ((doc (ende-chat--conversation-document)) (node (ende-chat--headline-at-point doc))
-             (env (ende-chat-config-resolve-environment
-                   (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
-             (roots (ende-factory--project-roots env))
+      (let* ((roots (funcall input-roots))
              (settings (ende-factory-inspection env))
              (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
              (snapshot (save-excursion (ende-factory-snapshot doc node))))
         ;; Capture before source edits, save the identity before acceptance,
         ;; and publish a receipt only after committing the whole snapshot.
         (goto-char (org-element-property :begin node))
-        (setq heading (ende-factory--establish-id file heading)
+        (setq heading (ende-factory--establish-id file heading input-roots)
               id (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
                                             (org-element-property :raw-value node) snapshot
                                             (if git (plist-put settings :git git) settings) roots))))

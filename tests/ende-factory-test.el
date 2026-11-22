@@ -533,11 +533,11 @@
                 (should (equal (plist-get ticket :title) "Chosen"))
                 (should (equal (plist-get ticket :settings) summary))))))))))
 
-(defun ende-test--factory-ledger-bytes ()
-  "Read the disposable ledger as raw bytes after connections have closed."
+(defun ende-test--factory-ledger-bytes (&optional file)
+  "Read the disposable ledger or auxiliary FILE as raw bytes."
   (with-temp-buffer
     (set-buffer-multibyte nil)
-    (insert-file-contents-literally ende-factory-store-file)
+    (insert-file-contents-literally (or file ende-factory-store-file))
     (buffer-string)))
 
 (ert-deftest ende-test/factory-persists-only-effective-grant-identities ()
@@ -686,6 +686,104 @@
                                                     (lambda (&rest _) (error "Unexpected job"))))
                                            ,form))))))
         (unless (equal status 0) (ert-fail (buffer-string)))))))
+
+(defun ende-test--factory-crash-writer (&optional uncommitted-config)
+  "Leave a hot journal, optionally spilling UNCOMMITTED-CONFIG to disk."
+  (let ((status
+         (call-process
+          (expand-file-name invocation-name invocation-directory) nil nil nil "-Q" "--batch" "--eval"
+          (prin1-to-string
+           `(let ((db (sqlite-open ,ende-factory-store-file)))
+              (sqlite-execute db "PRAGMA cache_size=1")
+              (sqlite-execute db "BEGIN IMMEDIATE")
+              (sqlite-execute db "UPDATE factories SET state='uncommitted'")
+              ,@(when uncommitted-config
+                  `((sqlite-execute db "UPDATE factories SET config=?" (list ,uncommitted-config))))
+              (sqlite-execute db "CREATE TABLE dirty_pages (v BLOB)")
+              (sqlite-execute db "INSERT INTO dirty_pages VALUES(zeroblob(65536))")
+              (signal-process (emacs-pid) 9))))))
+    (should (stringp status))
+    (let ((journal (concat ende-factory-store-file "-journal")))
+      (should (> (file-attribute-size (file-attributes journal)) 512))
+      (should (equal (substring (ende-test--factory-ledger-bytes journal) 0 8)
+                     (unibyte-string #xd9 #xd5 #x05 #xf9 #x20 #xa1 #x63 #xd7)))
+      journal)))
+
+(ert-deftest ende-test/factory-storage-recovers-hot-journal-directly-on-intake ()
+  (skip-unless (and (sqlite-available-p) (not (memq system-type '(windows-nt ms-dos)))))
+  (ende-test--with-factory
+    (let* ((prior (with-current-buffer (find-file-noselect other)
+                    (goto-char (point-max)) (save-current-buffer (ende-factory-submit))))
+           (journal (ende-test--factory-crash-writer))
+           (bytes (ende-test--factory-ledger-bytes))
+           (journal-bytes (ende-test--factory-ledger-bytes journal)))
+      ;; A preliminary approval or receipt lookup is not authority to roll
+      ;; back the database.  This new input policy now excludes its location.
+      (with-temp-file source
+        (insert (ende-test--chat-config-block `((factory studio) (root ,ende-factory-store-directory))) "* Request\n"))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (should-error (ende-factory-submit) :type 'user-error)
+        (should-not (org-entry-get nil ende-chat-id-property))
+        (kill-buffer (current-buffer)))
+      (should (equal bytes (ende-test--factory-ledger-bytes)))
+      (should (equal journal-bytes (ende-test--factory-ledger-bytes journal)))
+      ;; A later legitimate submission in a fresh Emacs must recover the
+      ;; committed registration itself, without first opening a ticket/list.
+      (with-temp-file source (insert (ende-test--chat-config-block '((factory studio))) "* Request\n"))
+      (ende-test--factory-fresh
+       fixture ende-factory-store-file
+       `(with-current-buffer (find-file-noselect ,source)
+          (goto-char (point-max))
+          (let* ((id (save-current-buffer (ende-factory-submit))) (ticket (ende-factory-store-ticket id)))
+            (cl-assert (equal id (org-entry-get nil ende-org-factory-ticket-property)))
+            (cl-assert (equal id (save-current-buffer (ende-factory-submit))))
+            (cl-assert (equal "stopped" (plist-get (plist-get ticket :settings) :state)))
+            (cl-assert (equal (list id ,prior) (mapcar #'car (ende-factory-store-tickets))))
+            (cl-assert (equal "* Request\n" (plist-get (ende-factory-store-ticket ,prior) :request)))
+            (cl-assert (not (file-exists-p ,journal)))
+            (cl-assert (not (ende-factory-store--call
+                             nil (lambda (db) (sqlite-select db "SELECT 1 FROM sqlite_master WHERE name='dirty_pages'")))))))))))
+
+(ert-deftest ende-test/factory-storage-refuses-misplaced-hot-copy ()
+  (skip-unless (and (sqlite-available-p) (not (memq system-type '(windows-nt ms-dos)))))
+  (ende-test--with-factory
+    (let* ((external (expand-file-name "inbox/requests.org" fixture)) (original ende-factory-store-file))
+      (make-directory (file-name-directory external))
+      (copy-file source external)
+      (ende-factory-register "studio" config (list external))
+      (let* ((journal (ende-test--factory-crash-writer external))
+             (ende-factory-store-directory (expand-file-name "old-state" dir))
+             ;; Also require a literal filename, not a SQLite URI escape.
+             (ende-factory-store-file (expand-file-name "copy%2F?#.sqlite3" ende-factory-store-directory))
+             (copy-journal (concat ende-factory-store-file "-journal")))
+        (with-file-modes #o700 (make-directory ende-factory-store-directory))
+        (copy-file original ende-factory-store-file)
+        (copy-file journal copy-journal)
+        (with-current-buffer (find-file-noselect external)
+          (goto-char (point-max))
+          ;; Only the *committed* config location rules out this copy.
+          (should (string-search "relocate" (error-message-string (should-error (ende-factory-submit) :type 'user-error))))
+          (should-not (org-entry-get nil ende-chat-id-property)))
+        (should (equal (ende-test--factory-ledger-bytes) (ende-test--factory-ledger-bytes original)))
+        (should (equal (ende-test--factory-ledger-bytes copy-journal) (ende-test--factory-ledger-bytes journal)))))))
+
+(ert-deftest ende-test/factory-storage-retries-after-live-writer ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (let ((writer (sqlite-open ende-factory-store-file)))
+        (unwind-protect
+            (progn
+              (sqlite-execute writer "BEGIN EXCLUSIVE")
+              (sqlite-execute writer "UPDATE factories SET state='busy'")
+              (should (string-search "locked" (error-message-string (should-error (ende-factory-submit) :type 'user-error))))
+              (should-not (org-entry-get nil ende-chat-id-property))
+              (should (equal '(("busy")) (sqlite-select writer "SELECT state FROM factories"))))
+          (sqlite-close writer)))
+      (let* ((id (save-current-buffer (ende-factory-submit))) (ticket (ende-factory-store-ticket id)))
+        (should (equal "stopped" (plist-get (plist-get ticket :settings) :state)))
+        (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))))))
 
 (ert-deftest ende-test/factory-storage-reopens-without-the-source-directory ()
   (ende-test--with-factory
