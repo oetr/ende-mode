@@ -272,7 +272,7 @@
                 "* Unrelated request\n:PROPERTIES:\n:ENDE_CHAT_ID: " blank "\n:END:\n")
         (save-buffer)
         (if (equal blank "")
-            (cl-letf (((symbol-function 'ende-factory-store-source-id)
+            (cl-letf (((symbol-function 'ende-factory-store-intake)
                        (lambda (&rest _) (ert-fail "Looked up a blank heading ID"))))
               (should-error (ende-factory-submit) :type 'user-error))
           (should-error (ende-factory-submit) :type 'user-error))
@@ -621,6 +621,72 @@
     (set-buffer-multibyte nil)
     (insert-file-contents-literally (or file ende-factory-store-file))
     (buffer-string)))
+
+(defun ende-test--factory-measure (function)
+  "Measure actual factory database opens, file copies and elapsed time of FUNCTION.
+Count SQLite ATTACH as a file open, not its in-memory host connection.
+Count opens of the copied ledger separately from opens of the original."
+  (let ((file (file-truename ende-factory-store-file))
+        (open (symbol-function 'sqlite-open)) (execute (symbol-function 'sqlite-execute))
+        (copy (symbol-function 'copy-file)) (opens 0) (scratch 0) (copies 0) destinations)
+    (cl-flet ((opened (path) (cond ((equal path file) (cl-incf opens)) ((member path destinations) (cl-incf scratch)))))
+      (cl-letf (((symbol-function 'sqlite-open)
+                 (lambda (&rest args) (opened (car args)) (apply open args)))
+                ((symbol-function 'sqlite-execute)
+                 (lambda (db sql &optional values)
+                   (when (and (string-prefix-p "ATTACH DATABASE" sql)
+                              (string-match "\\`file:\\(.*\\)[?]mode=" (car values)))
+                     (opened (url-unhex-string (match-string 1 (car values)))))
+                   (funcall execute db sql values)))
+                ((symbol-function 'copy-file)
+                 (lambda (from to &rest args)
+                   (when (member from (ende-file-sqlite-files file)) (push to destinations) (cl-incf copies))
+                   (apply copy from to args))))
+        (let* ((start (current-time)) (value (funcall function)) (seconds (float-time (time-since start))))
+          (list :value value :opens opens :copies copies :scratch-opens scratch :seconds seconds))))))
+
+(ert-deftest ende-test/factory-submit-bounds-real-ledger-opens-and-copies ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (cl-letf (((symbol-function 'ende-factory-store-ticket) (lambda (&rest _) (ert-fail "Reopened a receipt by ID"))))
+        (let (id)
+          (dolist (phase '(fresh retry missing-ack))
+            (when (eq phase 'missing-ack) (org-entry-delete nil ende-org-factory-ticket-property) (save-buffer))
+            (let* ((run (ende-test--factory-measure (lambda () (save-current-buffer (ende-factory-submit)))))
+                   (receipt (plist-get run :value)))
+              (should (= (if (eq phase 'fresh) 2 1) (plist-get run :opens)))
+              (should (zerop (plist-get run :copies)))
+              (if id (should (equal id receipt)) (setq id receipt))
+              (should (equal id (org-entry-get nil ende-org-factory-ticket-property))))))))))
+
+(ert-deftest ende-test/factory-submit-renders-the-winning-transaction ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max)) (org-entry-put nil ende-chat-id-property "shared") (save-buffer)
+      (let ((capture (symbol-function 'ende-factory-snapshot)))
+        (cl-letf (((symbol-function 'ende-factory-snapshot)
+                   (lambda (&rest args)
+                     ;; A separate writer really commits while capture is in
+                     ;; progress: the command cannot be holding a read lock.
+                     (ende-factory-store-accept "winner" (file-truename source) "shared" "Earlier"
+                                                '(:request "* Winning snapshot\n") '(:factory studio))
+                     (apply capture args))))
+          (should (equal "winner" (save-current-buffer (ende-factory-submit))))))
+      (should (equal "winner" (org-entry-get nil ende-org-factory-ticket-property)))
+      (with-current-buffer "*ende factory winner*" (should (string-search "* Winning snapshot" (buffer-string))))
+      (should (equal '("accepted") (mapcar #'car (plist-get (ende-factory-store-ticket "winner") :events)))))))
+
+(ert-deftest ende-test/factory-intake-rejects-proposed-id-already-in-ledger ()
+  (ende-test--with-factory
+    (ende-factory-store-accept "prior" (file-truename source) "collision" "Prior" '(:request "* Prior\n") '(:factory studio))
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (cl-letf (((symbol-function 'ende-chat--new-id) (lambda (_) "collision"))
+                ((symbol-function 'ende-factory-snapshot) (lambda (&rest _) (ert-fail "Captured despite a known collision"))))
+        (should-error (ende-factory-submit) :type 'user-error))
+      (should-not (org-entry-get nil ende-chat-id-property))
+      (should (equal '("prior") (mapcar #'car (ende-factory-store-tickets)))))))
 
 (ert-deftest ende-test/factory-persists-only-effective-grant-identities ()
   (ende-test--with-factory

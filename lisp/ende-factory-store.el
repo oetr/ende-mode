@@ -72,8 +72,10 @@ on a clean ledger to renew that proof before crash recovery is needed."
   (let ((connection (make-symbol "connection"))
         (committed (make-symbol "committed")))
     `(let ((,connection ,db) ,committed)
-       (unless (sqlite-transaction ,connection)
-         (user-error "Cannot start factory ledger transaction; check database access and retry"))
+       ;; Serialize the duplicate/approval decision with other writers from
+       ;; its first SELECT.  A real reader can still block the final commit.
+       (condition-case nil (sqlite-execute ,connection "BEGIN IMMEDIATE")
+         (sqlite-locked-error (user-error "Factory ledger locked; retry after the other transaction closes")))
        (unwind-protect
            (prog1 (progn ,@body)
              (unless (setq ,committed (sqlite-commit ,connection))
@@ -378,22 +380,44 @@ Never create, chmod, or roll back the original ledger or its sidecars."
   (unless (equal '((1)) (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list factory source)))
     (user-error "%s is no longer approved by factory %s" source factory)))
 
+(defun ende-factory-store--check-view-location (view sources roots)
+  "Check VIEW against SOURCES and the input's newly resolved ROOTS."
+  (let ((file (plist-get view :file)))
+    (ende-factory-store--check-location file (append sources (plist-get view :registered)) roots)
+    (when (and (plist-get view :hot)
+               (not (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file sources roots))))
+      (user-error "Factory recovery reservation changed; retry"))))
+
 (defun ende-factory-store--check-write-view (view sources roots)
   "Recheck VIEW's location, identity and live SQLite locks before writing."
   (let ((file (plist-get view :file)) (stamp (plist-get view :stamp)))
-    (ende-factory-store--check-location file (append sources (plist-get view :registered)) roots)
+    (ende-factory-store--check-view-location view sources roots)
     (ende-factory-store--check-probe file)
-    (when (plist-get view :hot)
-      (unless (and (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file sources roots))
-                   (condition-case err (progn (ende-factory-store--attached file "ro" #'ignore) nil)
-                     (ende-factory-store--needs-rollback (equal stamp (cadr err)))))
-        (user-error "Factory ledger changed during rollback checks; retry")))
+    (when (file-exists-p (concat file "-journal"))
+      (let ((hot (condition-case err (progn (ende-factory-store--attached file "ro" #'ignore) nil)
+                   (ende-factory-store--needs-rollback (cadr err)))))
+        (unless (equal hot (and (plist-get view :hot) stamp))
+          (user-error "Factory ledger changed during rollback checks; retry"))))
     (ende-factory-store--recovery-stamp file stamp)))
 
-(defun ende-factory-store--write (operation function sources roots &optional factory)
+(defun ende-factory-store--admitted-view (admission file source factory)
+  "Return ADMISSION's still-current view of FILE for SOURCE and FACTORY.
+A concurrent commit on the same ledger needs a new authorization probe;
+a replaced ledger must not receive the snapshot made for its predecessor."
+  (when admission
+    (let* ((view (plist-get admission :view)) (old (plist-get view :stamp))
+           (stamp (ende-factory-store--recovery-stamp file)))
+      (unless (and (equal file (plist-get view :file)) (equal source (plist-get admission :source))
+                   (assoc factory (plist-get admission :registrations))
+                   (equal (seq-take (car stamp) 2) (seq-take (car old) 2)))
+        (user-error "Factory intake identity or approval changed; retry"))
+      (when (equal old stamp) view))))
+
+(defun ende-factory-store--write (operation function sources roots &optional factory admission)
   "Call FUNCTION on checked storage for OPERATION, either register or intake.
 Only register may initialize.  Intake requires FACTORY to approve the
-first of SOURCES in the committed view.  ROOTS are forbidden directories."
+first of SOURCES in the committed view.  ROOTS are forbidden directories.
+Reuse a current ADMISSION from the command's already closed read scope."
   (unless (memq operation '(register intake)) (error "Invalid factory write operation"))
   (let* ((register (eq operation 'register))
          (file (ende-factory-store--file sources roots))
@@ -408,10 +432,11 @@ first of SOURCES in the committed view.  ROOTS are forbidden directories."
         (ende-factory-store--check-location file sources roots))
        (empty (ende-file-protect-sqlite file nil t))
        (t (ende-factory-store--check-write-view
-           (ende-factory-store--view file sources roots
-                                     (lambda (db view)
-                                       (unless register (ende-factory-store--require-approval db factory (car sources)))
-                                       view) register)
+           (or (ende-factory-store--admitted-view admission file (car sources) factory)
+               (ende-factory-store--view file sources roots
+                                         (lambda (db view)
+                                           (unless register (ende-factory-store--require-approval db factory (car sources)))
+                                           view) register))
            sources roots)))
       (cl-labels ((write-db (db)
                     (sqlite-execute db "PRAGMA foreign_keys=ON")
@@ -470,12 +495,16 @@ first of SOURCES in the committed view.  ROOTS are forbidden directories."
   "Return registered NAME's defaults if INPUT is approved, checking ROOTS."
   (or (ende-factory-store--read
        (lambda (db)
-             (when-let* ((row (car (sqlite-select db "SELECT config,defaults,state FROM factories WHERE name=?" (list name)))))
-               (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list name input))
-                 (user-error "%s is not an approved input for factory %s" input name))
-               (list :config (car row) :defaults (read (nth 1 row)) :state (nth 2 row))))
+         (when-let* ((row (car (sqlite-select db "SELECT config,defaults,state FROM factories WHERE name=?" (list name)))))
+           (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list name input))
+             (user-error "%s is not an approved input for factory %s" input name))
+           (ende-factory-store--registration-row row)))
        (list input) roots)
       (user-error "Unknown factory %s; register it with ende-factory-register" name)))
+
+(defun ende-factory-store--registration-row (row)
+  "Decode a registration ROW of config, defaults and state."
+  (list :config (car row) :defaults (read (nth 1 row)) :state (nth 2 row)))
 
 (defun ende-factory-store--source-id (db source heading)
   "Look up the immutable receipt for SOURCE and HEADING in DB."
@@ -486,49 +515,66 @@ first of SOURCES in the committed view.  ROOTS are forbidden directories."
   (ende-factory-store--read (lambda (db) (ende-factory-store--source-id db source heading))
                             (list source) roots))
 
-(defun ende-factory-store-accept (id source heading title snapshot settings &optional roots)
+(defun ende-factory-store-intake (source heading candidate)
+  "Read a full receipt or admission for SOURCE in one closed read scope.
+HEADING is a validated saved ID or nil.  CANDIDATE is a proposed new ID.
+No live connection escapes, and no source policy has yet been interpreted."
+  (let* ((sources (list source)) (file (ende-factory-store--file sources)))
+    (when (ende-factory-store--exists-p file)
+      (ende-factory-store--view
+       file sources nil
+       (lambda (db view)
+         (if-let* ((id (ende-factory-store--source-id db source (or heading candidate))))
+             (if heading (list :ticket (ende-factory-store--ticket db id))
+               (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
+           (list :source source :view view
+                 :registrations
+                 (mapcar (lambda (row) (cons (car row) (ende-factory-store--registration-row (cdr row))))
+                         (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state FROM factories f
+JOIN inputs i ON i.factory=f.name WHERE i.path=?" (list source))))))))))
+
+(defun ende-factory-store-accept (id source heading title snapshot settings &optional roots admission)
   "Accept SNAPSHOT and SETTINGS for ID, SOURCE, HEADING and TITLE exactly once.
-Return the committed ID, which can be the ID of a previous submission.
-ROOTS are project directories to exclude, not part of the receipt."
+Return the full committed ticket, possibly the winner of a concurrent intake.
+ROOTS exclude project directories; ADMISSION is the pre-capture decision."
   (let ((factory (symbol-name (plist-get settings :factory))))
     (ende-factory-store--write
-     'intake (lambda (db)
-         (ende-factory-store--with-transaction db
-           ;; Check approval in the write transaction as well as before capture.
-           (ende-factory-store--require-approval db factory source)
-           (if (= 1 (sqlite-execute
-                     db (concat "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?) "
-                                "ON CONFLICT(source,heading) DO NOTHING")
-                     (list id factory source heading title (plist-get snapshot :request)
-                           (ende-factory-store--encode (plist-get snapshot :context))
-                           (ende-factory-store--encode settings))))
-               (progn
-                 (dolist (record (plist-get snapshot :records))
-                   (sqlite-execute db "INSERT INTO records VALUES(?,?,?,?,?,?)" (cons id record)))
-                 (dolist (artifact (plist-get snapshot :artifacts))
-                   (sqlite-execute db "INSERT INTO artifacts VALUES(?,?,?,CAST(? AS BLOB))" (cons id artifact)))
-                 (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)"
-                                 (list id (format-time-string "%FT%T.%6NZ" nil t)))
-                 id)
-             (ende-factory-store--source-id db source heading))))
-     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots) factory)))
+     'intake
+     (lambda (db)
+       (ende-factory-store--with-transaction db
+         (let ((winner (ende-factory-store--source-id db source heading)))
+           (unless winner
+             (ende-factory-store--require-approval db factory source)
+             (sqlite-execute db "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?)"
+                             (list id factory source heading title (plist-get snapshot :request)
+                                   (ende-factory-store--encode (plist-get snapshot :context))
+                                   (ende-factory-store--encode settings)))
+             (dolist (record (plist-get snapshot :records))
+               (sqlite-execute db "INSERT INTO records VALUES(?,?,?,?,?,?)" (cons id record)))
+             (dolist (artifact (plist-get snapshot :artifacts))
+               (sqlite-execute db "INSERT INTO artifacts VALUES(?,?,?,CAST(? AS BLOB))" (cons id artifact)))
+             (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)"
+                             (list id (format-time-string "%FT%T.%6NZ" nil t))))
+           (ende-factory-store--ticket db (or winner id)))))
+     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots) factory admission)))
 
 (defun ende-factory-store-tickets ()
   "List receipt IDs, factory names and request titles, newest first."
   (ende-factory-store--read
    (lambda (db) (sqlite-select db "SELECT id,factory,title FROM tickets ORDER BY rowid DESC"))))
 
+(defun ende-factory-store--ticket (db id)
+  "Load the full receipt ID, including archived attachment metadata, from DB."
+  (when-let* ((row (car (sqlite-select db "SELECT source,heading,title,request,context,settings FROM tickets WHERE id=?" (list id)))))
+    (list :id id :source (nth 0 row) :heading-id (nth 1 row) :title (nth 2 row)
+          :request (nth 3 row) :context (read (nth 4 row)) :settings (read (nth 5 row))
+          :records (sqlite-select db "SELECT id,kind,provider,item_kind FROM records WHERE ticket=? ORDER BY id,kind" (list id))
+          :artifacts (sqlite-select db "SELECT path,media,length(data) FROM artifacts WHERE ticket=? ORDER BY path" (list id))
+          :events (sqlite-select db "SELECT kind,at FROM events WHERE ticket=? ORDER BY seq" (list id)))))
+
 (defun ende-factory-store-ticket (id)
   "Load ticket ID and its events, independent of all current sources."
-  (or (ende-factory-store--read
-       (lambda (db)
-             (when-let* ((row (car (sqlite-select db (concat "SELECT source,heading,title,request,context,settings "
-                                                             "FROM tickets WHERE id=?") (list id)))))
-               (list :id id :source (nth 0 row) :heading-id (nth 1 row) :title (nth 2 row)
-                     :request (nth 3 row) :context (read (nth 4 row)) :settings (read (nth 5 row))
-                     :records (sqlite-select db "SELECT id,kind,provider,item_kind FROM records WHERE ticket=? ORDER BY id,kind" (list id))
-                     :artifacts (sqlite-select db "SELECT path,media,length(data) FROM artifacts WHERE ticket=? ORDER BY path" (list id))
-                     :events (sqlite-select db "SELECT kind,at FROM events WHERE ticket=? ORDER BY seq" (list id))))))
+  (or (ende-factory-store--read (lambda (db) (ende-factory-store--ticket db id)))
       (user-error "No factory ticket with receipt %s" id)))
 
 (defun ende-factory-store-record (ticket id kind)

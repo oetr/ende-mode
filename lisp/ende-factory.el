@@ -149,13 +149,21 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
     (ende-factory-store-register name config (car data) paths (cdr data))
     (message "Registered stopped factory %s with %d approved input(s)" name (length paths))))
 
+(defun ende-factory--selected-name (environment)
+  "Return the factory selected by ENVIRONMENT, or report the missing choice."
+  (or (plist-get (plist-get environment :factory) :name)
+      (user-error "Select a factory with (factory NAME) in an ende block")))
+
 (defun ende-factory-inspection (environment)
   "Return effective factory and role identities for ENVIRONMENT in this input."
-  (let* ((settings (plist-get environment :factory))
-         (name (or (plist-get settings :name)
-                   (user-error "Select a factory with (factory NAME) in an ende block")))
+  (let* ((name (ende-factory--selected-name environment))
          (file (ende-factory--org-file buffer-file-name))
-         (registration (ende-factory-store-registration (symbol-name name) file (ende-factory--project-roots environment)))
+         (registration (ende-factory-store-registration (symbol-name name) file (ende-factory--project-roots environment))))
+    (ende-factory--settings environment file name registration)))
+
+(defun ende-factory--settings (environment file name registration)
+  "Combine ENVIRONMENT for FILE with factory NAME's approved REGISTRATION."
+  (let* ((settings (plist-get environment :factory))
          (defaults (plist-get registration :defaults))
          (roles (plist-get defaults :roles))
          (schedule (assq 'schedule roles))
@@ -268,7 +276,11 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
   "Open ID's immutable receipt, submitted Org subtree and context.
 This consults only private ticket storage; it does not visit or run the source."
   (interactive (list (ende-factory--read-ticket)))
-  (let* ((ticket (ende-factory-store-ticket id))
+  (ende-factory--show-ticket (ende-factory-store-ticket id)))
+
+(defun ende-factory--show-ticket (ticket)
+  "Display the already committed TICKET, without opening the ledger."
+  (let* ((id (plist-get ticket :id))
          (buffer (ende-owned-buffer nil (format "*ende factory %s*" id)
                                     'ende-factory--receipt-p #'special-mode)))
     (with-current-buffer buffer
@@ -363,19 +375,18 @@ whole input, including archived headings, regardless of narrowing."
         (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first")))
     id))
 
-(defun ende-factory--establish-id (file id input-roots)
-  "Keep validated ID or assign a fresh ID in FILE, checking INPUT-ROOTS."
+(defun ende-factory--establish-id (file id candidate)
+  "Keep validated ID or assign the ledger-checked CANDIDATE in FILE."
   (ende-factory--check-source-modtime)
   (if id id
     (unless (ende-factory--clean-source-p)
       (user-error "Save the input first so Ende can durably assign ENDE_CHAT_ID"))
-    (let ((new (ende-chat--new-id "question")))
-      (when (or (ende-factory--id-location new) (ende-factory-store-source-id file new input-roots))
-        (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
-      (atomic-change-group (org-entry-put nil ende-chat-id-property new) (save-buffer))
-      (unless (equal new (ende-factory--heading-id file))
-        (user-error "The source did not retain its assigned ENDE_CHAT_ID; check and save the input"))
-      new)))
+    (when (ende-factory--id-location candidate)
+      (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
+    (atomic-change-group (org-entry-put nil ende-chat-id-property candidate) (save-buffer))
+    (unless (equal candidate (ende-factory--heading-id file))
+      (user-error "The source did not retain its assigned ENDE_CHAT_ID; check and save the input"))
+    candidate))
 
 (defun ende-factory--acknowledge (heading id)
   "Optionally acknowledge committed ID on HEADING, never replacing source text."
@@ -391,35 +402,40 @@ whole input, including archived headings, regardless of narrowing."
           (save-buffer))))))
 
 (defun ende-factory--submit-heading ()
-  "Snapshot the current heading and return its durable receipt ID."
+  "Snapshot the current heading and return the committed ticket."
   (org-back-to-heading t)
   (let* ((file (ende-factory--org-file buffer-file-name))
          (heading (ende-factory--heading-id file))
-         ;; Receipt lookup is passive, even after a crash or revocation.
-         (id (and heading (ende-factory-store-source-id file heading))))
-    (unless id
+         (candidate (unless heading (ende-chat--new-id "question")))
+         (admission (ende-factory-store-intake file heading candidate))
+         (ticket (plist-get admission :ticket)))
+    (unless ticket
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
-      (unless (ende-factory-store-approved-p file)
+      (unless (plist-get admission :registrations)
         (user-error "Approve %s with ende-factory-register before submitting" file))
       (let* ((doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
              (env (ende-chat-config-resolve-environment
                    (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
              (roots (ende-factory--project-roots env))
-             (settings (ende-factory-inspection env))
-             (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
-             (snapshot (save-excursion (ende-factory-snapshot doc node))))
-        ;; Capture before source edits, save the identity before acceptance,
-        ;; and publish a receipt only after committing the whole snapshot.
-        (goto-char (org-element-property :begin node))
-        (setq heading (ende-factory--establish-id file heading roots)
-              id (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
-                                            (org-element-property :raw-value node) snapshot
-                                            (if git (plist-put settings :git git) settings) roots))))
-    (condition-case err (ende-factory--acknowledge heading id)
-      (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
-    id))
+             (name (ende-factory--selected-name env))
+             (registration (or (cdr (assoc (symbol-name name) (plist-get admission :registrations)))
+                               (user-error "%s is not an approved input for factory %s" file name))))
+        (ende-factory-store--check-view-location (plist-get admission :view) (list file) roots)
+        (let* ((settings (ende-factory--settings env file name registration))
+               (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
+               (snapshot (save-excursion (ende-factory-snapshot doc node))))
+          ;; No ledger connection spans parsing, capture, or saving the ID.
+          (goto-char (org-element-property :begin node))
+          (setq heading (ende-factory--establish-id file heading candidate)
+                ticket (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
+                                                  (org-element-property :raw-value node) snapshot
+                                                  (if git (plist-put settings :git git) settings) roots admission)))))
+    (let ((id (plist-get ticket :id)))
+      (condition-case err (ende-factory--acknowledge heading id)
+        (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err)))))
+    ticket))
 
 ;;;###autoload
 (defun ende-factory-submit ()
@@ -429,9 +445,9 @@ without a saved ENDE_CHAT_ID must be saved before submission.  This command
 never starts a factory, enqueues a job, or creates a checkout."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "Factory submission requires an Org heading"))
-  (let ((id (org-with-wide-buffer (ende-factory--submit-heading))))
-    (ende-factory-open-ticket id)
-    id))
+  (let ((ticket (org-with-wide-buffer (ende-factory--submit-heading))))
+    (ende-factory--show-ticket ticket)
+    (plist-get ticket :id)))
 
 (provide 'ende-factory)
 ;;; ende-factory.el ends here
