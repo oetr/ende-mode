@@ -586,7 +586,8 @@
                                 (factory-role work builder)))
               "** Queue\n*** Sibling\n" (ende-test--chat-config-block '((agent-config builder)))
               "*** Chosen\n" (ende-test--chat-config-block '((model "two")))
-              "Inspect here.\n** Outside queue\n"))
+              "Inspect here.\n** Outside queue\n"
+              "* Unrelated broken conversation\n:PROPERTIES:\n:ENDE_ROLE: unfinished\n:END:\n"))
     (save-window-excursion
       (let ((input (find-file source)))
         (ende-test--chat-goto "** Queue")

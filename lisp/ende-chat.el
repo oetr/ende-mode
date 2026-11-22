@@ -2391,11 +2391,11 @@ reference would obscure the inherited source at the reply destination."
 
 ;;;###autoload
 (defun ende-inspect-config-at-point ()
-  "Show the effective Ende configuration at point, regardless of narrowing."
+  "Show the selected conversation's effective configuration, even if narrowed."
   (interactive)
   (let* ((environment
           (org-with-wide-buffer
-           (let ((document (ende-chat--build-document)))
+           (let ((document (ende-chat--conversation-document)))
              (ende-chat-config-resolve-environment
               (ende-chat--document-tree document) (ende-chat--document-parent document)
               (ende-chat--headline-at-point document)))))
