@@ -277,7 +277,7 @@ SOURCES and ROOTS can only exclude this location."
          (trees (list (ende-factory-placement-true
                        (or (default-value 'ende-factory-store-directory)
                            (expand-file-name "ende" (default-value 'user-emacs-directory))))
-                      (file-name-directory (ende-factory-store--recovery-area file nil nil)))))
+                      (ende-factory-store--recovery-area file nil nil))))
     (lambda (named true)
       ;; A hard-linked input has no unique containing tree.  In particular,
       ;; even opening and closing the ledger as text can drop SQLite locks.
