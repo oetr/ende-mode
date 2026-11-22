@@ -181,14 +181,12 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
 
 (defun ende-factory--git-value (directory purpose &rest args)
   "Read a single, unambiguous Git value for PURPOSE in DIRECTORY using ARGS."
-  (let ((default-directory directory)
-        (process-environment (copy-sequence process-environment)))
-    (dolist (variable '("GIT_DIR" "GIT_WORK_TREE" "GIT_COMMON_DIR" "GIT_INDEX_FILE"
-                        "GIT_OBJECT_DIRECTORY" "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_NAMESPACE"))
-      (setenv variable nil))
-    (setenv "GIT_NO_LAZY_FETCH" "1")
-    (setenv "GIT_TERMINAL_PROMPT" "0")
-    (with-temp-buffer
+  (with-temp-buffer
+    (let ((default-directory (file-name-as-directory directory))
+          (process-environment (seq-remove (lambda (entry) (string-prefix-p "GIT_" entry))
+                                           process-environment)))
+      (setenv "GIT_NO_LAZY_FETCH" "1")
+      (setenv "GIT_TERMINAL_PROMPT" "0")
       (let* ((status (apply #'call-process "git" nil '(t t) nil "--no-optional-locks"
                             "-c" "core.warnAmbiguousRefs=true" args))
              (text (string-trim-right (buffer-string))))
