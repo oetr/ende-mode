@@ -173,15 +173,31 @@ can rule out a location, never grant one.  Receipt reads need neither."
       ;; and hard links for it and each sidecar, before opening the database.
       (expand-file-name (file-name-nondirectory file) directory))))
 
+(defun ende-factory-store--dd (file &rest operands)
+  "Read FILE with dd and OPERANDS in a SQLite-free process.
+On POSIX, closing *any* descriptor for the database in this process can
+drop another connection's SQLite locks.  In particular, do not supply
+FILE as `call-process' standard input: Emacs itself would open it."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (let ((default-directory (file-name-directory file))
+          (exec-path (seq-filter (lambda (dir) (and dir (file-name-absolute-p dir)))
+                                 (default-value 'exec-path)))
+          (process-environment (default-value 'process-environment))
+          (coding-system-for-write (or file-name-coding-system default-file-name-coding-system 'utf-8-unix))
+          (coding-system-for-read 'no-conversion))
+      (unless (equal 0 (apply #'call-process (or (executable-find "dd") (user-error "Factory I/O requires dd"))
+                              nil '(t nil) nil (concat "if=" file) operands))
+        (user-error "Cannot read factory storage: %s" file))
+      (buffer-string))))
+
 (defun ende-factory-store--initial-journal-p (file)
   "Whether FILE is SQLite's header-only journal for an empty database.
 No valid magic, no journaled pages, original size zero, one 512-byte
 sector.  Bytes 12..15 are SQLite's random checksum seed.  Leave anything
 ambiguous alone; SQLite itself handles locks and journal removal."
   (and (= 512 (file-attribute-size (file-attributes file)))
-       (let* ((bytes (with-temp-buffer
-                       (set-buffer-multibyte nil)
-                       (insert-file-contents-literally file nil 0 512) (buffer-string)))
+       (let* ((bytes (ende-factory-store--dd file "bs=512" "count=1"))
               (page (seq-reduce (lambda (n b) (+ (ash n 8) b)) (substring bytes 24 28) 0)))
          (and (equal (substring bytes 0 12) (make-string 12 0))
               (equal (substring bytes 16 24) (unibyte-string 0 0 0 0 0 0 2 0))
@@ -202,9 +218,8 @@ ambiguous alone; SQLite itself handles locks and journal removal."
                  (if (zerop size)
                      (and initialize (or (not (file-exists-p journal)) (ende-factory-store--initial-journal-p journal)))
                    (and (>= size 20)
-                        (equal (with-temp-buffer
-                                 (set-buffer-multibyte nil)
-                                 (insert-file-contents-literally file nil 18 20) (buffer-string)) "\1\1")))))
+                        (let ((header (ende-factory-store--dd file "bs=20" "count=1")))
+                          (and (= 20 (length header)) (equal (substring header 18) "\1\1")))))))
     (user-error "Use a private rollback-mode factory ledger; relocate with a consistent SQLite backup")))
 
 (define-error 'ende-factory-store--needs-rollback "Factory ledger needs SQLite recovery" 'user-error)
@@ -265,10 +280,8 @@ Clean registration obtains its coordinates from SQLite itself.  Never
 parse provisional rows, and never read or allocate an unbounded range."
   (when (and (> page 1) (<= 512 size 65536) (zerop (logand size (1- size)))
              (<= (* page size) (file-attribute-size (file-attributes file))))
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (insert-file-contents-literally file nil (* (1- page) size) (* page size))
-      (and (= size (buffer-size)) (secure-hash 'sha256 (current-buffer))))))
+    (let ((bytes (ende-factory-store--dd file (format "bs=%d" size) (format "skip=%d" (1- page)) "count=1")))
+      (and (= size (length bytes)) (secure-hash 'sha256 bytes)))))
 
 (defun ende-factory-store--seal (file area witness)
   "Bind names and identities of FILE and AREA to the registration WITNESS."
@@ -300,7 +313,6 @@ AREA.  A legacy multi-factory ledger needs each registration refreshed."
   (let* ((stamp (ende-factory-store--recovery-stamp file))
          (page (caar (sqlite-select db "SELECT rootpage FROM sqlite_master WHERE name='factory_witness'")))
          (size (caar (sqlite-select db "PRAGMA page_size")))
-         ;; Open and close the raw file *outside* our SQLite transaction.
          (witness (ende-factory-store--witness-page file page size)))
     (sqlite-execute db "BEGIN IMMEDIATE")
     (unwind-protect
@@ -368,8 +380,8 @@ SOURCES and ROOTS further restrict the pre-certified copy destination."
          (copy-journal (concat copy "-journal")))
     (unwind-protect
         (progn
-          (copy-file file copy)
-          (copy-file (concat file "-journal") copy-journal)
+          (ende-factory-store--dd file "bs=65536" (concat "of=" copy) "conv=excl")
+          (ende-factory-store--dd (concat file "-journal") "bs=65536" (concat "of=" copy-journal) "conv=excl")
           (ende-factory-store--recovery-stamp file stamp)
           ;; Ende uses one database.  A multi-database journal can name an
           ;; external super-journal; don't let a copy act on that filename.

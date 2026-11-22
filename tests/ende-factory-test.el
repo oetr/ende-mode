@@ -633,19 +633,21 @@
                 (should (equal (plist-get ticket :settings) summary))))))))))
 
 (defun ende-test--factory-ledger-bytes (&optional file)
-  "Read the disposable ledger or auxiliary FILE as raw bytes."
+  "Read the disposable ledger or auxiliary FILE without dropping Emacs locks."
   (with-temp-buffer
     (set-buffer-multibyte nil)
-    (insert-file-contents-literally (or file ende-factory-store-file))
+    (let ((coding-system-for-read 'no-conversion))
+      (should (equal 0 (call-process "cat" nil t nil (or file ende-factory-store-file)))))
     (buffer-string)))
 
 (defun ende-test--factory-measure (function)
   "Measure actual factory database opens, file copies and elapsed time of FUNCTION.
 Count SQLite ATTACH as a file open, not its in-memory host connection.
 Count opens of the copied ledger separately from opens of the original."
-  (let ((file (file-truename ende-factory-store-file))
+  (let* ((file (file-truename ende-factory-store-file)) (files (ende-file-sqlite-files file))
         (open (symbol-function 'sqlite-open)) (execute (symbol-function 'sqlite-execute))
-        (copy (symbol-function 'copy-file)) (opens 0) (scratch 0) (copies 0) destinations)
+        (call (symbol-function 'call-process)) (copy (symbol-function 'copy-file))
+        (opens 0) (scratch 0) (helpers 0) destinations)
     (cl-flet ((opened (path) (cond ((equal path file) (cl-incf opens)) ((member path destinations) (cl-incf scratch)))))
       (cl-letf (((symbol-function 'sqlite-open)
                  (lambda (&rest args) (opened (car args)) (apply open args)))
@@ -657,10 +659,19 @@ Count opens of the copied ledger separately from opens of the original."
                    (funcall execute db sql values)))
                 ((symbol-function 'copy-file)
                  (lambda (from to &rest args)
-                   (when (member from (ende-file-sqlite-files file)) (push to destinations) (cl-incf copies))
-                   (apply copy from to args))))
+                   (when (member from files) (push to destinations))
+                   (apply copy from to args)))
+                ((symbol-function 'call-process)
+                 (lambda (program &optional input output display &rest args)
+                   (when (and (equal "dd" (file-name-nondirectory program))
+                              (seq-some (lambda (path) (member (concat "if=" path) args)) files))
+                     (cl-incf helpers)
+                     (when-let* ((to (seq-find (lambda (arg) (string-prefix-p "of=" arg)) args)))
+                       (push (substring to 3) destinations)))
+                   (apply call program input output display args))))
         (let* ((start (current-time)) (value (funcall function)) (seconds (float-time (time-since start))))
-          (list :value value :opens opens :copies copies :scratch-opens scratch :seconds seconds))))))
+          (list :value value :opens opens :copies (length destinations) :destinations destinations
+                :scratch-opens scratch :helpers helpers :seconds seconds))))))
 
 (ert-deftest ende-test/factory-submit-bounds-real-ledger-opens-and-copies ()
   (ende-test--with-factory
@@ -1003,8 +1014,7 @@ Normally require successful exit; KILLED expects termination by signal."
   (ende-test--with-factory
     (let* ((second (expand-file-name "different-source" fixture))
            (external (expand-file-name "other.org" second))
-           (area (ende-factory-store--recovery-area ende-factory-store-file nil nil))
-           (copy (symbol-function 'copy-file)) destinations)
+           (area (ende-factory-store--recovery-area ende-factory-store-file nil nil)) destinations)
       (make-directory second)
       (copy-file other external)
       (ende-factory-register "second" config (list external))
@@ -1012,12 +1022,8 @@ Normally require successful exit; KILLED expects termination by signal."
       (with-current-buffer (find-file-noselect source)
         (goto-char (point-max))
         (let ((temporary-file-directory (file-name-as-directory second)))
-          (cl-letf (((symbol-function 'copy-file)
-                     (lambda (from to &rest args)
-                       (when (member from (ende-file-sqlite-files ende-factory-store-file))
-                         (push to destinations))
-                       (apply copy from to args))))
-            (save-current-buffer (ende-factory-submit)))))
+          (setq destinations (plist-get (ende-test--factory-measure (lambda () (save-current-buffer (ende-factory-submit))))
+                                        :destinations))))
       (should (>= (length destinations) 2))
       (dolist (to destinations) (should (file-in-directory-p to area)) (should-not (file-in-directory-p to second))))))
 
@@ -1050,8 +1056,9 @@ Normally require successful exit; KILLED expects termination by signal."
       ;; Even at the certified pathname, a replacement directory has no proof.
       (rename-file area (concat area "-old"))
       (with-file-modes #o700 (make-directory area))
-      (cl-letf (((symbol-function 'copy-file) (lambda (&rest _) (ert-fail "Copied bytes before proof"))))
-        (should-error (ende-factory-register "studio" config (list other)) :type 'user-error))
+      (should (zerop (plist-get (ende-test--factory-measure
+                                 (lambda () (should-error (ende-factory-register "studio" config (list other)) :type 'user-error)))
+                                :copies)))
       (should (equal before (mapcar #'ende-test--factory-ledger-bytes (list ende-factory-store-file journal)))))))
 
 (ert-deftest ende-test/factory-storage-in-place-restore-cannot-reuse-recovery-proof ()
@@ -1073,8 +1080,9 @@ Normally require successful exit; KILLED expects termination by signal."
       (should (equal identity (file-attribute-file-identifier (file-attributes original))))
       (let ((files (list original journal)) (print-level 1) (print-length 1))
         (let ((before (mapcar #'ende-test--factory-ledger-bytes files)))
-          (cl-letf (((symbol-function 'copy-file) (lambda (&rest _) (ert-fail "Copied on a stale proof"))))
-            (should-error (ende-factory-store-tickets) :type 'user-error))
+          (should (zerop (plist-get (ende-test--factory-measure
+                                     (lambda () (should-error (ende-factory-store-tickets) :type 'user-error)))
+                                    :copies)))
           (should (equal before (mapcar #'ende-test--factory-ledger-bytes files))))))))
 
 (ert-deftest ende-test/factory-storage-recertifies-all-roots-on-clean-migration ()
@@ -1109,6 +1117,34 @@ Normally require successful exit; KILLED expects termination by signal."
       (let* ((id (save-current-buffer (ende-factory-submit))) (ticket (ende-factory-store-ticket id)))
         (should (equal "stopped" (plist-get (plist-get ticket :settings) :state)))
         (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))))))
+
+(ert-deftest ende-test/factory-list-preserves-another-connections-process-locks ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (ende-factory-store-accept "known" (file-truename source) "id" "Title" '(:request "* Title") '(:factory studio))
+    (dolist (writer '(nil t))
+      (let ((holder (sqlite-open ende-factory-store-file)))
+        (unwind-protect
+            (cl-flet ((try-lock (held)
+                        (ende-test--factory-fresh
+                         fixture ende-factory-store-file
+                         `(let ((db (sqlite-open ende-factory-store-file)))
+                            (unwind-protect
+                                (progn
+                                  (sqlite-execute db "PRAGMA busy_timeout=0")
+                                  (cl-assert (eq ,held (condition-case nil
+                                                          (progn (sqlite-execute db ,(if writer "BEGIN IMMEDIATE" "BEGIN EXCLUSIVE")) nil)
+                                                        (sqlite-locked-error t)))))
+                              (sqlite-close db))))))
+              (sqlite-execute holder (if writer "BEGIN IMMEDIATE" "BEGIN"))
+              (sqlite-select holder "SELECT id FROM tickets")
+              (when writer (sqlite-execute holder "UPDATE factories SET state='busy'"))
+              (try-lock t)
+              (should (equal '("known") (mapcar #'car (ende-factory-store-tickets))))
+              (try-lock t)
+              (sqlite-rollback holder)
+              (try-lock nil))
+          (sqlite-close holder))))))
 
 (ert-deftest ende-test/factory-storage-hot-reads-and-strangers-do-not-recover-original ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
@@ -1180,10 +1216,14 @@ Normally require successful exit; KILLED expects termination by signal."
       (ende-test--factory-fresh
        fixture ende-factory-store-file
        `(let ((default-directory ,(file-name-as-directory dir)))
-          (cl-letf (((symbol-function 'process-file) (lambda (&rest _) (error "Unexpected VCS process")))
-                    ((symbol-function 'call-process) (lambda (&rest _) (error "Unexpected VCS process"))))
+          (let ((call (symbol-function 'call-process)))
+            (cl-letf (((symbol-function 'process-file) (lambda (&rest _) (error "Unexpected VCS process")))
+                      ((symbol-function 'call-process)
+                       (lambda (program &rest args)
+                         (when (member (file-name-nondirectory program) '("git" "hg" "svn")) (error "Unexpected VCS process"))
+                         (apply call program args))))
             (ende-factory-open-ticket ,id)
-            (cl-assert (string-search "* Request" (buffer-string)))))))))
+            (cl-assert (string-search "* Request" (buffer-string))))))))))
 
 (ert-deftest ende-test/factory-storage-default-with-documents-directly-in-home ()
   (ende-test--with-project (home)
