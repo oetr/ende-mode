@@ -335,14 +335,15 @@ SOURCES and ROOTS can only exclude this location."
     (unless (equal hash (secure-hash 'sha256 text)) (user-error "Damaged factory placement; re-register"))
     (read text)))
 
-(defun ende-factory-store--check-placements (file area hashes &optional live)
+(defun ende-factory-store--check-placements (file area hashes &optional live renewal)
   "Check FILE and AREA against certificates HASHES, never against raw DB rows.
-With LIVE also check the current documents outside any SQLite transaction."
+With LIVE check current documents outside any SQLite transaction.  RENEWAL
+is a separately revalidated replacement, only during explicit registration."
   (let ((ende-chat-config--check-input (and live (ende-factory-store--input-guard))) sources roots)
     (dolist (hash (delete-dups (copy-sequence hashes)))
       (let ((placement (or (ende-factory-store--placement file hash) (user-error "Missing factory placement; re-register"))))
         (when live
-          (condition-case failure (ende-factory-placement-check placement)
+          (condition-case failure (ende-factory-placement-check placement renewal)
             (file-error (user-error "Unavailable factory placement evidence; re-register (%s)" (error-message-string failure)))))
         (setq sources (nconc (ende-factory-placement-names placement :paths) sources)
               roots (nconc (ende-factory-placement-names placement :roots) roots))))
@@ -551,10 +552,12 @@ With LIVE also check the current placement of every applicable factory."
       (when live (ende-factory-store--check-placements file area hashes t))
       t)))
 
-(defun ende-factory-store--placement-rows (db)
+(defun ende-factory-store--placement-rows (db &optional legacy)
   "Read the complete committed per-factory placement references on DB."
-  (let ((rows (nreverse (sqlite-select db "SELECT f.name,r.location,p.digest FROM factories f
-LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p ON p.factory=f.name UNION ALL SELECT NULL,NULL,NULL"))))
+  (let ((rows (nreverse (sqlite-select db (concat (if (memq legacy '(1 2)) "SELECT name,NULL,NULL FROM factories"
+                                                    "SELECT f.name,r.location,p.digest FROM factories f
+LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p ON p.factory=f.name")
+                                                  " UNION ALL SELECT NULL,NULL,NULL")))))
     (unless (equal (pop rows) '(nil nil nil)) (user-error "Incomplete factory placement read"))
     rows))
 
@@ -816,7 +819,12 @@ A numeric predecessor is a legacy schema: do not upgrade it before approval."
         (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (list next))))
     (list before next)))
 
-(defun ende-factory-store--candidate (db file area row transition sources roots)
+(defun ende-factory-store--approval-proofs (file rows row)
+  "Return the old and proposed certificate sets for FILE's ROWS and new ROW."
+  (list (ende-factory-store--certificates file rows (cadr row))
+        (ende-factory-store--certificates file (cons row (assoc-delete-all (car row) rows)) (cadr row))))
+
+(defun ende-factory-store--candidate (db file area row transition sources roots proofs)
   "Publish both placements for TRANSITION before changing approvals on DB.
 ROW is the candidate certification.  Check FILE and AREA against SOURCES
 and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
@@ -825,20 +833,18 @@ and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
       (user-error "Concurrent factory migration; retry"))
     (ende-factory-store--generation-schema db)
     (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (cdr transition)))
-  (pcase-let* ((`(,before ,next) transition) (`(,name ,key ,digest) row)
-               (rows (ende-factory-store--placement-rows db))
-               (old (ende-factory-store--certificates file rows key))
-               (new (ende-factory-store--certificates file (cons row (assoc-delete-all name rows)) key))
+  (pcase-let* ((`(,before ,next) transition) (`(,old ,new) proofs)
                (registered (append sources (ende-factory-store--registrations db))))
     (unless (and (equal (if (integerp before) "legacy" before) (ende-factory-store--generation db))
+                 (equal proofs (ende-factory-store--approval-proofs file (ende-factory-store--placement-rows db) row))
                  (equal (list (list next)) (sqlite-select db "SELECT nonce FROM factory_prepared")))
       (user-error "Concurrent factory registration; retry"))
-    (unless (member digest new) (user-error "Missing candidate placement certificate; retry registration"))
+    (unless (member (nth 2 row) new) (user-error "Missing candidate placement certificate; retry registration"))
     (ende-factory-store--record-path file 'stable)
     (ende-factory-store--check-location file registered roots)
     (unless (equal area (ende-factory-store--recovery-area file registered roots)) (user-error "Factory recovery location changed; retry"))
     (ende-factory-store--seal-file area)
-    (ende-factory-store--check-placements file area (remq :uncertified new))
+    (ende-factory-store--check-placements file area (remq :uncertified (append old new)))
     (unless (memq :uncertified new)
       (make-directory area t)
       (ende-factory-store--recovery-area file registered roots)
@@ -880,17 +886,21 @@ Return nil on success, or a cleanup diagnostic if approval already committed."
         (ende-factory-store--write
          'register
          (lambda (db)
-           (let ((transition (ende-factory-store--prepare db file))
-                 (digest (ende-factory-store--save-placement file placement)))
+           (let* ((transition (ende-factory-store--prepare db file))
+                  (row (list name key (ende-factory-store--save-placement file placement)))
+                  (proofs (ende-factory-store--approval-proofs file (ende-factory-store--placement-rows db (car transition)) row)))
+             (ende-factory-store--check-placements file area (remq :uncertified (cadr proofs)) t)
+             (ende-factory-store--check-placements file area (remq :uncertified (cl-set-difference (car proofs) (cadr proofs) :test #'equal))
+                                                   t placement)
              (ende-factory-store--with-transaction db
-               (ende-factory-store--candidate db file area (list name key digest) transition sources roots)
+               (ende-factory-store--candidate db file area row transition sources roots proofs)
                (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
                                           "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
                                (list name config (ende-factory-store--encode defaults)))
                (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
                (dolist (input inputs) (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
                (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
-               (sqlite-execute db "INSERT OR REPLACE INTO factory_placement VALUES(?,?)" (list name digest))
+               (sqlite-execute db "INSERT OR REPLACE INTO factory_placement VALUES(?,?)" (list name (nth 2 row)))
                (sqlite-execute db "DELETE FROM factory_witness")
                ;; A receipt can win just before re-registration.  Keep the
                ;; predecessor in the same commit, not in restorable path metadata.

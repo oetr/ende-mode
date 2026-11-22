@@ -120,8 +120,10 @@ CONFIG-ENV is called with the very document environment used for certification."
   "Return selected and canonical names from PLACEMENT's bindings under KEY."
   (delete-dups (cl-loop for binding in (plist-get placement key) append (list (car binding) (cadr binding)))))
 
-(defun ende-factory-placement-check (placement)
-  "Revalidate registered PLACEMENT, without resolving any config imports."
+(defun ende-factory-placement-check (placement &optional renewal)
+  "Revalidate registered PLACEMENT, without resolving any config imports.
+At clean registration, RENEWAL has already checked its explicitly selected
+documents and imports.  Their old byte digests need not match new policy."
   (unless (ende-factory-placement-current-p placement)
     (user-error "Factory certificate lacks selected path bases; re-register"))
   (let ((process-environment (default-value 'process-environment)))
@@ -134,15 +136,18 @@ CONFIG-ENV is called with the very document environment used for certification."
                        (equal b (ende-factory-placement-binding raw (cadr b) (eq key :roots) base)))
             (user-error "Factory source or checkout tree changed; re-register"))))))
   (pcase-dolist (`(,file ,all . ,digests) (plist-get placement :documents))
-    (ende-factory-placement--inspect file all nil digests))
+    (unless (cl-some (lambda (doc) (and (or (not all) (cadr doc)) (equal file (car doc))))
+                     (plist-get renewal :documents))
+      (ende-factory-placement--inspect file all nil digests)))
   ;; Only read these literal endpoints, after checking the bindings above.
   ;; A new edge necessarily changes an authored block or an import digest.
   (pcase-dolist (`(,_ ,named ,file ,hash) (plist-get placement :imports))
-    (when ende-chat-config--check-input (funcall ende-chat-config--check-input named file))
-    (with-temp-buffer
-      (insert-file-contents-literally file nil 0 (1+ ende-chat-config--max-import-bytes))
-      (unless (equal hash (secure-hash 'sha256 (current-buffer)))
-        (user-error "Factory import changed in %s; re-register" file)))))
+    (unless (cl-find named (plist-get renewal :imports) :key #'cadr :test #'equal)
+      (when ende-chat-config--check-input (funcall ende-chat-config--check-input named file))
+      (with-temp-buffer
+        (insert-file-contents-literally file nil 0 (1+ ende-chat-config--max-import-bytes))
+        (unless (equal hash (secure-hash 'sha256 (current-buffer)))
+          (user-error "Factory import changed in %s; re-register" file))))))
 
 (provide 'ende-factory-placement)
 ;;; ende-factory-placement.el ends here
