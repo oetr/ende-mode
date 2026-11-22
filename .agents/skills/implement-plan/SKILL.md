@@ -9,17 +9,20 @@ Start from the user's agreed goal and constraints. If you cannot tell which plan
 
 ## Implementation
 
-Spawn an agent to implement user request, and wait until it's done before continuing.
+Spawn an implementation agent with the agreed plan, the user's constraints, the starting commit, and the instructions below for code, checks, and commits. Ask it to report its commit hashes and check results; wait for it to finish before continuing.
+
 Inspect relevant code, callers, and tests. Within the user's instructions and permissions, make the decisions needed to deliver the outcome. A dependency, UX change, or change in another subsystem need not have been spelled out in the plan. Give reviewers the reason for consequential decisions, including work beyond the plan; leave unrelated work alone.
 
-Favor maintainability above all: use idiomatic, readable code with reasonable cost. Elegance means a direct solution rather than a convoluted one. Update current callers instead of keeping obsolete paths, aliases, or representations for compatibility's sake. Keep help strings accurate; comment only where a non-obvious reason matters. Do not write or edit docs, READMEs, or changelogs unless explicitly asked. Explain the current design, not its history.
+Put maintainability first. Choose a direct, idiomatic solution that is easy to read and efficient for realistic inputs. Update affected callers and remove superseded paths, aliases, and representations rather than keeping them for backward compatibility.
 
-Work through the whole plan in independently verifiable slices. Check each slice before committing it, with its tests alongside it. A plan will usually yield several small, meaningful commits, not one final dump or one commit per file. Use short, human-readable imperative subjects. Work locally on the current checkout; do not stage unrelated changes, push, open a PR, or merge unless asked.
+Keep help strings accurate. Comment only when the reason for a decision matters and isn't clear from the code; state just that reason. Describe the current design, not its history. Do not write or edit docs, READMEs, or changelogs.
+
+Work through the plan in small, independently verifiable slices. Once a slice passes its checks, commit it with any tests it needs before starting the next. Group changes by intent, not by file; don't save a multi-step plan for one final commit. Keep messages short and specific: an imperative subject in plain language is usually enough. Work locally on the current checkout; do not stage unrelated changes, push, open a PR, or merge unless asked.
 
 ## Implementor checks
 
-- Exercise the behavior changed by each slice. Keep permanent tests few and purposeful: a clear setup, an observable contract, and a meaningful edge case when warranted. The test should survive an incidental implementation change and fail on the regression it claims to catch. Don't derive the expected result with the operation under test. For example, a context test can look for the configured prompt in the actual assembled context instead of pinning fragments of its wording. Add no test if existing coverage already catches the regression.
-- When Ende's reload behavior can be affected, especially by new modules or changed `require` edges, use a disposable Emacs with the pre-change code loaded. Run `ende-reload` against the changed sources and exercise the affected behavior. A cold start of the new code is not this check. Never reload the user's running Emacs.
+- Exercise the behavior changed by each slice. Add no permanent test where existing coverage suffices. For a meaningful gap, test the general rule with a representative input and a precise, observable outcome. Derive the expectation from the contract, not from the operation under test. For example, check that the configured prompt reaches the assembled context rather than pinning fragments of its wording. The test should survive a harmless refactor. Add another case only for a distinct behavior or failure mode.
+- When Ende's loaded code or `require` graph changes, use a disposable Emacs with the pre-change code loaded. Run `ende-reload` against a temporary copy of the changed sources and exercise the affected behavior. If Ende requires a new project file, update the reload path as needed and verify that a second reload in the same session picks up an edit to that already-loaded file. A cold start is not a reload check. Never reload the user's running Emacs.
 - Run the full suite at the end (`make check` in Ende). Keep the actual results of focused checks, the full run, and the reload check for the report. Distinguish a failed check from one not run; neither is a pass.
 
 ## Independent review
@@ -42,7 +45,7 @@ Give each reviewer a self-contained brief: the original goal, constraints and in
 - **Maintainability (quality):** How easily can the current design be changed safely?
 - **Elegance (quality):** Is the solution direct, without needless special cases or machinery?
 - **Efficiency (quality):** Is the cost reasonable for realistic inputs? Distinguish measured cost from inference.
-- **Test adequacy (quality):** Would existing and new tests catch meaningful regressions without pinning incidental details?
+- **Test adequacy (quality):** Would existing and new tests catch meaningful regressions without pinning incidental details? Judge coverage by the behavior it protects, not the number of tests. Before calling for another case, name a regression the current coverage would miss.
 
 Score every assigned metric from 1 to 5 and explain the score with evidence. For quality, 1 is deficient, 3 adequate, and 5 strong. For impact, 1 means none and 5 far-reaching: rate the extent, not whether the change is good. A requested UX change can have high impact without being a finding. Do not average quality and impact into an overall grade.
 
