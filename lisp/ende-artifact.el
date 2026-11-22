@@ -738,7 +738,7 @@ ATTACHMENTS includes ordinary user file links.  No files are read or written."
       (_ (error "Unsupported attachment source")))))
 
 (defvar ende-artifact--record-image-link nil
-  "Optional capture function for an authored link target and its resolved image path.")
+  "Optional function to capture a link target and its resolved image path.")
 
 (defun ende-artifact-content (text &optional resolve-file defer-threshold)
   "Read safe TEXT into ordered parts without altering its source.

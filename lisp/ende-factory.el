@@ -33,13 +33,9 @@
 (require 'ende-agent)
 (require 'ende-chat)
 (require 'ende-factory-store)
+(require 'ende-factory-source)
 (require 'ende-factory-snapshot)
 (require 'org-id)
-
-(defcustom ende-factory-tag-submitted nil
-  "When non-nil, also mark safely acknowledged headings :factory_submitted:.
-Tags never submit tickets."
-  :type 'boolean :group 'ende)
 
 (defvar-local ende-factory--receipt-p nil
   "Non-nil in a buffer owned by the factory receipt viewer.")
@@ -330,69 +326,11 @@ This consults only private ticket storage; it does not visit or run the source."
         (goto-char (point-min))))
     (pop-to-buffer buffer)))
 
-(defun ende-factory--clean-source-p ()
-  "Whether writing acknowledgement metadata can safely save just that change."
-  (and (not buffer-read-only) (not (buffer-modified-p))
-       (verify-visited-file-modtime (current-buffer)) (file-writable-p buffer-file-name)))
-
-(defun ende-factory--check-source-modtime ()
-  "Refuse intake from a stale visiting buffer."
-  (unless (verify-visited-file-modtime (current-buffer))
-    (user-error "Factory input changed on disk; reconcile it before submitting")))
-
-(defun ende-factory--local-id ()
-  "Read only this heading's local factory UUID."
-  (when-let* ((id (org-entry-get nil ende-org-factory-id-property)))
-    (unless (and (equal id (downcase id))
-                 (string-match-p (rx string-start (= 8 xdigit) (= 3 (seq "-" (= 4 xdigit))) "-" (= 12 xdigit) string-end) id))
-      (user-error "ENDE_FACTORY_ID must be a lowercase UUID; correct it or remove it and save"))
-    id))
-
-(defun ende-factory--require-clean-source ()
-  "Require a clean writable source before assigning a new UUID."
-  (unless (ende-factory--clean-source-p)
-    (user-error "Save the input first so Ende can durably assign ENDE_FACTORY_ID")))
-
-(defun ende-factory--establish-id (file id fresh)
-  "Verify ID in saved FILE, first assigning it to the heading when FRESH."
-  (ende-factory--check-source-modtime)
-  (when fresh
-    (ende-factory--require-clean-source)
-    (when (ende-factory--local-id) (user-error "Factory heading changed during intake; retry"))
-    (atomic-change-group (org-entry-put nil ende-org-factory-id-property id) (save-buffer)))
-  (let ((position (unless (buffer-modified-p) (save-excursion (org-back-to-heading t) (point))))
-        (coding buffer-file-coding-system))
-    (unless (and (equal id (ende-factory--local-id))
-                 (with-temp-buffer
-                   (let ((coding-system-for-read coding)) (insert-file-contents file))
-                   (ende-factory-placement-org-mode)
-                   (if position
-                       (progn (goto-char position) (and (org-at-heading-p) (equal id (org-entry-get nil ende-org-factory-id-property))))
-                     ;; Edits can shift positions.  Copies of a saved UUID denote the same ticket.
-                     (catch 'saved
-                       (org-map-region (lambda () (when (equal id (org-entry-get nil ende-org-factory-id-property)) (throw 'saved t)))
-                                       (point-min) (point-max))
-                       nil))))
-      (user-error "ENDE_FACTORY_ID is not saved on the input heading; save the input first"))))
-
-(defun ende-factory--acknowledge (id)
-  "Optionally acknowledge committed ID without saving unrelated edits."
-  (when (and (ende-factory--clean-source-p) (equal id (ende-factory--local-id)))
-    (let ((receipt (org-entry-get nil ende-org-factory-ticket-property))
-          (tag (and ende-factory-tag-submitted (not (member "factory_submitted" (org-get-tags nil t))))))
-      (when (and receipt (not (equal receipt id)))
-        (user-error "Source already records a different receipt: %s" receipt))
-      (when (or (not receipt) tag)
-        (atomic-change-group
-          (org-entry-put nil ende-org-factory-ticket-property id)
-          (when tag (org-toggle-tag "factory_submitted" 'on))
-          (save-buffer))))))
-
 (defun ende-factory--submit-heading ()
   "Snapshot the current heading and return the committed ticket."
   (org-back-to-heading t)
-  (ende-factory--check-source-modtime)
-  (let* ((saved (ende-factory--local-id)) (id (or saved (downcase (org-id-uuid))))
+  (ende-factory-source-check-modtime)
+  (let* ((saved (ende-factory-source-id)) (id (or saved (downcase (org-id-uuid))))
          (file (ende-factory--source-file))
          (admission (ende-factory-store-intake file id))
          (ticket (plist-get admission :ticket)))
@@ -402,8 +340,8 @@ This consults only private ticket storage; it does not visit or run the source."
         (user-error "Approve %s with ende-factory-register before submitting" file))
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
-      (unless saved (ende-factory--require-clean-source))
-      (let* ((doc (ende-chat--conversation-document))
+      (unless saved (ende-factory-source-require-clean))
+      (let* ((tick (buffer-chars-modified-tick)) (doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
              (config (ende-factory--configuration doc node file (plist-get admission :registrations)))
              (settings (plist-get config :settings))
@@ -411,11 +349,11 @@ This consults only private ticket storage; it does not visit or run the source."
              (snapshot (save-excursion (ende-factory-snapshot doc node))))
         ;; No ledger connection spans parsing, capture, or saving the ID.
         (goto-char (org-element-property :begin node))
-        (ende-factory--establish-id file id (not saved))
+        (ende-factory-source-establish file id (not saved) tick)
         (setq ticket (ende-factory-store-accept id file (org-element-property :raw-value node) snapshot
                                                 (if git (plist-put settings :git git) settings)
                                                 (plist-get config :policies) (plist-get config :registration)))))
-    (condition-case err (ende-factory--acknowledge id)
+    (condition-case err (ende-factory-source-acknowledge id)
       (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
     ticket))
 

@@ -30,6 +30,7 @@
 
 (require 'ende-test-helpers)
 (require 'ende-chat-test-helpers)
+(require 'ende-lock-test-helpers)
 (require 'ende-factory)
 
 (defconst ende-test--factory-png
@@ -41,6 +42,7 @@
   (declare (indent 0) (debug body))
   `(ende-test--with-project (fixture)
      (let* ((dir (expand-file-name "source" fixture))
+            (user-emacs-directory (expand-file-name "emacs/" fixture))
             (ende-factory-store-directory (expand-file-name "private" fixture))
             (ende-factory-store-file (expand-file-name "ledger.sqlite3" ende-factory-store-directory))
             (config (expand-file-name "factory.org" dir)) (source (expand-file-name "requests.org" dir))
@@ -319,6 +321,83 @@
           (should (equal (mapcar #'car (ende-factory-store-tickets)) (list id)))
           (should (equal (mapcar #'car (plist-get (ende-factory-store-ticket id) :events)) '("accepted"))))))))
 
+(ert-deftest ende-test/factory-failed-commit-retry-preserves-exact-authored-subtree ()
+  (ende-test--with-factory
+    (dolist (request (list "* Heading only" "* Whitespace   \n \t\nλ  \n\n** Child\nlast line  "
+                           "* Empty authored drawer\n:PROPERTIES:\n:END:\n\nBody\n\n"
+                           "* Planning\nSCHEDULED: <2026-04-17 Fri>\n:PROPERTIES:\n:OWNER:  keep me\n:END:\n\nText  "
+                           (format "* Authored ID\n:PROPERTIES:\n:ENDE_FACTORY_ID: %s\n:END:\n" (org-id-uuid))))
+      (with-temp-file source (insert (ende-test--chat-config-block '((factory studio))) request))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-min)) (re-search-forward "^\\* ")
+        (ende-test--factory-expect-blocked-commit #'ende-factory-submit)
+        (kill-buffer (current-buffer)))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-min)) (re-search-forward "^\\* ")
+        (let ((ticket (ende-factory-store-ticket (save-current-buffer (ende-factory-submit)))))
+          (should (equal request (plist-get ticket :request))))
+        (kill-buffer (current-buffer))))))
+
+(ert-deftest ende-test/factory-stale-saved-text-blocks-uuid-even-with-matching-modtime ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (let ((capture (symbol-function 'ende-factory-snapshot)) (time (visited-file-modtime))
+            (replacement (string-replace "* Request" "* REQUEST" (buffer-string))))
+        (cl-letf (((symbol-function 'ende-factory-snapshot)
+                   (lambda (&rest args)
+                     (prog1 (apply capture args)
+                       (with-temp-file source (insert replacement)) (set-file-times source time)))))
+          (should (string-search "changed on disk" (error-message-string (should-error (ende-factory-submit))))))
+        (should-not (org-entry-get nil ende-org-factory-id-property)) (should-not (ende-factory-store-tickets))
+        (should (equal replacement (with-temp-buffer (insert-file-contents source) (buffer-string))))))))
+
+(ert-deftest ende-test/factory-conflicting-properties-do-not-reopen-a-preaccepted-ticket ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max)) (save-current-buffer (ende-factory-submit))
+      (org-entry-put nil ende-org-factory-ticket-property (org-id-uuid))
+      (cl-letf (((symbol-function 'ende-factory--show-ticket) (lambda (_) (ert-fail "Displayed a conflicting receipt"))))
+        (should (string-search "disagree" (error-message-string (should-error (ende-factory-submit)))))
+        (should (buffer-modified-p)) (save-buffer)
+        (should (string-search "disagree" (error-message-string (should-error (ende-factory-submit)))))))))
+
+(ert-deftest ende-test/factory-two-processes-race-to-assign-the-first-id ()
+  (ende-test--with-factory
+    (let* ((lisp (file-name-directory (locate-library "ende.el")))
+           (form `(progn
+                    (add-to-list 'load-path ,lisp)
+                    (setq user-emacs-directory ,user-emacs-directory auth-sources nil load-prefer-newer t)
+                    (require 'ende-factory)
+                    (setq ende-factory-store-file ,ende-factory-store-file ende-factory-store-directory ,ende-factory-store-directory)
+                    (with-current-buffer (find-file-noselect ,source)
+                      (goto-char (point-max)) (cl-assert (not (ende-factory-source-id)))
+                      (let ((establish (symbol-function 'ende-factory-source-establish)))
+                        (cl-letf (((symbol-function 'ende-factory-source-establish)
+                                   (lambda (&rest args) (princ "ready-to-assign\n") (read) (apply establish args))))
+                          (condition-case err (princ (format "accepted: %s\n" (ende-factory-submit)))
+                            (user-error (princ (format "stopped: %s\n" (error-message-string err))))))))
+                    (princ "submission-finished\n")))
+           processes)
+      (unwind-protect
+          (progn
+            (dotimes (_ 2) (push (ende-lock-test--start form) processes))
+            (dolist (process processes) (ende-lock-test--await process "ready-to-assign"))
+            (dolist (process processes) (process-send-string process "t\n"))
+            (dolist (process processes) (ende-lock-test--await process "submission-finished"))
+            (let* ((tickets (ende-factory-store-tickets)) (id (caar tickets)) accepted)
+              (should (= 1 (length tickets)))
+              (dolist (process processes)
+                (let ((output (with-current-buffer (process-buffer process) (buffer-string))))
+                  (if (string-search (concat "accepted: " id) output) (setq accepted t)
+                    (should (string-match-p "stopped: Factory \\(input changed on disk\\|source metadata is busy\\)" output)))))
+              (should accepted)
+              (with-current-buffer (find-file-noselect source)
+                (goto-char (point-max)) (should (equal id (ende-factory-source-id)))
+                (should (equal id (org-entry-get nil ende-org-factory-ticket-property))))
+              (should (equal '("accepted") (mapcar #'car (plist-get (ende-factory-store-ticket id) :events))))))
+        (mapc #'ende-lock-test--stop processes)))))
+
 (ert-deftest ende-test/factory-intake-rechecks-concurrent-revocation ()
   (ende-test--with-factory
     (let ((capture (symbol-function 'ende-factory-snapshot)))
@@ -343,7 +422,7 @@
       (with-current-buffer (find-file-noselect source)
         (ende-test--chat-goto "* Request") (setq context (ende-chat-context-at-point))
         (setq id (catch 'interrupted
-                   (cl-letf (((symbol-function 'ende-factory--acknowledge) (lambda (receipt) (throw 'interrupted receipt))))
+                   (cl-letf (((symbol-function 'ende-factory-source-acknowledge) (lambda (receipt) (throw 'interrupted receipt))))
                      (ende-factory-submit))))
         (should (equal id (org-entry-get nil ende-org-factory-id-property)))
         (should-not (org-entry-get nil ende-org-factory-ticket-property)) (should-not (org-entry-get nil ende-chat-id-property))

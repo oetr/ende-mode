@@ -31,6 +31,7 @@
 ;;; Code:
 
 (require 'ende-chat)
+(require 'ende-factory-source)
 
 (defun ende-factory-snapshot--record (doc node images)
   "Capture records referenced by NODE in DOC, archiving retained IMAGES."
@@ -68,7 +69,7 @@
         (puthash path (ende-artifact-snapshot path expected) images))))
 
 (defun ende-factory-snapshot--capture-publications (request result id images)
-  "Archive the verified publications for image REQUEST and RESULT with ID in IMAGES."
+  "Archive verified images from execution ID's REQUEST and RESULT in IMAGES."
   (let* ((record (ende-tool-store--decode-payload result id 'result))
          (envelope (condition-case nil (ende-protocol-json-read-string (gethash "content" record))
                      (json-parse-error nil))))
@@ -156,7 +157,7 @@ Ancestors of the approved Org file are already resolved by the source visit."
 (defun ende-factory-snapshot (doc node)
   "Capture NODE's subtree, context, referenced records and images from DOC."
   (let* ((begin (org-element-property :begin node)) (end (org-element-property :end node))
-         (request (buffer-substring-no-properties begin end))
+         (request (ende-factory-source-request begin end))
          (images (make-hash-table :test #'equal))
          (links (make-hash-table :test #'equal))
          (ende-artifact--record-image-link (lambda (link path)
