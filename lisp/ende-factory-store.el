@@ -111,7 +111,7 @@ With CREATE :probe, merely return :empty for an initializable database."
           (sqlite-execute db (concat "CREATE TABLE artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), "
                                      "path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"))
           (sqlite-execute db (format "PRAGMA application_id=%d" ende-factory-store--application-id))
-          (sqlite-execute db "PRAGMA user_version=1"))))
+          (ende-factory-store--generation-schema db))))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
 
 (defalias 'ende-factory-store--local-truename #'ende-factory-placement-true)
@@ -562,16 +562,14 @@ LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p O
   (or (caar (sqlite-select db "SELECT active FROM factory_generation WHERE id=1")) (user-error "Missing factory generation")))
 
 (defun ende-factory-store--generation-schema (db)
-  "Ensure DB can stage a nonce WITHOUT changing approvals or activating it."
-  (unless (equal '((4)) (sqlite-select db "PRAGMA user_version"))
-    (ende-factory-store--with-transaction db
-      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
-      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
-      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_witness (nonce BLOB NOT NULL)")
-      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_prepared (nonce TEXT NOT NULL)")
-      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_generation (id INTEGER PRIMARY KEY CHECK(id=1), active TEXT NOT NULL)")
-      (sqlite-execute db "INSERT OR IGNORE INTO factory_generation VALUES(1,'legacy')")
-      (sqlite-execute db "PRAGMA user_version=4"))))
+  "Install generation tables in DB's initialization or approval transaction."
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_witness (nonce BLOB NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_prepared (nonce TEXT NOT NULL)")
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_generation (id INTEGER PRIMARY KEY CHECK(id=1), active TEXT NOT NULL)")
+  (sqlite-execute db "INSERT OR IGNORE INTO factory_generation VALUES(1,'legacy')")
+  (sqlite-execute db "PRAGMA user_version=4"))
 
 (defun ende-factory-store--settle (db file active)
   "Settle an already confirmed ACTIVE transition on DB for FILE.
@@ -587,7 +585,9 @@ candidate throughout both the nonce commit and durable stable publication."
         (sqlite-execute db "INSERT INTO factory_witness SELECT randomblob(32) WHERE NOT EXISTS (SELECT 1 FROM factory_witness)"))
       (ende-factory-store--with-transaction db
         (unless (and (equal active (ende-factory-store--generation db)) (equal next (ende-factory-store--record file 'candidate))
-                     (ende-factory-store--matches-page file next)) (user-error "Factory generation changed; retry"))
+                     (equal (list (list active)) (sqlite-select db "SELECT nonce FROM factory_prepared"))
+                     (or (memq (plist-get next :from) '(1 2 3)) (ende-factory-store--matches-page file next)))
+          (user-error "Factory generation changed; retry"))
         (ende-factory-store--publish file (list :kind 'stable :to active :binding (plist-get next :binding) :new (plist-get next :new)
                                                :page (ende-factory-store--page-proof db file "factory_witness")))
         (delete-file (ende-factory-store--record-path file 'candidate))
@@ -794,26 +794,34 @@ Reuse a current ADMISSION from the command's already closed read scope."
 
 (defun ende-factory-store--prepare (db file)
   "Prepare only a fresh inactive nonce; return (PREDECESSOR CANDIDATE) on DB.
-Before reusing the staging page, finish any interrupted settlement for FILE."
-  (ende-factory-store--generation-schema db)
-  (let ((before (ende-factory-store--generation db)) (next (caar (sqlite-select db "SELECT lower(hex(randomblob(32)))"))))
-    (ende-factory-store--settle db file before)
-    (ende-factory-store--with-transaction db
-      (unless (equal before (ende-factory-store--generation db)) (user-error "Concurrent factory registration; retry"))
-      (sqlite-execute db "DELETE FROM factory_prepared")
-      (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (list next)))
+Before reusing the staging page, finish any interrupted settlement for FILE.
+A numeric predecessor is a legacy schema: do not upgrade it before approval."
+  (let ((before (caar (sqlite-select db "PRAGMA user_version"))) (next (caar (sqlite-select db "SELECT lower(hex(randomblob(32)))"))))
+    (when (eql before 4)
+      (setq before (ende-factory-store--generation db))
+      (ende-factory-store--settle db file before)
+      (ende-factory-store--with-transaction db
+        (unless (equal before (ende-factory-store--generation db)) (user-error "Concurrent factory registration; retry"))
+        (sqlite-execute db "DELETE FROM factory_prepared")
+        (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (list next))))
     (list before next)))
 
 (defun ende-factory-store--candidate (db file area row transition sources roots)
   "Publish both placements for TRANSITION before changing approvals on DB.
 ROW is the candidate certification.  Check FILE and AREA against SOURCES
 and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
+  (when (integerp (car transition))
+    (unless (equal (list (list (car transition))) (sqlite-select db "PRAGMA user_version"))
+      (user-error "Concurrent factory migration; retry"))
+    (ende-factory-store--generation-schema db)
+    (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (cdr transition)))
   (pcase-let* ((`(,before ,next) transition) (`(,name ,key ,digest) row)
                (rows (ende-factory-store--placement-rows db))
                (old (ende-factory-store--certificates file rows key))
                (new (ende-factory-store--certificates file (cons row (assoc-delete-all name rows)) key))
                (registered (append sources (ende-factory-store--registrations db))))
-    (unless (and (equal before (ende-factory-store--generation db)) (equal (list (list next)) (sqlite-select db "SELECT nonce FROM factory_prepared")))
+    (unless (and (equal (if (integerp before) "legacy" before) (ende-factory-store--generation db))
+                 (equal (list (list next)) (sqlite-select db "SELECT nonce FROM factory_prepared")))
       (user-error "Concurrent factory registration; retry"))
     (unless (member digest new) (user-error "Missing candidate placement certificate; retry registration"))
     (ende-factory-store--record-path file 'stable)
@@ -830,7 +838,9 @@ and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
         (ende-factory-store--barrier seal)))
     (let ((binding (ende-factory-store--binding file area)))
       (ende-factory-store--publish file (list :kind 'candidate :from before :to next :binding binding :old old :new new
-                                             :page (ende-factory-store--page-proof db file "factory_prepared")))
+                                             ;; Migration has no committed staging page.  Its
+                                             ;; candidate alone must never authorize rollback.
+                                             :page (unless (integerp before) (ende-factory-store--page-proof db file "factory_prepared"))))
       (unless (equal binding (ende-factory-store--binding file (ende-factory-store--recovery-area file registered roots)))
         (user-error "Factory reservation changed during publication; retry")))))
 

@@ -1541,6 +1541,36 @@ Normally require successful exit; KILLED expects termination by signal."
           (ende-test--factory-fresh fixture ende-factory-store-file
                                     `(cl-assert (equal ',old (ende-factory-store--read (lambda (db) (sqlite-select db ,ende-test--factory-membership-sql)))))))))))
 
+(ert-deftest ende-test/factory-schema-migration-commits-only-with-approval ()
+  (dolist (version '(1 2 3))
+    (ende-test--with-factory
+      (ende-factory-store-accept "retained" source "id" "Earlier" '(:request "* Earlier") '(:factory studio))
+      (let ((file ende-factory-store-file) (db (sqlite-open ende-factory-store-file))
+            (publish (symbol-function 'ende-factory-store--publish)) emitted)
+        (unwind-protect
+            (progn
+              (dolist (table (append '(factory_ancestors factory_generation factory_prepared)
+                                     (when (< version 3) '(factory_placement)) (when (= version 1) '(factory_witness factory_recovery))))
+                (sqlite-execute db (format "DROP TABLE %s" table)))
+              (sqlite-execute db (format "PRAGMA user_version=%d" version)))
+          (sqlite-close db))
+        (delete-file (ende-factory-store--record-path file 'stable))
+        (cl-flet ((schema () (ende-factory-store--read (lambda (db) (list (sqlite-select db "PRAGMA ledger.user_version")
+                                                                         (sqlite-select db "SELECT name,sql FROM ledger.sqlite_master ORDER BY name"))))))
+          (let ((old (schema)))
+            (cl-letf (((symbol-function 'ende-factory-store--publish)
+                       (lambda (ledger record) (funcall publish ledger record)
+                         (setq emitted t) (user-error "Interrupted legacy approval"))))
+              (should-error (ende-factory-register "studio" config (list other)) :type 'user-error))
+            (should emitted) (should (equal old (schema)))
+            (should (ende-factory-store-approved-p source))
+            (should-not (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file nil nil)))
+            (ende-factory-register "studio" config (list other))
+            (should (equal '((4)) (car (schema)))))))
+      (should-not (ende-factory-store-approved-p source))
+      (ende-test--factory-crash-writer)
+      (should (equal "* Earlier" (plist-get (ende-factory-store-ticket "retained") :request))))))
+
 (ert-deftest ende-test/factory-registration-rechecks-prepared-predecessor ()
   (ende-test--with-factory
     (let ((prepare (symbol-function 'ende-factory-store--prepare)) (old (ende-test--factory-membership)) winner)
