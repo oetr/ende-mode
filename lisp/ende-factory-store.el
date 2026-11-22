@@ -92,7 +92,7 @@ With CREATE :probe, merely return :empty for an initializable database."
                      (equal '((0)) (sqlite-select db (if attached "SELECT count(*) FROM ledger.sqlite_master"
                                                        "SELECT count(*) FROM sqlite_master"))))))
     (cond
-     ((and (eql id ende-factory-store--application-id) (memq version '(1 2 3))))
+     ((and (eql id ende-factory-store--application-id) (memq version '(1 2 3 4))))
      ((and empty (eq create :probe)) :empty)
      (empty
       (ende-factory-store--with-transaction db
@@ -325,58 +325,127 @@ parse provisional rows, and never read or allocate an unbounded range."
     (let ((bytes (ende-factory-store--dd file (format "bs=%d" size) (format "skip=%d" (1- page)) "count=1")))
       (and (= size (length bytes)) (secure-hash 'sha256 bytes)))))
 
-(defun ende-factory-store--seal (file area witness)
-  "Bind names and identities of FILE and AREA to the registration WITNESS."
-  (when witness
-    (secure-hash 'sha256
-                 (ende-factory-store--encode
-                  (list file (file-attribute-file-identifier (file-attributes file))
-                        area (file-attribute-file-identifier (file-attributes area)) witness)))))
+(defun ende-factory-store--binding (file area)
+  "Identify the ledger FILE, actual AREA and its private reservation leaf."
+  (cl-flet ((id (path) (when-let* ((attrs (file-attributes path))) (file-attribute-file-identifier attrs))))
+    (list file (id file) area (id area) (id (ende-factory-store--seal-file area)))))
+
+(defun ende-factory-store--barrier (path)
+  "Require a checked filesystem durability barrier for PATH and its directory.
+Sync the filesystem, not just a leaf: publication can introduce multiple
+new directory entries.  Do not fall back to bare rename or `unix-sync'."
+  (let ((default-directory (file-name-directory path))
+        (exec-path (seq-filter (lambda (dir) (and dir (file-name-absolute-p dir))) (default-value 'exec-path)))
+        (process-environment (default-value 'process-environment)))
+    (unless (equal 0 (call-process (or (executable-find "sync") (user-error "Factory registration needs sync -f"))
+                                   nil nil nil "-f" "--" path))
+      (user-error "Cannot durably publish factory proof (sync -f); check storage and retry"))))
+
+(defun ende-factory-store--record-path (file kind)
+  "Return the checked independent KIND record for FILE."
+  (ende-factory-store--private-leaf (concat file (pcase-exhaustive kind ('stable ".registration") ('candidate ".candidate")))))
+
+(defun ende-factory-store--record (file kind)
+  "Read FILE's private KIND record, distinguishing absence from corruption."
+  (when-let* ((text (ende-factory-store--proof-text (ende-factory-store--record-path file kind))))
+    (or (condition-case nil
+            (pcase (read text)
+              (`(factory-4 ,data ,hash)
+               (when (and (eq (plist-get data :kind) kind) (ende-factory-store--digest-p (plist-get data :to))
+                          (equal hash (secure-hash 'sha256 (ende-factory-store--encode data)))) data)))
+          (error nil))
+        (user-error "Damaged private factory generation record; check storage and re-register"))))
+
+(defun ende-factory-store--publish (file data)
+  "Atomically publish and sync DATA without unlinking FILE's prior proof first."
+  (let* ((kind (plist-get data :kind)) (path (ende-factory-store--record-path file kind))
+         (text (ende-factory-store--encode (list 'factory-4 data (secure-hash 'sha256 (ende-factory-store--encode data)))))
+         (stage (make-temp-file (expand-file-name ".registration-" (file-name-directory path)))))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'utf-8-unix) (write-region-inhibit-fsync nil)) (write-region text nil stage nil 'silent))
+          (ende-factory-store--private-leaf stage)
+          (rename-file stage (ende-factory-store--record-path file kind) t)
+          (ende-factory-store--barrier path)
+          (unless (equal data (ende-factory-store--record file kind)) (user-error "Factory proof changed during publication; retry")))
+      (when (file-exists-p stage) (delete-file stage)))))
+
+(defun ende-factory-store--page-proof (db file table)
+  "Measure TABLE's opaque nonce page in committed FILE while DB serializes writers."
+  (let* ((page (caar (sqlite-select db "SELECT rootpage FROM sqlite_master WHERE name=?" (list table))))
+         (size (caar (sqlite-select db "PRAGMA page_size")))
+         (hash (ende-factory-store--witness-page file page size)))
+    (unless hash (user-error "Cannot certify committed factory nonce page; retry"))
+    (list page size hash)))
+
+(defun ende-factory-store--matches-page (file record)
+  "Check FILE's raw page against RECORD, never reading provisional membership."
+  (pcase (plist-get record :page)
+    (`(,page ,size ,hash) (and (ende-factory-store--digest-p hash) (equal hash (ende-factory-store--witness-page file page size))))))
 
 (defun ende-factory-store--sealed-p (file area &optional live)
-  "Whether registration certified this FILE and AREA; with LIVE check every scope."
-  (when-let* ((text (ende-factory-store--proof-text (ende-factory-store--seal-file area))))
-    (pcase (read text)
-      (`(placement ,(and (pred integerp) page) ,(and (pred integerp) size) ,hashes ,expected)
-       (when-let* ((page-hash (ende-factory-store--witness-page file page size)))
-         (when (equal expected (ende-factory-store--seal file area (list page-hash hashes)))
-           (when live (ende-factory-store--check-placements file area hashes t))
-           t))))))
+  "Whether a settled or conservative transition certifies FILE and AREA.
+With LIVE also check the current placement of every applicable factory."
+  (let* ((stable (ende-factory-store--record file 'stable)) (next (ende-factory-store--record file 'candidate))
+         ;; Once settled, even an undeletable candidate cannot authorize a
+         ;; restore from BEFORE activation (its staged nonce is present there).
+         (pair (and next (not (equal (plist-get next :to) (plist-get stable :to))) (ende-factory-store--matches-page file next)))
+         (record (if pair next (and (ende-factory-store--matches-page file stable) stable))))
+    (when (and (consp (plist-get record :new)) (equal (plist-get record :binding) (ende-factory-store--binding file area))
+               (not (memq :uncertified (plist-get record :new))) (not (and pair (memq :uncertified (plist-get next :old)))))
+      (when live (ende-factory-store--check-placements file area (append (and pair (plist-get next :old)) (plist-get record :new)) t))
+      t)))
 
-(defun ende-factory-store--certificates (db key)
-  "Return certificate digests if every factory in DB certified location KEY."
-  (let ((rows (nreverse (sqlite-select db "SELECT 0,r.location,p.digest FROM factories f
-LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p ON p.factory=f.name UNION ALL SELECT 1,NULL,NULL"))))
-    (unless (equal (pop rows) '(1 nil nil)) (user-error "Incomplete factory placement read"))
-    (when (cl-every (lambda (row) (and (equal key (cadr row)) (ende-factory-store--digest-p (nth 2 row)))) rows)
-      (mapcar #'caddr rows))))
+(defun ende-factory-store--placement-rows (db)
+  "Read the complete committed per-factory placement references on DB."
+  (let ((rows (nreverse (sqlite-select db "SELECT f.name,r.location,p.digest FROM factories f
+LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p ON p.factory=f.name UNION ALL SELECT NULL,NULL,NULL"))))
+    (unless (equal (pop rows) '(nil nil nil)) (user-error "Incomplete factory placement read"))
+    rows))
 
-(defun ende-factory-store--reserve (db file area key)
-  "Publish FILE's proof in a stable, committed registration view of DB.
-All registered config/input trees and every factory's roots must exclude
-AREA.  A legacy multi-factory ledger needs each registration refreshed."
-  (let* ((stamp (ende-factory-store--recovery-stamp file))
-         (page (caar (sqlite-select db "SELECT rootpage FROM sqlite_master WHERE name='factory_witness'")))
-         (size (caar (sqlite-select db "PRAGMA page_size")))
-         (witness (ende-factory-store--witness-page file page size)))
-    (sqlite-execute db "BEGIN IMMEDIATE")
-    (unwind-protect
-        (when-let* ((hashes (ende-factory-store--certificates db key)))
-          (ende-factory-store--recovery-stamp file stamp)
-          (unless witness (user-error "Cannot certify factory witness; retry registration"))
-          (let ((registered (ende-factory-store--registrations db)))
-            (ende-factory-store--check-location file registered)
-            (unless (equal area (ende-factory-store--recovery-area file registered nil))
-              (user-error "Factory recovery location changed; re-register"))
-            (ende-factory-store--check-placements file area hashes)
-            (make-directory area t)
-            (ende-factory-store--recovery-area file registered nil)
-            (let ((seal (ende-factory-store--seal-file area)))
-              (when (file-exists-p seal) (delete-file seal))
-              (ende-file-write-new seal (ende-factory-store--encode
-                                         (list 'placement page size hashes (ende-factory-store--seal file area (list witness hashes))))
-                                   'us-ascii #o600))))
-      (sqlite-rollback db))))
+(defun ende-factory-store--certificates (file rows key)
+  "Return digests for FILE's ROWS at KEY; mark missing evidence :uncertified."
+  (delete-dups (mapcar (lambda (row)
+                         (let ((digest (nth 2 row)))
+                           (if (and (equal key (cadr row)) (ende-factory-store--digest-p digest)
+                                    (file-exists-p (ende-factory-store--private-leaf (ende-factory-store--placement-file file digest))))
+                               digest :uncertified))) rows)))
+
+(defun ende-factory-store--generation (db)
+  "Read DB's active registration generation, independent of receipt traffic."
+  (or (caar (sqlite-select db "SELECT active FROM factory_generation WHERE id=1")) (user-error "Missing factory generation")))
+
+(defun ende-factory-store--generation-schema (db)
+  "Ensure DB can stage a nonce WITHOUT changing approvals or activating it."
+  (unless (equal '((4)) (sqlite-select db "PRAGMA user_version"))
+    (ende-factory-store--with-transaction db
+      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
+      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_witness (nonce BLOB NOT NULL)")
+      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_prepared (nonce TEXT NOT NULL)")
+      (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_generation (id INTEGER PRIMARY KEY CHECK(id=1), active TEXT NOT NULL)")
+      (sqlite-execute db "INSERT OR IGNORE INTO factory_generation VALUES(1,'legacy')")
+      (sqlite-execute db "PRAGMA user_version=4"))))
+
+(defun ende-factory-store--settle (db file active)
+  "Settle an already confirmed ACTIVE transition on DB for FILE.
+Mint the stable witness only AFTER activation, so even a restored image of
+an uncommitted spilled activation cannot match it.  Keep the conservative
+candidate throughout both the nonce commit and durable stable publication."
+  (let ((next (ende-factory-store--record file 'candidate)))
+    ;; A stable rename can have succeeded while its durability barrier failed.
+    ;; If the candidate still exists, finish the barrier before reusing its page.
+    (when (and next (equal active (plist-get next :to)))
+      (ende-factory-store--with-transaction db
+        (unless (equal active (ende-factory-store--generation db)) (user-error "Factory generation changed; retry"))
+        (sqlite-execute db "INSERT INTO factory_witness SELECT randomblob(32) WHERE NOT EXISTS (SELECT 1 FROM factory_witness)"))
+      (ende-factory-store--with-transaction db
+        (unless (and (equal active (ende-factory-store--generation db)) (equal next (ende-factory-store--record file 'candidate))
+                     (ende-factory-store--matches-page file next)) (user-error "Factory generation changed; retry"))
+        (ende-factory-store--publish file (list :kind 'stable :to active :binding (plist-get next :binding) :new (plist-get next :new)
+                                               :page (ende-factory-store--page-proof db file "factory_witness")))
+        (delete-file (ende-factory-store--record-path file 'candidate))
+        (ende-factory-store--barrier (file-name-directory file))))))
 
 (defun ende-factory-store--recovery-stamp (file &optional expected)
   "Identify FILE and sidecars.  Refuse a change from EXPECTED during probing."
@@ -417,11 +486,17 @@ SQLite observes the real locks in both cases.  Never use immutable/nolock."
   "Call FUNCTION on a committed scratch view of FILE matching STAMP.
 SOURCES and ROOTS further restrict the pre-certified copy destination."
   (let* ((area (ende-factory-store--recovery-area file sources roots))
+         (identity (ende-factory-store--binding file area))
          (scratch (progn
                     (ende-factory-store--check-location file sources roots)
                     (ende-factory-store--recovery-stamp file stamp)
                     (unless (ende-factory-store--sealed-p file area t)
                       (user-error "Missing or stale factory recovery proof; relocate with a consistent backup and re-register"))
+                    ;; Policy inspection held no lock.  Recheck the view that
+                    ;; selected this generation before allocating its scratch.
+                    (ende-factory-store--recovery-stamp file stamp)
+                    (unless (equal identity (ende-factory-store--binding file (ende-factory-store--recovery-area file sources roots)))
+                      (user-error "Factory recovery area changed; retry"))
                     (make-temp-file (expand-file-name "probe-" area) t)))
          (copy (expand-file-name "ledger" scratch))
          (copy-journal (concat copy "-journal")))
@@ -562,9 +637,62 @@ Reuse a current ADMISSION from the command's already closed read scope."
         (print-escape-newlines t) (print-gensym nil))
     (prin1-to-string data)))
 
+(defun ende-factory-store--prepare (db file)
+  "Prepare only a fresh inactive nonce; return (PREDECESSOR CANDIDATE) on DB.
+Before reusing the staging page, finish any interrupted settlement for FILE."
+  (ende-factory-store--generation-schema db)
+  (let ((before (ende-factory-store--generation db)) (next (caar (sqlite-select db "SELECT lower(hex(randomblob(32)))"))))
+    (ende-factory-store--settle db file before)
+    (ende-factory-store--with-transaction db
+      (unless (equal before (ende-factory-store--generation db)) (user-error "Concurrent factory registration; retry"))
+      (sqlite-execute db "DELETE FROM factory_prepared")
+      (sqlite-execute db "INSERT INTO factory_prepared VALUES(?)" (list next)))
+    (list before next)))
+
+(defun ende-factory-store--candidate (db file area row transition sources roots)
+  "Publish both placements for TRANSITION before changing approvals on DB.
+ROW is the candidate certification.  Check FILE and AREA against SOURCES
+and ROOTS.  A legacy incomplete set is explicitly ineligible for copying."
+  (pcase-let* ((`(,before ,next) transition) (`(,name ,key ,digest) row)
+               (rows (ende-factory-store--placement-rows db))
+               (old (ende-factory-store--certificates file rows key))
+               (new (ende-factory-store--certificates file (cons row (assoc-delete-all name rows)) key))
+               (registered (append sources (ende-factory-store--registrations db))))
+    (unless (and (equal before (ende-factory-store--generation db)) (equal (list (list next)) (sqlite-select db "SELECT nonce FROM factory_prepared")))
+      (user-error "Concurrent factory registration; retry"))
+    (unless (member digest new) (user-error "Missing candidate placement certificate; retry registration"))
+    (ende-factory-store--record-path file 'stable)
+    (ende-factory-store--check-location file registered roots)
+    (unless (equal area (ende-factory-store--recovery-area file registered roots)) (user-error "Factory recovery location changed; retry"))
+    (ende-factory-store--seal-file area)
+    (ende-factory-store--check-placements file area (remq :uncertified new))
+    (unless (memq :uncertified new)
+      (make-directory area t)
+      (ende-factory-store--recovery-area file registered roots)
+      (let ((seal (ende-factory-store--seal-file area)))
+        (unless (file-exists-p seal) (ende-file-write-new seal "Private factory recovery reservation\n" 'us-ascii #o600))
+        ;; AREA and the ledger's private directory can be on different filesystems.
+        (ende-factory-store--barrier seal)))
+    (let ((binding (ende-factory-store--binding file area)))
+      (ende-factory-store--publish file (list :kind 'candidate :from before :to next :binding binding :old old :new new
+                                             :page (ende-factory-store--page-proof db file "factory_prepared")))
+      (unless (equal binding (ende-factory-store--binding file (ende-factory-store--recovery-area file registered roots)))
+        (user-error "Factory reservation changed during publication; retry")))))
+
 (defun ende-factory-store-register (name config defaults inputs &optional roots placement)
   "Register NAME with CONFIG, DEFAULTS and INPUTS, outside project ROOTS.
-Only explicitly collected PLACEMENT can certify hot recovery."
+Without precollected PLACEMENT, CONFIG and INPUTS are the explicit selected
+spellings; never synthesize them from existing canonical membership rows."
+  (unless placement
+    (cl-flet ((binding (path) (ende-factory-placement-binding path (ende-factory-placement-true path))))
+      (let ((cfg (binding config)) (selected (mapcar #'binding inputs)))
+        (setq placement (ende-factory-placement-collect cfg selected #'ignore)
+              config (cadr cfg) inputs (delete-dups (mapcar #'cadr selected))))))
+  (when roots
+    (setq placement (copy-sequence placement))
+    (dolist (root roots)
+      (when (and root (not (file-remote-p root)))
+        (push (ende-factory-placement-binding root (ende-factory-placement-true root) t) (plist-get placement :roots)))))
   (let* ((sources (append (list config) inputs (ende-factory-placement-names placement :paths)))
          (roots (append roots (ende-factory-placement-names placement :roots)))
          (file (ende-factory-store--file sources roots))
@@ -574,29 +702,23 @@ Only explicitly collected PLACEMENT can certify hot recovery."
     (ende-factory-store--write
      'register
      (lambda (db)
-       (ende-factory-store--with-transaction db
-         (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
+       (let ((transition (ende-factory-store--prepare db file))
+             (digest (ende-factory-store--save-placement file placement)))
+         (ende-factory-store--with-transaction db
+           (ende-factory-store--candidate db file area (list name key digest) transition sources roots)
+           (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
                                     "ON CONFLICT(name) DO UPDATE SET config=excluded.config, defaults=excluded.defaults")
                          (list name config (ende-factory-store--encode defaults)))
-         (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
-         (dolist (input inputs)
-           (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
-         (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_recovery (factory TEXT PRIMARY KEY, location TEXT NOT NULL)")
-         (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
-         (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_placement (factory TEXT PRIMARY KEY, digest TEXT NOT NULL)")
-         (sqlite-execute db "DELETE FROM factory_placement WHERE factory=?" (list name))
-         (when placement
-           (sqlite-execute db "INSERT INTO factory_placement VALUES(?,?)" (list name (ende-factory-store--save-placement file placement))))
-         ;; One small, dedicated page changes with EVERY registration,
-         ;; atomically with its roots/allowlist, but never during intake.
-         ;; An in-place restore can preserve a ledger's pathname and inode.
-         (sqlite-execute db "CREATE TABLE IF NOT EXISTS factory_witness (nonce BLOB NOT NULL)")
-         (sqlite-execute db "DELETE FROM factory_witness")
-         (sqlite-execute db "INSERT INTO factory_witness VALUES(randomblob(32))")
-         ;; Older writers must not change the allowlist behind a seal.
-         (sqlite-execute db "PRAGMA user_version=3")
-         (ende-factory-store--recovery-area file (ende-factory-store--registrations db) roots))
-       (ende-factory-store--reserve db file area key))
+           (sqlite-execute db "DELETE FROM inputs WHERE factory=?" (list name))
+           (dolist (input inputs) (sqlite-execute db "INSERT INTO inputs VALUES(?,?)" (list name input)))
+           (sqlite-execute db "INSERT OR REPLACE INTO factory_recovery VALUES(?,?)" (list name key))
+           (sqlite-execute db "INSERT OR REPLACE INTO factory_placement VALUES(?,?)" (list name digest))
+           (sqlite-execute db "DELETE FROM factory_witness")
+           (sqlite-execute db "UPDATE factory_generation SET active=? WHERE id=1" (cdr transition)))
+         ;; The candidate is durable and SQLite confirmed the decision.  An
+         ;; obsolete-proof cleanup failure is NOT a registration refusal.
+         (condition-case err (ende-factory-store--settle db file (cadr transition))
+           ((error quit) (message "Factory registration committed; proof settlement pending: %s" (error-message-string err))))))
      sources roots)))
 
 (defun ende-factory-store-approved-p (file &optional roots)

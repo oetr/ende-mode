@@ -233,15 +233,18 @@
     (let* ((dir (expand-file-name "private" fixture))
            (ende-factory-store-directory dir)
            (ende-factory-store-recovery-directory (expand-file-name "recovery" fixture))
-           (ende-factory-store-file (expand-file-name "empty.sqlite3" dir)))
+           (ende-factory-store-file (expand-file-name "empty.sqlite3" dir))
+           (cfg (expand-file-name "source/config.org" fixture)) (input (expand-file-name "input.org" (file-name-directory cfg))))
+      (make-directory (file-name-directory cfg))
+      (with-temp-file cfg (insert "* Config\n")) (with-temp-file input (insert "* Input\n"))
       (with-file-modes #o700 (make-directory dir))
       (ende-test--factory-expect-blocked-commit
-       (lambda () (ende-factory-store-register "studio" "config" nil '("input"))))
+       (lambda () (ende-factory-store-register "studio" cfg nil (list input))))
       (let ((db (sqlite-open ende-factory-store-file)))
         (unwind-protect (should-not (sqlite-select db "SELECT name FROM sqlite_master"))
           (sqlite-close db)))
-      (ende-factory-store-register "studio" "config" nil '("input"))
-      (should (equal "config" (plist-get (ende-factory-store-registration "studio" "input") :config))))))
+      (ende-factory-store-register "studio" cfg nil (list input))
+      (should (equal cfg (plist-get (ende-factory-store-registration "studio" input) :config))))))
 
 (ert-deftest ende-test/factory-registration-requires-confirmed-commit ()
   (ende-test--with-factory
@@ -1294,6 +1297,140 @@ Normally require successful exit; KILLED expects termination by signal."
         (ende-factory-register "second" config (list other))
         (should (ende-factory-store--sealed-p ende-factory-store-file
                                               (ende-factory-store--recovery-area ende-factory-store-file nil nil)))))))
+
+(defconst ende-test--factory-membership-sql
+  "SELECT g.active,f.config,f.defaults,i.path FROM factory_generation g,factories f JOIN inputs i ON i.factory=f.name WHERE f.name='studio' ORDER BY i.path")
+
+(defun ende-test--factory-membership ()
+  "Return the fixture's committed generation, configuration, defaults and inputs."
+  (ende-factory-store--read (lambda (db) (sqlite-select db ende-test--factory-membership-sql))))
+
+(ert-deftest ende-test/factory-registration-refusal-preserves-entire-membership ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((old (ende-test--factory-membership)) (area (ende-factory-store--recovery-area ende-factory-store-file nil nil))
+           (seal (ende-factory-store--seal-file area)) (backup (concat seal ".original"))
+           (stable (ende-factory-store--record-path ende-factory-store-file 'stable)) (original (ende-factory-store--proof-text stable))
+           (publish (symbol-function 'ende-factory-store--publish)) (sync (symbol-function 'ende-factory-store--barrier)))
+      (dolist (fault '(symlink hardlink mode publication barrier activation-lock))
+        (let (reader reached)
+          (pcase fault
+            ('symlink (rename-file seal backup) (make-symbolic-link backup seal))
+            ('hardlink (add-name-to-file seal backup)) ('mode (set-file-modes seal #o644)))
+          (unwind-protect
+              (cl-letf (((symbol-function 'ende-factory-store--barrier)
+                         (lambda (path)
+                           (if (and (eq fault 'barrier) (equal path (ende-factory-store--record-path ende-factory-store-file 'candidate)))
+                               (progn (setq reached t) (user-error "Injected candidate directory barrier failure")) (funcall sync path))))
+                        ((symbol-function 'ende-factory-store--publish)
+                         (lambda (file record)
+                           (when (and (eq fault 'publication) (eq (plist-get record :kind) 'candidate))
+                             (setq reached t) (user-error "Injected candidate publication failure"))
+                           (prog1 (funcall publish file record)
+                             (when (and (eq fault 'activation-lock) (eq (plist-get record :kind) 'candidate))
+                               ;; PREPARE and publication have finished.  Block
+                               ;; the *membership* commit with a real reader.
+                               (setq reader (sqlite-open file) reached t)
+                               (sqlite-execute reader "BEGIN") (sqlite-select reader "SELECT name FROM factories"))))))
+                (should-error (ende-factory-register "studio" config (list other)) :type 'user-error)
+                (when (memq fault '(publication barrier activation-lock)) (should reached)))
+            (when reader (sqlite-close reader))
+            (pcase fault ('symlink (delete-file seal) (rename-file backup seal)) ('hardlink (delete-file backup)) ('mode (set-file-modes seal #o600))))
+          (should (equal original (ende-factory-store--proof-text stable)))
+          (should (equal old (ende-test--factory-membership)))
+          (ende-test--factory-fresh fixture ende-factory-store-file
+                                    `(cl-assert (equal ',old (ende-factory-store--read (lambda (db) (sqlite-select db ,ende-test--factory-membership-sql)))))))))))
+
+(ert-deftest ende-test/factory-registration-rechecks-prepared-predecessor ()
+  (ende-test--with-factory
+    (let ((prepare (symbol-function 'ende-factory-store--prepare)) (old (ende-test--factory-membership)) winner)
+      (cl-letf (((symbol-function 'ende-factory-store--prepare)
+                 (lambda (db file)
+                   (prog1 (funcall prepare db file)
+                     ;; No membership transaction yet.  A second registrar wins.
+                     (ende-test--factory-fresh fixture file `(let ((ende-providers ',ende-providers) (ende-custom-providers ',ende-custom-providers))
+                                                              (ende-factory-register "studio" ,config '(,other))))
+                     (setq winner (ende-test--factory-membership))))))
+        (should-error (ende-factory-register "studio" config (list source)) :type 'user-error))
+      (should-not (equal old winner)) (should (equal (mapcar #'cadddr winner) (list other)))
+      (should (equal winner (ende-test--factory-membership))))))
+
+(ert-deftest ende-test/factory-registration-postcommit-cleanup-and-preactivation-restore ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((file ende-factory-store-file) (identity (file-attribute-file-identifier (file-attributes file)))
+           (old (ende-test--factory-membership)) (del (symbol-function 'delete-file))
+           (pending (ende-factory-store--record-path file 'candidate)) (publish (symbol-function 'ende-factory-store--publish))
+           staged failed)
+      (cl-letf (((symbol-function 'ende-factory-store--publish)
+                 (lambda (ledger proof)
+                   (prog1 (funcall publish ledger proof)
+                     (when (eq 'candidate (plist-get proof :kind)) (setq staged (ende-test--factory-ledger-bytes))))))
+                ((symbol-function 'delete-file)
+                 (lambda (path &rest args)
+                   (if (equal path pending) (progn (setq failed t) (error "Injected obsolete-proof cleanup failure"))
+                     (apply del path args)))))
+        (ende-factory-register "studio" config (list other)))
+      (should (and staged failed (file-exists-p pending)))
+      (let ((new (ende-test--factory-membership)))
+        (should-not (equal (caar old) (caar new))) (should (equal (mapcar #'cadddr new) (list other)))
+        (ende-factory-store-accept "id" other "heading" "Receipt" '(:request "* Receipt") '(:factory studio))
+        (should (equal new (ende-test--factory-membership)))
+        (ende-test--factory-fresh fixture file `(cl-assert (equal ',new (ende-factory-store--read (lambda (db) (sqlite-select db ,ende-test--factory-membership-sql)))))))
+      ;; Same database and inode, SAME prepared nonce.  A stable certificate
+      ;; minted from that nonce alone would admit the wrong generation here.
+      (let ((coding-system-for-write 'no-conversion)) (write-region staged nil file nil 'silent))
+      (should (equal identity (file-attribute-file-identifier (file-attributes file))))
+      (ende-test--factory-crash-writer)
+      (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets))))
+
+(ert-deftest ende-test/factory-registration-death-around-membership-commit ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (dolist (side '(before after))
+    (ende-test--with-factory
+      (let* ((file ende-factory-store-file) (old (ende-test--factory-membership))
+             (replacement (expand-file-name "replacement.org" dir)) (cfg (expand-file-name "new.org" dir))
+             (blank "* Replacement\n"))
+        (with-temp-file cfg (insert (ende-test--chat-config-block '((agent-config alternate) (factory-role schedule alternate)))))
+        (with-temp-file replacement (insert blank))
+        (ende-test--factory-fresh
+         fixture file
+         `(let ((execute (symbol-function 'sqlite-execute)) (commit (symbol-function 'sqlite-commit))
+                (ende-providers ',ende-providers) (ende-custom-providers ',ende-custom-providers) armed)
+            (cl-letf (((symbol-function 'sqlite-execute)
+                       (lambda (db sql &optional values)
+                         (when (string-prefix-p "INSERT INTO factories VALUES" sql) (funcall execute db "PRAGMA cache_size=1"))
+                         (prog1 (funcall execute db sql values)
+                           (when (string-prefix-p "UPDATE factory_generation" sql)
+                             ;; A real spill may expose provisional rows.  Never
+                             ;; use those to choose the destination or approval.
+                             (funcall execute db "CREATE TABLE boundary_fixture(v BLOB)")
+                             (funcall execute db "INSERT INTO boundary_fixture VALUES(zeroblob(65536))")
+                             (setq armed t)))))
+                      ((symbol-function 'sqlite-commit)
+                       (lambda (db) (if (not armed) (funcall commit db)
+                                      ,@(when (eq side 'after) '((cl-assert (funcall commit db))))
+                                      (signal-process (emacs-pid) 9)))))
+              (ende-factory-register "studio" ,cfg '(,replacement)))) t)
+        (let* ((next (ende-factory-store--record file 'candidate))
+               (new (list (list (plist-get next :to) cfg (ende-factory-store--encode (ende-factory--defaults 'studio cfg)) replacement)))
+               (expected (if (eq side 'before) old new)))
+          (should (equal (caar old) (plist-get next :from))) (should-not (equal (caar old) (caar new)))
+          (if (eq side 'after) (ende-test--factory-crash-writer)
+            (should (equal (substring (ende-test--factory-ledger-bytes (concat file "-journal")) 0 8)
+                           (unibyte-string #xd9 #xd5 #x05 #xf9 #x20 #xa1 #x63 #xd7))))
+          (ende-test--factory-fresh fixture file `(cl-assert (equal ',expected (ende-factory-store--read
+                                                                               (lambda (db) (sqlite-select db ,ende-test--factory-membership-sql))))))
+          (dolist (doc (list source replacement))
+            (let ((saved (with-temp-buffer (insert-file-contents doc) (buffer-string))))
+              ;; On BOTH sides of COMMIT, both old-only and candidate-only
+              ;; policy still exclude the actual scratch area until settled.
+              (with-temp-file doc (insert (ende-test--chat-config-block `((root ,ende-factory-store-recovery-directory))) blank))
+              (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets)
+              (with-temp-file doc (insert saved))))
+          (should (equal expected (ende-test--factory-membership)))
+          (ende-factory-register "studio" cfg (list replacement))
+          (should (equal (mapcar #'cadddr (ende-test--factory-membership)) (list replacement))))))))
 
 (ert-deftest ende-test/factory-storage-retries-after-live-writer ()
   (ende-test--with-factory
