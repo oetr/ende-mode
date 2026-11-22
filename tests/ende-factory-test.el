@@ -149,6 +149,27 @@
             (should (equal (concat "original:" file) (ende-test--factory-ledger-bytes file))))
           (set-file-modes unsafe #o700))))))
 
+(ert-deftest ende-test/factory-registration-excludes-roots-in-approved-input-scopes ()
+  (ende-test--with-factory
+    (let* ((checkout (expand-file-name "checkout" fixture))
+           (input (expand-file-name "new.org" dir))
+           (import (expand-file-name "roles.ende" dir)))
+      (make-directory checkout)
+      (with-temp-file import
+        (insert (format "(agent-config leaf (root %S))\n(agent-config runner (tools spawn_agent) (spawn-agent-config leaf))" checkout)))
+      (dolist (forms `(((root ,checkout))
+                       ((config ,import) (factory-role work runner))
+                       ((config ,import) (tools spawn_agent) (spawn-agent-config runner))))
+        (with-temp-file input
+          (insert (ende-test--chat-config-block '((factory studio))) "* Parent\n** Only this scope conflicts\n"
+                  (ende-test--chat-config-block forms)))
+        (let ((ende-factory-store-recovery-directory (expand-file-name "scratch" checkout)))
+          (ende-test--without-factory-io
+            (should-error (ende-factory-register "studio" config (list input)) :type 'user-error))
+          (should-not (file-exists-p ende-factory-store-recovery-directory)))
+        (should-not (ende-factory-store-approved-p input))
+        (should (ende-factory-store-approved-p source))))))
+
 (ert-deftest ende-test/factory-storage-does-not-repair-on-preliminary-intake-lookups ()
   (ende-test--with-factory
     (with-temp-file source

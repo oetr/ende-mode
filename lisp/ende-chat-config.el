@@ -1107,10 +1107,10 @@ Follow only active delegation and visit each selected config once."
       (setq headline (gethash headline parent-table)))
     (cons tree ancestors)))
 
-(defun ende-chat-config--resolve-scopes (tree parent-table headline)
+(defun ende-chat-config--resolve-scopes (tree parent-table headline &optional blocks-by-node)
   "Return (CONFIGURATION . DEFINITIONS) visible at HEADLINE in TREE.
-PARENT-TABLE supplies ancestry.  Parse each relevant block exactly once."
-  (let ((blocks-by-node (ende-chat-config--local-blocks tree))
+PARENT-TABLE supplies ancestry.  Optionally reuse TREE's BLOCKS-BY-NODE index."
+  (let ((blocks-by-node (or blocks-by-node (ende-chat-config--local-blocks tree)))
         (ende-chat-config--import-bytes-left ende-chat-config--max-import-bytes)
         (configuration (ende-chat-config--empty))
         (definitions nil))
@@ -1147,9 +1147,10 @@ PARENT-TABLE supplies ancestry.  Parse each relevant block exactly once."
                    definitions (nreverse local-definitions)))))))
     (cons configuration definitions)))
 
-(defun ende-chat-config-resolve-environment (tree parent-table headline)
-  "Resolve root policy and isolated visible agent registry for HEADLINE."
-  (let* ((scopes (ende-chat-config--resolve-scopes tree parent-table headline))
+(defun ende-chat-config-resolve-environment (tree parent-table headline &optional blocks-by-node)
+  "Resolve policy and visible agents for HEADLINE in TREE using PARENT-TABLE.
+Optionally reuse TREE's BLOCKS-BY-NODE index."
+  (let* ((scopes (ende-chat-config--resolve-scopes tree parent-table headline blocks-by-node))
          (configuration (car scopes))
          (definitions (cdr scopes))
          (registry-names (mapcar #'car definitions))

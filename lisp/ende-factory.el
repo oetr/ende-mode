@@ -91,15 +91,39 @@ With no configured provider, retain MODEL without inventing a default."
        bindings))))
 
 (defun ende-factory--project-roots (env)
-  "Return the explicit project roots of ENV's document and factory roles.
+  "Return ENV's explicit document, role and reachable delegate roots.
 Use these only to exclude storage locations, not as grants or metadata."
-  (let ((registry (plist-get env :registry)) (policies (list (plist-get env :access-policy))))
-    (dolist (role (plist-get (plist-get env :factory) :roles))
-      (let ((policy (alist-get (cdr role) registry)))
-        (push policy policies)
-        (dolist (child (ende-chat-config-reachable-agents policy (plist-get policy :spawn-agent-config) registry))
-          (push (cdr child) policies))))
-    (delete-dups (delq nil (mapcar (lambda (policy) (plist-get policy :root)) policies)))))
+  (let* ((registry (plist-get env :registry))
+         (policies (cons (plist-get env :access-policy)
+                         (mapcar (lambda (role) (alist-get (cdr role) registry)) (plist-get (plist-get env :factory) :roles))))
+         roots)
+    (dolist (policy policies)
+      (push (plist-get policy :root) roots)
+      (dolist (child (ende-chat-config-reachable-agents policy (plist-get policy :spawn-agent-config) registry))
+        (push (plist-get (cdr child) :root) roots)))
+    (delete-dups (delq nil roots))))
+
+(defun ende-factory--input-roots (file)
+  "Collect placement exclusions from every distinct policy scope in saved FILE."
+  (with-temp-buffer
+    (setq default-directory (file-name-directory file))
+    (insert-file-contents file)
+    ;; This scratch parser must not become a second Org visitor to FILE or
+    ;; read/publish persistent element positions for a live visiting buffer.
+    (let ((org-element-use-cache nil))
+      (delay-mode-hooks (org-mode))
+      (let* ((tree (org-element-parse-buffer 'element))
+             (blocks (ende-chat-config--local-blocks tree))
+             (parents (make-hash-table :test #'eq)) roots)
+        (org-element-map tree 'headline (lambda (node) (puthash node (org-element-lineage node '(headline)) parents)))
+        ;; Nodes without a block can only inherit.  Index their ancestry
+        ;; above, but do not repeat the resolver for every such heading.
+        (maphash (lambda (node _blocks)
+                   (setq roots (nconc (ende-factory--project-roots
+                                       (ende-chat-config-resolve-environment tree parents (unless (eq node tree) node) blocks))
+                                      roots)))
+                 blocks)
+        (delete-dups roots)))))
 
 (defun ende-factory--defaults (name config &optional with-roots)
   "Read factory NAME's defaults from the saved document scope of CONFIG.
@@ -147,7 +171,8 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
   (let* ((config (ende-factory--org-file config))
          (data (ende-factory--defaults (intern name) config t))
          (paths (delete-dups (mapcar #'ende-factory--org-file inputs))))
-    (ende-factory-store-register name config (car data) paths (cdr data))
+    (ende-factory-store-register name config (car data) paths
+                                 (delete-dups (append (cdr data) (mapcan #'ende-factory--input-roots paths))))
     (message "Registered stopped factory %s with %d approved input(s)" name (length paths))))
 
 (defun ende-factory--selected-name (environment)
