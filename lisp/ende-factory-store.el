@@ -583,11 +583,12 @@ LEFT JOIN factory_recovery r ON r.factory=f.name LEFT JOIN factory_placement p O
   (sqlite-execute db "INSERT OR IGNORE INTO factory_generation VALUES(1,'legacy')")
   (sqlite-execute db "PRAGMA user_version=4"))
 
-(defun ende-factory-store--settle (db file active)
+(defun ende-factory-store--settle (db file active &optional replacing)
   "Settle an already confirmed ACTIVE transition on DB for FILE.
 Mint the stable witness only AFTER activation, so even a restored image of
 an uncommitted spilled activation cannot match it.  Keep the conservative
-candidate throughout both the nonce commit and durable stable publication."
+candidate throughout both the nonce commit and durable stable publication.
+When REPLACING, the next publication supersedes the obsolete candidate."
   (let ((next (ende-factory-store--record file 'candidate)))
     ;; A stable rename can have succeeded while its durability barrier failed.
     ;; If the candidate still exists, finish the barrier before reusing its page.
@@ -602,8 +603,9 @@ candidate throughout both the nonce commit and durable stable publication."
           (user-error "Factory generation changed; retry"))
         (ende-factory-store--publish file (list :kind 'stable :to active :binding (plist-get next :binding) :new (plist-get next :new)
                                                :page (ende-factory-store--page-proof db file "factory_witness")))
-        (delete-file (ende-factory-store--record-path file 'candidate))
-        (ende-factory-store--barrier (file-name-directory file))))))
+        (unless replacing
+          (delete-file (ende-factory-store--record-path file 'candidate))
+          (ende-factory-store--barrier (file-name-directory file)))))))
 
 (defun ende-factory-store--recovery-stamp (file &optional expected)
   "Identify FILE and sidecars.  Refuse a change from EXPECTED during probing."
@@ -835,7 +837,7 @@ A numeric predecessor is a legacy schema: do not upgrade it before approval."
   (let ((before (caar (sqlite-select db "PRAGMA user_version"))) (next (caar (sqlite-select db "SELECT lower(hex(randomblob(32)))"))))
     (when (eql before 4)
       (setq before (ende-factory-store--generation db))
-      (ende-factory-store--settle db file before)
+      (ende-factory-store--settle db file before t)
       (ende-factory-store--with-transaction db
         (unless (equal before (ende-factory-store--generation db)) (user-error "Concurrent factory registration; retry"))
         (sqlite-execute db "DELETE FROM factory_prepared")

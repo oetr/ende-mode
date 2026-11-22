@@ -1696,6 +1696,19 @@ Normally require successful exit; KILLED expects termination by signal."
           (should (string-search "committed" report)) (should (string-search "Close fixture" report))))
       (should-not (ende-factory-store-approved-p source)) (should (ende-factory-store-approved-p other)))))
 
+(ert-deftest ende-test/factory-replaces-settled-proof-after-cleanup-failure ()
+  (ende-test--with-factory
+    (let ((candidate (ende-factory-store--record-path ende-factory-store-file 'candidate))
+          (del (symbol-function 'delete-file)))
+      (cl-letf (((symbol-function 'delete-file)
+                 (lambda (file &rest args) (if (equal file candidate) (error "Cleanup fixture") (apply del file args)))))
+        (ende-factory-register "studio" config (list other))
+        (should (file-exists-p candidate)) (should-not (ende-factory-store-approved-p source))
+        (ende-factory-register "studio" config (list source))
+        (should-not (ende-factory-store-approved-p other)))
+      (ende-test--factory-crash-writer)
+      (should (ende-factory-store-approved-p source)))))
+
 (ert-deftest ende-test/factory-registration-postcommit-cleanup-and-preactivation-restore ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (ende-test--with-factory
