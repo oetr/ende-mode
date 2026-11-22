@@ -651,13 +651,16 @@ SOURCES and ROOTS further restrict the pre-certified copy destination."
                     (ende-factory-store--recovery-stamp file stamp)
                     (unless (equal identity (ende-factory-store--binding file (ende-factory-store--recovery-area file sources roots)))
                       (user-error "Factory recovery area changed; retry"))
-                    (make-temp-file (expand-file-name "probe-" area) t)))
+                    (with-file-modes #o700 (make-temp-file (expand-file-name "probe-" area) t))))
          (copy (expand-file-name "ledger" scratch))
          (copy-journal (concat copy "-journal")))
     (unwind-protect
         (progn
-          (ende-factory-store--dd file "bs=65536" (concat "of=" copy) "conv=excl")
-          (ende-factory-store--dd (concat file "-journal") "bs=65536" (concat "of=" copy-journal) "conv=excl")
+          ;; The private creation mask must reach dd, not just SQLite or a
+          ;; later chmod.  Passive reads need it too.
+          (with-file-modes #o600
+            (ende-factory-store--dd file "bs=65536" (concat "of=" copy) "conv=excl")
+            (ende-factory-store--dd (concat file "-journal") "bs=65536" (concat "of=" copy-journal) "conv=excl"))
           (ende-factory-store--recovery-stamp file stamp)
           ;; Ende uses one database.  A multi-database journal can name an
           ;; external super-journal; don't let a copy act on that filename.

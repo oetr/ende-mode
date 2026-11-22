@@ -1310,6 +1310,20 @@ Normally require successful exit; KILLED expects termination by signal."
       (should (>= (length destinations) 2))
       (dolist (to destinations) (should (file-in-directory-p to area)) (should-not (file-in-directory-p to second))))))
 
+(ert-deftest ende-test/factory-passive-scratch-is-private-from-creation ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (ende-test--factory-crash-writer)
+    (let ((call (symbol-function 'call-process)) modes)
+      (cl-letf (((symbol-function 'call-process)
+                 (lambda (program input output display &rest args)
+                   (prog1 (apply call program input output display args)
+                     (when-let* ((to (cl-find-if (lambda (arg) (string-prefix-p "of=" arg)) args)) (path (substring to 3)))
+                       (should (= #o700 (file-modes (file-name-directory path))))
+                       (push (file-modes path) modes))))))
+        (with-file-modes #o777 (should (ende-factory-store-approved-p source))))
+      (should (equal modes '(#o600 #o600))))))
+
 (ert-deftest ende-test/factory-storage-recovery-excludes-named-org-alias-and-buffer-local-home ()
   (ende-test--with-factory
     (let* ((named (expand-file-name "named-source" fixture))
