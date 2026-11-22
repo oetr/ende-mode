@@ -124,6 +124,30 @@
           (should-error (ende-factory-register "studio" config (list source)) :type 'user-error))
         (should-not (file-exists-p ende-factory-store-directory))))))
 
+(ert-deftest ende-test/factory-storage-validates-every-private-directory-before-io ()
+  (skip-unless (not (memq system-type '(ms-dos windows-nt))))
+  (ende-test--with-project (fixture)
+    (let* ((user-emacs-directory (file-name-as-directory fixture))
+           (state (expand-file-name "ende" fixture))
+           (nested (expand-file-name "nested" state))
+           (leaf (expand-file-name "deeper" nested))
+           (ende-factory-store-file (expand-file-name "ledger" leaf)))
+      (with-file-modes #o700 (make-directory leaf t))
+      (dolist (file (ende-file-sqlite-files ende-factory-store-file))
+        (with-temp-file file (insert "original:" file))
+        (set-file-modes file #o600))
+      (dolist (ende-factory-store-directory (list nil state))
+        (dolist (unsafe (list state nested leaf))
+          (set-file-modes unsafe #o777)
+          (ende-test--without-factory-io
+            (should-error (ende-factory-store-tickets) :type 'user-error))
+          (dolist (dir (list state nested leaf))
+            (should (= (file-modes dir) (if (equal dir unsafe) #o777 #o700))))
+          (dolist (file (ende-file-sqlite-files ende-factory-store-file))
+            (should (= #o600 (file-modes file)))
+            (should (equal (concat "original:" file) (ende-test--factory-ledger-bytes file))))
+          (set-file-modes unsafe #o700))))))
+
 (ert-deftest ende-test/factory-storage-does-not-repair-on-preliminary-intake-lookups ()
   (ende-test--with-factory
     (with-temp-file source

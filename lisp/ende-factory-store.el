@@ -150,12 +150,7 @@ can rule out a location, never grant one.  Receipt reads need neither."
                    (not (file-equal-p boundary home)) (file-name-parent-directory boundary)
                    (ende-project--contains-p directory boundary (file-name-case-insensitive-p boundary)))
         (user-error "Keep ende-factory-store-file inside its dedicated private ende-factory-store-directory; relocate a misplaced ledger"))
-      (when (and (default-value 'ende-factory-store-directory) (file-exists-p state)
-                 (not (memq system-type '(ms-dos windows-nt)))
-                 (not (and (file-directory-p state)
-                           (equal (file-attribute-user-id (file-attributes state)) (user-uid))
-                           (zerop (logand (file-modes state) #o077)))))
-        (user-error "Use a user-owned private ende-factory-store-directory (0700); relocate unsafe storage"))
+      (ende-file-check-private-directory (file-name-directory file) state)
       (ende-factory-store--check-source-trees directory sources roots home)
       ;; Do not resolve the leaf away: the SQLite protector rejects symlinks
       ;; and hard links for it and each sidecar, before opening the database.
