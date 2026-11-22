@@ -535,11 +535,16 @@ With LIVE also check the current placement of every applicable factory."
   (let* ((stable (ende-factory-store--record file 'stable)) (next (ende-factory-store--record file 'candidate))
          ;; Once settled, even an undeletable candidate cannot authorize a
          ;; restore from BEFORE activation (its staged nonce is present there).
-         (pair (and next (not (equal (plist-get next :to) (plist-get stable :to))) (ende-factory-store--matches-page file next)))
-         (record (if pair next (and (ende-factory-store--matches-page file stable) stable))))
-    (when (and (consp (plist-get record :new)) (equal (plist-get record :binding) (ende-factory-store--binding file area))
-               (not (memq :uncertified (plist-get record :new))) (not (and pair (memq :uncertified (plist-get next :old)))))
-      (when live (ende-factory-store--check-placements file area (append (and pair (plist-get next :old)) (plist-get record :new)) t))
+         (pending (unless (equal (plist-get next :to) (plist-get stable :to)) next))
+         (binding (ende-factory-store--binding file area))
+         (hashes (append (plist-get stable :new) (plist-get pending :old) (plist-get pending :new))))
+    (when (and (consp hashes) (not (memq :uncertified hashes))
+               (cl-every (lambda (record) (and (consp (plist-get record :new)) (equal binding (plist-get record :binding))))
+                         (delq nil (list stable pending)))
+               (or (ende-factory-store--matches-page file pending) (ende-factory-store--matches-page file stable)))
+      ;; A nonce identifies the ledger, not a choice of which outstanding
+      ;; placement to ignore.  Both must exclude the scratch destination.
+      (when live (ende-factory-store--check-placements file area hashes t))
       t)))
 
 (defun ende-factory-store--placement-rows (db)

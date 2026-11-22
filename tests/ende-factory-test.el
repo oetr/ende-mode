@@ -1625,6 +1625,22 @@ Normally require successful exit; KILLED expects termination by signal."
       (ende-test--factory-crash-writer)
       (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets))))
 
+(ert-deftest ende-test/factory-stable-witness-cannot-bypass-pending-placement ()
+  (ende-test--with-factory
+    (let ((bytes (ende-test--factory-ledger-bytes)) (input (expand-file-name "candidate.org" dir))
+          (publish (symbol-function 'ende-factory-store--publish)))
+      (with-temp-file input (insert "* Candidate\n"))
+      (cl-letf (((symbol-function 'ende-factory-store--publish)
+                 (lambda (file proof) (funcall publish file proof) (user-error "Interrupted registration"))))
+        (should-error (ende-factory-register "studio" config (list input)) :type 'user-error))
+      ;; Restore only after close.  The old stable page still matches, but
+      ;; the prepared nonce from the outstanding candidate is absent.
+      (let ((coding-system-for-write 'no-conversion)) (write-region bytes nil ende-factory-store-file nil 'silent))
+      (ende-test--factory-crash-writer)
+      (should (ende-factory-store-approved-p source))
+      (with-temp-file input (insert (ende-test--chat-config-block `((root ,ende-factory-store-recovery-directory)))))
+      (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets))))
+
 (ert-deftest ende-test/factory-registration-death-around-membership-commit ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (dolist (side '(before after))
