@@ -778,21 +778,23 @@ Count opens of the copied ledger separately from opens of the original."
     (should (> (file-attribute-size (file-attributes journal)) 512))
     (should (equal (make-string 8 0) (substring (ende-test--factory-ledger-bytes journal) 0 8)))))
 
-(ert-deftest ende-test/factory-inactive-journal-needs-no-recovery-copies ()
-  (ende-test--with-factory
-    (with-current-buffer (find-file-noselect source)
-      (goto-char (point-max))
-      (let (id)
-        (dolist (phase '(fresh retry known))
-          (ende-test--factory-inactive-journal)
-          (let ((run (ende-test--factory-measure (lambda ()
-                                                   (save-current-buffer
-                                                     (if (eq phase 'known) (ende-factory-open-ticket id) (ende-factory-submit)))))))
-            (should (zerop (plist-get run :copies)))
-            (pcase phase
-              ('fresh (setq id (plist-get run :value)))
-              ('retry (should (equal id (plist-get run :value))))
-              ('known (with-current-buffer (plist-get run :value) (should (string-search id (buffer-string))))))))))))
+(ert-deftest ende-test/factory-clean-and-inactive-journals-use-only-required-opens ()
+  (dolist (persist '(nil t))
+    (ende-test--with-factory
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (let (id)
+          (dolist (phase '(fresh retry known))
+            (when persist (ende-test--factory-inactive-journal))
+            (let ((run (ende-test--factory-measure (lambda ()
+                                                     (save-current-buffer
+                                                       (if (eq phase 'known) (ende-factory-open-ticket id) (ende-factory-submit)))))))
+              (should (= (if (eq phase 'fresh) 2 1) (plist-get run :opens)))
+              (should (zerop (plist-get run :copies))) (should (zerop (plist-get run :scratch-opens)))
+              (pcase phase
+                ('fresh (setq id (plist-get run :value)))
+                ('retry (should (equal id (plist-get run :value))))
+                ('known (with-current-buffer (plist-get run :value) (should (string-search id (buffer-string)))))))))))))
 
 (ert-deftest ende-test/factory-submit-bounds-real-ledger-opens-and-copies ()
   (ende-test--with-factory

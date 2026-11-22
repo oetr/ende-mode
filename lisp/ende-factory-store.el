@@ -750,10 +750,15 @@ Never create, chmod, or roll back the original ledger or its sidecars."
 
 (defun ende-factory-store--check-write-view (view sources roots &optional initialize)
   "Recheck VIEW's location, identity and live SQLite locks before writing."
-  (let ((file (plist-get view :file)) (stamp (plist-get view :stamp)))
+  (let* ((file (plist-get view :file)) (stamp (plist-get view :stamp)) (journal (concat file "-journal")))
     (ende-factory-store--check-view-location view sources roots t)
     (ende-factory-store--check-probe file initialize)
-    (when (file-exists-p (concat file "-journal"))
+    ;; PERSIST commits invalidate the 28-byte journal header.  Losing a
+    ;; writer lock alone cannot make that header hot.  For any other header
+    ;; recheck SQLite's real locks, even if the earlier read was cold.
+    (when (and (file-exists-p journal)
+               (or initialize (plist-get view :hot)
+                   (not (equal (make-string 28 0) (ende-factory-store--dd journal "bs=28" "count=1")))))
       (let ((hot (condition-case err (progn (ende-factory-store--attached file "ro" #'ignore) nil)
                    (ende-factory-store--needs-rollback (cadr err)))))
         (unless (equal hot (and (plist-get view :hot) stamp))
