@@ -362,19 +362,23 @@ whole input, including archived headings, regardless of narrowing."
          (while (org-up-heading-safe) (push (ende-factory--owner-step) path))
          path)))))
 
-(defun ende-factory--heading-id (file)
-  "Return the local ID of this heading if its saved owner in FILE agrees."
+(defun ende-factory--local-id ()
+  "Read just this heading's non-inherited ID, refusing an empty property."
   (ende-factory--check-source-modtime)
   (when-let* ((id (org-entry-get nil ende-chat-id-property nil)))
     (when (string-match-p "\\`[[:space:]]*\\'" id)
       (user-error "Blank ENDE_CHAT_ID; assign a unique ID or remove the property and save"))
-    (let ((path (ende-factory--id-location id t)) (coding buffer-file-coding-system))
-      (unless (with-temp-buffer
-                (let ((coding-system-for-read coding)) (insert-file-contents file))
-                (delay-mode-hooks (org-mode))
-                (ende-factory--same-owner-p path (ende-factory--id-location id t)))
-        (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first")))
     id))
+
+(defun ende-factory--validate-owner (file id)
+  "Require this heading and its saved counterpart in FILE to uniquely own ID."
+  (let ((path (and (equal id (ende-factory--local-id)) (ende-factory--id-location id t)))
+        (coding buffer-file-coding-system))
+    (unless (and path (with-temp-buffer
+                        (let ((coding-system-for-read coding)) (insert-file-contents file))
+                        (delay-mode-hooks (org-mode))
+                        (ende-factory--same-owner-p path (ende-factory--id-location id t))))
+      (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first"))))
 
 (defun ende-factory--establish-id (file id candidate)
   "Keep validated ID or assign the ledger-checked CANDIDATE in FILE."
@@ -385,8 +389,7 @@ whole input, including archived headings, regardless of narrowing."
     (when (ende-factory--id-location candidate)
       (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
     (atomic-change-group (org-entry-put nil ende-chat-id-property candidate) (save-buffer))
-    (unless (equal candidate (ende-factory--heading-id file))
-      (user-error "The source did not retain its assigned ENDE_CHAT_ID; check and save the input"))
+    (ende-factory--validate-owner file candidate)
     candidate))
 
 (defun ende-factory--acknowledge (heading id)
@@ -405,8 +408,8 @@ whole input, including archived headings, regardless of narrowing."
 (defun ende-factory--submit-heading ()
   "Snapshot the current heading and return the committed ticket."
   (org-back-to-heading t)
-  (let* ((file (ende-factory--org-file buffer-file-name))
-         (heading (ende-factory--heading-id file))
+  (let* ((heading (ende-factory--local-id))
+         (file (ende-factory--org-file buffer-file-name))
          (candidate (unless heading (ende-chat--new-id "question")))
          (admission (ende-factory-store-intake file heading candidate))
          (ticket (plist-get admission :ticket)))
@@ -414,7 +417,9 @@ whole input, including archived headings, regardless of narrowing."
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
       (unless (plist-get admission :registrations)
-        (user-error "Approve %s with ende-factory-register before submitting" file))
+        (user-error "Approve %s with ende-factory-register before submitting" file)))
+    (when heading (ende-factory--validate-owner file heading))
+    (unless ticket
       (let* ((doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
              (env (ende-chat-config-resolve-environment

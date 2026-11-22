@@ -571,8 +571,9 @@ Reuse a current ADMISSION from the command's already closed read scope."
 
 (defun ende-factory-store-intake (source heading candidate)
   "Read a full receipt or admission for SOURCE in one closed read scope.
-HEADING is a validated saved ID or nil.  CANDIDATE is a proposed new ID.
-No live connection escapes, and no source policy has yet been interpreted."
+HEADING is a candidate local ID or nil.  CANDIDATE is a proposed new ID.
+Return nil for neither receipt nor approval.  The caller validates the
+saved owner after close; no source policy has yet been interpreted."
   (let* ((sources (list source)) (file (ende-factory-store--file sources)))
     (when (ende-factory-store--exists-p file)
       (ende-factory-store--view
@@ -581,11 +582,10 @@ No live connection escapes, and no source policy has yet been interpreted."
          (if-let* ((id (ende-factory-store--source-id db source (or heading candidate))))
              (if heading (list :ticket (ende-factory-store--ticket db id))
                (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
-           (list :source source :view view
-                 :registrations
-                 (mapcar (lambda (row) (cons (car row) (ende-factory-store--registration-row (cdr row))))
-                         (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state FROM factories f
-JOIN inputs i ON i.factory=f.name WHERE i.path=?" (list source))))))))))
+           (when-let* ((rows (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state FROM factories f
+JOIN inputs i ON i.factory=f.name WHERE i.path=?" (list source))))
+             (list :source source :view view :registrations
+                   (mapcar (lambda (row) (cons (car row) (ende-factory-store--registration-row (cdr row)))) rows)))))))))
 
 (defun ende-factory-store-accept (id source heading title snapshot settings &optional roots admission)
   "Accept SNAPSHOT and SETTINGS for ID, SOURCE, HEADING and TITLE exactly once.

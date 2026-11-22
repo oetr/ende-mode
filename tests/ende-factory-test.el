@@ -301,6 +301,29 @@
         (should (equal "saved-owner" (plist-get ticket :heading-id)))
         (should (equal id (save-current-buffer (ende-factory-submit))))))))
 
+(ert-deftest ende-test/factory-unapproved-local-id-never-triggers-source-work ()
+  (ende-test--with-factory
+    (ende-factory-store-accept "receipt" (file-truename source) "copied" "Title" '(:request "* Title") '(:factory studio))
+    (let ((outsider (expand-file-name "outsider.org" dir)))
+      (with-temp-file outsider
+        (insert (ende-test--chat-config-block '((import "never-read") (factory studio)))
+                "* Outsider\n:PROPERTIES:\n:ENDE_CHAT_ID: copied\n:END:\n"))
+      (with-current-buffer (find-file-noselect outsider)
+        (goto-char (point-max))
+        (let ((read-file (symbol-function 'insert-file-contents)))
+          (cl-letf (((symbol-function 'insert-file-contents)
+                     (lambda (path &rest args)
+                       (when (equal path outsider) (ert-fail "Read the outsider's saved outline"))
+                       (apply read-file path args)))
+                    ((symbol-function 'org-map-region) (lambda (&rest _) (ert-fail "Scanned the outsider's headings")))
+                    ((symbol-function 'ende-chat-config-resolve-environment) (lambda (&rest _) (ert-fail "Resolved outsider policy")))
+                    ((symbol-function 'ende-factory-snapshot) (lambda (&rest _) (ert-fail "Captured an outsider")))
+                    ((symbol-function 'ende-factory--show-ticket) (lambda (&rest _) (ert-fail "Displayed another source's ticket"))))
+            (should (string-match-p "Approve" (error-message-string (should-error (ende-factory-submit) :type 'user-error))))))
+        (should-not (org-entry-get nil ende-org-factory-ticket-property))
+        (should-not (buffer-modified-p)))
+      (should (equal '("receipt") (mapcar #'car (ende-factory-store-tickets)))))))
+
 (ert-deftest ende-test/factory-requires-unique-id-in-buffer-and-saved-file ()
   (ende-test--with-factory
     (with-current-buffer (find-file-noselect source)
