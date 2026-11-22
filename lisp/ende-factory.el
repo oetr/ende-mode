@@ -367,9 +367,9 @@ whole input, including archived headings, regardless of narrowing."
   (when-let* ((id (org-entry-get nil ende-chat-id-property nil)))
     (when (string-match-p "\\`[[:space:]]*\\'" id)
       (user-error "Blank ENDE_CHAT_ID; assign a unique ID or remove the property and save"))
-    (let ((path (ende-factory--id-location id t)))
+    (let ((path (ende-factory--id-location id t)) (coding buffer-file-coding-system))
       (unless (with-temp-buffer
-                (insert-file-contents file)
+                (let ((coding-system-for-read coding)) (insert-file-contents file))
                 (delay-mode-hooks (org-mode))
                 (ende-factory--same-owner-p path (ende-factory--id-location id t)))
         (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first")))

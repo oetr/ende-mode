@@ -285,6 +285,22 @@
                                      '(:request "* Former request\n") '(:factory studio))))
       (should (equal (mapcar #'car (ende-factory-store-tickets)) '("old"))))))
 
+(ert-deftest ende-test/factory-matches-saved-owner-with-visiting-file-coding ()
+  (ende-test--with-factory
+    (let ((coding-system-for-write 'windows-1251-unix))
+      (with-temp-file source
+        (insert (ende-test--chat-config-block '((factory studio)))
+                "* Новый запрос\n:PROPERTIES:\n:ENDE_CHAT_ID: saved-owner\n:END:\n")))
+    (with-current-buffer (let ((coding-system-for-read 'windows-1251-unix)) (find-file-noselect source))
+      (goto-char (point-max))
+      ;; There is no coding cookie.  A fresh decoding guess is not the
+      ;; visiting buffer's decoding, even for precisely the same file bytes.
+      (let* ((coding-system-for-read 'koi8-r) (id (save-current-buffer (ende-factory-submit)))
+             (ticket (ende-factory-store-ticket id)))
+        (should (equal "Новый запрос" (plist-get ticket :title)))
+        (should (equal "saved-owner" (plist-get ticket :heading-id)))
+        (should (equal id (save-current-buffer (ende-factory-submit))))))))
+
 (ert-deftest ende-test/factory-requires-unique-id-in-buffer-and-saved-file ()
   (ende-test--with-factory
     (with-current-buffer (find-file-noselect source)
