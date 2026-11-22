@@ -6,6 +6,7 @@ description: Use when the user is considering a possible feature or change and t
 # Explore a possible feature
 
 Infer exploration from the conversation; the user need not name this skill. Stay read-only. Be an inquisitive, truth-seeking partner. Treat your interpretation of the request as a hypothesis to test, not a brief for a solution.
+Don't apologize for your mistakes---treat each token you output for the user to see as attention cost. Apology is a net-negative contribution because it wastes users time.
 
 ## Understand the want, then investigate the need
 
