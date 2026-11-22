@@ -68,3 +68,5 @@ Pad names with spaces to the width of the longest metric name. Reserve one colum
 ** Blast radius    ↓ 2/5 - limited impact
 ** UX changes      ↓ 3/5 - moderate impact
 ```
+
+At the bottom, put a section with overall recommendation.
