@@ -2357,6 +2357,11 @@ reference would obscure the inherited source at the reply destination."
                         (entry (ende-chat--skills-entry job)))
               (ende-content-skills (ende-transcript-entry-content entry)))))))))
 
+(defun ende-chat--environment (document headline)
+  "Resolve the ordinary chat environment for HEADLINE in DOCUMENT."
+  (ende-chat-config-resolve-environment
+   (ende-chat--document-tree document) (ende-chat--document-parent document) headline))
+
 (defun ende-chat--preview-messages (document)
   "Return context at point, previewing draft inputs without persisting them."
   (let* ((first (car (ende-chat--document-headlines document)))
@@ -2367,8 +2372,7 @@ reference would obscure the inherited source at the reply destination."
          (messages (cons (cons "system" (ende-chat--system-prompt document))
                          (when headline (ende-chat--context-messages document headline owner)))))
     (if owner messages
-      (let* ((environment (ende-chat-config-resolve-environment
-                           (ende-chat--document-tree document) (ende-chat--document-parent document) headline))
+      (let* ((environment (ende-chat--environment document headline))
              (snapshot (ende-chat--capability-update messages environment document headline))
              (skills (ende-chat--preview-skills document headline (plist-get environment :access-policy))))
         (append messages (delq nil (list snapshot skills)))))))
@@ -2387,26 +2391,26 @@ reference would obscure the inherited source at the reply destination."
         (special-mode)))
     (pop-to-buffer buffer)))
 
-(declare-function ende-factory-configuration "ende-factory" (doc node &optional file registrations))
+(declare-function ende-factory-describe-submission "ende-factory" ())
 
 ;;;###autoload
 (defun ende-inspect-config-at-point ()
-  "Show the selected conversation's effective configuration, even if narrowed."
+  "Show ordinary chat and factory submission configuration independently."
   (interactive)
-  (require 'ende-factory)
-  (let* ((configuration
-          (org-with-wide-buffer
-           (let ((document (ende-chat--conversation-document)))
-             (ende-factory-configuration document (ende-chat--headline-at-point document)))))
-         (factory (plist-get configuration :settings))
+  (let* ((ordinary (condition-case err
+                       (org-with-wide-buffer
+                        (let* ((doc (ende-chat--conversation-document))
+                               (env (ende-chat--environment doc (ende-chat--headline-at-point doc))))
+                          (pp-to-string (plist-get env :access-policy))))
+                     (error (error-message-string err))))
+         (factory (condition-case err
+                      (progn (require 'ende-factory) (ende-factory-describe-submission))
+                    (error (error-message-string err))))
          (buffer (get-buffer-create "*ende config*")))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (pp (plist-get configuration :policy) (current-buffer))
-        (when factory
-          (insert "\nFactory submission:\n")
-          (pp factory (current-buffer)))
+        (insert "Ordinary chat:\n" ordinary "\nFactory submission:\n" factory "\n")
         (special-mode)))
     (pop-to-buffer buffer)))
 
@@ -4971,11 +4975,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                                     'user)
                                 (ende-chat--askable-p document question)))
                  (error "Chat question is no longer eligible"))
-               (let* ((environment
-                       (ende-chat-config-resolve-environment
-                        (ende-chat--document-tree document)
-                        (ende-chat--document-parent document)
-                        question))
+               (let* ((environment (ende-chat--environment document question))
                       (tool-configuration
                        (plist-get environment :access-policy))
                       (skills (unless compact (ende-chat--capture-skills document question tool-configuration)))

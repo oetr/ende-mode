@@ -864,6 +864,7 @@
               (should (derived-mode-p 'special-mode))
               (should buffer-read-only)
               (goto-char (point-min))
+              (search-forward "Ordinary chat:")
               (should (equal (read (current-buffer)) expected))))
           (should-not (file-exists-p ende-factory-store-directory))
           (when (get-buffer "*ende config*")

@@ -145,6 +145,13 @@
                  (sqlite-execute db "INSERT INTO precious VALUES('preserve me')") (sqlite-execute db "PRAGMA user_version=4"))
         (sqlite-close db)))
     (should-error (ende-factory-store-tickets) :type 'user-error)
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (save-window-excursion
+        (ende-inspect-config-at-point)
+        (goto-char (point-min)) (search-forward "Ordinary chat:")
+        (should (memq 'about_thinking (plist-get (read (current-buffer)) :active-tools)))
+        (search-forward "Factory submission:") (should (search-forward "Unsupported factory ledger" nil t))))
     (should (string-match-p "Unsupported factory ledger" (error-message-string (should-error (ende-factory-register "new" config (list other))))))
     (let ((db (sqlite-open ende-factory-store-file)))
       (unwind-protect (should (equal '(("preserve me")) (sqlite-select db "SELECT item FROM precious"))) (sqlite-close db)))))
@@ -386,11 +393,17 @@
         (let ((find-file-visit-truename visit))
           (with-current-buffer (find-file-noselect input)
             (should (equal buffer-file-name (if visit source input)))
-            (setq-local default-directory (file-name-as-directory library))
+            (setq-local default-directory (file-name-as-directory dir))
             (ende-test--chat-goto (if visit "* Canonical visit" "* Link visit"))
             (let* ((summary (ende-test--factory-inspect)) (roles (plist-get summary :roles)) (work (alist-get 'work roles)))
               (with-current-buffer "*ende config*"
-                (goto-char (point-min)) (should (file-equal-p root (plist-get (read (current-buffer)) :root))))
+                (goto-char (point-min)) (search-forward "Ordinary chat:")
+                (should (file-equal-p (expand-file-name "project" dir) (plist-get (read (current-buffer)) :root)))
+                (search-forward "schedule (frozen registration identity)")
+                (search-forward "work (live capabilities):")
+                (let ((capabilities (read (current-buffer))))
+                  (should (equal '(include "https://example.test/**")
+                                 (assq 'include (alist-get 'approved (alist-get 'resources (alist-get 'self (cdr capabilities)))))))))
               (should (equal (plist-get (alist-get 'schedule roles) :model) "one"))
               (should (equal (plist-get work :model) "one")) (should (equal (plist-get work :grants) '((web_fetch approved))))
               (should (equal summary (plist-get (ende-factory-store-ticket (save-current-buffer (ende-factory-submit))) :settings))))
@@ -402,8 +415,10 @@
           (cl-letf (((symbol-function 'insert-file-contents-literally)
                      (lambda (path &rest args) (when (file-equal-p path ende-factory-store-file) (ert-fail "Read private import"))
                        (apply read-file path args))))
-            (dolist (command '(ende-inspect-config-at-point ende-factory-submit))
-              (should (string-search "private factory storage" (error-message-string (should-error (funcall command))))))))))))
+            (save-window-excursion
+              (ende-inspect-config-at-point)
+              (goto-char (point-min)) (search-forward "Factory submission:") (should (search-forward "private factory storage" nil t)))
+            (should (string-search "private factory storage" (error-message-string (should-error (ende-factory-submit)))))))))))
 
 (ert-deftest ende-test/factory-rejects-conflicting-document-bases ()
   (ende-test--with-factory
@@ -451,7 +466,9 @@
     (with-current-buffer (find-file-noselect source)
       (widen) (ende-test--chat-goto "* Parent") (org-end-of-meta-data t)
       (re-search-forward "(factory-role work builder)") (insert "\n(factory-role schedule builder)")
-      (should (string-match-p "Only the registered factory" (error-message-string (should-error (ende-inspect-config-at-point))))))))
+      (save-window-excursion
+        (ende-inspect-config-at-point)
+        (goto-char (point-min)) (search-forward "Factory submission:") (should (search-forward "Only the registered factory" nil t))))))
 
 (ert-deftest ende-test/factory-persists-only-effective-grant-identities ()
   (ende-test--with-factory

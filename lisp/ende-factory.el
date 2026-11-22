@@ -146,28 +146,42 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
   (or (plist-get (plist-get environment :factory) :name)
       (user-error "Select a factory with (factory NAME) in an ende block")))
 
-(defun ende-factory-configuration (doc node &optional file registrations)
-  "Resolve policy and optional factory settings for DOC's NODE.
-Intake supplies canonical FILE and its REGISTRATIONS from the admission read.
-Inspection discovers approval before resolving even the first relative import."
-  (unless file
-    (when (and buffer-file-name (not (file-remote-p buffer-file-name)))
-      (setq file (ende-factory-placement-true buffer-file-name)
-            registrations (ende-factory-store-registrations file))
-      (when registrations (ende-factory--org-file buffer-file-name))))
+(defun ende-factory--configuration (doc node file registrations)
+  "Resolve DOC's NODE for canonical FILE using only its REGISTRATIONS."
+  (unless registrations (user-error "Approve %s with ende-factory-register before submitting" file))
   (let* ((tree (ende-chat--document-tree doc)) (parents (ende-chat--document-parent doc))
          ;; All approvals join to the same canonical document row.
          (selected (plist-get (cdar registrations) :selected))
-         (env (if selected
-                  (ende-factory-placement-resolve (cons file selected) (ende-factory-store--input-guard) tree parents node)
-                (ende-chat-config-resolve-environment tree parents node)))
-         (name (when (plist-get env :factory) (ende-factory--selected-name env)))
-         (registration (when name (or (cdr (assoc (symbol-name name) registrations))
-                                      (user-error "%s is not an approved input for factory %s; use ende-factory-register" (or file "Buffer") name))))
-         (roots (when registration (ende-factory-placement-roots env))))
-    (when registration (ende-factory-store--file (list file selected (plist-get registration :config)) roots))
-    (list :policy (plist-get env :access-policy) :registration registration :roots roots
-          :settings (when registration (ende-factory--settings env file name registration)))))
+         (env (ende-factory-placement-resolve (cons file selected) (ende-factory-store--input-guard) tree parents node))
+         (name (ende-factory--selected-name env))
+         (registration (or (cdr (assoc (symbol-name name) registrations))
+                           (user-error "%s is not an approved input for factory %s; use ende-factory-register" file name)))
+         (roots (ende-factory-placement-roots env)))
+    (ende-factory-store--file (list file selected (plist-get registration :config)) roots)
+    (list :environment env :registration registration :roots roots
+          :settings (ende-factory--settings env file name registration))))
+
+(defun ende-factory-describe-submission ()
+  "Describe receipt identities and any live role capabilities at point."
+  (org-with-wide-buffer
+   (let* ((file (ende-factory--org-file buffer-file-name))
+          (registrations (ende-factory-store-registrations file))
+          (doc (ende-chat--conversation-document))
+          (config (ende-factory--configuration doc (ende-chat--headline-at-point doc) file registrations))
+          (settings (plist-get config :settings)) (env (plist-get config :environment))
+          (bindings (plist-get (plist-get env :factory) :roles)) (registry (plist-get env :registry)))
+     (with-output-to-string
+       (pp settings)
+       (dolist (row (plist-get settings :roles))
+         (let* ((role (car row)) (binding (and (not (eq role 'schedule)) (assq role bindings))))
+           (if binding
+               (let ((policy (alist-get (cdr binding) registry)))
+                 (princ (format "\n%s (live capabilities):\n%s\n" role
+                                (ende-chat-config-capabilities
+                                 (list :access-policy policy :spawn-agent-config (plist-get policy :spawn-agent-config)
+                                       :registry registry)))))
+             (princ (format "\n%s (frozen registration identity):\n" role))
+             (pp (cdr row)))))))))
 
 (defun ende-factory--settings (environment file name registration)
   "Combine ENVIRONMENT for FILE with factory NAME's approved REGISTRATION."
@@ -375,9 +389,9 @@ This consults only private ticket storage; it does not visit or run the source."
       (unless saved (ende-factory--require-clean-source))
       (let* ((doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
-             (config (ende-factory-configuration doc node file (plist-get admission :registrations)))
-             (settings (or (plist-get config :settings) (user-error "Select a factory with (factory NAME) in an ende block")))
-             (git (ende-factory--git-metadata settings (plist-get (plist-get config :policy) :root)))
+             (config (ende-factory--configuration doc node file (plist-get admission :registrations)))
+             (settings (plist-get config :settings))
+             (git (ende-factory--git-metadata settings (plist-get (plist-get (plist-get config :environment) :access-policy) :root)))
              (snapshot (save-excursion (ende-factory-snapshot doc node))))
         ;; No ledger connection spans parsing, capture, or saving the ID.
         (goto-char (org-element-property :begin node))
