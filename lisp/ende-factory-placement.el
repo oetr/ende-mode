@@ -19,17 +19,28 @@
     (when (file-remote-p true) (user-error "Factory storage requires local paths"))
     true))
 
-(defun ende-factory-placement-roots (env)
-  "Return ENV's document, bound role and reachable delegate checkout roots."
+(defun ende-factory-placement-policies (env)
+  "Return ENV's document, bound role and reachable delegate policies."
   (let* ((registry (plist-get env :registry))
          (policies (cons (plist-get env :access-policy)
                          (mapcar (lambda (role) (alist-get (cdr role) registry))
-                                 (plist-get (plist-get env :factory) :roles)))) roots)
-    (dolist (policy policies)
-      (dolist (p (cons policy (mapcar #'cdr (ende-chat-config-reachable-agents
-                                             policy (plist-get policy :spawn-agent-config) registry))))
-        (when-let* ((root (plist-get p :root))) (cl-pushnew root roots :test #'equal))))
-    roots))
+                                 (plist-get (plist-get env :factory) :roles)))))
+    (delete-dups (append policies
+                         (cl-loop for policy in policies append
+                                  (mapcar #'cdr (ende-chat-config-reachable-agents
+                                                 policy (plist-get policy :spawn-agent-config) registry)))))))
+
+(defun ende-factory-placement-check-grants (files policies)
+  "Refuse FILES exposed by the active file grants of POLICIES."
+  (dolist (policy policies)
+    (let ((ende-tools--access-config policy) (root (plist-get policy :root)))
+      (dolist (tool (plist-get policy :active-tools))
+        (when (and (eq 'file (ende-tool-resource-kind (ende-tool--find tool)))
+                   (alist-get tool (plist-get policy :tool-resources)))
+          (let ((context (ende-tools--prepare-path-context tool root)))
+            (dolist (file files)
+              (when (ende-tools--matching-path-scopes context file t)
+                (user-error "Factory storage %s is accessible to %s; choose a location outside its grants" file tool)))))))))
 
 (defun ende-factory-placement-org-mode ()
   "Initialize a temporary inspection buffer using only its own Org options."

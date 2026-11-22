@@ -148,12 +148,12 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
   (unless inputs (user-error "Approve at least one Org input file"))
   (let* ((bindings (ende-factory--document-bindings (cons config inputs))) (cfg (car bindings))
          (approved (cl-remove-duplicates (cdr bindings) :key #'car :test #'equal))
-         (guard (ende-factory-store--input-guard)) defaults)
-    (cl-flet ((check (env) (ende-factory-store--file nil (ende-factory-placement-roots env))))
+         (guard (ende-factory-store--input-guard)) defaults policies)
+    (cl-flet ((check (env) (setq policies (nconc (ende-factory-placement-policies env) policies))))
       (ende-factory-placement-visit cfg guard nil (lambda (env) (check env)
                                                     (setq defaults (ende-factory--environment-defaults (intern name) config env))))
       (dolist (binding approved) (ende-factory-placement-visit binding guard t #'check)))
-    (ende-factory-store-register name cfg defaults approved)
+    (ende-factory-store-register name cfg defaults approved (delete-dups policies))
     (message "Registered stopped factory %s with %d approved input(s)" name (length approved))))
 
 (defun ende-factory--selected-name (environment)
@@ -171,9 +171,9 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
          (name (ende-factory--selected-name env))
          (registration (or (cdr (assoc (symbol-name name) registrations))
                            (user-error "%s is not an approved input for factory %s; use ende-factory-register" file name)))
-         (roots (ende-factory-placement-roots env)))
-    (ende-factory-store--file (list file selected (plist-get registration :config)) roots)
-    (list :environment env :registration registration :roots roots
+         (policies (ende-factory-placement-policies env)))
+    (ende-factory-store--file (list file selected (plist-get registration :config)) policies)
+    (list :environment env :registration registration :policies policies
           :settings (ende-factory--settings env file name registration))))
 
 (defun ende-factory-describe-submission ()
@@ -282,7 +282,7 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
 
 (defun ende-factory--insert-attachments (ticket)
   "Insert buttons to inspect archived records and images from TICKET."
-  (let ((id (plist-get ticket :id)))
+  (let ((id (plist-get ticket :id)) (ledger (plist-get ticket :ledger)))
     (when-let* ((records (plist-get ticket :records)))
       (insert "\nArchived records:\n")
       (dolist (row records)
@@ -290,7 +290,7 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
           (insert-text-button
            (string-join (delq nil (list key kind provider item-kind)) "  ")
            'follow-link t 'action (lambda (_) (ende-factory--show-payload
-                                               (concat kind " " key) (ende-factory-store-record id key kind))))
+                                               (concat kind " " key) (ende-factory-store-record id key kind ledger))))
           (insert "\n"))))
     (when-let* ((images (plist-get ticket :artifacts)))
       (insert "\nArchived artifacts:\n")
@@ -299,7 +299,7 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
           (insert-text-button
            (format "%s  [%s, %d bytes]" path media size)
            'follow-link t 'action (lambda (_) (ende-factory--show-payload
-                                               (file-name-nondirectory path) (ende-factory-store-artifact id path) t)))
+                                               (file-name-nondirectory path) (ende-factory-store-artifact id path ledger) t)))
           (insert "\n"))))))
 
 ;;;###autoload
@@ -413,7 +413,7 @@ This consults only private ticket storage; it does not visit or run the source."
         (ende-factory--establish-id file id (not saved))
         (setq ticket (ende-factory-store-accept id file (org-element-property :raw-value node) snapshot
                                                 (if git (plist-put settings :git git) settings)
-                                                (plist-get config :roots) (plist-get config :registration)))))
+                                                (plist-get config :policies) (plist-get config :registration)))))
     (condition-case err (ende-factory--acknowledge id)
       (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
     ticket))

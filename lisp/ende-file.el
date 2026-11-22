@@ -87,19 +87,24 @@ the same files and permissions without creating directories or changing modes."
         (user-error "Expected a private, user-owned SQLite file: %s" file))
       (ende-file--set-modes file #o600 check-only))))
 
-(defun ende-file-write-new (path content &optional coding-system mode)
-  "Publish complete CONTENT at new PATH without replacing an existing file.
-Write with CODING-SYSTEM and permissions MODE when given."
+(defun ende-file-publish-new (path writer)
+  "Have WRITER fill a private staging file, then publish it at new PATH.
+Never replace a racing creator.  Return WRITER's result after publication."
   (let ((stage (make-temp-file
                 (expand-file-name ".ende-stage-" (file-name-directory path)))))
     (unwind-protect
-        (progn
+        (prog1 (funcall writer stage) (add-name-to-file stage path))
+      (ignore-errors (delete-file stage)))))
+
+(defun ende-file-write-new (path content &optional coding-system mode)
+  "Publish complete CONTENT at new PATH without replacing an existing file.
+Write with CODING-SYSTEM and permissions MODE when given."
+  (ende-file-publish-new
+   path (lambda (stage)
           (let ((coding-system-for-write (or coding-system 'utf-8-unix)))
             (write-region content nil stage nil 'silent))
           (set-file-modes stage (or mode (logand #o666 (default-file-modes))))
-          (add-name-to-file stage path)
-          path)
-      (ignore-errors (delete-file stage)))))
+          path)))
 
 (provide 'ende-file)
 

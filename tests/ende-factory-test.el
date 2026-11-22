@@ -32,6 +32,10 @@
 (require 'ende-chat-test-helpers)
 (require 'ende-factory)
 
+(defconst ende-test--factory-png
+  (base64-decode-string
+   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVQI12NkYPjPwMDAxMDAgKAAEkIBBbnAb5QAAAAASUVORK5CYII="))
+
 (defmacro ende-test--with-factory (&rest body)
   "Run BODY with a temporary ledger and a registered rootless inbox."
   (declare (indent 0) (debug body))
@@ -204,6 +208,69 @@
                      (when (file-equal-p path ende-factory-store-file) (ert-fail "Read the ledger as configuration"))
                      (apply read-file path args))))
           (should-error (ende-factory-register "studio" config (list source)) :type 'user-error))))))
+
+(ert-deftest ende-test/factory-storage-excludes-only-active-file-grants ()
+  (ende-test--with-factory
+    (let ((role `((root ,dir) (tools read_file) (set-tool-resources read_file :resources independent))))
+      (dolist (file (ende-file-sqlite-files ende-factory-store-file))
+        (let ((relative (file-relative-name file fixture)))
+          (dolist (declarations (list role
+                                      `((agent-config worker ,@role) (factory-role work worker))
+                                      `((agent-config worker (tools spawn_agent) (spawn-agent-config leaf))
+                                        (agent-config leaf ,@role) (factory-role work worker))))
+            (with-temp-file source
+              (insert (ende-test--chat-config-block `((resource independent :root ,fixture (include ,relative)) ,@declarations))))
+            (cl-letf (((symbol-function 'sqlite-open) (lambda (&rest _) (ert-fail "Opened tool-accessible ledger"))))
+              (should (string-search file (error-message-string (should-error (ende-factory-register "studio" config (list source))))))))))
+      (with-temp-file source
+        (insert (ende-test--chat-config-block
+                 `((resource independent :root ,fixture (include "private/*"))
+                   (agent-config unbound ,@role)
+                   (resource safe :root ,fixture (include "private/*") (exclude "private/ledger.sqlite3*"))
+                   (root ,dir) (tools read_file) (set-tool-resources read_file :resources safe)))))
+      (ende-factory-register "studio" config (list source)))))
+
+(ert-deftest ende-test/factory-publishes-only-a-committed-first-registration ()
+  (ende-test--with-factory
+    (let ((ende-factory-store-file (expand-file-name "fresh" ende-factory-store-directory))
+          (link (symbol-function 'add-name-to-file)))
+      (cl-letf (((symbol-function 'sqlite-commit)
+                 (lambda (_) (should-not (file-exists-p ende-factory-store-file)) nil)))
+        (should-error (ende-factory-register "loser" config (list source)) :type 'user-error))
+      (should-not (file-exists-p ende-factory-store-file))
+      (cl-letf (((symbol-function 'add-name-to-file)
+                 (lambda (stage target &rest args)
+                   (cl-letf (((symbol-function 'add-name-to-file) link))
+                     (ende-factory-register "winner" config (list other)))
+                   (apply link stage target args))))
+        (should-error (ende-factory-register "loser" config (list source)) :type 'file-already-exists))
+      (should-not (ende-factory-store-registrations source))
+      (should (assoc "winner" (ende-factory-store-registrations other))))))
+
+(ert-deftest ende-test/factory-relocated-ledger-is-for-reopening-only ()
+  (ende-test--with-factory
+    (let ((id (with-current-buffer (find-file-noselect source)
+                (goto-char (point-max)) (save-current-buffer (ende-factory-submit))))
+          (moved (expand-file-name "moved" ende-factory-store-directory)))
+      (rename-file ende-factory-store-file moved)
+      (let ((ende-factory-store-file moved))
+        (should (equal "* Request\n" (plist-get (ende-factory-store-ticket id) :request)))
+        (delete-file source)
+        (should (string-search "ledger moved" (error-message-string (should-error (ende-factory-register "new" config (list other))))))
+        (with-current-buffer (find-file-noselect other)
+          (goto-char (point-max)) (should-error (ende-factory-submit) :type 'user-error))
+        (should (equal (mapcar #'car (ende-factory-store-tickets)) (list id)))))))
+
+(ert-deftest ende-test/factory-attachment-buttons-refuse-a-replaced-ledger ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max)) (insert "#+ENDE_ARTIFACT: sample.png\nfile:./sample.png\n") (save-buffer)
+      (ende-file-write-new (expand-file-name "sample.png" dir) ende-test--factory-png 'no-conversion)
+      (save-window-excursion
+        (ende-factory-submit) (search-forward "Archived artifacts:") (forward-line 1)
+        (let ((copy (concat ende-factory-store-file ".copy")))
+          (copy-file ende-factory-store-file copy) (rename-file copy ende-factory-store-file t))
+        (should (string-search "ledger changed" (error-message-string (should-error (button-activate (point))))))))))
 
 (ert-deftest ende-test/factory-reopens-after-killed-writer-without-any-sources ()
   (skip-unless (not (memq system-type '(ms-dos windows-nt))))
@@ -649,10 +716,6 @@
           (ende-factory-open-ticket ,id)
           (cl-assert (and buffer-read-only (string-search ,id (buffer-string)) (string-search "Prior conversation." (buffer-string))
                           (not (string-search "Not yet in scope." (buffer-string))))))))))
-
-(defconst ende-test--factory-png
-  (base64-decode-string
-   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVQI12NkYPjPwMDAxMDAgKAAEkIBBbnAb5QAAAAASUVORK5CYII="))
 
 (ert-deftest ende-test/factory-archives-typed-image-results-without-markers ()
   (dolist (raw-only '(nil t))
