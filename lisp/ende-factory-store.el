@@ -740,18 +740,18 @@ Never create, chmod, or roll back the original ledger or its sidecars."
   (unless (equal '((1)) (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list factory source)))
     (user-error "%s is no longer approved by factory %s" source factory)))
 
-(defun ende-factory-store--check-view-location (view sources roots)
-  "Check VIEW against SOURCES and the input's newly resolved ROOTS."
+(defun ende-factory-store--check-view-location (view sources roots &optional live)
+  "Check VIEW against SOURCES and ROOTS.  With LIVE refresh hot placement."
   (let ((file (plist-get view :file)))
     (ende-factory-store--check-location file (append sources (plist-get view :registered)) roots)
     (when (and (plist-get view :hot)
-               (not (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file sources roots))))
+               (not (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file sources roots) live)))
       (user-error "Factory recovery reservation changed; retry"))))
 
 (defun ende-factory-store--check-write-view (view sources roots &optional initialize)
   "Recheck VIEW's location, identity and live SQLite locks before writing."
   (let ((file (plist-get view :file)) (stamp (plist-get view :stamp)))
-    (ende-factory-store--check-view-location view sources roots)
+    (ende-factory-store--check-view-location view sources roots t)
     (ende-factory-store--check-probe file initialize)
     (when (file-exists-p (concat file "-journal"))
       (let ((hot (condition-case err (progn (ende-factory-store--attached file "ro" #'ignore) nil)

@@ -1265,6 +1265,20 @@ Normally require successful exit; KILLED expects termination by signal."
             (cl-assert (not (ende-factory-store--read
                              (lambda (db) (sqlite-select db "SELECT 1 FROM ledger.sqlite_master WHERE name='dirty_pages'")))))))))))
 
+(ert-deftest ende-test/factory-rechecks-hot-placement-after-capture ()
+  (ende-test--with-factory
+    (let* ((files (list ende-factory-store-file (ende-test--factory-crash-writer)))
+           (bytes (mapcar #'ende-test--factory-ledger-bytes files)) (capture (symbol-function 'ende-factory-snapshot)))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (cl-letf (((symbol-function 'ende-factory-snapshot)
+                   (lambda (&rest args)
+                     (with-temp-file other (insert (ende-test--chat-config-block `((root ,ende-factory-store-directory)))))
+                     (apply capture args))))
+          (should-error (ende-factory-submit) :type 'user-error))
+        (should-not (org-entry-get nil ende-org-factory-ticket-property)))
+      (should (equal bytes (mapcar #'ende-test--factory-ledger-bytes files))))))
+
 (ert-deftest ende-test/factory-storage-refuses-misplaced-hot-copy ()
   (skip-unless (and (sqlite-available-p) (not (memq system-type '(windows-nt ms-dos)))))
   (ende-test--with-factory
