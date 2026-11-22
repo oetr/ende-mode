@@ -194,7 +194,7 @@
 
 (defun ende-test--factory-expect-blocked-commit (function)
   "Call FUNCTION with a second ledger connection blocking its commit."
-  (let ((reader (sqlite-open ende-factory-store-file)))
+  (let ((reader (with-file-modes #o700 (sqlite-open ende-factory-store-file))))
     (unwind-protect
         (progn
           ;; In rollback-journal mode a read transaction permits the writes,
@@ -249,7 +249,7 @@
         (should-not (org-entry-get nil ende-org-factory-ticket-property))
         (should-not (member "factory_submitted" (org-get-tags nil t)))
         (should-not (ende-factory-store-tickets))
-        (should-not (ende-factory-store--call nil (lambda (db) (sqlite-select db "SELECT 1 FROM events"))))
+        (should-not (ende-factory-store--read (lambda (db) (sqlite-select db "SELECT 1 FROM events"))))
         ;; Retry from the on-disk heading, which may have gained only its ID.
         (revert-buffer t t)
         (goto-char (point-max))
@@ -825,8 +825,8 @@
             (cl-assert (equal (list id ,prior) (mapcar #'car (ende-factory-store-tickets))))
             (cl-assert (equal "* Request\n" (plist-get (ende-factory-store-ticket ,prior) :request)))
             (cl-assert (not (file-exists-p ,journal)))
-            (cl-assert (not (ende-factory-store--call
-                             nil (lambda (db) (sqlite-select db "SELECT 1 FROM sqlite_master WHERE name='dirty_pages'")))))))))))
+            (cl-assert (not (ende-factory-store--read
+                             (lambda (db) (sqlite-select db "SELECT 1 FROM ledger.sqlite_master WHERE name='dirty_pages'")))))))))))
 
 (ert-deftest ende-test/factory-storage-refuses-misplaced-hot-copy ()
   (skip-unless (and (sqlite-available-p) (not (memq system-type '(windows-nt ms-dos)))))
@@ -843,6 +843,11 @@
         (with-file-modes #o700 (make-directory ende-factory-store-directory))
         (copy-file original ende-factory-store-file)
         (copy-file journal copy-journal)
+        (dolist (lookup (list #'ende-factory-store-tickets
+                              (lambda () (ende-factory-store-ticket "id"))
+                              (lambda () (ende-factory-store-record "id" "r" "result"))
+                              (lambda () (ende-factory-store-artifact "id" "path"))))
+          (should-error (funcall lookup) :type 'user-error))
         (with-current-buffer (find-file-noselect external)
           (goto-char (point-max))
           ;; Only the *committed* config location rules out this copy.
@@ -919,6 +924,67 @@
       (let* ((id (save-current-buffer (ende-factory-submit))) (ticket (ende-factory-store-ticket id)))
         (should (equal "stopped" (plist-get (plist-get ticket :settings) :state)))
         (should (equal id (org-entry-get nil ende-org-factory-ticket-property)))))))
+
+(ert-deftest ende-test/factory-storage-hot-reads-and-strangers-do-not-recover-original ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let ((path (file-truename source)) (stranger (expand-file-name "never-approved.org" dir)))
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max)) (org-entry-put nil ende-chat-id-property "known") (save-buffer))
+      (ende-factory-store-accept "accepted" path "known" "Request"
+                                 '(:request "* Original\n" :records (("r" "result" nil nil "json"))
+                                            :artifacts (("archived" "image/png" "bytes"))) '(:factory studio))
+      (ende-factory-register "studio" config (list other))
+      (with-temp-file stranger (insert "* New request\n"))
+      (let* ((files (list ende-factory-store-file (ende-test--factory-crash-writer)))
+             (before (mapcar #'ende-test--factory-ledger-bytes files)))
+        (should (equal (mapcar #'car (ende-factory-store-tickets)) '("accepted")))
+        (save-window-excursion (ende-factory-open-ticket "accepted"))
+        (should (equal "json" (ende-factory-store-record "accepted" "r" "result")))
+        (should (equal "bytes" (ende-factory-store-artifact "accepted" "archived")))
+        (with-current-buffer (find-file-noselect other)
+          (goto-char (point-max)) (save-window-excursion (ende-inspect-config-at-point)))
+        (cl-letf (((symbol-function 'ende-chat--conversation-document)
+                   (lambda (&rest _) (ert-fail "Interpreted a retry or unapproved document")))
+                  ((symbol-function 'ende-factory-snapshot) (lambda (&rest _) (ert-fail "Captured an unapproved document"))))
+          (with-current-buffer (find-file-noselect source)
+            (goto-char (point-max)) (should (equal "accepted" (save-current-buffer (ende-factory-submit)))))
+          (with-current-buffer (find-file-noselect stranger)
+            (goto-char (point-max)) (should-error (ende-factory-submit) :type 'user-error)
+            (should-not (org-entry-get nil ende-chat-id-property))))
+        (should-error (ende-factory-store-accept "new" stranger "new" "New" nil '(:factory studio)) :type 'user-error)
+        (should (equal before (mapcar #'ende-test--factory-ledger-bytes files)))))))
+
+(ert-deftest ende-test/factory-storage-read-handle-is-read-only-and-intake-cannot-initialize ()
+  (ende-test--with-factory
+    (should-error (ende-factory-store-approved-p source (lambda () (ert-fail "Called roots as authority"))) :type 'user-error)
+    (ende-factory-store--read
+     (lambda (db)
+       (sqlite-execute db "PRAGMA query_only=OFF")
+       (should-error (sqlite-execute db "UPDATE factories SET state='bad'") :type 'sqlite-error)))
+    (let ((ende-factory-store-file (expand-file-name "missing/fresh" ende-factory-store-directory)))
+      (should-not (ende-factory-store-tickets))
+      (should-error (ende-factory-store-accept "no" source "id" "title" nil '(:factory studio)) :type 'user-error)
+      (should-not (file-exists-p (file-name-directory ende-factory-store-file))))))
+
+(ert-deftest ende-test/factory-intake-rechecks-concurrent-revocation-in-transaction ()
+  (ende-test--with-factory
+    (let ((attach (symbol-function 'ende-factory-store--attached)) revoked)
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (cl-letf (((symbol-function 'ende-factory-store--attached)
+                   (lambda (file mode fn)
+                     (when (equal mode "rw")
+                       ;; After the checked view, just before the intake writer.
+                       (let ((other-db (sqlite-open file)))
+                         (unwind-protect (sqlite-execute other-db "DELETE FROM inputs WHERE path=?" (list (file-truename source)))
+                           (sqlite-close other-db)))
+                       (setq revoked t))
+                     (funcall attach file mode fn))))
+          (should-error (ende-factory-submit) :type 'user-error))
+        (should revoked)
+        (should-not (org-entry-get nil ende-org-factory-ticket-property))
+        (should-not (ende-factory-store-tickets))))))
 
 (ert-deftest ende-test/factory-storage-reopens-without-the-source-directory ()
   (ende-test--with-factory

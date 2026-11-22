@@ -395,31 +395,25 @@ whole input, including archived headings, regardless of narrowing."
   (org-back-to-heading t)
   (let* ((file (ende-factory--org-file buffer-file-name))
          (heading (ende-factory--heading-id file))
-         doc node env
-         ;; An ordinary retry needs no current config or valid chat history.
-         ;; If SQLite needs to modify the ledger for recovery, first exclude
-         ;; every checkout selected by this input, even for a receipt lookup.
-         (input-roots (lambda ()
-                        (unless env
-                          (setq doc (ende-chat--conversation-document)
-                                node (ende-chat--headline-at-point doc)
-                                env (ende-chat-config-resolve-environment
-                                     (ende-chat--document-tree doc) (ende-chat--document-parent doc) node)))
-                        (ende-factory--project-roots env)))
-         (id (and heading (ende-factory-store-source-id file heading input-roots))))
+         ;; Receipt lookup is passive, even after a crash or revocation.
+         (id (and heading (ende-factory-store-source-id file heading))))
     (unless id
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
-      (unless (ende-factory-store-approved-p file input-roots)
+      (unless (ende-factory-store-approved-p file)
         (user-error "Approve %s with ende-factory-register before submitting" file))
-      (let* ((roots (funcall input-roots))
+      (let* ((doc (ende-chat--conversation-document))
+             (node (ende-chat--headline-at-point doc))
+             (env (ende-chat-config-resolve-environment
+                   (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
+             (roots (ende-factory--project-roots env))
              (settings (ende-factory-inspection env))
              (git (ende-factory--git-metadata settings (plist-get (plist-get env :access-policy) :root)))
              (snapshot (save-excursion (ende-factory-snapshot doc node))))
         ;; Capture before source edits, save the identity before acceptance,
         ;; and publish a receipt only after committing the whole snapshot.
         (goto-char (org-element-property :begin node))
-        (setq heading (ende-factory--establish-id file heading input-roots)
+        (setq heading (ende-factory--establish-id file heading roots)
               id (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
                                             (org-element-property :raw-value node) snapshot
                                             (if git (plist-put settings :git git) settings) roots))))

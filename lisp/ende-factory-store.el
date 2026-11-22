@@ -141,6 +141,8 @@ A document directly in HOME does not make its private state a checkout."
   "Return the user-wide ledger path, without touching storage.
 SOURCES are input/config files, ROOTS explicit project directories.  They
 can rule out a location, never grant one.  Receipt reads need neither."
+  (unless (and (proper-list-p roots) (cl-every (lambda (root) (or (null root) (stringp root))) roots))
+    (user-error "Factory roots must be a list of excluded project directories"))
   (let* ((process-environment (default-value 'process-environment))
          (emacs-dir (default-value 'user-emacs-directory))
          (state (or (default-value 'ende-factory-store-directory)
@@ -283,15 +285,15 @@ AREA.  A legacy multi-factory ledger needs each registration refreshed."
       (user-error "Factory ledger changed during recovery checks; retry"))
     stamp))
 
-(defun ende-factory-store--probe (file function)
-  "Check the committed registrations in FILE and optionally run read FUNCTION.
-ATTACH with mode=ro also works on Emacs 30, whose `sqlite-open' lacks a
-read-only flag.  SQLite still observes locks; never use immutable/nolock."
+(defun ende-factory-store--attached (file mode function)
+  "Call FUNCTION with one connection to existing FILE in SQLite MODE.
+ATTACH mode=ro works even on Emacs 30; mode=rw cannot create a database.
+SQLite observes the real locks in both cases.  Never use immutable/nolock."
   (let ((stamp (when (file-exists-p (concat file "-journal")) (ende-factory-store--recovery-stamp file)))
         ;; Encode literal percent signs too: %2F in a filename isn't a slash.
         (uri (concat "file:" (url-hexify-string
                               (encode-coding-string file (or file-name-coding-system default-file-name-coding-system 'utf-8-unix))
-                              (default-value 'url-unreserved-chars)) "?mode=ro"))
+                              (default-value 'url-unreserved-chars)) "?mode=" mode))
         (db (sqlite-open)))
     (unwind-protect
         (progn
@@ -301,26 +303,16 @@ read-only flag.  SQLite still observes locks; never use immutable/nolock."
             (sqlite-error
              ;; ATTACH's sqlite3_step error is a message, not an extended
              ;; result code in Emacs.  Only handle read-only rollback here.
-             (if (and stamp (equal (cadr err) "attempt to write a readonly database"))
+             (if (and (equal mode "ro") stamp (equal (cadr err) "attempt to write a readonly database"))
                  (signal 'ende-factory-store--needs-rollback (list stamp))
                (signal (car err) (cdr err)))))
-          (sqlite-execute db "BEGIN")
-          (ende-factory-store--check-location file (ende-factory-store--probe-registrations db (not function) t))
-          (when function (funcall function db)))
+          (funcall function db))
       (sqlite-close db))))
 
-(defun ende-factory-store--check-recovery (file stamp sources roots create)
-  "Check FILE against its pre-probe STAMP before allowing SQLite recovery.
-ROOTS can be a deferred input-policy check.  A hot database's raw pages
-may contain uncommitted registrations: ask SQLite for the committed ones
-on a disposable private copy, only on this exceptional path.  CREATE also
-permits a previously empty database at registration.  Return nil
-for an unknown input, which cannot authorize modifying the original."
-  (when (eq roots :unknown) (user-error "Check the input's project roots before recovering the factory ledger"))
-  (let* ((preliminary (functionp roots))
-         ;; Check current policy before doing any recovery, even on scratch.
-         (roots (if preliminary (funcall roots) roots))
-         (area (ende-factory-store--recovery-area file sources roots))
+(defun ende-factory-store--with-recovered-copy (file stamp sources roots function)
+  "Call FUNCTION on a committed scratch view of FILE matching STAMP.
+SOURCES and ROOTS further restrict the pre-certified copy destination."
+  (let* ((area (ende-factory-store--recovery-area file sources roots))
          (scratch (progn
                     (ende-factory-store--check-location file sources roots)
                     (ende-factory-store--recovery-stamp file stamp)
@@ -328,7 +320,7 @@ for an unknown input, which cannot authorize modifying the original."
                       (user-error "Missing or stale factory recovery proof; relocate with a consistent backup and re-register"))
                     (make-temp-file (expand-file-name "probe-" area) t)))
          (copy (expand-file-name "ledger" scratch))
-         (copy-journal (concat copy "-journal")) registered known)
+         (copy-journal (concat copy "-journal")))
     (unwind-protect
         (progn
           (copy-file file copy)
@@ -343,58 +335,94 @@ for an unknown input, which cannot authorize modifying the original."
                          (buffer-string)) (unibyte-string #xd9 #xd5 #x05 #xf9 #x20 #xa1 #x63 #xd7))
             (user-error "Cannot probe a multi-database factory journal; use a consistent SQLite backup"))
           (let ((db (sqlite-open copy)))
-            (unwind-protect
-                (setq registered (ende-factory-store--probe-registrations db create)
-                      ;; Don't repair the original for a stranger.
-                      ;; Prior receipts can outlive input approval.
-                      known (or (not preliminary)
-                                (sqlite-select db "SELECT 1 FROM inputs WHERE path=? UNION ALL SELECT 1 FROM tickets WHERE source=? LIMIT 1"
-                                               (list (car sources) (car sources)))))
-              (sqlite-close db))))
-      (delete-directory scratch t))
-    (when known
-      (ende-factory-store--check-location file (append sources registered) roots)
-      (ende-factory-store--check-probe file)
-      (ende-factory-store--recovery-stamp file stamp)
-      t)))
+            ;; Trigger rollback only on the copy; never hand this writable
+            ;; connection to a reader, even for the disposable database.
+            (unwind-protect (ende-factory-store--schema db nil) (sqlite-close db)))
+          (ende-factory-store--attached copy "ro" function))
+      (delete-directory scratch t))))
 
-(defun ende-factory-store--call (create function &optional sources roots)
-  "Call FUNCTION with private storage, checked against SOURCES and ROOTS.
-Allow creation only when CREATE.  A provisional read may defer ROOTS
-with a function, or specify :unknown to forbid in-place recovery."
-  (let* ((process-environment (default-value 'process-environment))
-         (file (ende-factory-store--file sources (unless (or (eq roots :unknown) (functionp roots)) roots)))
-         (emacs-dir (default-value 'user-emacs-directory))
-         (user-emacs-directory (if (file-remote-p emacs-dir) emacs-dir
-                                 (ende-factory-store--local-truename emacs-dir))))
-    (unless (sqlite-available-p) (user-error "Factory storage requires SQLite support in Emacs"))
+(defun ende-factory-store--exists-p (file)
+  "Check availability and sidecars, returning non-nil if FILE exists."
+  (unless (sqlite-available-p) (user-error "Factory storage requires SQLite support in Emacs"))
+  (or (file-exists-p file)
+      (when (cl-some #'file-attributes (cons (concat file ".recovery") (ende-file-sqlite-files file)))
+        (user-error "Refusing an orphaned or linked factory ledger; check its location before use"))))
+
+(defun ende-factory-store--view (file sources roots function &optional allow-empty)
+  "Run FUNCTION with a read-only committed DB and its filesystem proof.
+FILE is checked against SOURCES, ROOTS and the committed registrations.
+ALLOW-EMPTY is only for the explicit registration probe."
+  (ende-factory-store--check-probe file)
+  (let ((stamp (ende-factory-store--recovery-stamp file)))
+    (cl-labels ((visit (db hot)
+                  (sqlite-execute db "BEGIN")
+                  (let ((registered (ende-factory-store--probe-registrations db allow-empty t)))
+                    (ende-factory-store--check-location file (append sources registered) roots)
+                    (ende-factory-store--recovery-stamp file stamp)
+                    (funcall function db (list :file file :registered registered :stamp stamp :hot hot)))))
+      (condition-case err
+          (ende-factory-store--attached file "ro" (lambda (db) (visit db nil)))
+        (ende-factory-store--needs-rollback
+         (ende-factory-store--recovery-stamp file (cadr err))
+         (ende-factory-store--with-recovered-copy file stamp sources roots (lambda (db) (visit db t))))))))
+
+(defun ende-factory-store--read (function &optional sources roots)
+  "Call FUNCTION on committed private storage, excluding SOURCES and ROOTS.
+Never create, chmod, or roll back the original ledger or its sidecars."
+  (let ((file (ende-factory-store--file sources roots)))
+    (when (ende-factory-store--exists-p file)
+      (ende-factory-store--view file sources roots (lambda (db _view) (funcall function db))))))
+
+(defun ende-factory-store--require-approval (db factory source)
+  "Require FACTORY to approve SOURCE in DB's current transaction."
+  (unless (equal '((1)) (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list factory source)))
+    (user-error "%s is no longer approved by factory %s" source factory)))
+
+(defun ende-factory-store--check-write-view (view sources roots)
+  "Recheck VIEW's location, identity and live SQLite locks before writing."
+  (let ((file (plist-get view :file)) (stamp (plist-get view :stamp)))
+    (ende-factory-store--check-location file (append sources (plist-get view :registered)) roots)
+    (ende-factory-store--check-probe file)
+    (when (plist-get view :hot)
+      (unless (and (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file sources roots))
+                   (condition-case err (progn (ende-factory-store--attached file "ro" #'ignore) nil)
+                     (ende-factory-store--needs-rollback (equal stamp (cadr err)))))
+        (user-error "Factory ledger changed during rollback checks; retry")))
+    (ende-factory-store--recovery-stamp file stamp)))
+
+(defun ende-factory-store--write (operation function sources roots &optional factory)
+  "Call FUNCTION on checked storage for OPERATION, either register or intake.
+Only register may initialize.  Intake requires FACTORY to approve the
+first of SOURCES in the committed view.  ROOTS are forbidden directories."
+  (unless (memq operation '(register intake)) (error "Invalid factory write operation"))
+  (let* ((register (eq operation 'register))
+         (file (ende-factory-store--file sources roots))
+         (exists (ende-factory-store--exists-p file))
+         (empty (and register exists (zerop (file-attribute-size (file-attributes file)))
+                     (not (cl-some #'file-attributes (cdr (ende-file-sqlite-files file)))))))
     (with-file-modes #o700
-      (when (and (not (file-exists-p file))
-                 (cl-some (lambda (name) (or (file-symlink-p name) (file-exists-p name)))
-                          (ende-file-sqlite-files file)))
-        (user-error "Refusing an orphaned or linked factory ledger; check its location before use"))
-      (when (or create (file-exists-p file))
-        (let* ((probe (and sources (file-exists-p file)
-                           (not (and create (zerop (file-attribute-size (file-attributes file)))
-                                     (not (cl-some #'file-exists-p (cdr (ende-file-sqlite-files file))))))))
-               (direct (or create (not probe))) result)
-          (if (not probe) (ende-file-protect-sqlite file create)
-            (ende-factory-store--check-probe file)
-            (condition-case err
-                (setq result (ende-factory-store--probe file (unless create function)))
-              (ende-factory-store--needs-rollback
-               (setq direct (ende-factory-store--check-recovery file (cadr err) sources roots create)))))
-          (if (not direct) result
-            (let ((db (sqlite-open file)))
-              (unwind-protect
-                  (progn
+      (cond
+       ((not exists)
+        (unless register (user-error "Register the factory before submitting"))
+        (make-directory (file-name-directory file) t)
+        (ende-factory-store--check-location file sources roots))
+       (empty (ende-file-protect-sqlite file nil t))
+       (t (ende-factory-store--check-write-view
+           (ende-factory-store--view file sources roots
+                                     (lambda (db view)
+                                       (unless register (ende-factory-store--require-approval db factory (car sources)))
+                                       view) register)
+           sources roots)))
+      (cl-labels ((write-db (db)
                     (sqlite-execute db "PRAGMA foreign_keys=ON")
-                    (if create (sqlite-execute db "PRAGMA synchronous=FULL")
-                      (sqlite-execute db "PRAGMA query_only=ON"))
-                    (ende-factory-store--schema db create)
-                    (when sources (ende-factory-store--check-location file (ende-factory-store--registrations db)))
-                    (funcall function db))
-                (unwind-protect (sqlite-close db) (ende-file-protect-sqlite file nil probe))))))))))
+                    (sqlite-execute db (if register "PRAGMA synchronous=FULL" "PRAGMA ledger.synchronous=FULL"))
+                    (ende-factory-store--schema db register (not register))
+                    (funcall function db)))
+        (condition-case nil
+            (if (not register) (ende-factory-store--attached file "rw" #'write-db)
+              (let ((db (sqlite-open file)))
+                (unwind-protect (write-db db) (sqlite-close db))))
+          (sqlite-locked-error (user-error "Factory ledger locked; retry after the other transaction closes")))))))
 
 (defun ende-factory-store--encode (data)
   "Print plain snapshot DATA without truncation for private storage."
@@ -409,8 +437,8 @@ with a function, or specify :unknown to forbid in-place recovery."
          (area (ende-factory-store--recovery-area file sources roots))
          ;; Store certification, not the role policies or their literal roots.
          (key (secure-hash 'sha256 area)))
-    (ende-factory-store--call
-     t (lambda (db)
+    (ende-factory-store--write
+     'register (lambda (db)
          (let (reserve)
            (ende-factory-store--with-transaction db
              (sqlite-execute db (concat "INSERT INTO factories VALUES(?,?,?,'stopped') "
@@ -432,16 +460,16 @@ with a function, or specify :unknown to forbid in-place recovery."
            (when reserve (ende-factory-store--reserve db file area key))))
      sources roots)))
 
-(defun ende-factory-store-approved-p (file &optional recovery-roots)
-  "Whether FILE is approved.  Defer input-policy RECOVERY-ROOTS until needed."
-  (ende-factory-store--call
-   nil (lambda (db) (sqlite-select db "SELECT 1 FROM inputs WHERE path=? LIMIT 1" (list file)))
-   (list file) (or recovery-roots :unknown)))
+(defun ende-factory-store-approved-p (file &optional roots)
+  "Whether FILE is an approved input, excluding project ROOTS."
+  (ende-factory-store--read
+   (lambda (db) (sqlite-select db "SELECT 1 FROM inputs WHERE path=? LIMIT 1" (list file)))
+   (list file) roots))
 
 (defun ende-factory-store-registration (name input &optional roots)
   "Return registered NAME's defaults if INPUT is approved, checking ROOTS."
-  (or (ende-factory-store--call
-       nil (lambda (db)
+  (or (ende-factory-store--read
+       (lambda (db)
              (when-let* ((row (car (sqlite-select db "SELECT config,defaults,state FROM factories WHERE name=?" (list name)))))
                (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list name input))
                  (user-error "%s is not an approved input for factory %s" input name))
@@ -453,22 +481,21 @@ with a function, or specify :unknown to forbid in-place recovery."
   "Look up the immutable receipt for SOURCE and HEADING in DB."
   (caar (sqlite-select db "SELECT id FROM tickets WHERE source=? AND heading=?" (list source heading))))
 
-(defun ende-factory-store-source-id (source heading &optional recovery-roots)
-  "Look up SOURCE and HEADING, checking deferred RECOVERY-ROOTS if needed."
-  (ende-factory-store--call nil (lambda (db) (ende-factory-store--source-id db source heading))
-                            (list source) (or recovery-roots :unknown)))
+(defun ende-factory-store-source-id (source heading &optional roots)
+  "Look up SOURCE and HEADING, excluding project ROOTS."
+  (ende-factory-store--read (lambda (db) (ende-factory-store--source-id db source heading))
+                            (list source) roots))
 
 (defun ende-factory-store-accept (id source heading title snapshot settings &optional roots)
   "Accept SNAPSHOT and SETTINGS for ID, SOURCE, HEADING and TITLE exactly once.
 Return the committed ID, which can be the ID of a previous submission.
 ROOTS are project directories to exclude, not part of the receipt."
   (let ((factory (symbol-name (plist-get settings :factory))))
-    (ende-factory-store--call
-     t (lambda (db)
+    (ende-factory-store--write
+     'intake (lambda (db)
          (ende-factory-store--with-transaction db
            ;; Check approval in the write transaction as well as before capture.
-           (unless (sqlite-select db "SELECT 1 FROM inputs WHERE factory=? AND path=?" (list factory source))
-             (user-error "%s is no longer approved by factory %s" source factory))
+           (ende-factory-store--require-approval db factory source)
            (if (= 1 (sqlite-execute
                      db (concat "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?) "
                                 "ON CONFLICT(source,heading) DO NOTHING")
@@ -484,17 +511,17 @@ ROOTS are project directories to exclude, not part of the receipt."
                                  (list id (format-time-string "%FT%T.%6NZ" nil t)))
                  id)
              (ende-factory-store--source-id db source heading))))
-     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots))))
+     (list source) (cons (plist-get (plist-get settings :git) :checkout) roots) factory)))
 
 (defun ende-factory-store-tickets ()
   "List receipt IDs, factory names and request titles, newest first."
-  (ende-factory-store--call
-   nil (lambda (db) (sqlite-select db "SELECT id,factory,title FROM tickets ORDER BY rowid DESC"))))
+  (ende-factory-store--read
+   (lambda (db) (sqlite-select db "SELECT id,factory,title FROM tickets ORDER BY rowid DESC"))))
 
 (defun ende-factory-store-ticket (id)
   "Load ticket ID and its events, independent of all current sources."
-  (or (ende-factory-store--call
-       nil (lambda (db)
+  (or (ende-factory-store--read
+       (lambda (db)
              (when-let* ((row (car (sqlite-select db (concat "SELECT source,heading,title,request,context,settings "
                                                              "FROM tickets WHERE id=?") (list id)))))
                (list :id id :source (nth 0 row) :heading-id (nth 1 row) :title (nth 2 row)
@@ -506,14 +533,14 @@ ROOTS are project directories to exclude, not part of the receipt."
 
 (defun ende-factory-store-record (ticket id kind)
   "Read TICKET's original JSON payload for record ID and KIND."
-  (ende-factory-store--call
-   nil (lambda (db) (caar (sqlite-select db "SELECT payload FROM records WHERE ticket=? AND id=? AND kind=?"
+  (ende-factory-store--read
+   (lambda (db) (caar (sqlite-select db "SELECT payload FROM records WHERE ticket=? AND id=? AND kind=?"
                                          (list ticket id kind))))))
 
 (defun ende-factory-store-artifact (ticket path)
   "Read TICKET's archived bytes for PATH, without accessing that path."
-  (ende-factory-store--call
-   nil (lambda (db) (caar (sqlite-select db "SELECT data FROM artifacts WHERE ticket=? AND path=?"
+  (ende-factory-store--read
+   (lambda (db) (caar (sqlite-select db "SELECT data FROM artifacts WHERE ticket=? AND path=?"
                                          (list ticket path))))))
 
 (provide 'ende-factory-store)
