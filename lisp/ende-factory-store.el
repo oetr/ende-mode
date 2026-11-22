@@ -355,10 +355,14 @@ parse provisional rows, and never read or allocate an unbounded range."
     (let ((bytes (ende-factory-store--dd file (format "bs=%d" size) (format "skip=%d" (1- page)) "count=1")))
       (and (= size (length bytes)) (secure-hash 'sha256 bytes)))))
 
+(defun ende-factory-store--id (path)
+  "Return the device/inode identity at PATH, or nil when absent."
+  (when-let* ((attrs (file-attributes path))) (file-attribute-file-identifier attrs)))
+
 (defun ende-factory-store--binding (file area)
   "Identify the ledger FILE, actual AREA and its private reservation leaf."
-  (cl-flet ((id (path) (when-let* ((attrs (file-attributes path))) (file-attribute-file-identifier attrs))))
-    (list file (id file) area (id area) (id (ende-factory-store--seal-file area)))))
+  (list file (ende-factory-store--id file) area (ende-factory-store--id area)
+        (ende-factory-store--id (ende-factory-store--seal-file area))))
 
 (defun ende-factory-store--barrier (path)
   "Require a checked filesystem durability barrier for PATH and its directory.
@@ -530,7 +534,7 @@ writable read.  Only reserve a new inode if the name is actually absent."
     (`(,page ,size ,hash) (and (ende-factory-store--digest-p hash) (equal hash (ende-factory-store--witness-page file page size))))))
 
 (defun ende-factory-store--sealed-p (file area &optional live)
-  "Whether a settled or conservative transition certifies FILE and AREA.
+  "Return the certified binding of FILE and AREA, or nil.
 With LIVE also check the current placement of every applicable factory."
   (let* ((stable (ende-factory-store--record file 'stable)) (next (ende-factory-store--record file 'candidate))
          ;; Once settled, even an undeletable candidate cannot authorize a
@@ -538,14 +542,14 @@ With LIVE also check the current placement of every applicable factory."
          (pending (unless (equal (plist-get next :to) (plist-get stable :to)) next))
          (binding (ende-factory-store--binding file area))
          (hashes (append (plist-get stable :new) (plist-get pending :old) (plist-get pending :new))))
-    (when (and (consp hashes) (not (memq :uncertified hashes))
+    (when (and (cl-every #'identity binding) (consp hashes) (not (memq :uncertified hashes))
                (cl-every (lambda (record) (and (consp (plist-get record :new)) (equal binding (plist-get record :binding))))
                          (delq nil (list stable pending)))
                (or (ende-factory-store--matches-page file pending) (ende-factory-store--matches-page file stable)))
       ;; A nonce identifies the ledger, not a choice of which outstanding
       ;; placement to ignore.  Both must exclude the scratch destination.
       (when live (ende-factory-store--check-placements file area hashes t))
-      t)))
+      binding)))
 
 (defun ende-factory-store--placement-rows (db &optional legacy)
   "Read the complete committed per-factory placement references on DB."
@@ -636,46 +640,67 @@ SQLite observes the real locks in both cases.  Never use immutable/nolock."
           (funcall function db))
       (sqlite-close db))))
 
+(defun ende-factory-store--check-scratch-journal (journal)
+  "Refuse a multi-database JOURNAL before SQLite can use an external filename."
+  (when (equal (with-temp-buffer
+                 (set-buffer-multibyte nil)
+                 (insert-file-contents-literally journal nil (- (file-attribute-size (file-attributes journal)) 8))
+                 (buffer-string)) (unibyte-string #xd9 #xd5 #x05 #xf9 #x20 #xa1 #x63 #xd7))
+    (user-error "Cannot probe a multi-database factory journal; use a consistent SQLite backup")))
+
 (defun ende-factory-store--with-recovered-copy (file stamp sources roots function)
   "Call FUNCTION on a committed scratch view of FILE matching STAMP.
 SOURCES and ROOTS further restrict the pre-certified copy destination."
+  (ende-factory-store--check-location file sources roots)
+  (ende-factory-store--recovery-stamp file stamp)
   (let* ((area (ende-factory-store--recovery-area file sources roots))
-         (identity (ende-factory-store--binding file area))
-         (scratch (progn
-                    (ende-factory-store--check-location file sources roots)
-                    (ende-factory-store--recovery-stamp file stamp)
-                    (unless (ende-factory-store--sealed-p file area t)
-                      (user-error "Missing or stale factory recovery proof; relocate with a consistent backup and re-register"))
-                    ;; Policy inspection held no lock.  Recheck the view that
-                    ;; selected this generation before allocating its scratch.
-                    (ende-factory-store--recovery-stamp file stamp)
-                    (unless (equal identity (ende-factory-store--binding file (ende-factory-store--recovery-area file sources roots)))
-                      (user-error "Factory recovery area changed; retry"))
-                    (with-file-modes #o700 (make-temp-file (expand-file-name "probe-" area) t))))
-         (copy (expand-file-name "ledger" scratch))
-         (copy-journal (concat copy "-journal")))
-    (unwind-protect
-        (progn
-          ;; The private creation mask must reach dd, not just SQLite or a
-          ;; later chmod.  Passive reads need it too.
-          (with-file-modes #o600
-            (ende-factory-store--dd file "bs=65536" (concat "of=" copy) "conv=excl")
-            (ende-factory-store--dd (concat file "-journal") "bs=65536" (concat "of=" copy-journal) "conv=excl"))
-          (ende-factory-store--recovery-stamp file stamp)
-          ;; Ende uses one database.  A multi-database journal can name an
-          ;; external super-journal; don't let a copy act on that filename.
-          (when (equal (with-temp-buffer
-                         (set-buffer-multibyte nil)
-                         (insert-file-contents-literally copy-journal nil
-                                                        (- (file-attribute-size (file-attributes copy-journal)) 8))
-                         (buffer-string)) (unibyte-string #xd9 #xd5 #x05 #xf9 #x20 #xa1 #x63 #xd7))
-            (user-error "Cannot probe a multi-database factory journal; use a consistent SQLite backup"))
-          (let ((db (sqlite-open copy)))
-            ;; Trigger rollback only on the copy; never hand this writable
-            ;; connection to a reader, even for the disposable database.
-            (unwind-protect (ende-factory-store--schema db nil) (sqlite-close db)))
-          (ende-factory-store--attached copy "ro" function))
-      (delete-directory scratch t))))
+         (binding (or (ende-factory-store--sealed-p file area t)
+                      (user-error "Missing or stale factory recovery proof; relocate with a consistent backup and re-register")))
+         scratch scratch-id copy owned)
+    (cl-labels
+        ((directory-check ()
+           (unless (equal binding (ende-factory-store--binding file (ende-factory-store--recovery-area file sources roots)))
+             (user-error "Factory recovery reservation changed; leaving storage intact"))
+           (when scratch
+             (unless (equal (file-name-directory scratch) (file-name-as-directory area)) (user-error "Unexpected factory scratch path"))
+             (ende-file-check-private-directory scratch area)
+             (unless (and scratch-id (equal scratch-id (ende-factory-store--id scratch)))
+               (user-error "Factory scratch changed; leaving storage intact"))))
+         (check (require-pair)
+           (directory-check)
+           (dolist (path (ende-file-sqlite-files copy))
+             (let ((id (ende-factory-store--id (ende-factory-store--private-leaf path))))
+               (unless (if id (equal id (cdr (assoc path owned)))
+                         (not (and (or require-pair (equal path copy)) (assoc path owned))))
+                 (user-error "Factory scratch file changed; leaving storage intact: %s" path)))))
+         (copy-one (from to)
+           (check t)
+           (ende-factory-store--recovery-stamp file stamp)
+           (with-file-modes #o600 (ende-factory-store--dd from "bs=65536" (concat "of=" to) "conv=excl"))
+           (directory-check)
+           (push (cons to (or (ende-factory-store--id (ende-factory-store--private-leaf to))
+                              (user-error "Missing factory scratch copy"))) owned)))
+      (ende-factory-store--recovery-stamp file stamp)
+      (directory-check)
+      (setq scratch (with-file-modes #o700 (make-temp-file (expand-file-name "probe-" area) t))
+            scratch-id (ende-factory-store--id scratch) copy (expand-file-name "ledger" scratch))
+      (unwind-protect
+          (let ((journal (concat copy "-journal")))
+            (copy-one file copy) (copy-one (concat file "-journal") journal)
+            (ende-factory-store--recovery-stamp file stamp)
+            (check t) (ende-factory-store--check-scratch-journal journal)
+            ;; Only SQLite rolls back, only on the existing verified pair.
+            (check t)
+            (ende-factory-store--attached copy "rw" (lambda (db) (ende-factory-store--schema db nil t)))
+            (check nil)
+            (ende-factory-store--attached copy "ro" function))
+        ;; SQLite may have deleted the journal.  Never follow a replacement
+        ;; directory, unlink a foreign leaf, or recursively erase leftovers.
+        (while owned
+          (check nil)
+          (let ((path (car (pop owned)))) (when (file-exists-p path) (delete-file path))))
+        (directory-check)
+        (delete-directory scratch)))))
 
 (defun ende-factory-store--exists-p (file)
   "Check availability and sidecars, returning non-nil if FILE exists."
