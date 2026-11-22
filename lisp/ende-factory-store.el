@@ -84,7 +84,7 @@ on a clean ledger to renew that proof before crash recovery is needed."
          (unless ,committed (sqlite-rollback ,connection))))))
 
 (defun ende-factory-store--schema (db create &optional attached)
-  "Validate DB, or its ATTACHED ledger.  Bootstrap only when CREATE is t.
+  "Validate DB, or its ATTACHED ledger.  Bootstrap only at path CREATE.
 With CREATE :probe, merely return :empty for an initializable database."
   (let* ((id (caar (sqlite-select db (if attached "PRAGMA ledger.application_id" "PRAGMA application_id"))))
          (version (caar (sqlite-select db (if attached "PRAGMA ledger.user_version" "PRAGMA user_version"))))
@@ -94,22 +94,24 @@ With CREATE :probe, merely return :empty for an initializable database."
     (cond
      ((and (eql id ende-factory-store--application-id) (memq version '(1 2 3 4))))
      ((and empty (eq create :probe)) :empty)
-     (empty
-      (ende-factory-store--with-transaction db
-        (sqlite-execute db "CREATE TABLE factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
-        (sqlite-execute db "CREATE TABLE inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory, path))")
-        (sqlite-execute db (concat "CREATE TABLE tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), "
-                                   "source TEXT NOT NULL, heading TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, "
-                                   "context TEXT NOT NULL, settings TEXT NOT NULL, UNIQUE(source, heading))"))
-        (sqlite-execute db (concat "CREATE TABLE events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, "
-                                   "kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"))
-        (sqlite-execute db (concat "CREATE TABLE records (ticket TEXT NOT NULL REFERENCES tickets(id), "
-                                   "id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT, item_kind TEXT, "
-                                   "payload TEXT NOT NULL, PRIMARY KEY(ticket,id,kind))"))
-        (sqlite-execute db (concat "CREATE TABLE artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), "
-                                   "path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"))
-        (sqlite-execute db (format "PRAGMA application_id=%d" ende-factory-store--application-id))
-        (sqlite-execute db "PRAGMA user_version=1")))
+     ((and empty (stringp create))
+      (let ((reserved (ende-factory-store--before-first-transaction create)))
+        (ende-factory-store--with-transaction db
+          (ende-factory-store--begin-initialization create reserved)
+          (sqlite-execute db "CREATE TABLE factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
+          (sqlite-execute db "CREATE TABLE inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory, path))")
+          (sqlite-execute db (concat "CREATE TABLE tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), "
+                                     "source TEXT NOT NULL, heading TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, "
+                                     "context TEXT NOT NULL, settings TEXT NOT NULL, UNIQUE(source, heading))"))
+          (sqlite-execute db (concat "CREATE TABLE events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, "
+                                     "kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"))
+          (sqlite-execute db (concat "CREATE TABLE records (ticket TEXT NOT NULL REFERENCES tickets(id), "
+                                     "id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT, item_kind TEXT, "
+                                     "payload TEXT NOT NULL, PRIMARY KEY(ticket,id,kind))"))
+          (sqlite-execute db (concat "CREATE TABLE artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), "
+                                     "path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"))
+          (sqlite-execute db (format "PRAGMA application_id=%d" ende-factory-store--application-id))
+          (sqlite-execute db "PRAGMA user_version=1"))))
      (t (user-error "Not a supported Ende factory database; check ende-factory-store-file")))))
 
 (defalias 'ende-factory-store--local-truename #'ende-factory-placement-true)
@@ -187,18 +189,19 @@ FILE as `call-process' standard input: Emacs itself would open it."
         (user-error "Cannot read factory storage: %s" file))
       (buffer-string))))
 
-(defun ende-factory-store--initial-journal-p (file)
-  "Whether FILE is SQLite's header-only journal for an empty database.
+(defun ende-factory-store--initial-journal-hash (file)
+  "Hash FILE if it is SQLite's header-only journal for an empty database.
 No valid magic, no journaled pages, original size zero, one 512-byte
 sector.  Bytes 12..15 are SQLite's random checksum seed.  Leave anything
 ambiguous alone; SQLite itself handles locks and journal removal."
   (and (= 512 (file-attribute-size (file-attributes file)))
        (let* ((bytes (ende-factory-store--dd file "bs=512" "count=1"))
-              (page (seq-reduce (lambda (n b) (+ (ash n 8) b)) (substring bytes 24 28) 0)))
-         (and (equal (substring bytes 0 12) (make-string 12 0))
+              (page (and (= 512 (length bytes)) (seq-reduce (lambda (n b) (+ (ash n 8) b)) (substring bytes 24 28) 0))))
+         (and page (equal (substring bytes 0 12) (make-string 12 0))
               (equal (substring bytes 16 24) (unibyte-string 0 0 0 0 0 0 2 0))
               (<= 512 page 65536) (zerop (logand page (1- page)))
-              (equal (substring bytes 28) (make-string (- 512 28) 0))))))
+              (equal (substring bytes 28) (make-string (- 512 28) 0))
+              (secure-hash 'sha256 bytes)))))
 
 (defun ende-factory-store--check-probe (file &optional initialize)
   "Check FILE without modifying it.  Only INITIALIZE permits a zero-byte DB."
@@ -212,10 +215,19 @@ ambiguous alone; SQLite itself handles locks and journal removal."
                ;; Even a read-only WAL connection can create -wal/-shm.
                (let ((size (file-attribute-size (file-attributes file))) (journal (concat file "-journal")))
                  (if (zerop size)
-                     (and initialize (or (not (file-exists-p journal)) (ende-factory-store--initial-journal-p journal)))
-                   (and (>= size 20)
-                        (let ((header (ende-factory-store--dd file "bs=20" "count=1")))
-                          (and (= 20 (length header)) (equal (substring header 18) "\1\1")))))))
+                     (and initialize
+                          (let ((main (ende-factory-store--initial-main file)))
+                            ;; A prior publisher might have died before sync.
+                            (ende-factory-store--barrier (if (file-attributes journal) (ende-factory-store--initial-pair file) main))
+                            t))
+                   ;; A nonempty unmarked SQLite file (even if it has no
+                   ;; remaining tables) is not an interrupted bootstrap.
+                   (and (>= size 72)
+                        (let ((header (ende-factory-store--dd file "bs=72" "count=1")))
+                          (and (= 72 (length header)) (string-prefix-p "SQLite format 3\0" header)
+                               (equal (substring header 18 20) "\1\1")
+                               (= (seq-reduce (lambda (n b) (+ (ash n 8) b)) (substring header 68) 0)
+                                  ende-factory-store--application-id)))))))
     (user-error "Use a private rollback-mode factory ledger; relocate with a consistent SQLite backup")))
 
 (define-error 'ende-factory-store--needs-rollback "Factory ledger needs SQLite recovery" 'user-error)
@@ -340,6 +352,122 @@ new directory entries.  Do not fall back to bare rename or `unix-sync'."
     (unless (equal 0 (call-process (or (executable-find "sync") (user-error "Factory registration needs sync -f"))
                                    nil nil nil "-f" "--" path))
       (user-error "Cannot durably publish factory proof (sync -f); check storage and retry"))))
+
+(defun ende-factory-store--initial-id (path)
+  "Return the device/inode identity of existing PATH or refuse."
+  (file-attribute-file-identifier (or (file-attributes path) (user-error "Missing factory initialization object: %s" path))))
+
+(defun ende-factory-store--initial-seal (file kind facts &optional publish after)
+  "Check an exact initialization seal of KIND for FILE and FACTS.
+PUBLISH exclusively creates a missing seal.  AFTER, if non-nil, is the
+newest filesystem ctime in FACTS.  Require a strictly later filesystem
+tick before relying on those stamps: inode numbers can be recycled."
+  (let* ((area (concat file ".initializing"))
+         (dir (directory-file-name (file-name-directory file)))
+         (base (directory-file-name (ende-factory-store--local-truename
+                                     (or (default-value 'ende-factory-store-directory)
+                                         (expand-file-name "ende" (default-value 'user-emacs-directory))))))
+         (binding (list (ende-factory-store--initial-id area))))
+    (ende-file-check-private-directory area dir)
+    (unless (equal (file-attribute-device-number (file-attributes area)) (file-attribute-device-number (file-attributes dir)))
+      (user-error "Keep factory initialization proof on the ledger filesystem"))
+    (while (progn (push (list dir (ende-factory-store--initial-id dir)) binding) (not (equal dir base)))
+      (setq dir (directory-file-name (or (file-name-parent-directory dir) (user-error "Factory initialization boundary changed")))))
+    ;; No member, config, receipt or placement can be encoded as authority
+    ;; here.  Only compare text computed from the actual filesystem objects.
+    (let* ((text (ende-factory-store--encode (list 'ende-initialization-1 kind file binding facts)))
+           (path (expand-file-name (secure-hash 'sha256 text) area)))
+      (when (and publish (not (file-attributes (ende-factory-store--private-leaf path))))
+        (ende-file-write-new
+         path text 'utf-8-unix #o600
+         (when after
+           (lambda (stage)
+             (let ((tries 0))
+               (while (and (< tries 100) (not (time-less-p after (file-attribute-status-change-time (file-attributes stage)))))
+                 (cl-incf tries) (sleep-for 0.025) (set-file-times stage nil 'nofollow))
+               (unless (time-less-p after (file-attribute-status-change-time (file-attributes stage)))
+                 (user-error "Cannot distinguish factory initialization generations on this filesystem")))))))
+      (unless (and (equal text (ende-factory-store--proof-text path))
+                   (or (not after) (time-less-p after (file-attribute-status-change-time (file-attributes path)))))
+        (user-error "Unidentified factory initialization; leave its files intact and relocate storage"))
+      (when publish (ende-factory-store--barrier path))
+      path)))
+
+(defun ende-factory-store--initial-stamp (path)
+  "Identify checked private PATH, including status time to guard inode reuse."
+  (let ((attrs (file-attributes (ende-factory-store--private-leaf path))))
+    (unless attrs (user-error "Missing factory initialization file: %s" path))
+    (file-attribute-collect attrs 'device-number 'inode-number 'status-change-time 'modification-time 'size)))
+
+(defun ende-factory-store--initial-main (file &optional publish)
+  "Check the exclusively created, still empty main FILE.  Optionally PUBLISH."
+  (let ((stamp (ende-factory-store--initial-stamp file)))
+    (unless (zerop (nth 4 stamp)) (user-error "Not an empty factory ledger"))
+    (ende-factory-store--initial-seal file 'main stamp publish (nth 2 stamp))))
+
+(defun ende-factory-store--initial-pair (file &optional publish)
+  "Check FILE and its particular journal in the protected directory.
+PUBLISH may certify `empty' after exclusive creation or `begun' under lock."
+  (let* ((journal (concat file "-journal")) (main (ende-factory-store--initial-stamp file))
+         (side (ende-factory-store--initial-stamp journal)) (size (nth 4 side))
+         (directory-time (file-attribute-status-change-time (file-attributes (file-name-directory file))))
+         (hash (unless (zerop size) (or (ende-factory-store--initial-journal-hash journal)
+                                        (user-error "Ambiguous factory initialization journal; leave it intact")))))
+    (unless (and (zerop (nth 4 main)) (not (and hash (eq publish 'empty))))
+      (user-error "Factory initialization changed before publication"))
+    (ende-factory-store--initial-seal file (if hash 'begun 'empty) (list directory-time main side hash) publish
+                                     (car (last (sort (list directory-time (nth 2 main) (nth 2 side)) #'time-less-p))))))
+
+(defun ende-factory-store--initial-origin (path)
+  "Identify an empty PATH across hard-link publication (which changes ctime)."
+  (let ((stamp (ende-factory-store--initial-stamp path)))
+    (unless (zerop (nth 4 stamp)) (user-error "Expected an empty factory initialization file"))
+    (list (seq-take stamp 2) (nth 3 stamp))))
+
+(defun ende-factory-store--reserve-initial (file fresh)
+  "Exclusively publish FILE's new journal, also a new main file if FRESH.
+Record the staged inodes durably *before* linking them to final names.
+Never infer journal ownership from the main file or from a byte pattern."
+  (let ((area (concat file ".initializing")) (journal (concat file "-journal")) objects)
+    (if (not fresh) (ende-factory-store--initial-main file)
+      (ende-file-check-private-directory area (file-name-directory file))
+      (unless (file-directory-p area) (make-directory area)))
+    (cl-labels ((reserve (main side)
+                  (setq objects (mapcar #'ende-factory-store--initial-origin (list main side)))
+                  (ende-factory-store--initial-seal file 'reserved objects t
+                                                   (car (last (sort (mapcar #'cadr objects) #'time-less-p))))))
+      (ende-file-write-new journal "" 'no-conversion #o600
+                           (lambda (side)
+                             (if fresh (ende-file-write-new file "" 'no-conversion #o600 (lambda (main) (reserve main side)))
+                               (reserve file side)))))
+    (unless (equal objects (mapcar #'ende-factory-store--initial-origin (list file journal)))
+      (user-error "Factory initialization changed during exclusive publication"))
+    (ende-factory-store--initial-seal file 'reserved objects)
+    (ende-factory-store--initial-main file fresh)
+    (ende-factory-store--initial-pair file 'empty)))
+
+(defun ende-factory-store--initial-names (file journal)
+  "Identify FILE and JOURNAL and detect re-linking, even with recycled inodes."
+  (list (file-attribute-status-change-time (file-attributes (file-name-directory file)))
+        (ende-factory-store--initial-id file) (ende-factory-store--initial-id journal)))
+
+(defun ende-factory-store--before-first-transaction (file)
+  "Return the reserved objects for FILE just before BEGIN IMMEDIATE.
+SQLite itself can remove a confirmed header-only journal on its first
+writable read.  Only reserve a new inode if the name is actually absent."
+  (let ((journal (concat file "-journal")))
+    (unless (file-attributes journal)
+      (ende-factory-store--check-probe file t)
+      (ende-factory-store--reserve-initial file nil))
+    (prog1 (ende-factory-store--initial-names file journal)
+      (ende-factory-store--check-probe file t))))
+
+(defun ende-factory-store--begin-initialization (file names)
+  "Under SQLite's writer lock certify FILE's actual first journal for NAMES."
+  (unless (equal names (ende-factory-store--initial-names file (concat file "-journal")))
+    (user-error "SQLite did not retain the reserved factory initialization objects"))
+  (ende-factory-store--initial-main file)
+  (ende-factory-store--initial-pair file 'begun))
 
 (defun ende-factory-store--record-path (file kind)
   "Return the checked independent KIND record for FILE."
@@ -601,12 +729,21 @@ Reuse a current ADMISSION from the command's already closed read scope."
          (file (ende-factory-store--file sources roots))
          (exists (ende-factory-store--exists-p file))
          (initialize (and register (or (not exists) (zerop (file-attribute-size (file-attributes file)))))))
+    (when initialize
+      ;; The evidence directory is a child of the ledger directory.  A
+      ;; selected checkout can exclude just that child, not the ledger.
+      (let ((area (concat file ".initializing")) (process-environment (default-value 'process-environment)))
+        (ende-file-check-private-directory area (file-name-directory file))
+        (ende-factory-store--check-source-trees area sources roots (ende-factory-store--local-truename (expand-file-name "~/")))))
     (with-file-modes #o700
       (unless exists
         (unless register (user-error "Register the factory before submitting"))
         (make-directory (file-name-directory file) t)
         (ende-factory-store--check-location file sources roots)
-        (ende-file-write-new file "" 'no-conversion #o600))
+        (ende-factory-store--reserve-initial file t))
+      (when (and exists initialize (not (file-attributes (concat file "-journal"))))
+        (ende-factory-store--check-probe file t)
+        (ende-factory-store--reserve-initial file nil))
       (cl-labels ((probe (db view)
                     (unless register
                       (when-let* ((winner (ende-factory-store--source-id db (car sources) heading)))
@@ -618,7 +755,7 @@ Reuse a current ADMISSION from the command's already closed read scope."
                   (write-db (db)
                     (sqlite-execute db "PRAGMA foreign_keys=ON")
                     (sqlite-execute db (if register "PRAGMA synchronous=FULL" "PRAGMA ledger.synchronous=FULL"))
-                    (ende-factory-store--schema db initialize (not register))
+                    (ende-factory-store--schema db (and initialize file) (not register))
                     (funcall function db)))
         (catch 'ende-factory-receipt
           (ende-factory-store--check-write-view

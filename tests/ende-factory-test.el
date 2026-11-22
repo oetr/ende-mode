@@ -238,6 +238,9 @@
       (make-directory (file-name-directory cfg))
       (with-temp-file cfg (insert "* Config\n")) (with-temp-file input (insert "* Input\n"))
       (with-file-modes #o700 (make-directory dir))
+      ;; The second connection must not create an unmarked ledger on behalf
+      ;; of the registrar.  Block the commit on the actual reserved pair.
+      (with-file-modes #o700 (ende-factory-store--reserve-initial ende-factory-store-file t))
       (ende-test--factory-expect-blocked-commit
        (lambda () (ende-factory-store-register "studio" cfg nil (list input))))
       (let ((db (sqlite-open ende-factory-store-file)))
@@ -977,6 +980,27 @@ Normally require successful exit; KILLED expects termination by signal."
                                            ,form))))))
         (unless (if killed (stringp status) (equal status 0)) (ert-fail (buffer-string)))))))
 
+(defconst ende-test--factory-first-ddl
+  "CREATE TABLE factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)")
+
+(defun ende-test--factory-kill-first (dir ledger form)
+  "Kill a fresh process executing FORM immediately AFTER the real first DDL."
+  (ende-test--factory-fresh
+   dir ledger
+   `(let ((execute (symbol-function 'sqlite-execute)))
+      (cl-letf (((symbol-function 'sqlite-execute)
+                 (lambda (db sql &optional values)
+                   (prog1 (funcall execute db sql values)
+                     (when (equal sql ,ende-test--factory-first-ddl) (signal-process (emacs-pid) 9))))))
+        ,form)) t))
+
+(defun ende-test--factory-initial-files ()
+  "Snapshot actual private entries, identity, modes and file bytes."
+  (mapcar (lambda (path)
+            (list path (file-attribute-file-identifier (file-attributes path)) (file-modes path 'nofollow)
+                  (unless (file-directory-p path) (ende-test--factory-ledger-bytes path))))
+          (directory-files-recursively ende-factory-store-directory "" t)))
+
 (ert-deftest ende-test/factory-register-finishes-killed-first-initialization ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (ende-test--with-factory
@@ -984,14 +1008,10 @@ Normally require successful exit; KILLED expects termination by signal."
            (journal (concat ende-factory-store-file "-journal")))
       (with-temp-file config
         (insert (ende-test--chat-config-block '((agent-config planner) (factory-role schedule planner)))))
-      (ende-test--factory-fresh
-       fixture ende-factory-store-file
-       `(let ((execute (symbol-function 'sqlite-execute)))
-          (cl-letf (((symbol-function 'sqlite-execute)
-                     (lambda (db sql &optional values)
-                       (prog1 (funcall execute db sql values)
-                         (when (string-prefix-p "CREATE TABLE factories" sql) (signal-process (emacs-pid) 9))))))
-            (ende-factory-register "first" ,config '(,source)))) t)
+      ;; Kill the retry too: if SQLite discarded the first generation, the
+      ;; second interrupted header must have its own exclusive reservation.
+      (dotimes (_ 2)
+        (ende-test--factory-kill-first fixture ende-factory-store-file `(ende-factory-register "first" ,config '(,source))))
       (should (= 0 (file-attribute-size (file-attributes ende-factory-store-file))))
       (let ((bytes (ende-test--factory-ledger-bytes journal)))
         (should (= 512 (length bytes)))
@@ -1015,7 +1035,7 @@ Normally require successful exit; KILLED expects termination by signal."
             (sqlite-execute db "CREATE TABLE foreign_data (v)")
             (let ((bytes (ende-test--factory-ledger-bytes journal)))
               (should (= 512 (length bytes)))
-              (should-error (ende-factory-register "first" config (list source)) :type 'user-error)
+              (ende-test--without-factory-io (should-error (ende-factory-register "first" config (list source)) :type 'user-error))
               (should (equal "" (ende-test--factory-ledger-bytes)))
               (should (equal bytes (ende-test--factory-ledger-bytes journal)))
               (should (sqlite-commit db)))
@@ -1024,16 +1044,100 @@ Normally require successful exit; KILLED expects termination by signal."
               ;; evidence of interrupted first registration either.
               (when drop (sqlite-execute db "DROP TABLE foreign_data"))
               (let ((bytes (ende-test--factory-ledger-bytes)))
-                (should-error (ende-factory-register "first" config (list source)) :type 'user-error)
+                (ende-test--without-factory-io (should-error (ende-factory-register "first" config (list source)) :type 'user-error))
                 (should (equal bytes (ende-test--factory-ledger-bytes)))
                 (should-not (file-exists-p journal)))))
         (sqlite-close db))
       (delete-file ende-factory-store-file)
       (ende-file-write-new ende-factory-store-file "" 'no-conversion #o600)
+      (ende-test--without-factory-io (should-error (ende-factory-register "first" config (list source)) :type 'user-error))
       (ende-file-write-new journal (make-string 512 ?X) 'no-conversion #o600)
       (should-error (ende-factory-register "first" config (list source)) :type 'user-error)
       (should (equal "" (ende-test--factory-ledger-bytes)))
       (should (equal (make-string 512 ?X) (ende-test--factory-ledger-bytes journal))))))
+
+(ert-deftest ende-test/factory-register-refuses-dead-foreign-at-identical-first-ddl ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (dolist (reserved '(nil t))
+      (let* ((ende-factory-store-directory (expand-file-name (if reserved "reserved" "foreign") fixture))
+             (file (expand-file-name "first.sqlite3" ende-factory-store-directory)) (ende-factory-store-file file)
+             (journal (concat file "-journal")))
+        (with-file-modes #o700
+          (make-directory ende-factory-store-directory)
+          ;; Even a genuine Ende reservation of BOTH inodes does not mean
+          ;; a later foreign writer's uncommitted transaction was Ende's.
+          (when reserved (ende-factory-store--reserve-initial file t)))
+        (ende-test--factory-kill-first
+         fixture file `(let ((db (with-file-modes #o700 (sqlite-open ,file))))
+                         (sqlite-execute db "BEGIN IMMEDIATE") (sqlite-execute db ,ende-test--factory-first-ddl)))
+        (should (equal "" (ende-test--factory-ledger-bytes)))
+        (should (= 512 (length (ende-test--factory-ledger-bytes journal))))
+        (should (ende-factory-store--initial-journal-hash journal)) ; valid format is NOT provenance
+        (let ((before (ende-test--factory-initial-files)))
+          (unless reserved (should (= 2 (length before))))
+          (ende-test--without-factory-io (should-error (ende-factory-register "first" config (list source)) :type 'user-error))
+          (should (equal before (ende-test--factory-initial-files))))))))
+
+(ert-deftest ende-test/factory-register-refuses-stale-first-initialization ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (with-temp-file config (insert (ende-test--chat-config-block '((agent-config planner) (factory-role schedule planner)))))
+    (dolist (change '(main journal directory same-inode))
+      (let* ((ende-factory-store-directory (expand-file-name (symbol-name change) fixture))
+             (file (expand-file-name "first.sqlite3" ende-factory-store-directory)) (ende-factory-store-file file)
+             (journal (concat file "-journal")))
+        (ende-test--factory-kill-first fixture file `(ende-factory-store-register "first" ,config nil '(,source)))
+        (pcase change
+          ((or 'main 'journal)
+           ;; Same bytes and even preserve the old mtime.  Replace only one
+           ;; inode in the actual pair, not the database together with its journal.
+           (let* ((leaf (if (eq change 'main) file journal)) (backup (concat leaf "-original")))
+             (rename-file leaf backup) (copy-file backup leaf nil t)))
+          ('directory
+           (let ((old (concat ende-factory-store-directory "-original")))
+             (rename-file ende-factory-store-directory old)
+             (with-file-modes #o700 (make-directory ende-factory-store-directory))
+             (dolist (path (directory-files old t directory-files-no-dot-files-regexp))
+               (rename-file path (expand-file-name (file-name-nondirectory path) ende-factory-store-directory)))))
+          ('same-inode
+           ;; Neither file identity NOR bytes NOR directory entries change.
+           (let ((coding-system-for-write 'no-conversion) (identity (file-attribute-file-identifier (file-attributes journal))))
+             (write-region (ende-test--factory-ledger-bytes journal) nil journal nil 'silent)
+             (should (equal identity (file-attribute-file-identifier (file-attributes journal)))))))
+        (let ((before (ende-test--factory-initial-files)))
+          (ende-test--without-factory-io (should-error (ende-factory-register "first" config (list source)) :type 'user-error))
+          (should (equal before (ende-test--factory-initial-files))))))))
+
+(ert-deftest ende-test/factory-register-reserves-before-publication-and-observes-initial-writer ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((file (expand-file-name "new" ende-factory-store-directory)) (ende-factory-store-file file) (journal (concat file "-journal"))
+           (sync (symbol-function 'ende-factory-store--barrier)) (begin (symbol-function 'ende-factory-store--begin-initialization))
+           refused reserved busy)
+      (with-temp-file config (insert (ende-test--chat-config-block '((agent-config planner) (factory-role schedule planner)))))
+      (ende-test--without-factory-io
+        (should-error (ende-factory-store-register "first" config nil (list source) (list (concat file ".initializing"))) :type 'user-error))
+      (should-not (file-attributes (concat file ".initializing")))
+      (cl-letf (((symbol-function 'ende-factory-store--barrier)
+                 (lambda (record)
+                   (when (and (not refused) (not (file-attributes file)))
+                     (should-not (file-attributes journal))
+                     (setq reserved (read (ende-factory-store--proof-text record)) refused t)
+                     (user-error "Injected reservation barrier failure"))
+                   (funcall sync record))))
+        (ende-test--without-factory-io (should-error (ende-factory-register "first" config (list source)) :type 'user-error)))
+      (should (eq (nth 1 reserved) 'reserved)) (should-not (file-attributes file)) (should-not (file-attributes journal))
+      (cl-letf (((symbol-function 'ende-factory-store--begin-initialization)
+                 (lambda (ledger names)
+                   (funcall begin ledger names)
+                   (let ((before (ende-test--factory-initial-files)))
+                     (ende-test--factory-fresh
+                      fixture file `(cl-assert (condition-case e (progn (ende-factory-store-register "other" ,config nil '(,other)) nil)
+                                                 (user-error (string-match-p "locked" (error-message-string e))))))
+                     (should (equal before (ende-test--factory-initial-files))) (setq busy t)))))
+        (ende-factory-register "first" config (list source)))
+      (should busy) (should (ende-factory-store-approved-p source)) (should-not (ende-factory-store-approved-p other)))))
 
 (defun ende-test--factory-crash-writer (&optional uncommitted-config)
   "Leave a hot journal, optionally spilling UNCOMMITTED-CONFIG to disk."

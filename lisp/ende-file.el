@@ -82,8 +82,10 @@ the same files and permissions without creating directories or changing modes."
         (error "Refusing non-regular or linked SQLite file: %s" file))
       (ende-file--set-modes file #o600 check-only))))
 
-(defun ende-file-write-new (path content &optional coding-system mode)
-  "Publish complete CONTENT at new PATH without replacing an existing file."
+(defun ende-file-write-new (path content &optional coding-system mode before-publish)
+  "Publish complete CONTENT at new PATH without replacing an existing file.
+If non-nil, call BEFORE-PUBLISH on the completed, still private staging
+file.  Its inode, not a later copy, is linked at PATH on success."
   (let ((stage (make-temp-file
                 (expand-file-name ".ende-stage-" (file-name-directory path)))))
     (unwind-protect
@@ -91,6 +93,7 @@ the same files and permissions without creating directories or changing modes."
           (let ((coding-system-for-write (or coding-system 'utf-8-unix)))
             (write-region content nil stage nil 'silent))
           (set-file-modes stage (or mode (logand #o666 (default-file-modes))))
+          (when before-publish (funcall before-publish stage))
           (add-name-to-file stage path)
           path)
       (ignore-errors (delete-file stage)))))
