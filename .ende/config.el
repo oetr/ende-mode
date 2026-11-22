@@ -6,6 +6,7 @@
 
 (resource project 
 	  (include "*.el")
+	  (include "*.c")
 	  (include "websocket.txt")
 	  (include "add-header.sh")
 	  (include "Makefile")
