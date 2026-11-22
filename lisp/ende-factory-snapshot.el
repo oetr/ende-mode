@@ -60,6 +60,33 @@
     (unless (gethash path images)
       (puthash path (ende-artifact-snapshot path expected) images))))
 
+(defun ende-factory-snapshot--generated-names (request result id)
+  "Return typed artifact names for image REQUEST and stored RESULT with ID."
+  (let* ((record (ende-tool-store--decode-payload result id 'result))
+         (envelope (condition-case nil (ende-protocol-json-read-string (gethash "content" record))
+                     (json-parse-error nil))))
+    (unless (equal (gethash "provider_call_id" request) (gethash "provider_call_id" record))
+      (user-error "Mismatched image generation records for execution %s" id))
+    (when (and (eq t (ende-protocol-json-get "ok" envelope))
+               (equal "generate_image" (ende-protocol-json-get "tool" envelope)))
+      (let ((names (ende-protocol-json-get "artifacts" (gethash "result" envelope))))
+        (unless (vectorp names) (user-error "Malformed generated image result for execution %s" id))
+        (append names nil)))))
+
+(defun ende-factory-snapshot--generated-images (doc node records images)
+  "Archive completed image executions in RECORDS for NODE's conversation in DOC."
+  (let ((results (make-hash-table :test #'equal)) base)
+    (pcase-dolist (`(,id ,kind ,_ ,_ ,payload) records)
+      (when (equal kind "result") (puthash id payload results)))
+    (pcase-dolist (`(,id ,kind ,_ ,_ ,payload) records)
+      (when-let* (((equal kind "request")) (result (gethash id results))
+                  (request (ende-tool-store--decode-payload payload id 'request))
+                  ((equal (gethash "tool_name" request) "generate_image")))
+        (dolist (name (ende-factory-snapshot--generated-names request result id))
+          (let ((part (ende-artifact-resolve (or base (setq base (ende-artifact-base)))
+                                             (ende-chat--property doc (ende-chat--root doc node) :id) name)))
+            (ende-factory-snapshot--image images (plist-get part :path) (plist-get part :media-type))))))))
+
 (defun ende-factory-snapshot--link-alias (path)
   "Return the redirected name if local PATH introduces a symlink.
 Ancestors of the approved Org file are already resolved by the source visit."
@@ -122,6 +149,7 @@ Ancestors of the approved Org file are already resolved by the source visit."
                (goto-char begin)
                (mapcar (lambda (message) (ende-factory-snapshot--message message images))
                        (ende-content-resolve-messages (ende-chat-context-at-point doc))))))))
+    (ende-factory-snapshot--generated-images doc node (cadr capture) images)
     (ende-factory-snapshot--request-images request images)
     (list :request request :context (car capture) :records (cadr capture) :artifacts (hash-table-values images))))
 

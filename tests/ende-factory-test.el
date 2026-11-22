@@ -2074,6 +2074,39 @@ Normally require successful exit; KILLED expects termination by signal."
   (base64-decode-string
    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVQI12NkYPjPwMDAxMDAgKAAEkIBBbnAb5QAAAAASUVORK5CYII="))
 
+(ert-deftest ende-test/factory-archives-typed-image-results-without-markers ()
+  (dolist (raw-only '(nil t))
+    (ende-test--with-factory
+      (let* ((image (expand-file-name "output/thread/painted.png" dir))
+             (result (lambda (name) (ende-tools--json-encode-tool-result
+                                     (list :ok t :tool "generate_image" :result (list :ok t :artifacts (vector name))))))
+             id)
+        (with-current-buffer (find-file-noselect source)
+          (erase-buffer)
+          (insert "#+ENDE_ARTIFACTS_BASE_PATH: output\n#+ENDE_TOOL_STORE_FILE: tools.sqlite3\n"
+                  (ende-test--chat-config-block '((factory studio)))
+                  "* Thread\n:PROPERTIES:\n:ENDE_CHAT_ID: thread\n:END:\n")
+          (ende-tool-store--initialize-buffer)
+          (ende-test--stored-tool-history
+           (list (cons '(:id "paint" :name "generate_image" :arguments "{}") (funcall result "painted.png"))
+                 (cons '(:id "read" :name "read_file" :arguments "{}") (funcall result "not-generated.png"))))
+          (insert "** Submit\nNow.\n")
+          (when raw-only
+            (ende-test--chat-goto "** Agent: Work")
+            (org-entry-put nil ende-chat-visibility-property "hidden"))
+          (save-buffer)
+          (ende-test--chat-goto (if raw-only "* Thread" "** Submit"))
+          (should (string-search "painted.png" (error-message-string (should-error (ende-factory-submit)))))
+          (should-not (ende-factory-store-tickets))
+          (make-directory (file-name-directory image) t)
+          (ende-file-write-new image ende-test--factory-png 'no-conversion)
+          (setq id (save-current-buffer (ende-factory-submit)))
+          (kill-buffer (current-buffer)))
+        (delete-directory dir t)
+        (let ((ticket (ende-factory-store-ticket id)))
+          (should (equal (plist-get ticket :artifacts) (list (list image "image/png" (length ende-test--factory-png)))))
+          (should (equal (ende-factory-store-artifact id image) ende-test--factory-png)))))))
+
 (ert-deftest ende-test/factory-archives-marker-free-images-in-hidden-children ()
   (ende-test--with-factory
     (let* ((image (expand-file-name "diagram.png" (file-truename dir)))
