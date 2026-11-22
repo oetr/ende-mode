@@ -173,8 +173,23 @@ can rule out a location, never grant one.  Receipt reads need neither."
       ;; and hard links for it and each sidecar, before opening the database.
       (expand-file-name (file-name-nondirectory file) directory))))
 
-(defun ende-factory-store--check-probe (file)
-  "Check FILE without repairing permissions or bootstrapping WAL sidecars."
+(defun ende-factory-store--initial-journal-p (file)
+  "Whether FILE is SQLite's header-only journal for an empty database.
+No valid magic, no journaled pages, original size zero, one 512-byte
+sector.  Bytes 12..15 are SQLite's random checksum seed.  Leave anything
+ambiguous alone; SQLite itself handles locks and journal removal."
+  (and (= 512 (file-attribute-size (file-attributes file)))
+       (let* ((bytes (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally file nil 0 512) (buffer-string)))
+              (page (seq-reduce (lambda (n b) (+ (ash n 8) b)) (substring bytes 24 28) 0)))
+         (and (equal (substring bytes 0 12) (make-string 12 0))
+              (equal (substring bytes 16 24) (unibyte-string 0 0 0 0 0 0 2 0))
+              (<= 512 page 65536) (zerop (logand page (1- page)))
+              (equal (substring bytes 28) (make-string (- 512 28) 0))))))
+
+(defun ende-factory-store--check-probe (file &optional initialize)
+  "Check FILE without modifying it.  Only INITIALIZE permits a zero-byte DB."
   (condition-case failure
       (ende-file-protect-sqlite file nil t)
     (user-error (user-error "%s; verify the location and relocate unsafe storage" (error-message-string failure))))
@@ -183,10 +198,13 @@ can rule out a location, never grant one.  Receipt reads need neither."
       (user-error "Refusing a non-regular factory rollback journal")))
   (unless (and (not (file-exists-p (concat file "-wal"))) (not (file-exists-p (concat file "-shm")))
                ;; Even a read-only WAL connection can create -wal/-shm.
-               (equal (with-temp-buffer
-                        (set-buffer-multibyte nil)
-                        (insert-file-contents-literally file nil 18 20)
-                        (buffer-string)) "\1\1"))
+               (let ((size (file-attribute-size (file-attributes file))) (journal (concat file "-journal")))
+                 (if (zerop size)
+                     (and initialize (or (not (file-exists-p journal)) (ende-factory-store--initial-journal-p journal)))
+                   (and (>= size 20)
+                        (equal (with-temp-buffer
+                                 (set-buffer-multibyte nil)
+                                 (insert-file-contents-literally file nil 18 20) (buffer-string)) "\1\1")))))
     (user-error "Use a private rollback-mode factory ledger; relocate with a consistent SQLite backup")))
 
 (define-error 'ende-factory-store--needs-rollback "Factory ledger needs SQLite recovery" 'user-error)
@@ -354,7 +372,7 @@ SOURCES and ROOTS further restrict the pre-certified copy destination."
   "Run FUNCTION with a read-only committed DB and its filesystem proof.
 FILE is checked against SOURCES, ROOTS and the committed registrations.
 ALLOW-EMPTY is only for the explicit registration probe."
-  (ende-factory-store--check-probe file)
+  (ende-factory-store--check-probe file allow-empty)
   (let ((stamp (ende-factory-store--recovery-stamp file)))
     (cl-labels ((visit (db hot)
                   (sqlite-execute db "BEGIN")
@@ -388,11 +406,11 @@ Never create, chmod, or roll back the original ledger or its sidecars."
                (not (ende-factory-store--sealed-p file (ende-factory-store--recovery-area file sources roots))))
       (user-error "Factory recovery reservation changed; retry"))))
 
-(defun ende-factory-store--check-write-view (view sources roots)
+(defun ende-factory-store--check-write-view (view sources roots &optional initialize)
   "Recheck VIEW's location, identity and live SQLite locks before writing."
   (let ((file (plist-get view :file)) (stamp (plist-get view :stamp)))
     (ende-factory-store--check-view-location view sources roots)
-    (ende-factory-store--check-probe file)
+    (ende-factory-store--check-probe file initialize)
     (when (file-exists-p (concat file "-journal"))
       (let ((hot (condition-case err (progn (ende-factory-store--attached file "ro" #'ignore) nil)
                    (ende-factory-store--needs-rollback (cadr err)))))
@@ -422,26 +440,24 @@ Reuse a current ADMISSION from the command's already closed read scope."
   (let* ((register (eq operation 'register))
          (file (ende-factory-store--file sources roots))
          (exists (ende-factory-store--exists-p file))
-         (empty (and register exists (zerop (file-attribute-size (file-attributes file)))
-                     (not (cl-some #'file-attributes (cdr (ende-file-sqlite-files file)))))))
+         (initialize (and register (or (not exists) (zerop (file-attribute-size (file-attributes file)))))))
     (with-file-modes #o700
-      (cond
-       ((not exists)
+      (unless exists
         (unless register (user-error "Register the factory before submitting"))
         (make-directory (file-name-directory file) t)
-        (ende-factory-store--check-location file sources roots))
-       (empty (ende-file-protect-sqlite file nil t))
-       (t (ende-factory-store--check-write-view
-           (or (ende-factory-store--admitted-view admission file (car sources) factory)
-               (ende-factory-store--view file sources roots
-                                         (lambda (db view)
-                                           (unless register (ende-factory-store--require-approval db factory (car sources)))
-                                           view) register))
-           sources roots)))
+        (ende-factory-store--check-location file sources roots)
+        (ende-file-write-new file "" 'no-conversion #o600))
+      (ende-factory-store--check-write-view
+       (or (ende-factory-store--admitted-view admission file (car sources) factory)
+           (ende-factory-store--view file sources roots
+                                     (lambda (db view)
+                                       (unless register (ende-factory-store--require-approval db factory (car sources)))
+                                       view) initialize))
+       sources roots initialize)
       (cl-labels ((write-db (db)
                     (sqlite-execute db "PRAGMA foreign_keys=ON")
                     (sqlite-execute db (if register "PRAGMA synchronous=FULL" "PRAGMA ledger.synchronous=FULL"))
-                    (ende-factory-store--schema db register (not register))
+                    (ende-factory-store--schema db initialize (not register))
                     (funcall function db)))
         (condition-case nil
             (if (not register) (ende-factory-store--attached file "rw" #'write-db)

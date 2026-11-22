@@ -818,8 +818,9 @@ Count opens of the copied ledger separately from opens of the original."
       (should-not (ende-factory--git-metadata '(:delivery none :start-ref "missing") nil))
       (should-error (ende-factory--git-metadata '(:delivery git) nil)))))
 
-(defun ende-test--factory-fresh (dir ledger form)
-  "Exercise FORM in a fresh batch Emacs with private DIR and LEDGER."
+(defun ende-test--factory-fresh (dir ledger form &optional killed)
+  "Exercise FORM in a fresh batch Emacs with private DIR and LEDGER.
+Normally require successful exit; KILLED expects termination by signal."
   (let ((lisp (file-name-directory (locate-library "ende.el"))))
     (with-temp-buffer
       (let ((status (call-process
@@ -834,7 +835,65 @@ Count opens of the copied ledger separately from opens of the original."
                                          (cl-letf (((symbol-function 'ende-enqueue)
                                                     (lambda (&rest _) (error "Unexpected job"))))
                                            ,form))))))
-        (unless (equal status 0) (ert-fail (buffer-string)))))))
+        (unless (if killed (stringp status) (equal status 0)) (ert-fail (buffer-string)))))))
+
+(ert-deftest ende-test/factory-register-finishes-killed-first-initialization ()
+  (skip-unless (not (memq system-type '(windows-nt ms-dos))))
+  (ende-test--with-factory
+    (let* ((ende-factory-store-file (expand-file-name "first.sqlite3" ende-factory-store-directory))
+           (journal (concat ende-factory-store-file "-journal")))
+      (with-temp-file config
+        (insert (ende-test--chat-config-block '((agent-config planner) (factory-role schedule planner)))))
+      (ende-test--factory-fresh
+       fixture ende-factory-store-file
+       `(let ((execute (symbol-function 'sqlite-execute)))
+          (cl-letf (((symbol-function 'sqlite-execute)
+                     (lambda (db sql &optional values)
+                       (prog1 (funcall execute db sql values)
+                         (when (string-prefix-p "CREATE TABLE factories" sql) (signal-process (emacs-pid) 9))))))
+            (ende-factory-register "first" ,config '(,source)))) t)
+      (should (= 0 (file-attribute-size (file-attributes ende-factory-store-file))))
+      (let ((bytes (ende-test--factory-ledger-bytes journal)))
+        (should (= 512 (length bytes)))
+        (should-error (ende-factory-store-tickets) :type 'user-error)
+        (should-error (ende-factory-store-accept "id" source "h" "t" nil '(:factory first)) :type 'user-error)
+        (should (equal bytes (ende-test--factory-ledger-bytes journal)))
+        (should (equal "" (ende-test--factory-ledger-bytes))))
+      (ende-test--factory-fresh fixture ende-factory-store-file
+                                `(progn (ende-factory-register "first" ,config '(,source))
+                                        (cl-assert (ende-factory-store-approved-p ,(file-truename source)))))
+      (should-not (file-exists-p journal)))))
+
+(ert-deftest ende-test/factory-register-does-not-take-over-live-foreign-or-ambiguous-init ()
+  (ende-test--with-factory
+    (let* ((ende-factory-store-file (expand-file-name "first.sqlite3" ende-factory-store-directory))
+           (journal (concat ende-factory-store-file "-journal"))
+           (db (with-file-modes #o700 (sqlite-open ende-factory-store-file))))
+      (unwind-protect
+          (progn
+            (sqlite-execute db "BEGIN IMMEDIATE")
+            (sqlite-execute db "CREATE TABLE foreign_data (v)")
+            (let ((bytes (ende-test--factory-ledger-bytes journal)))
+              (should (= 512 (length bytes)))
+              (should-error (ende-factory-register "first" config (list source)) :type 'user-error)
+              (should (equal "" (ende-test--factory-ledger-bytes)))
+              (should (equal bytes (ende-test--factory-ledger-bytes journal)))
+              (should (sqlite-commit db)))
+            (dolist (drop '(nil t))
+              ;; A nonempty SQLite file with *no remaining tables* is not
+              ;; evidence of interrupted first registration either.
+              (when drop (sqlite-execute db "DROP TABLE foreign_data"))
+              (let ((bytes (ende-test--factory-ledger-bytes)))
+                (should-error (ende-factory-register "first" config (list source)) :type 'user-error)
+                (should (equal bytes (ende-test--factory-ledger-bytes)))
+                (should-not (file-exists-p journal)))))
+        (sqlite-close db))
+      (delete-file ende-factory-store-file)
+      (ende-file-write-new ende-factory-store-file "" 'no-conversion #o600)
+      (ende-file-write-new journal (make-string 512 ?X) 'no-conversion #o600)
+      (should-error (ende-factory-register "first" config (list source)) :type 'user-error)
+      (should (equal "" (ende-test--factory-ledger-bytes)))
+      (should (equal (make-string 512 ?X) (ende-test--factory-ledger-bytes journal))))))
 
 (defun ende-test--factory-crash-writer (&optional uncommitted-config)
   "Leave a hot journal, optionally spilling UNCOMMITTED-CONFIG to disk."
