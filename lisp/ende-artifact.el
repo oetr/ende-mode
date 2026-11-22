@@ -737,6 +737,9 @@ ATTACHMENTS includes ordinary user file links.  No files are read or written."
       (:text (ende-artifact--text-part path (plist-get source :target) signature))
       (_ (error "Unsupported attachment source")))))
 
+(defvar ende-artifact--record-image-link nil
+  "Optional capture function for an authored link target and its resolved image path.")
+
 (defun ende-artifact-content (text &optional resolve-file defer-threshold)
   "Read safe TEXT into ordered parts without altering its source.
 Explicit references use their file link; RESOLVE-FILE enables user attachments.
@@ -762,7 +765,10 @@ DEFER-THRESHOLD captures images and larger text files for worker validation."
                     (if (and defer-threshold (> (nth 1 signature) defer-threshold))
                         (list :type :source :kind :text :path path :target target
                               :signature signature)
-                      (ende-artifact--text-part path target signature))))))))
+                      (ende-artifact--text-part path target signature))))))
+        (when-let* ((record ende-artifact--record-image-link) (part (plist-get reference :part))
+                    ((or (eq (plist-get part :type) :image) (eq (plist-get part :kind) :image))))
+          (funcall record target (plist-get part :path)))))
     (ende-artifact--parts text references)))
 
 (defun ende-artifact-prepare-text (text storage org-file &optional artifacts)

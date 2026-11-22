@@ -50,7 +50,7 @@ Only the user-wide setting is consulted, never a file-local value."
   :type 'file :group 'ende :risky t)
 
 (defconst ende-factory-store--application-id #x454e4446)
-(defconst ende-factory-store--version 8)
+(defconst ende-factory-store--version 9)
 
 (defvar ende-factory-store--origin nil "Identity of the ledger in the current transaction.")
 
@@ -131,7 +131,9 @@ Return the identity of the open ledger."
                        "CREATE TABLE ledger.events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"
                        "CREATE TABLE ledger.records (ticket TEXT NOT NULL REFERENCES tickets(id), id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT,
                          item_kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(ticket,id,kind))"
-                       "CREATE TABLE ledger.artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"))
+                       "CREATE TABLE ledger.artifacts (ticket TEXT NOT NULL REFERENCES tickets(id), path TEXT NOT NULL, media TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(ticket,path))"
+                       "CREATE TABLE ledger.image_links (ticket TEXT NOT NULL, link TEXT NOT NULL, path TEXT NOT NULL,
+                         PRIMARY KEY(ticket,link), FOREIGN KEY(ticket,path) REFERENCES artifacts(ticket,path))"))
           (sqlite-execute db sql))
         (sqlite-execute db "INSERT INTO origin VALUES(?,hex(randomblob(16)))" (list file))
         (sqlite-execute db (format "PRAGMA ledger.application_id=%d" ende-factory-store--application-id))
@@ -254,6 +256,7 @@ exists.  Validate all private storage before opening an existing ledger."
           :request (nth 3 row) :context (read (nth 4 row)) :settings (read (nth 5 row))
           :records (sqlite-select db "SELECT id,kind,provider,item_kind FROM records WHERE ticket=? ORDER BY id,kind" (list id))
           :artifacts (sqlite-select db "SELECT path,media,length(data) FROM artifacts WHERE ticket=? ORDER BY path" (list id))
+          :links (sqlite-select db "SELECT link,path FROM image_links WHERE ticket=? ORDER BY link" (list id))
           :events (sqlite-select db "SELECT kind,at FROM events WHERE ticket=? ORDER BY seq" (list id)))))
 
 (defun ende-factory-store--existing (db source id registrations)
@@ -288,6 +291,8 @@ transaction and return the full committed ticket, including a concurrent winner.
              (sqlite-execute db "INSERT INTO records VALUES(?,?,?,?,?,?)" (cons id record)))
            (dolist (artifact (plist-get snapshot :artifacts))
              (sqlite-execute db "INSERT INTO artifacts VALUES(?,?,?,CAST(? AS BLOB))" (cons id artifact)))
+           (dolist (link (plist-get snapshot :links))
+             (sqlite-execute db "INSERT INTO image_links VALUES(?,?,?)" (cons id link)))
            (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)" (list id (format-time-string "%FT%T.%6NZ" nil t)))
            (ende-factory-store--ticket db id))))
      (list source (plist-get registration :config)) policies)))

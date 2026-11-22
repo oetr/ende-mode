@@ -297,7 +297,8 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
       (dolist (row images)
         (pcase-let ((`(,path ,media ,size) row))
           (insert-text-button
-           (format "%s  [%s, %d bytes]" path media size)
+           (let ((links (cl-loop for (link target) in (plist-get ticket :links) when (equal target path) collect link)))
+             (concat (when links (concat (string-join links ", ") " → ")) (format "%s  [%s, %d bytes]" path media size)))
            'follow-link t 'action (lambda (_) (ende-factory--show-payload
                                                (file-name-nondirectory path) (ende-factory-store-artifact id path ledger) t)))
           (insert "\n"))))))

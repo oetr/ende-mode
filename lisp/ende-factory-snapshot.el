@@ -32,8 +32,8 @@
 
 (require 'ende-chat)
 
-(defun ende-factory-snapshot--record (doc node)
-  "Read records referenced by NODE in DOC into the current capture scope."
+(defun ende-factory-snapshot--record (doc node images)
+  "Capture records referenced by NODE in DOC, archiving retained IMAGES."
   (let ((parent (ende-chat--parent doc node)))
     (cond
      ((ende-chat--tool-reference-p doc node)
@@ -41,8 +41,15 @@
         (user-error "Tool reference outside generated Agent: Work"))
       (ende-chat--validate-tool-reference doc parent node)
       (let* ((id (ende-chat--property doc node :tool-execution-id))
-             (kind (if (ende-chat--tool-call-protocol-p doc node) 'request 'result)))
-        (ende-tool-store--decode-payload (ende-tool-store-get id kind) id kind)))
+             (name (if (ende-chat--tool-result-protocol-p doc node)
+                       (plist-get (ende-tool-store-load-execution id) :name)
+                     (gethash "tool_name" (ende-tool-store--decode-payload (ende-tool-store-get id 'request) id 'request)))))
+        (unless (equal name (ende-chat--property doc node :tool-name))
+          (user-error "Mismatched tool name for execution %s" id))))
+     ((ende-chat--property doc node :context-sources)
+      (let ((ende-chat-replay-opaque-reasoning t))
+        (dolist (message (ende-content-resolve-messages (ende-chat--retained-fence-messages doc node)))
+          (ende-factory-snapshot--message message images))))
      ((ende-chat--host-reference-p doc node) (ende-chat--protocol-host-message doc node))
      ((ende-chat--opaque-reference-p doc node)
       (ende-chat--validate-opaque-reference doc parent node)
@@ -109,25 +116,28 @@ Ancestors of the approved Org file are already resolved by the source visit."
           (named (if base (concat (file-truename base) (substring path (length base))) path)))
       (unless (equal true named) true))))
 
-(defun ende-factory-snapshot--request-images (request images)
-  "Archive active image references in exact REQUEST without adding to context."
-  (let (aliases)
-    (dolist (ref (ende-artifact--references request nil t))
-      (let ((target (or (plist-get ref :path)
-                        (user-error "Artifact %s needs its file link" (plist-get ref :name)))))
-        (if (not (plist-get ref :attachment))
-            (ende-factory-snapshot--image images target)
-          (when-let* ((media (let ((file-name-handler-alist nil))
-                               (ende-artifact--image-media target t)))
-                      (path (ende-artifact--local-name target)))
-            (if-let* ((alias (ende-factory-snapshot--link-alias path)))
-                (push (cons path alias) aliases)
-              (ende-factory-snapshot--image images path media))))))
-    ;; A link may duplicate a captured image, but cannot bring in a new
-    ;; image through a symlink.  Check after explicit references in any order.
-    (dolist (alias aliases)
-      (unless (gethash (cdr alias) images)
-        (user-error "Refusing to archive image through a symlink: %s" (car alias))))))
+(defun ende-factory-snapshot--section-images (text role images)
+  "Archive active image references in ROLE's own TEXT, without adding to context."
+  (let ((case-fold-search t))
+    (when (string-match-p "file:\\|#\\+ENDE_ARTIFACT:" text)
+      (dolist (ref (ende-artifact--references text nil (eq role 'user)))
+        (let ((target (or (plist-get ref :path)
+                          (user-error "Artifact %s needs its file link" (plist-get ref :name)))))
+          (if (not (plist-get ref :attachment))
+              (funcall ende-artifact--record-image-link target (car (ende-factory-snapshot--image images target)))
+            (when-let* ((media (let ((file-name-handler-alist nil))
+                                 (ende-artifact--image-media target t)))
+                        (path (ende-artifact--local-name target)))
+              (funcall ende-artifact--record-image-link target
+                       (or (ende-factory-snapshot--link-alias path) (car (ende-factory-snapshot--image images path media)))))))))))
+
+(defun ende-factory-snapshot--links (links images)
+  "Return LINKS, verifying that every target has authorized bytes in IMAGES."
+  (let (rows)
+    (maphash (lambda (link path)
+               (unless (gethash path images) (user-error "Refusing to archive image through a symlink: %s" link))
+               (push (list link path) rows)) links)
+    rows))
 
 (defun ende-factory-snapshot--message (message images)
   "Capture MESSAGE's image parts in IMAGES and detach lazy store references."
@@ -148,20 +158,28 @@ Ancestors of the approved Org file are already resolved by the source visit."
   (let* ((begin (org-element-property :begin node)) (end (org-element-property :end node))
          (request (buffer-substring-no-properties begin end))
          (images (make-hash-table :test #'equal))
+         (links (make-hash-table :test #'equal))
+         (ende-artifact--record-image-link (lambda (link path)
+                                             (when-let* ((previous (gethash link links)) ((not (equal previous path))))
+                                               (user-error "Image link changed during intake: %s" link))
+                                             (puthash link path links)))
          (ende-tool-store--local-file (ende-tool-store-document-file))
          (capture
           (ende-tool-store-capture
            (lambda ()
              (dolist (headline (ende-chat--document-headlines doc))
                (let ((pos (org-element-property :begin headline)))
-                 (when (and (>= pos begin) (< pos end)) (ende-factory-snapshot--record doc headline))))
+                 (when (and (>= pos begin) (< pos end))
+                   (ende-factory-snapshot--record doc headline images)
+                   (ende-factory-snapshot--section-images (ende-chat--section-text doc headline)
+                                                         (ende-chat--effective-role doc headline) images))))
              (save-excursion
                (goto-char begin)
                (mapcar (lambda (message) (ende-factory-snapshot--message message images))
                        (ende-content-resolve-messages (ende-chat-context-at-point doc))))))))
     (ende-factory-snapshot--generated-images (cadr capture) images)
-    (ende-factory-snapshot--request-images request images)
-    (list :request request :context (car capture) :records (cadr capture) :artifacts (hash-table-values images))))
+    (list :request request :context (car capture) :records (cadr capture) :artifacts (hash-table-values images)
+          :links (ende-factory-snapshot--links links images))))
 
 (provide 'ende-factory-snapshot)
 ;;; ende-factory-snapshot.el ends here
