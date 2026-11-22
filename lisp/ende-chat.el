@@ -248,7 +248,7 @@ assistant role of its enclosing section."
 
 (defconst ende-chat--reserved-properties
   (append (mapcar #'car ende-chat--parsed-property-descriptors)
-          (list ende-org-factory-ticket-property ende-chat-model-property
+          (list ende-org-factory-id-property ende-org-factory-ticket-property ende-chat-model-property
                 ende-chat-input-tokens-property
                 ende-chat-output-tokens-property
                 ende-chat-cached-tokens-property

@@ -31,7 +31,7 @@ Only the user-wide setting is consulted, never a file-local value."
   :type 'file :group 'ende :risky t)
 
 (defconst ende-factory-store--application-id #x454e4446)
-(defconst ende-factory-store--version 5)
+(defconst ende-factory-store--version 6)
 
 (defun ende-factory-store--directory ()
   "Return the user-wide private directory spelling."
@@ -101,7 +101,7 @@ Only the user-wide setting is consulted, never a file-local value."
         (dolist (sql '("CREATE TABLE ledger.factories (name TEXT PRIMARY KEY, config TEXT NOT NULL, defaults TEXT NOT NULL, state TEXT NOT NULL)"
                        "CREATE TABLE ledger.inputs (factory TEXT NOT NULL REFERENCES factories(name), path TEXT NOT NULL, PRIMARY KEY(factory,path))"
                        "CREATE TABLE ledger.tickets (id TEXT PRIMARY KEY, factory TEXT NOT NULL REFERENCES factories(name), source TEXT NOT NULL,
-                         heading TEXT NOT NULL, title TEXT NOT NULL, request TEXT NOT NULL, context TEXT NOT NULL, settings TEXT NOT NULL, UNIQUE(source,heading))"
+                         title TEXT NOT NULL, request TEXT NOT NULL, context TEXT NOT NULL, settings TEXT NOT NULL)"
                        "CREATE TABLE ledger.events (ticket TEXT NOT NULL REFERENCES tickets(id), seq INTEGER NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(ticket,seq))"
                        "CREATE TABLE ledger.records (ticket TEXT NOT NULL REFERENCES tickets(id), id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT,
                          item_kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(ticket,id,kind))"
@@ -185,47 +185,47 @@ check their full transaction including COMMIT.  No connection spans Org I/O."
 
 (defun ende-factory-store--ticket (db id)
   "Load receipt ID, including attachment metadata, from DB."
-  (when-let* ((row (car (sqlite-select db "SELECT source,heading,title,request,context,settings FROM tickets WHERE id=?" (list id)))))
-    (list :id id :source (nth 0 row) :heading-id (nth 1 row) :title (nth 2 row)
+  (when-let* ((row (car (sqlite-select db "SELECT source,factory,title,request,context,settings FROM tickets WHERE id=?" (list id)))))
+    (list :id id :source (nth 0 row) :factory (nth 1 row) :title (nth 2 row)
           :request (nth 3 row) :context (read (nth 4 row)) :settings (read (nth 5 row))
           :records (sqlite-select db "SELECT id,kind,provider,item_kind FROM records WHERE ticket=? ORDER BY id,kind" (list id))
           :artifacts (sqlite-select db "SELECT path,media,length(data) FROM artifacts WHERE ticket=? ORDER BY path" (list id))
           :events (sqlite-select db "SELECT kind,at FROM events WHERE ticket=? ORDER BY seq" (list id)))))
 
-(defun ende-factory-store--existing (db source heading)
-  "Find the receipt of SOURCE and HEADING in DB."
-  (when-let* ((id (caar (sqlite-select db "SELECT id FROM tickets WHERE source=? AND heading=?" (list source heading)))))
+(defun ende-factory-store--existing (db source id registrations)
+  "Reopen ID from its original SOURCE or an input with current REGISTRATIONS."
+  (when (or registrations (sqlite-select db "SELECT 1 FROM tickets WHERE id=? AND source=?" (list id source)))
     (ende-factory-store--ticket db id)))
 
-(defun ende-factory-store-intake (source heading candidate)
-  "Look up SOURCE's HEADING or check CANDIDATE and return current approvals."
+(defun ende-factory-store-intake (source id)
+  "Look up receipt ID or return SOURCE's current approvals."
   (ende-factory-store--call
    'read (lambda (db)
-           (if-let* ((ticket (ende-factory-store--existing db source (or heading candidate))))
-               (if heading (list :ticket ticket) (user-error "Could not assign a fresh heading ID; retry"))
-             (list :registrations (ende-factory-store--registrations db source)))) (list source)))
+           (let ((registrations (ende-factory-store--registrations db source)))
+             (list :registrations registrations :ticket (ende-factory-store--existing db source id registrations))))
+   (list source)))
 
-(defun ende-factory-store-accept (id source heading title snapshot settings roots registration)
-  "Accept SNAPSHOT and SETTINGS for ID, SOURCE, HEADING and TITLE exactly once.
+(defun ende-factory-store-accept (id source title snapshot settings roots registration)
+  "Accept SNAPSHOT and SETTINGS for ID, SOURCE and TITLE exactly once.
 ROOTS exclude project directories.  Recheck REGISTRATION inside the write
 transaction and return the full committed ticket, including a concurrent winner."
   (let ((factory (symbol-name (plist-get settings :factory))))
     (ende-factory-store--call
      'accept
      (lambda (db)
-       (or (ende-factory-store--existing db source heading)
-           (progn
-             (unless (and registration (equal registration (cdr (assoc factory (ende-factory-store--registrations db source)))))
-               (user-error "Factory registration changed; check approval and retry"))
-             (sqlite-execute db "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?)"
-                             (list id factory source heading title (plist-get snapshot :request)
-                                   (ende-factory-store--encode (plist-get snapshot :context)) (ende-factory-store--encode settings)))
-             (dolist (record (plist-get snapshot :records))
-               (sqlite-execute db "INSERT INTO records VALUES(?,?,?,?,?,?)" (cons id record)))
-             (dolist (artifact (plist-get snapshot :artifacts))
-               (sqlite-execute db "INSERT INTO artifacts VALUES(?,?,?,CAST(? AS BLOB))" (cons id artifact)))
-             (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)" (list id (format-time-string "%FT%T.%6NZ" nil t)))
-             (ende-factory-store--ticket db id))))
+       (let ((registrations (ende-factory-store--registrations db source)))
+         (if-let* ((winner (ende-factory-store--existing db source id registrations))) winner
+           (unless (and registration (equal registration (cdr (assoc factory registrations))))
+             (user-error "Factory registration changed; check approval and retry"))
+           (sqlite-execute db "INSERT INTO tickets VALUES(?,?,?,?,?,?,?)"
+                           (list id factory source title (plist-get snapshot :request)
+                                 (ende-factory-store--encode (plist-get snapshot :context)) (ende-factory-store--encode settings)))
+           (dolist (record (plist-get snapshot :records))
+             (sqlite-execute db "INSERT INTO records VALUES(?,?,?,?,?,?)" (cons id record)))
+           (dolist (artifact (plist-get snapshot :artifacts))
+             (sqlite-execute db "INSERT INTO artifacts VALUES(?,?,?,CAST(? AS BLOB))" (cons id artifact)))
+           (sqlite-execute db "INSERT INTO events VALUES(?,1,'accepted',?)" (list id (format-time-string "%FT%T.%6NZ" nil t)))
+           (ende-factory-store--ticket db id))))
      (list source (plist-get registration :config)) roots)))
 
 (defun ende-factory-store-tickets ()

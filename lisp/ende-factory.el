@@ -34,6 +34,7 @@
 (require 'ende-chat)
 (require 'ende-factory-store)
 (require 'ende-factory-snapshot)
+(require 'org-id)
 
 (defcustom ende-factory-tag-submitted nil
   "When non-nil, also mark safely acknowledged headings :factory_submitted:.
@@ -258,8 +259,8 @@ This consults only private ticket storage; it does not visit or run the source."
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert (format "Receipt: %s\nSource: %s\nHeading ID: %s\n"
-                        id (plist-get ticket :source) (plist-get ticket :heading-id)))
+        (insert (format "Receipt: %s\nFactory: %s\nSource: %s\n"
+                        id (plist-get ticket :factory) (plist-get ticket :source)))
         (dolist (event (plist-get ticket :events))
           (insert (format "%s: %s\n" (car event) (cadr event))))
         (insert "\nSubmitted Org subtree:\n\n" (plist-get ticket :request)
@@ -280,92 +281,44 @@ This consults only private ticket storage; it does not visit or run the source."
   (unless (verify-visited-file-modtime (current-buffer))
     (user-error "Factory input changed on disk; reconcile it before submitting")))
 
-(defun ende-factory--subtree-digest ()
-  "Digest the current heading's subtree text for a same-title comparison."
-  (let ((coding-system-for-write 'utf-8-unix))
-    (secure-hash 'sha256 (current-buffer) (point) (save-excursion (org-end-of-subtree t) (point)))))
-
-(defun ende-factory--owner-step ()
-  "Describe this heading's slot among its actual siblings.
-Return (SLOT OWN PEERS).  SLOT records the literal heading line and how
-many same-title siblings precede and follow it.  Only for repeated titles,
-retain subtree digests of the candidate and its competing siblings."
-  (let ((title (org-get-heading t t t t)) (level (org-outline-level))
-        (line (buffer-substring-no-properties (point) (line-end-position))))
-    (cl-flet ((peers (step)
-                (save-excursion
-                  (let (matches)
-                    (while (and (funcall step) (= level (org-outline-level)))
-                      (when (equal title (org-get-heading t t t t))
-                        (push (ende-factory--subtree-digest) matches)))
-                    matches))))
-      (let ((before (peers #'org-get-previous-sibling)) (after (peers #'org-get-next-sibling)))
-        (list (list line (length before) (length after))
-              (when (or before after) (ende-factory--subtree-digest))
-              (append before after))))))
-
-(defun ende-factory--same-owner-p (live saved)
-  "Whether LIVE and SAVED owner paths identify the same outline entry."
-  (and live (= (length live) (length saved))
-       ;; A removed owner and a newly inserted twin can preserve *both*
-       ;; rank and count.  In a repeated-title group require either this
-       ;; subtree or all its competing siblings to have stayed intact.
-       (cl-every (lambda (a b)
-                   (pcase-let ((`(,slot ,own ,peers) a) (`(,old-slot ,old-own ,old-peers) b))
-                     (and (equal slot old-slot) (or (equal own old-own) (equal peers old-peers)))))
-                 live saved)))
-
-(defun ende-factory--id-location (id &optional with-path)
-  "Return the position of the unique heading with local ID, or nil.
-With WITH-PATH, return its root-to-heading address instead.  Check the
-whole input, including archived headings, regardless of narrowing."
-  (org-with-wide-buffer
-   (let (owner)
-     (org-map-region
-      (lambda ()
-        (when (equal id (org-entry-get nil ende-chat-id-property nil))
-          (when owner (user-error "Ambiguous ENDE_CHAT_ID %s; assign a unique ID and save the input" id))
-          (setq owner (point))))
-      (point-min) (point-max))
-     (if (not (and owner with-path)) owner
-       (goto-char owner)
-       (let ((path (list (ende-factory--owner-step))))
-         (while (org-up-heading-safe) (push (ende-factory--owner-step) path))
-         path)))))
-
 (defun ende-factory--local-id ()
-  "Read just this heading's non-inherited ID, refusing an empty property."
-  (ende-factory--check-source-modtime)
-  (when-let* ((id (org-entry-get nil ende-chat-id-property nil)))
-    (when (string-match-p "\\`[[:space:]]*\\'" id)
-      (user-error "Blank ENDE_CHAT_ID; assign a unique ID or remove the property and save"))
+  "Read only this heading's local factory UUID."
+  (when-let* ((id (org-entry-get nil ende-org-factory-id-property)))
+    (unless (and (equal id (downcase id))
+                 (string-match-p (rx string-start (= 8 xdigit) (= 3 (seq "-" (= 4 xdigit))) "-" (= 12 xdigit) string-end) id))
+      (user-error "ENDE_FACTORY_ID must be a lowercase UUID; correct it or remove it and save"))
     id))
 
-(defun ende-factory--validate-owner (file id)
-  "Require this heading and its saved counterpart in FILE to uniquely own ID."
-  (let ((path (and (equal id (ende-factory--local-id)) (ende-factory--id-location id t)))
-        (coding buffer-file-coding-system))
-    (unless (and path (with-temp-buffer
-                        (let ((coding-system-for-read coding)) (insert-file-contents file))
-                        (ende-factory-placement-org-mode)
-                        (ende-factory--same-owner-p path (ende-factory--id-location id t))))
-      (user-error "Cannot match this heading's ENDE_CHAT_ID to the saved outline; save the input first"))))
+(defun ende-factory--require-clean-source ()
+  "Require a clean writable source before assigning a new UUID."
+  (unless (ende-factory--clean-source-p)
+    (user-error "Save the input first so Ende can durably assign ENDE_FACTORY_ID")))
 
-(defun ende-factory--establish-id (file id candidate)
-  "Keep validated ID or assign the ledger-checked CANDIDATE in FILE."
+(defun ende-factory--establish-id (file id fresh)
+  "Verify ID in saved FILE, first assigning it to the heading when FRESH."
   (ende-factory--check-source-modtime)
-  (if id id
-    (unless (ende-factory--clean-source-p)
-      (user-error "Save the input first so Ende can durably assign ENDE_CHAT_ID"))
-    (when (ende-factory--id-location candidate)
-      (user-error "Could not assign a fresh ENDE_CHAT_ID; retry submission"))
-    (atomic-change-group (org-entry-put nil ende-chat-id-property candidate) (save-buffer))
-    (ende-factory--validate-owner file candidate)
-    candidate))
+  (when fresh
+    (ende-factory--require-clean-source)
+    (when (ende-factory--local-id) (user-error "Factory heading changed during intake; retry"))
+    (atomic-change-group (org-entry-put nil ende-org-factory-id-property id) (save-buffer)))
+  (let ((position (unless (buffer-modified-p) (save-excursion (org-back-to-heading t) (point))))
+        (coding buffer-file-coding-system))
+    (unless (and (equal id (ende-factory--local-id))
+                 (with-temp-buffer
+                   (let ((coding-system-for-read coding)) (insert-file-contents file))
+                   (ende-factory-placement-org-mode)
+                   (if position
+                       (progn (goto-char position) (and (org-at-heading-p) (equal id (org-entry-get nil ende-org-factory-id-property))))
+                     ;; Edits can shift positions.  Copies of a saved UUID denote the same ticket.
+                     (catch 'saved
+                       (org-map-region (lambda () (when (equal id (org-entry-get nil ende-org-factory-id-property)) (throw 'saved t)))
+                                       (point-min) (point-max))
+                       nil))))
+      (user-error "ENDE_FACTORY_ID is not saved on the input heading; save the input first"))))
 
-(defun ende-factory--acknowledge (heading id)
-  "Optionally acknowledge committed ID on HEADING, never replacing source text."
-  (when (and (ende-factory--clean-source-p) (equal heading (org-entry-get nil ende-chat-id-property nil)))
+(defun ende-factory--acknowledge (id)
+  "Optionally acknowledge committed ID without saving unrelated edits."
+  (when (and (ende-factory--clean-source-p) (equal id (ende-factory--local-id)))
     (let ((receipt (org-entry-get nil ende-org-factory-ticket-property))
           (tag (and ende-factory-tag-submitted (not (member "factory_submitted" (org-get-tags nil t))))))
       (when (and receipt (not (equal receipt id)))
@@ -379,18 +332,18 @@ whole input, including archived headings, regardless of narrowing."
 (defun ende-factory--submit-heading ()
   "Snapshot the current heading and return the committed ticket."
   (org-back-to-heading t)
-  (let* ((heading (ende-factory--local-id))
+  (ende-factory--check-source-modtime)
+  (let* ((saved (ende-factory--local-id)) (id (or saved (downcase (org-id-uuid))))
          (file (ende-factory--org-file buffer-file-name))
-         (candidate (unless heading (ende-chat--new-id "question")))
-         (admission (ende-factory-store-intake file heading candidate))
+         (admission (ende-factory-store-intake file id))
          (ticket (plist-get admission :ticket)))
+    (when (and ticket (not saved)) (user-error "Could not assign a fresh factory UUID; retry"))
     (unless ticket
+      (unless (plist-get admission :registrations)
+        (user-error "Approve %s with ende-factory-register before submitting" file))
       (when (org-entry-get nil ende-org-factory-ticket-property)
         (user-error "Source has a receipt but no matching ticket in this ledger"))
-      (unless (plist-get admission :registrations)
-        (user-error "Approve %s with ende-factory-register before submitting" file)))
-    (when heading (ende-factory--validate-owner file heading))
-    (unless ticket
+      (unless saved (ende-factory--require-clean-source))
       (let* ((ende-chat-config--check-input (ende-factory-store--input-guard))
              (doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
@@ -406,21 +359,20 @@ whole input, including archived headings, regardless of narrowing."
                (snapshot (save-excursion (ende-factory-snapshot doc node))))
           ;; No ledger connection spans parsing, capture, or saving the ID.
           (goto-char (org-element-property :begin node))
-          (setq heading (ende-factory--establish-id file heading candidate)
-                ticket (ende-factory-store-accept (ende-chat--new-id "ticket") file heading
-                                                  (org-element-property :raw-value node) snapshot
+          (ende-factory--establish-id file id (not saved))
+          (setq ticket (ende-factory-store-accept id file (org-element-property :raw-value node) snapshot
                                                   (if git (plist-put settings :git git) settings) roots registration)))))
-    (let ((id (plist-get ticket :id)))
-      (condition-case err (ende-factory--acknowledge heading id)
-        (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err)))))
+    (condition-case err (ende-factory--acknowledge id)
+      (error (message "Ticket %s accepted; source not acknowledged: %s" id (error-message-string err))))
     ticket))
 
 ;;;###autoload
 (defun ende-factory-submit ()
   "Explicitly submit the Org heading at point and open its durable receipt.
-Retrying a submitted heading opens the original snapshot.  A new heading
-without a saved ENDE_CHAT_ID must be saved before submission.  This command
-never starts a factory, enqueues a job, or creates a checkout."
+Retrying from the original or an approved input opens the original snapshot,
+even after refile.  Copies retaining ENDE_FACTORY_ID denote the same ticket.
+Save a new dirty heading before assigning its factory ID.  Submission never
+starts a factory, enqueues a job, or creates a checkout."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "Factory submission requires an Org heading"))
   (let ((ticket (org-with-wide-buffer (ende-factory--submit-heading))))
