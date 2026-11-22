@@ -61,6 +61,21 @@ With no configured provider, retain MODEL without inventing a default."
       (ende-provider-config-resolve (or provider (car ende-providers)) model)
     (list :name nil :model model)))
 
+(defmacro ende-factory--at-source (&rest body)
+  "Run BODY in the widened base Org buffer at the caller's position."
+  (declare (indent 0) (debug t))
+  (let ((position (make-symbol "position")))
+    `(let ((,position (point)))
+       (org-with-base-buffer nil
+         (org-with-wide-buffer (goto-char ,position) ,@body)))))
+
+(defun ende-factory--source-file ()
+  "Return the canonical input, refusing a retargeted visiting buffer."
+  (let ((file (ende-factory--org-file buffer-file-name)))
+    (unless (equal file buffer-file-truename)
+      (user-error "Factory input %s changed target; revisit and re-register it" buffer-file-name))
+    file))
+
 (defun ende-factory--policy-identity (template policy)
   "Return POLICY's provider, model and grant identities relative to TEMPLATE."
   ;; Neither the profile nor the model-facing capabilities are storage formats:
@@ -163,8 +178,8 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
 
 (defun ende-factory-describe-submission ()
   "Describe receipt identities and any live role capabilities at point."
-  (org-with-wide-buffer
-   (let* ((file (ende-factory--org-file buffer-file-name))
+  (ende-factory--at-source
+   (let* ((file (ende-factory--source-file))
           (registrations (ende-factory-store-registrations file))
           (doc (ende-chat--conversation-document))
           (config (ende-factory--configuration doc (ende-chat--headline-at-point doc) file registrations))
@@ -377,7 +392,7 @@ This consults only private ticket storage; it does not visit or run the source."
   (org-back-to-heading t)
   (ende-factory--check-source-modtime)
   (let* ((saved (ende-factory--local-id)) (id (or saved (downcase (org-id-uuid))))
-         (file (ende-factory--org-file buffer-file-name))
+         (file (ende-factory--source-file))
          (admission (ende-factory-store-intake file id))
          (ticket (plist-get admission :ticket)))
     (when (and ticket (not saved)) (user-error "Could not assign a fresh factory UUID; retry"))
@@ -412,7 +427,7 @@ Save a new dirty heading before assigning its factory ID.  Submission never
 starts a factory, enqueues a job, or creates a checkout."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "Factory submission requires an Org heading"))
-  (let ((ticket (org-with-wide-buffer (ende-factory--submit-heading))))
+  (let ((ticket (ende-factory--at-source (ende-factory--submit-heading))))
     (ende-factory--show-ticket ticket)
     (plist-get ticket :id)))
 

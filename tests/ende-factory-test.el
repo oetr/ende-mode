@@ -420,6 +420,47 @@
               (goto-char (point-min)) (search-forward "Factory submission:") (should (search-forward "private factory storage" nil t)))
             (should (string-search "private factory storage" (error-message-string (should-error (ende-factory-submit)))))))))))
 
+(ert-deftest ende-test/factory-requires-registration-after-input-retarget ()
+  (ende-test--with-factory
+    (let ((selected (expand-file-name "alias.org" dir)))
+      (make-symbolic-link source selected)
+      (ende-factory-register "studio" config (list selected other))
+      (make-symbolic-link other selected t)
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (should (string-search "re-register" (error-message-string (should-error (ende-factory-submit)))))
+        (should-not (org-entry-get nil ende-org-factory-id-property))
+        (save-window-excursion
+          (ende-inspect-config-at-point) (goto-char (point-min)) (search-forward "Factory submission:")
+          (should (search-forward "re-register" nil t))))
+      (should-not (ende-factory-store-tickets)))))
+
+(ert-deftest ende-test/factory-submits-the-heading-in-the-indirect-view ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max)) (insert "* Chosen\nIndirect request.\n") (save-buffer)
+      (ende-test--chat-goto "* Request")
+      (with-current-buffer (clone-indirect-buffer nil nil)
+        (unwind-protect
+            (progn
+              (ende-test--chat-goto "* Chosen") (org-narrow-to-subtree)
+              (should (eq 'studio (plist-get (ende-test--factory-inspect) :factory)))
+              (let ((ticket (ende-factory-store-ticket (save-current-buffer (ende-factory-submit)))))
+                (should (equal "* Chosen\nIndirect request.\n" (plist-get ticket :request)))
+                (should (equal source (plist-get ticket :source))))
+              (should (buffer-narrowed-p)))
+          (kill-buffer (current-buffer))))
+      (should-not (org-entry-get nil ende-org-factory-id-property)))))
+
+(ert-deftest ende-test/factory-unknown-role-reports-import-and-input ()
+  (ende-test--with-factory
+    (let ((import (expand-file-name "roles.ende" dir)))
+      (with-temp-file import (insert "(factory-role work absent)\n"))
+      (with-temp-file other (insert (ende-test--chat-config-block '((config "roles.ende")))))
+      (let ((error (error-message-string (should-error (ende-factory-register "studio" config (list other))))))
+        (should (string-search "work selects unknown agent-config absent" error))
+        (should (string-search import error)) (should (string-search other error))))))
+
 (ert-deftest ende-test/factory-rejects-conflicting-document-bases ()
   (ende-test--with-factory
     (let* ((aliases (expand-file-name "aliases" fixture)) (alias (expand-file-name "input.org" aliases))

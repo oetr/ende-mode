@@ -37,21 +37,28 @@
   (cl-letf (((symbol-function 'org-file-contents) #'ignore))
     (delay-mode-hooks (org-mode))))
 
+(defun ende-factory-placement--check-binding (binding guard)
+  "Check that BINDING still selects its approved file and apply GUARD."
+  (unless (equal (car binding) (ende-factory-placement-true (cdr binding)))
+    (user-error "Factory path %s no longer selects %s; re-register the input" (cdr binding) (car binding)))
+  (funcall guard (cdr binding) (car binding)))
+
 (defun ende-factory-placement-resolve (binding guard tree parents node &optional blocks)
   "Resolve NODE in TREE and PARENTS from BINDING's selected spelling.
 BINDING is (CANONICAL . SELECTED).  Use GUARD before reading any import;
 BLOCKS is an optional shared index of authored configuration blocks."
   (let ((default-directory (file-name-directory (cdr binding)))
+        (buffer-file-name (cdr binding))
         (process-environment (default-value 'process-environment))
         (ende-chat-config--check-input guard))
-    (funcall guard (cdr binding) (car binding))
+    (ende-factory-placement--check-binding binding guard)
     (ende-chat-config-resolve-environment tree parents node blocks)))
 
 (defun ende-factory-placement-visit (binding guard all visit)
   "Call VISIT with the saved document environment of BINDING, applying GUARD.
 With ALL, also visit each heading that introduces a configuration block."
   (with-temp-buffer
-    (funcall guard (cdr binding) (car binding))
+    (ende-factory-placement--check-binding binding guard)
     (insert-file-contents (car binding))
     (let ((org-element-use-cache nil) (org-inhibit-startup t))
       (ende-factory-placement-org-mode)

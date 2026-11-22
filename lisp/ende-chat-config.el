@@ -714,7 +714,8 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
           "factory-role expects schedule, work or review and an agent-config name; got %S" form))
        (setf (plist-get settings :roles)
              (ende-chat-config--put value (ende-chat-config--name (nth 2 form) "agent config")
-                                    (plist-get settings :roles))))
+                                    (plist-get settings :roles))
+             (alist-get value (plist-get configuration :factory-role-sources)) ende-chat-config--current-form))
       ('factory-delivery
        (unless (and (= (length form) 2) (memq value '(git none)))
          (ende-chat-config--error "factory-delivery expects git or none"))
@@ -1175,8 +1176,9 @@ Optionally reuse TREE's BLOCKS-BY-NODE index."
     (let ((factory (plist-get configuration :factory)))
       (dolist (role (plist-get factory :roles))
         (unless (assq (cdr role) registry)
-          (ende-chat-config--error "factory-role %s selects unknown agent-config %s"
-                                   (car role) (cdr role))))
+          (let ((ende-chat-config--current-form (alist-get (car role) (plist-get configuration :factory-role-sources))))
+            (ende-chat-config--error "factory-role %s selects unknown agent-config %s"
+                                     (car role) (cdr role)))))
       (append (list :access-policy policy :spawn-agent-config selected :registry registry)
               (when factory (list :factory factory))))))
 
