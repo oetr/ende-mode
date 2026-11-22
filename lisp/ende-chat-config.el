@@ -55,6 +55,10 @@
 (defvar ende-chat-config--import-bytes-left 0
   "Remaining source budget for the current resolution.")
 
+(defvar ende-chat-config--check-input nil
+  "Optional pre-read check of a selected local filename and its truename.
+Factory inspection binds this; ordinary chat imports have no factory store.")
+
 (defvar ende-chat-config--placement-observer nil
   "During explicit certification, observe imports and retain root spellings.
 The observer receives importer (nil for the document), (authored path base),
@@ -321,6 +325,7 @@ SELECTED and IMPORTER describe the edge being expanded."
           (when (>= (length stack) ende-chat-config--max-import-depth)
             (ende-chat-config--error "config import depth exceeds %d"
                                      ende-chat-config--max-import-depth))
+          (when ende-chat-config--check-input (funcall ende-chat-config--check-input named file))
           (ende-chat-config--expand-body
            (ende-chat-config--read-config-file file (list path directory) (car stack))
            ;; Cycles use canonical identities; a relative import uses the

@@ -271,6 +271,24 @@ SOURCES and ROOTS can only exclude this location."
       (ende-factory-store--check-source-trees area sources roots home)
       area)))
 
+(defun ende-factory-store--input-guard ()
+  "Return a pre-read check excluding both private factory storage trees."
+  (let* ((file (ende-factory-store--file))
+         (trees (list (ende-factory-placement-true
+                       (or (default-value 'ende-factory-store-directory)
+                           (expand-file-name "ende" (default-value 'user-emacs-directory))))
+                      (file-name-directory (ende-factory-store--recovery-area file nil nil)))))
+    (lambda (named true)
+      ;; A hard-linked input has no unique containing tree.  In particular,
+      ;; even opening and closing the ledger as text can drop SQLite locks.
+      (when (or (when-let* ((attrs (file-attributes true))) (> (file-attribute-link-number attrs) 1))
+                (cl-some (lambda (tree)
+                           (let ((ignore-case (file-name-case-insensitive-p tree)))
+                             (or (ende-project--contains-p true tree ignore-case)
+                                 (ende-project--contains-p (ende-factory-placement-true (file-name-directory named)) tree ignore-case))))
+                         trees))
+        (user-error "Do not use private factory storage or a hard-linked file as factory input: %s" named)))))
+
 (defun ende-factory-store--private-leaf (seal)
   "Return checked proof path SEAL.  Never repair an unsafe leaf."
   (when-let* ((attrs (file-attributes seal 'integer)))
@@ -314,7 +332,7 @@ SOURCES and ROOTS can only exclude this location."
 (defun ende-factory-store--check-placements (file area hashes &optional live)
   "Check FILE and AREA against certificates HASHES, never against raw DB rows.
 With LIVE also check the current documents outside any SQLite transaction."
-  (let (sources roots)
+  (let ((ende-chat-config--check-input (and live (ende-factory-store--input-guard))) sources roots)
     (dolist (hash (delete-dups (copy-sequence hashes)))
       (let ((text (ende-factory-store--proof-text (ende-factory-store--placement-file file hash))))
         (unless (and text (equal hash (secure-hash 'sha256 text))) (user-error "Missing or stale factory placement; re-register"))
@@ -822,7 +840,8 @@ Without precollected PLACEMENT, CONFIG and INPUTS are the explicit selected
 spellings; never synthesize them from existing canonical membership rows."
   (unless placement
     (cl-flet ((binding (path) (ende-factory-placement-binding path (ende-factory-placement-true path))))
-      (let ((cfg (binding config)) (selected (mapcar #'binding inputs)))
+      (let ((cfg (binding config)) (selected (mapcar #'binding inputs))
+            (ende-chat-config--check-input (ende-factory-store--input-guard)))
         (setq placement (ende-factory-placement-collect cfg selected #'ignore)
               config (cadr cfg) inputs (delete-dups (mapcar #'cadr selected))))))
   (when roots

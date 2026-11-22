@@ -61,6 +61,7 @@ At registration VISIT each distinct environment.  At recovery never run
 that resolver: EXPECTED is (TEXT-HASH SCOPE-HASH) from certification."
   (with-temp-buffer
     (setq default-directory (file-name-directory file))
+    (when ende-chat-config--check-input (funcall ende-chat-config--check-input file (ende-factory-placement-true file)))
     (insert-file-contents file)
     (let ((text (secure-hash 'sha256 (current-buffer)))
           (org-element-use-cache nil) (org-inhibit-startup t))
@@ -136,7 +137,8 @@ CONFIG-ENV is called with the very document environment used for certification."
     (ende-factory-placement--inspect file all nil digests))
   ;; Only read these literal endpoints, after checking the bindings above.
   ;; A new edge necessarily changes an authored block or an import digest.
-  (pcase-dolist (`(,_ ,_ ,file ,hash) (plist-get placement :imports))
+  (pcase-dolist (`(,_ ,named ,file ,hash) (plist-get placement :imports))
+    (when ende-chat-config--check-input (funcall ende-chat-config--check-input named file))
     (with-temp-buffer
       (insert-file-contents-literally file nil 0 (1+ ende-chat-config--max-import-bytes))
       (unless (equal hash (secure-hash 'sha256 (current-buffer)))

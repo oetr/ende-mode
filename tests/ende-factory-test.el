@@ -1350,6 +1350,27 @@ Normally require successful exit; KILLED expects termination by signal."
         (should (ende-factory-store-approved-p source))
         (should (zerop reads))))))
 
+(ert-deftest ende-test/factory-checks-import-storage-before-reading-bytes ()
+  (ende-test--with-factory
+    (let* ((subdir (expand-file-name "nested" ende-factory-store-directory))
+           (private (expand-file-name "ordinary-forms" subdir)) (alias (expand-file-name "alias" dir))
+           (read-file (symbol-function 'insert-file-contents-literally)))
+      (make-directory subdir) (with-temp-file private (insert "(model \"private\")"))
+      (make-symbolic-link private alias)
+      (cl-letf (((symbol-function 'insert-file-contents-literally)
+                 (lambda (file &rest args)
+                   (when (or (file-equal-p file private) (file-equal-p file ende-factory-store-file))
+                     (ert-fail "Read private factory storage as config"))
+                   (apply read-file file args))))
+        (dolist (path (list ende-factory-store-file alias))
+          (with-temp-file source (insert (ende-test--chat-config-block `((config ,path))) "* Request\n"))
+          (should-error (ende-factory-register "studio" config (list source)) :type 'user-error))
+        ;; Registration never approved these new imports; a passive recheck
+        ;; compares authored scopes without running the resolver on them.
+        (ende-test--factory-crash-writer)
+        (cl-letf (((symbol-function 'ende-chat-config--expand-file) (lambda (&rest _) (ert-fail "Resolved a new passive import"))))
+          (ende-test--factory-refuses-before-scratch #'ende-factory-store-tickets))))))
+
 (ert-deftest ende-test/factory-hot-proof-rechecks-authored-expansions ()
   (skip-unless (not (memq system-type '(windows-nt ms-dos))))
   (dolist (kind '(root import))

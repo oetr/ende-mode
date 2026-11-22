@@ -105,7 +105,7 @@ With no configured provider, retain MODEL without inventing a default."
 
 (defun ende-factory--defaults (name config)
   "Read factory NAME's defaults from the saved document scope of CONFIG."
-  (let (defaults)
+  (let ((ende-chat-config--check-input (ende-factory-store--input-guard)) defaults)
     (ende-factory-placement--inspect config nil (lambda (env) (setq defaults (ende-factory--environment-defaults name config env))))
     defaults))
 
@@ -132,6 +132,7 @@ Existing receipts, including any legacy configuration text, are not scrubbed."
   (unless inputs (user-error "Approve at least one Org input file"))
   (cl-flet ((binding (path) (ende-factory-placement-binding path (ende-factory--org-file path))))
     (let* ((cfg (binding config)) (selected (mapcar #'binding inputs))
+           (ende-chat-config--check-input (ende-factory-store--input-guard))
            (paths (delete-dups (mapcar #'cadr selected))) defaults
            (placement (ende-factory-placement-collect
                        cfg selected (lambda (env) (setq defaults (ende-factory--environment-defaults (intern name) config env))))))
@@ -408,7 +409,8 @@ whole input, including archived headings, regardless of narrowing."
         (user-error "Approve %s with ende-factory-register before submitting" file)))
     (when heading (ende-factory--validate-owner file heading))
     (unless ticket
-      (let* ((doc (ende-chat--conversation-document))
+      (let* ((ende-chat-config--check-input (ende-factory-store--input-guard))
+             (doc (ende-chat--conversation-document))
              (node (ende-chat--headline-at-point doc))
              (env (ende-chat-config-resolve-environment
                    (ende-chat--document-tree doc) (ende-chat--document-parent doc) node))
