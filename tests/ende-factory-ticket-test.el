@@ -76,5 +76,24 @@
         (dolist (path (list prior chosen hidden))
           (should (equal (ende-factory-store-artifact id path) (if (equal path hidden) svg ende-test--factory-png))))))))
 
+(ert-deftest ende-test/factory-pr-target-requires-an-exact-branch-namespace ()
+  (ende-test--with-project (root)
+    (ende-test--factory-git root "init" "-b" "Main")
+    (ende-test--factory-git root "commit" "--allow-empty" "-m" "Initial")
+    (dolist (ref '("refs/Heads/release" "refs/remotes/origin/Release"))
+      (ende-test--factory-git root "update-ref" ref "HEAD"))
+    (with-temp-buffer
+      (org-mode) (setq-local case-fold-search t)
+      (let ((refs (ende-test--factory-git root "show-ref")))
+        (should (string-search "must resolve to a local or remote-tracking branch"
+                               (error-message-string (should-error (ende-factory--git-metadata
+                                                                    '(:delivery git :pr-target "refs/Heads/release") root)
+                                                                   :type 'user-error))))
+        (pcase-dolist (`(,target ,full) '(("Main" "refs/heads/Main") ("origin/Release" "refs/remotes/origin/Release")))
+          (let ((git (ende-factory--git-metadata (list :delivery 'git :pr-target target) root)))
+            (should (equal target (plist-get git :pr-target))) (should (equal full (plist-get git :pr-target-ref)))))
+        (should (equal refs (ende-test--factory-git root "show-ref")))
+        (should (equal "refs/heads/Main" (ende-test--factory-git root "symbolic-ref" "HEAD")))))))
+
 (provide 'ende-factory-ticket-test)
 ;;; ende-factory-ticket-test.el ends here

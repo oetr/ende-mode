@@ -252,7 +252,8 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
            (commit (ende-factory--git-value root (format "start ref %S" start) "rev-parse" "--verify"
                                             "--end-of-options" (concat start "^{commit}")))
            (base (ende-factory--git-value root (format "PR target %S" target) "rev-parse" "--verify"
-                                          "--symbolic-full-name" "--end-of-options" target)))
+                                          "--symbolic-full-name" "--end-of-options" target))
+           (case-fold-search nil))
       (unless (string-match "\\`refs/\\(?:heads\\|remotes\\)/\\(.+\\)\\'" base)
         (user-error "PR target %s must resolve to a local or remote-tracking branch" target))
       (list :checkout root :start-ref start :start-commit commit
