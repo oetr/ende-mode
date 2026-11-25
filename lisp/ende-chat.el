@@ -1906,6 +1906,16 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
                 message))
             messages)))
 
+(defmacro ende-chat--with-context-from (buffer &rest body)
+  "Run BODY with BUFFER's effective choices for serializing chat history."
+  (declare (indent 1) (debug (form body)))
+  (let ((source (make-symbol "source")))
+    `(let* ((,source ,buffer)
+            (ende-chat-context-policy (buffer-local-value 'ende-chat-context-policy ,source))
+            (ende-chat-include-reasoning (buffer-local-value 'ende-chat-include-reasoning ,source))
+            (ende-chat-replay-opaque-reasoning (buffer-local-value 'ende-chat-replay-opaque-reasoning ,source)))
+       ,@body)))
+
 (defun ende-chat--context-projection (job function &optional preview)
   "Call FUNCTION in a temporary Org projection of JOB's completed input.
 Pass its document and pending destination.  Never checkpoint or edit the source.
@@ -1923,16 +1933,12 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
                    (file buffer-file-name)
                    (directory default-directory)
                    (store (ende-tool-store--filename))
-                   (policy ende-chat-context-policy)
-                   (reasoning ende-chat-include-reasoning)
-                   (opaque ende-chat-replay-opaque-reasoning))
+                   (source (current-buffer)))
         (with-temp-buffer
           (org-mode)
           (setq buffer-file-name file default-directory directory)
           (setq-local ende-tool-store--local-file store)
-          (let ((ende-chat-context-policy policy)
-                (ende-chat-include-reasoning reasoning)
-                (ende-chat-replay-opaque-reasoning opaque))
+          (ende-chat--with-context-from source
             (insert text)
             (goto-char position)
             (insert suffix)

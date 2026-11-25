@@ -58,12 +58,14 @@ With no configured provider, retain MODEL without inventing a default."
     (list :name nil :model model)))
 
 (defmacro ende-factory--at-source (&rest body)
-  "Run BODY in the widened base Org buffer at the caller's position."
+  "Run BODY in the widened base Org buffer with the calling view's context."
   (declare (indent 0) (debug t))
-  (let ((position (make-symbol "position")))
-    `(let ((,position (point)))
+  (let ((position (make-symbol "position")) (view (make-symbol "view")))
+    `(let ((,position (point)) (,view (current-buffer)))
        (org-with-base-buffer nil
-         (org-with-wide-buffer (goto-char ,position) ,@body)))))
+         (org-with-wide-buffer
+          (goto-char ,position)
+          (ende-chat--with-context-from ,view ,@body))))))
 
 (defun ende-factory--source-file ()
   "Return the canonical input, refusing a retargeted visiting buffer."
