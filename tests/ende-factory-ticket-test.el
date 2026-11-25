@@ -95,5 +95,113 @@
         (should (equal refs (ende-test--factory-git root "show-ref")))
         (should (equal "refs/heads/Main" (ende-test--factory-git root "symbolic-ref" "HEAD")))))))
 
+(defun ende-test--factory-role-display (role &optional input-bound)
+  "Read ROLE's verified or INPUT-BOUND capabilities in the configuration viewer."
+  (with-current-buffer "*ende config*"
+    (save-excursion
+      (goto-char (point-min)) (search-forward "Factory submission:")
+      (when (search-forward (format "%s (%s capabilities):" role (if input-bound "live" "verified registered")) nil t)
+        (cdr (read (current-buffer)))))))
+
+(ert-deftest ende-test/factory-inspects-only-matching-registered-role-definitions ()
+  (ende-test--with-factory
+    (let* ((base (expand-file-name "selected" fixture)) (root (expand-file-name "project" base))
+           (cfg (expand-file-name "studio.org" base)) (import (expand-file-name "roles.ende" base))
+           (url "https://registered.test/pattern/**") (arg "registered-argument") (local "https://ticket.test/**")
+           (grant '((tools web_fetch) (set-tool-resources web_fetch :resources net))))
+      (make-directory root t) (make-symbolic-link config cfg)
+      (cl-flet ((document (factory review)
+                  (with-temp-file config
+                    (insert (ende-test--chat-config-block `((factory ,factory) (config "roles.ende") (factory-role schedule planner)
+                                                            (factory-role work fetcher) (factory-role review ,review))))))
+                (definitions (pattern argument)
+                  (with-temp-file import
+                    (insert (ende-test--chat-config-block
+                             `((resource net :type url (include ,pattern))
+                               (agent-config planner (tools spawn_agent) (spawn-agent-config helper))
+                               (agent-config helper (root "project") (tools run_host_command)
+                                             (restrict-host-commands (:fixed-args "policy-command" ,argument)))
+                               (agent-config fetcher ,@grant) (agent-config twin ,@grant))))))
+                (inspect (path)
+                  (with-current-buffer (find-file-noselect path) (goto-char (point-max)) (ende-test--factory-inspect)))
+                (includes (role &optional input-bound)
+                  (let ((self (alist-get 'self (ende-test--factory-role-display role input-bound))))
+                    (alist-get 'include (alist-get 'net (alist-get 'resources self))))))
+        (document 'studio 'fetcher) (definitions url arg)
+        (dolist (input (list source other))
+          (with-temp-file input
+            (insert (ende-test--chat-config-block `((factory studio) (resource net :type url (include ,local))
+                                                    (agent-config planner) (agent-config fetcher ,@grant)
+                                                    ,@(when (equal input other) '((factory-role work fetcher))))) "* Request\n")))
+        (ende-factory-register "studio" cfg (list source other))
+        (inspect other)
+        (should (equal (includes 'work t) (list local))) (should (equal (includes 'review) (list url)))
+        (inspect source)
+        (let ((helper (alist-get 'helper (alist-get 'agents (ende-test--factory-role-display 'schedule)))))
+          (should (file-equal-p root (car (alist-get 'root helper))))
+          (should (member `(fixed ("policy-command" ,arg)) (alist-get 'host-commands helper))))
+        (should (equal (includes 'work) (list url))) (should (equal (includes 'review) (list url)))
+        (let ((read-file (symbol-function 'insert-file-contents)) read-config)
+          (cl-letf (((symbol-function 'insert-file-contents)
+                     (lambda (file &rest args)
+                       (when (file-equal-p file config) (setq read-config t)) (apply read-file file args))))
+            (with-current-buffer (find-file-noselect source) (save-current-buffer (ende-factory-submit))))
+          (should-not read-config))
+        (with-temp-buffer
+          (insert-file-contents-literally ende-factory-store-file)
+          (dolist (literal (list url local root "policy-command" arg)) (should-not (string-search literal (buffer-string)))))
+        ;; The stored grant identities are unchanged by edits to these constraints.
+        (definitions url "changed-argument") (inspect source)
+        (should-not (ende-test--factory-role-display 'schedule)) (should (equal (includes 'work) (list url)))
+        (with-current-buffer "*ende config*"
+          (should (string-search "Identity only:" (buffer-string))) (should-not (string-search "changed-argument" (buffer-string))))
+        (definitions "https://changed.test/**" arg) (inspect source)
+        (should (ende-test--factory-role-display 'schedule)) (should-not (ende-test--factory-role-display 'review))
+        (with-current-buffer "*ende config*" (should-not (string-search "https://changed.test" (buffer-string))))
+        ;; Equivalent tool constraints do not authenticate a differently named binding or factory.
+        (definitions url arg) (document 'studio 'twin) (inspect source)
+        (should-not (ende-test--factory-role-display 'review)) (should (equal (includes 'work) (list url)))
+        (document 'different 'fetcher) (inspect source)
+        (should-not (ende-test--factory-role-display 'schedule))))))
+
+(ert-deftest ende-test/factory-inspection-falls-back-without-making-intake-depend-on-config ()
+  (ende-test--with-factory
+    (with-current-buffer (find-file-noselect source)
+      (goto-char (point-max))
+      (with-temp-file config (insert (ende-test--chat-config-block `((config ,ende-factory-store-file)))))
+      (let ((read-file (symbol-function 'insert-file-contents-literally)) read-private)
+        (cl-letf (((symbol-function 'insert-file-contents-literally)
+                   (lambda (file &rest args)
+                     (when (file-equal-p file ende-factory-store-file) (setq read-private t) (error "Read private import"))
+                     (apply read-file file args))))
+          (should (eq 'studio (plist-get (ende-test--factory-inspect) :factory))))
+        (should-not read-private) (should-not (ende-test--factory-role-display 'schedule))
+        (with-current-buffer "*ende config*" (should (string-search "unsafe" (buffer-string)))))
+      (delete-file config)
+      (let* ((summary (ende-test--factory-inspect)) (id (save-current-buffer (ende-factory-submit))))
+        (should (equal summary (plist-get (ende-factory-store-ticket id) :settings)))
+        (with-current-buffer "*ende config*" (should (string-search "missing" (buffer-string))))
+        ;; A version-9 registration without digests needs no migration or config read.
+        (let ((db (sqlite-open ende-factory-store-file)))
+          (unwind-protect
+              (sqlite-execute db "UPDATE factories SET defaults=? WHERE name='studio'"
+                              (list (prin1-to-string (list :name 'studio :roles (plist-get summary :roles)))))
+            (sqlite-close db)))
+        (with-temp-file config (insert "Unverified configuration\n"))
+        (let ((read-file (symbol-function 'insert-file-contents)) read-config)
+          (cl-letf (((symbol-function 'insert-file-contents)
+                     (lambda (file &rest args)
+                       (when (equal file config) (setq read-config t)) (apply read-file file args))))
+            (should (equal summary (ende-test--factory-inspect)))
+            (should-not (ende-test--factory-role-display 'schedule))
+            (with-current-buffer "*ende config*" (should (string-search "re-register" (buffer-string))))
+            (with-current-buffer (find-file-noselect other)
+              (goto-char (point-max))
+              (let ((ticket (ende-factory-store-ticket (save-current-buffer (ende-factory-submit)))))
+                (should (equal summary (plist-get ticket :settings)))))
+            (save-window-excursion (ende-factory-open-ticket id))
+            (should (equal id (save-current-buffer (ende-factory-submit)))))
+          (should-not read-config))))))
+
 (provide 'ende-factory-ticket-test)
 ;;; ende-factory-ticket-test.el ends here

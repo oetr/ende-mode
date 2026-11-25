@@ -234,10 +234,12 @@ Each binding is (CANONICAL . SELECTED), checked together at registration."
 
 (defun ende-factory-store--registrations (db source)
   "Return approved factories and their receipt defaults for SOURCE in DB."
-  (mapcar (pcase-lambda (`(,name ,config ,defaults ,state ,selected))
-            (cons name (list :config config :defaults (read defaults) :state state :selected selected)))
-          (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state,d.selected FROM inputs i
-                             JOIN factories f ON f.name=i.factory JOIN documents d ON d.path=i.path WHERE i.path=?" (list source))))
+  (mapcar (pcase-lambda (`(,name ,config ,defaults ,state ,selected ,config-selected))
+            (cons name (list :config config :config-selected config-selected :defaults (read defaults)
+                             :state state :selected selected)))
+          (sqlite-select db "SELECT f.name,f.config,f.defaults,f.state,d.selected,c.selected FROM inputs i
+                             JOIN factories f ON f.name=i.factory JOIN documents d ON d.path=i.path
+                             JOIN documents c ON c.path=f.config WHERE i.path=?" (list source))))
 
 (defun ende-factory-store-registrations (source)
   "Return the approvals for canonical SOURCE, without interpreting its content.

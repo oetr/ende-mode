@@ -100,14 +100,32 @@ With no configured provider, retain MODEL without inventing a default."
                                             collect (cons agent (ende-factory--policy-identity template policy))))))))
        bindings))))
 
-(defun ende-factory--environment-defaults (name config env)
-  "Extract factory NAME's receipt defaults from CONFIG's document ENV."
+(defun ende-factory--role-capabilities (name registry)
+  "Return the canonical capabilities of NAME and its delegates in REGISTRY."
+  (let ((policy (alist-get name registry)))
+    (ende-chat-config-capabilities
+     (list :access-policy policy :spawn-agent-config (plist-get policy :spawn-agent-config) :registry registry))))
+
+(defun ende-factory--capability-digest (capabilities)
+  "Fingerprint CAPABILITIES without retaining any literal constraints."
+  (secure-hash 'sha256 (encode-coding-string capabilities 'utf-8-unix)))
+
+(defun ende-factory--document-roles (name config env)
+  "Resolve registered role identities for factory NAME from CONFIG's document ENV."
   (let* ((settings (plist-get env :factory)) (bindings (plist-get settings :roles)))
     (when (and (plist-get settings :name) (not (eq name (plist-get settings :name))))
       (user-error "Factory name in %s does not match %s" config name))
     (unless (assq 'schedule bindings)
       (user-error "Set (factory-role schedule CONFIG) in the file-level ende block of %s" config))
-    (list :name name :roles (ende-factory--role-identities env bindings)
+    (ende-factory--role-identities env bindings)))
+
+(defun ende-factory--environment-defaults (name config env)
+  "Return defaults and role digests for factory NAME from CONFIG's ENV."
+  (let ((roles (ende-factory--document-roles name config env)) (settings (plist-get env :factory)))
+    (list :name name :roles roles
+          :role-digests (cl-loop for (role . identity) in roles
+                                 for caps = (ende-factory--role-capabilities (plist-get identity :config) (plist-get env :registry))
+                                 collect (cons role (ende-factory--capability-digest caps)))
           :delivery (plist-get settings :delivery) :start-ref (plist-get settings :start-ref)
           :pr-target (plist-get settings :pr-target))))
 
@@ -174,27 +192,52 @@ Existing receipts remain unchanged.  Only this command creates the ledger."
     (list :environment env :registration registration :policies policies
           :settings (ende-factory--settings env file name registration))))
 
+(defun ende-factory--verified-capabilities (name registration)
+  "Read verified (ROLE . CAPABILITIES) from NAME's saved REGISTRATION file.
+Omit changed roles.  Return a reason string if the file cannot be verified."
+  (let* ((defaults (plist-get registration :defaults)) (digests (plist-get defaults :role-digests))
+         (file (plist-get registration :config)) (selected (plist-get registration :config-selected))
+         verified)
+    (condition-case nil
+        (cond
+         ((not digests) "No capability fingerprints; re-register to verify this configuration.")
+         ((not (file-regular-p file)) "The registered configuration file is missing or not a regular file.")
+         (t
+          (ende-factory-placement-visit
+           (cons file selected) (ende-factory-store--input-guard) nil
+           (lambda (env)
+             (ende-factory-store--file (list file selected) (ende-factory-placement-policies env))
+             (setq verified
+                   (cl-loop for (role . identity) in (ende-factory--document-roles name file env)
+                            for caps = (ende-factory--role-capabilities (plist-get identity :config) (plist-get env :registry))
+                            when (and (equal identity (alist-get role (plist-get defaults :roles)))
+                                      (equal (alist-get role digests) (ende-factory--capability-digest caps)))
+                            collect (cons role caps)))))
+          verified))
+      (error "The registered configuration or an import is unavailable, unsafe or invalid."))))
+
 (defun ende-factory-describe-submission ()
-  "Describe receipt identities and any live role capabilities at point."
+  "Describe receipt identities, live input bindings and verified registered roles."
   (ende-factory--at-source
    (let* ((file (ende-factory--source-file))
           (registrations (ende-factory-store-registrations file))
           (doc (ende-chat--conversation-document))
           (config (ende-factory--configuration doc (ende-chat--headline-at-point doc) file registrations))
           (settings (plist-get config :settings)) (env (plist-get config :environment))
-          (bindings (plist-get (plist-get env :factory) :roles)) (registry (plist-get env :registry)))
+          (bindings (plist-get (plist-get env :factory) :roles)) (registry (plist-get env :registry))
+          (verified (ende-factory--verified-capabilities (plist-get settings :factory) (plist-get config :registration))))
      (with-output-to-string
        (pp settings)
        (dolist (row (plist-get settings :roles))
          (let* ((role (car row)) (binding (and (not (eq role 'schedule)) (assq role bindings))))
            (if binding
-               (let ((policy (alist-get (cdr binding) registry)))
-                 (princ (format "\n%s (live capabilities):\n%s\n" role
-                                (ende-chat-config-capabilities
-                                 (list :access-policy policy :spawn-agent-config (plist-get policy :spawn-agent-config)
-                                       :registry registry)))))
+               (princ (format "\n%s (live capabilities):\n%s\n" role (ende-factory--role-capabilities (cdr binding) registry)))
              (princ (format "\n%s (frozen registration identity):\n" role))
-             (pp (cdr row)))))))))
+             (pp (cdr row))
+             (if-let* ((caps (and (listp verified) (alist-get role verified))))
+                 (princ (format "%s (verified registered capabilities):\n%s\n" role caps))
+               (princ (format "Identity only: %s\n" (if (stringp verified) verified
+                                                     "The live role is missing, changed or unverifiable.")))))))))))
 
 (defun ende-factory--settings (environment file name registration)
   "Combine ENVIRONMENT for FILE with factory NAME's approved REGISTRATION."
