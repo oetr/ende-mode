@@ -48,5 +48,33 @@
               (should-not ende-chat-include-reasoning) (should-not ende-chat-replay-opaque-reasoning))
           (kill-buffer view))))))
 
+(ert-deftest ende-test/factory-archives-ordinary-org-image-links ()
+  (ende-test--with-factory
+    (let* ((prior (expand-file-name "prior.png" dir)) (chosen (expand-file-name "chosen.png" dir))
+           (hidden (expand-file-name "hidden.svg" dir))
+           (svg "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"><rect width=\"1\" height=\"1\"/></svg>")
+           id context)
+      (dolist (path (list prior chosen)) (ende-file-write-new path ende-test--factory-png 'no-conversion))
+      (ende-file-write-new hidden svg 'utf-8)
+      (with-current-buffer (find-file-noselect source)
+        (goto-char (point-max))
+        (insert "[[./prior.png][Earlier diagram]]\n** Reply\n:PROPERTIES:\n:ENDE_ROLE: assistant\n:END:\n"
+                "See [[./citation.png]].\n** Submit\nfile+sys:./chosen.png\n"
+                "*** Hidden\n:PROPERTIES:\n:ENDE_VISIBILITY: hidden\n:END:\n[[./hidden.svg]]\n"
+                "#+begin_example\n[[./literal.png]]\n#+end_example\n")
+        (save-buffer) (ende-test--chat-goto "** Submit")
+        (setq context (ende-chat-context-at-point))
+        (should (equal (cl-loop for msg in context for body = (ende-content-body msg) unless (stringp body)
+                                append (cl-loop for part in body when (eq (plist-get part :type) :image)
+                                                collect (plist-get part :path)))
+                       (list prior chosen)))
+        (setq id (save-current-buffer (ende-factory-submit))) (kill-buffer (current-buffer)))
+      (delete-directory dir t)
+      (let ((ticket (ende-factory-store-ticket id)))
+        (should (equal context (plist-get ticket :context)))
+        (should (equal (plist-get ticket :links) `(("./chosen.png" ,chosen) ("./hidden.svg" ,hidden) ("./prior.png" ,prior))))
+        (dolist (path (list prior chosen hidden))
+          (should (equal (ende-factory-store-artifact id path) (if (equal path hidden) svg ende-test--factory-png))))))))
+
 (provide 'ende-factory-ticket-test)
 ;;; ende-factory-ticket-test.el ends here

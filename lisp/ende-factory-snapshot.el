@@ -119,18 +119,16 @@ Ancestors of the approved Org file are already resolved by the source visit."
 
 (defun ende-factory-snapshot--section-images (text role images)
   "Archive active image references in ROLE's own TEXT, without adding to context."
-  (let ((case-fold-search t))
-    (when (string-match-p "file:\\|#\\+ENDE_ARTIFACT:" text)
-      (dolist (ref (ende-artifact--references text nil (eq role 'user)))
-        (let ((target (or (plist-get ref :path)
-                          (user-error "Artifact %s needs its file link" (plist-get ref :name)))))
-          (if (not (plist-get ref :attachment))
-              (funcall ende-artifact--record-image-link target (car (ende-factory-snapshot--image images target)))
-            (when-let* ((media (let ((file-name-handler-alist nil))
-                                 (ende-artifact--image-media target t)))
-                        (path (ende-artifact--local-name target)))
-              (funcall ende-artifact--record-image-link target
-                       (or (ende-factory-snapshot--link-alias path) (car (ende-factory-snapshot--image images path media)))))))))))
+  (dolist (ref (ende-artifact--references text nil (eq role 'user)))
+    (let ((target (or (plist-get ref :path)
+                      (user-error "Artifact %s needs its file link" (plist-get ref :name)))))
+      (if (not (plist-get ref :attachment))
+          (funcall ende-artifact--record-image-link target (car (ende-factory-snapshot--image images target)))
+        (when-let* ((media (let ((file-name-handler-alist nil))
+                             (ende-artifact--image-media target t)))
+                    (path (ende-artifact--local-name target)))
+          (funcall ende-artifact--record-image-link target
+                   (or (ende-factory-snapshot--link-alias path) (car (ende-factory-snapshot--image images path media)))))))))
 
 (defun ende-factory-snapshot--links (links images)
   "Return LINKS, verifying that every target has authorized bytes in IMAGES."

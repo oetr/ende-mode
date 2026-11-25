@@ -842,20 +842,9 @@ around rendered chat sections, not arbitrary text slices."
 
 (defun ende-chat--content (document headline text &optional origin)
   "Reconstruct image content in TEXT belonging to HEADLINE."
-  (let ((userp (eq (or origin (ende-chat--effective-role document headline)) 'user))
-        (case-fold-search t))
-    (if (not (string-match-p
-              (if userp "#\\+ENDE_ARTIFACT:\\|\\[\\[file:" "#\\+ENDE_ARTIFACT:")
-              text))
-        text
-      (let ((source-buffer (current-buffer)))
-        (ende-artifact-content
-         text
-         (when userp
-           (lambda (target)
-             (with-current-buffer source-buffer
-               (ende-artifact--local-path target))))
-         ende-chat--defer-attachments)))))
+  (ende-artifact-content text (when (eq (or origin (ende-chat--effective-role document headline)) 'user)
+                                #'ende-artifact--local-path)
+                         ende-chat--defer-attachments))
 
 (defun ende-chat--section-messages
     (document root start end &optional include-p selected-headlines omit-p)

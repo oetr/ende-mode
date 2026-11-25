@@ -597,10 +597,16 @@ Use a plain file link relative to ORG-FILE, or absolute without ORG-FILE."
                  (string-blank-p (buffer-substring-no-properties end (line-end-position))))
         link))))
 
-(defun ende-artifact--references (text &optional generated attachments)
+(cl-defun ende-artifact--references (text &optional generated attachments)
   "Discover active references in TEXT, using source buffer coordinates.
 GENERATED includes standalone SVG and bare generation-time names.
 ATTACHMENTS includes ordinary user file links.  No files are read or written."
+  ;; Org decides which candidates are active file links, including implicit
+  ;; paths in brackets and plain or angular file+APPLICATION links.
+  (let ((case-fold-search t))
+    (unless (or generated (string-match-p (if attachments (rx (or "[[" "file:" "file+" "#+ENDE_ARTIFACT:"))
+                                            (rx "#+ENDE_ARTIFACT:")) text))
+      (cl-return-from ende-artifact--references nil)))
   (with-temp-buffer
     (org-mode)
     (insert (plist-get (ende-org--blocks text) :parse-content))
@@ -769,7 +775,7 @@ DEFER-THRESHOLD captures images and larger text files for worker validation."
         (when-let* ((record ende-artifact--record-image-link) (part (plist-get reference :part))
                     ((or (eq (plist-get part :type) :image) (eq (plist-get part :kind) :image))))
           (funcall record target (plist-get part :path)))))
-    (ende-artifact--parts text references)))
+    (if references (ende-artifact--parts text references) text)))
 
 (defun ende-artifact-prepare-text (text storage org-file &optional artifacts)
   "Resolve normalized TEXT once into persisted Org and ordered content parts.
