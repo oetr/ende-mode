@@ -692,8 +692,10 @@
      (concat (ende-test--chat-config-block
               '((tools about_thinking spawn_agent)
                 (agent-config worker
+                              (purpose "Inspect delegated changes.")
                               (tools about_thinking spawn_agent)
                               (spawn-agent-config worker))
+                (agent-config accountant (purpose "Audit private accounts."))
                 (spawn-agent-config worker)))
              "* Conversation\n** Question\nRoot confidential context.\n")
      (org-mode)
@@ -704,10 +706,17 @@
      (setq child (car (ende-job-children root)))
      (should (eq (ende-job-state root) 'suspended))
      (should (= (length ende-test--calls) 2))
-     (should (string-match-p
-              "child task"
-              (ende-test--chat-context-text
-               (plist-get (nth 1 ende-test--calls) :messages))))
+     (let* ((messages (plist-get (nth 1 ende-test--calls) :messages))
+            (handoff (ende-content-body (cl-find "user" messages :key #'ende-content-role :test #'equal)))
+            (snapshot (ende-content-body
+                       (cl-find-if #'ende-content-capabilities-p
+                                   (plist-get (car ende-test--calls) :messages)))))
+       (should (equal (car messages) (cons "system" ende-agent--system-prompt)))
+       (dolist (text '("worker" "Inspect delegated changes." "child task"))
+         (should (string-search text handoff)))
+       (should (string-search "Inspect delegated changes." snapshot))
+       (should (string-search "Audit private accounts." snapshot))
+       (should-not (string-search "Audit private accounts." (ende-test--chat-context-text messages))))
      (should-not (string-match-p
                   "Root confidential context"
                   (ende-test--chat-context-text

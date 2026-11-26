@@ -39,7 +39,7 @@
 (require 'ende-compact)
 (require 'subr-x)
 
-(declare-function ende-chat-config-capabilities "ende-chat-config" (environment))
+(declare-function ende-chat-config-capabilities "ende-chat-config" (environment &optional isolated))
 
 (defvar ende-agent--project-caches (make-hash-table :test #'eq :weakness 'key)
   "Disposable project policy caches owned by actual job objects.")
@@ -65,8 +65,8 @@
      ((and (listp calls) (proper-list-p calls)) calls)
      (t (error "Malformed tool calls returned by the provider")))))
 
-(defun ende-agent--selected-policy (parent)
-  "Return PARENT's selected frozen child policy, or signal an error."
+(defun ende-agent--selected-role (parent)
+  "Return PARENT's selected (ROLE . POLICY) registry entry, or signal."
   (let* ((configuration (ende-job-access-policy parent))
          (selected (plist-get configuration :spawn-agent-config))
          (entry (and selected
@@ -76,7 +76,7 @@
     (unless (and (memq 'spawn_agent (plist-get configuration :active-tools))
                  selected entry)
       (error "spawn_agent requires active delegation and a selected policy"))
-    (cdr entry)))
+    entry))
 
 (defun ende-agent-select-profile (template policy resolve)
   "Select POLICY's frozen, inherited or overridden profile relative to TEMPLATE.
@@ -181,7 +181,8 @@ CALLBACK receives the child's final answer and no transcript."
                (stringp task) (not (string-blank-p task)))
     (error "spawn_agent requires a live chat or agent and nonblank title and task"))
   (let* ((family (ende-job-family parent))
-         (policy (ende-agent--selected-policy parent))
+         (entry (ende-agent--selected-role parent))
+         (policy (cdr entry))
          (profile (ende-agent-profile-for-policy family policy))
          (path (ende-job-next-child-path parent))
          (child nil))
@@ -192,7 +193,7 @@ CALLBACK receives the child's final answer and no transcript."
                  (list :profile profile
                        :title (substring-no-properties title)
                        :access-policy (copy-tree policy)
-                       :instruction (list :task (substring-no-properties task))
+                       :instruction (list :role (car entry) :task (substring-no-properties task))
                        :delegated-settlement settlement
                        :prepare #'ende-agent-private-target))
            path))
@@ -223,7 +224,8 @@ Each snapshot is complete and replaces earlier snapshots; earlier capabilities
 are historical access only, not permission for the current request. Ende tool
 schemas describe call shapes, not permission. Ende independently enforces access.
 Omitted Ende tools are disabled; resource definitions alone grant nothing.
-Policies do not inherit permissions from one another.
+Policies do not inherit permissions from one another. A visible role is not
+a grant: only self's spawn-agent-config identifies directly callable roles.
 
 Batch independent, authorized tool calls in one response to reduce round trips,
 including multiple spawn_agent calls. Exposed batching wrappers are allowed to
@@ -318,12 +320,18 @@ clarification; do not proceed with the disputed change.\n\n"
 (defun ende-agent--run-child (job)
   "Run an internal child JOB through the shared tool loop."
   (let* ((instruction (ende-job-instruction job))
+         (role (plist-get instruction :role))
          (task (plist-get instruction :task))
          (environment (ende-agent--capability-environment job))
          (configuration (ende-job-access-policy job))
-         (snapshot (ende-chat-config-capabilities environment))
+         (purpose (plist-get configuration :purpose))
+         (snapshot (ende-chat-config-capabilities environment t))
          (messages (list (cons "system" ende-agent--system-prompt)
-                         (cons "user" task)
+                         (cons "user" (if role
+                                          (concat "Role: " (symbol-name role) "\n"
+                                                  (when purpose (concat "Purpose: " purpose "\n"))
+                                                  "\nTask: " task)
+                                        task))
                          (ende-content-capabilities snapshot))))
     (ende-transcript-append (ende-job-ensure-transcript job)
                             'capabilities snapshot nil 'complete)

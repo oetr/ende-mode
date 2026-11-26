@@ -104,7 +104,7 @@ With no configured provider, retain MODEL without inventing a default."
   "Return the canonical capabilities of NAME and its delegates in REGISTRY."
   (let ((policy (alist-get name registry)))
     (ende-chat-config-capabilities
-     (list :access-policy policy :spawn-agent-config (plist-get policy :spawn-agent-config) :registry registry))))
+     (list :access-policy policy :spawn-agent-config (plist-get policy :spawn-agent-config) :registry registry) t)))
 
 (defun ende-factory--capability-digest (capabilities)
   "Fingerprint CAPABILITIES without retaining any literal constraints."

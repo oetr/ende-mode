@@ -756,6 +756,11 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
        (ende-chat-config--error "spawn-agent-config expects one name"))
      (plist-put configuration :spawn-agent-config
                 (ende-chat-config--name (cadr form) "agent config")))
+    ('purpose
+     (unless (and (= (length form) 2) (stringp (cadr form))
+                  (not (string-blank-p (cadr form))))
+       (ende-chat-config--error "purpose expects one nonblank string"))
+     (plist-put configuration :purpose (cadr form)))
     ('provider
      (unless (and (= (length form) 2) (symbolp (cadr form))
                   (not (keywordp (cadr form)))
@@ -828,7 +833,7 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                 ((or 'group 'resource 'agent-config 'factory-role)
                  (cons operation (cadr form)))
                 ((or 'factory 'factory-delivery 'factory-start-ref 'factory-pr-target
-                     'root 'skills 'podman-image 'spawn-agent-config
+                     'root 'skills 'podman-image 'spawn-agent-config 'purpose
                      'restrict-host-commands)
                  operation))))
     (when key
@@ -855,6 +860,8 @@ Duplicate declarations are local to this evaluation, not inherited state."
                 (ende-chat-config--error
                  "configuration form must be a list: %S" form))
               (ende-chat-config--declare source declarations)
+              (when (and (eq (car form) 'purpose) (equal context "block"))
+                (ende-chat-config--error "purpose belongs inside agent-config"))
               (when (and (memq (car form) ende-chat-config--factory-forms)
                          (not (equal context "block")))
                 (ende-chat-config--error "%s belongs outside agent-config" (car form)))
@@ -893,6 +900,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
          (configured-policy (plist-get configuration :host-command-policy)))
     (list :root (plist-get configuration :root)
           :skills (plist-get configuration :skills)
+          :purpose (plist-get configuration :purpose)
           :provider (plist-get configuration :provider)
           :model (plist-get configuration :model)
           :podman-image (plist-get configuration :podman-image)
@@ -1033,6 +1041,11 @@ Follow only active delegation and visit each selected config once."
           `((allow-private-addresses
              ,(plist-get resource :allow-private-addresses)))))))
 
+(defun ende-chat-config--capability-purpose (policy)
+  "Return only the public role description from POLICY, if configured."
+  (when-let* ((purpose (plist-get policy :purpose)))
+    `((purpose ,purpose))))
+
 (defun ende-chat-config--capability-policy (policy selected)
   "Return whitelisted capability data for POLICY with SELECTED child config."
   (let* ((identities (ende-chat-config-grant-identities policy selected))
@@ -1046,6 +1059,7 @@ Follow only active delegation and visit each selected config once."
           (push (list names (car grant)) groups))
         (setq referenced (append names referenced))))
     `((tools ,@tools)
+      ,@(ende-chat-config--capability-purpose policy)
       ,@(when (plist-get policy :root)
           `((root ,(plist-get policy :root))))
       (grants ,@(ende-chat-config--capability-set
@@ -1076,19 +1090,23 @@ Follow only active delegation and visit each selected config once."
       ,@(when (plist-member identities :spawn-agent-config)
           `((spawn-agent-config ,selected))))))
 
-(defun ende-chat-config-capabilities (environment)
-  "Format canonical model-visible capabilities in frozen ENVIRONMENT."
+(defun ende-chat-config-capabilities (environment &optional isolated)
+  "Format canonical model-visible capabilities in frozen ENVIRONMENT.
+An Org scope advertises its visible role IDs and purposes, but only
+reachable roles expose their effective capabilities.  An ISOLATED role
+has no view of unrelated entries in its family's registry."
   (let* ((print-length nil)
          (print-level nil)
          (print-escape-newlines t)
          (policy (plist-get environment :access-policy))
          (registry (plist-get environment :registry))
          (selected (plist-get environment :spawn-agent-config))
-         (agents (mapcar (lambda (entry)
-                           (let ((child (cdr entry)))
-                             (cons (car entry) (ende-chat-config--capability-policy
-                                                child (plist-get child :spawn-agent-config)))))
-                         (ende-chat-config-reachable-agents policy selected registry))))
+         (reachable (ende-chat-config-reachable-agents policy selected registry))
+         (agents (cl-loop for (name . child) in (if isolated reachable registry)
+                          collect (cons name (if (assq name reachable)
+                                                 (ende-chat-config--capability-policy
+                                                  child (plist-get child :spawn-agent-config))
+                                               (ende-chat-config--capability-purpose child))))))
     (prin1-to-string
      `(capabilities
        (self ,@(ende-chat-config--capability-policy policy selected))

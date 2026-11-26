@@ -34,6 +34,13 @@
 (require 'cl-lib)
 (require 'ende-chat-test-helpers)
 
+(defun ende-test--agent-environment (&rest forms)
+  "Resolve document-level FORMS in a fresh Org buffer."
+  (with-temp-buffer
+    (org-mode)
+    (insert (ende-test--chat-config-block forms))
+    (ende-chat--environment (ende-chat--build-document) nil)))
+
 (defun ende-test--capability-environment ()
   "Return a fresh policy fixture with active and inactive permissions."
   (copy-tree
@@ -125,12 +132,13 @@
     (setf (plist-get environment :spawn-agent-config) 'worker
           (plist-get environment :registry)
           (list (cons 'worker (copy-tree worker))
-                (cons 'unused (copy-tree policy))
+                (cons 'unused (plist-put (copy-tree policy) :purpose "Unused role"))
                 (cons 'reviewer reviewer)))
     (let* ((snapshot (ende-chat-config-capabilities environment))
            (data (cdr (read snapshot)))
            (agents (cdr (assq 'agents data))))
-      (should (equal (mapcar #'car agents) '(reviewer worker)))
+      (should (equal (mapcar #'car agents) '(reviewer unused worker)))
+      (should (equal (assq 'unused agents) '(unused (purpose "Unused role"))))
       (should (equal (assq 'source (cdr (assq 'resources (cdr (assq 'worker agents)))))
                      '(source (type file) (root policy-root)
                               (include "child/**") (exclude))))
@@ -143,13 +151,12 @@
     (setf (plist-get (cdr (assq 'worker (plist-get environment :registry)))
                      :active-tools)
           '(read_file))
-    (should (equal (mapcar #'car (cdr (assq 'agents
-                                          (cdr (read (ende-chat-config-capabilities
-                                                      environment))))))
-                   '(worker)))
+    (let ((agents (cdr (assq 'agents (cdr (read (ende-chat-config-capabilities environment)))))))
+      (should (equal (assq 'reviewer agents) '(reviewer)))
+      (should (assq 'tools (cdr (assq 'worker agents)))))
     (setf (plist-get policy :active-tools) '(about_thinking))
     (should (equal (assq 'agents (cdr (read (ende-chat-config-capabilities environment))))
-                   '(agents)))))
+                   '(agents (reviewer) (unused (purpose "Unused role")) (worker))))))
 
 (ert-deftest ende-test/capability-snapshot-excludes-runtime-profiles-and-metadata ()
   (let* ((environment (ende-test--capability-environment))
@@ -266,6 +273,14 @@
 
 
 
+(ert-deftest ende-test/agent-config-purpose-is-one-local-description ()
+  (dolist (form '((purpose "Outside")
+                  (agent-config worker (purpose " \n"))
+                  (agent-config worker (purpose other))
+                  (agent-config worker (purpose "One" "Two"))
+                  (agent-config worker (purpose "One") (purpose "Two"))))
+    (should-error (ende-test--agent-environment form))))
+
 (ert-deftest ende-test/agent-config-registry-is-isolated-and-symbolic ()
   (let ((root-a (make-temp-file "ende-agent-a-" t))
         (root-b (make-temp-file "ende-agent-b-" t)))
@@ -304,7 +319,7 @@
             (let ((presentation
                    (read (ende-chat-config-capabilities environment))))
               (should (eq (car presentation) 'capabilities))
-              (should (equal (assq 'agents (cdr presentation)) '(agents))))))
+              (should (equal (assq 'agents (cdr presentation)) '(agents (A) (B) (worker)))))))
       (delete-directory root-a t)
       (delete-directory root-b t))))
 
@@ -484,13 +499,13 @@
         (with-temp-buffer
           (insert
            (format
-            (concat "#+begin_ende\n(agent-config worker (root %S))\n"
+            (concat "#+begin_ende\n(agent-config worker (root %S) (purpose \"Old purpose\"))\n"
                     "#+end_ende\n* Earlier sibling\n"
-                    "#+begin_ende\n(agent-config secret (root %S))\n"
+                    "#+begin_ende\n(agent-config secret (root %S) (purpose \"Private purpose\"))\n"
                     "#+end_ende\n* Current\n"
                     "#+begin_ende\n(spawn-agent-config worker)\n"
                     "#+end_ende\n** Question\n"
-                    "#+begin_ende\n(agent-config worker (root %S))\n"
+                    "#+begin_ende\n(agent-config worker (root %S) (purpose \"Local purpose\"))\n"
                     "#+end_ende\n*** Child\n"
                     "#+begin_ende\n(agent-config idle)\n#+end_ende\n")
             root-a root-b root-b))
@@ -506,6 +521,11 @@
                            (file-name-as-directory
                             (ende-project-normalize-root root-b))))
             (should (assq 'idle registry))
+            (let ((shown (ende-chat-config-capabilities environment)))
+              (should (string-search "Local purpose" shown))
+              (should-not (string-search "Old purpose" shown))
+              (should-not (string-search "Private purpose" shown))
+              (should-not (string-search "secret" shown)))
             (should (equal
                      (ende-chat-config-resolve
                       (ende-chat--document-tree document)
