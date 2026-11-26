@@ -34,11 +34,9 @@
 (tools spawn_agent)
 
 (agent-config worker
-	      (models ("gpt-6.2-sol" :reasoning-effort "max"
-		                     :purpose "Use for complex tasks. Describe the task normally. Use for code reviews, ")
-		      ("gpt-6-luna" :reasoning-effort "max"
-		                    :purpose "Use for very straightforward tasks. This agent needs very detailed and well-detailed instructions to be successful.")
-		      :provider openai-codex)
+	      (models ("gpt-6.2-astra" :reasoning-effort "max"
+		                       :purpose "Use for complex tasks. Describe the task normally. Use for code reviews, implementation, planning, architecture...")
+		                       :provider openai-codex)
 	      (root ".")
 	      (tools read-only  write-only)
 	      (set-tool-resources read-only write-only 
