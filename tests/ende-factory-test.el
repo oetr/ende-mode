@@ -723,6 +723,19 @@
         (should (string-search other (error-message-string failure))))
       (should (equal before (ende-factory-store-registrations source))))))
 
+(ert-deftest ende-test/factory-rejects-unsafe-delegate-choice-before-registration ()
+  (ende-test--with-factory
+    (let ((before (ende-factory-store-registrations source))
+          (ende-providers nil))
+      (with-temp-file config
+        (insert (ende-test--chat-config-block
+                 `((agent-config planner (tools spawn_agent) (spawn-agent-config worker))
+                   (agent-config worker (models ("one") (,(make-string 513 ?z))))
+                   (factory-role schedule planner)))))
+      (let ((failure (should-error (ende-factory-register "studio" config (list source)))))
+        (should (string-search "model ID" (error-message-string failure))))
+      (should (equal before (ende-factory-store-registrations source))))))
+
 (ert-deftest ende-test/factory-persists-only-reachable-model-choice-identities ()
   (ende-test--with-factory
     (let* ((registration (cdr (assoc "studio" (ende-factory-store-registrations source))))

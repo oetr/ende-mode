@@ -295,6 +295,17 @@ result.  The returned string uses an ellipsis when it is truncated."
             (concat (substring text 0 (- max-length 3)) "...")
           text)))))
 
+(defun ende-valid-model-id-p (id)
+  "Return non-nil when ID is a safe, bounded model identifier."
+  (and (stringp id) (<= 1 (length id) 512)
+       (not (string-match-p "[\u2028\u2029]" id))
+       (not (cl-loop for character across id
+                     thereis (or (<= character #x1f)
+                                 (<= #x7f character #x9f)
+                                 (memq character '(#x061c #x200e #x200f))
+                                 (<= #x202a character #x202e)
+                                 (<= #x2066 character #x2069))))))
+
 (defun ende-owned-buffer (current name owner-variable initializer)
   "Return an owned buffer named NAME, initializing it with INITIALIZER.
 CURRENT is the package's existing buffer object, OWNER-VARIABLE is the

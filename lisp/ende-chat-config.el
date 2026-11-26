@@ -32,6 +32,7 @@
 (require 'cl-lib)
 (require 'org-element)
 (require 'subr-x)
+(require 'ende-core)
 (require 'ende-org)
 (require 'ende-project)
 (require 'ende-url)
@@ -191,12 +192,19 @@ PARENT identifies the importing form, if any."
     (ende-chat-config--error "provider expects a configured provider name"))
   value)
 
+(defun ende-chat-config--model-id (value)
+  "Validate and return configured model ID VALUE."
+  (unless (ende-valid-model-id-p value)
+    (ende-chat-config--error
+     "model ID must be 1 to 512 characters without controls or line/paragraph separators"))
+  value)
+
 (defun ende-chat-config--model-choice (entry)
   "Parse ENTRY into one model choice in a named role."
   (unless (and (ende-chat-config--proper-list-p entry)
                (stringp (car entry)) (not (string-blank-p (car entry))))
     (ende-chat-config--error "models expects entries starting with a nonblank model ID"))
-  (let* ((model (car entry))
+  (let* ((model (ende-chat-config--model-id (car entry)))
          (options (cdr entry))
          (choice (list :model model)))
     (unless (cl-evenp (length options))
@@ -822,9 +830,7 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
        (ende-chat-config--error "provider expects a configured provider name"))
      (plist-put configuration :provider (ende-chat-config--provider-name (cadr form))))
     ('model
-     (let ((model (cadr form)) (options (cddr form)))
-       (unless (and (stringp model) (not (string-empty-p model)))
-         (ende-chat-config--error "model expects a non-empty model string"))
+     (let ((model (ende-chat-config--model-id (cadr form))) (options (cddr form)))
        (when options
          (unless role (ende-chat-config--error "model options belong inside agent-config"))
          (unless (and (= (length options) 2) (eq (car options) :reasoning-effort)

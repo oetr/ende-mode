@@ -193,29 +193,11 @@ When BINDING-ONLY is non-nil, omit the model catalog."
 
 (defconst ende-provider--max-model-count 10000)
 
-(defun ende-provider--directional-control-p (text)
-  "Return non-nil when TEXT contains Unicode directional controls."
-  (and (stringp text)
-       (cl-loop for character across text
-                thereis (or (memq character '(#x061c #x200e #x200f))
-                            (<= #x202a character #x202e)
-                            (<= #x2066 character #x2069)))))
-
-(defun ende-provider--valid-model-id-p (id)
-  "Return non-nil when ID is a safe, bounded model identifier."
-  (and (stringp id) (<= 1 (length id) 512)
-       (not (cl-loop for character across id
-                     thereis (or (<= character #x1f)
-                                 (<= #x7f character #x9f)
-                                 (memq character '(#x2028 #x2029)))))
-       (not (string-match-p "[\u2028\u2029]" id))
-       (not (ende-provider--directional-control-p id))))
-
 (defun ende-provider--valid-model-catalog-p (models)
   "Return non-nil when MODELS is a bounded list of safe model IDs."
   (and (proper-list-p models)
        (<= (length models) ende-provider--max-model-count)
-       (cl-every #'ende-provider--valid-model-id-p models)))
+       (cl-every #'ende-valid-model-id-p models)))
 
 (defun ende-provider--display-label (value)
   "Return VALUE as a bounded, safe, single-line display string."
@@ -412,7 +394,7 @@ Mark their provenance with SOURCE, defaulting to `selector'."
   (unless (assq (plist-get profile :api) ende-provider-config--apis)
     (error "Select a supported provider :api"))
   (let ((model (plist-get profile :model)))
-    (unless (ende-provider--valid-model-id-p model)
+    (unless (ende-valid-model-id-p model)
       (error "Provider profile must select a safe model ID")))
   (when (and (plist-member profile :stream-usage)
              (not (memq (plist-get profile :stream-usage) '(nil t))))
@@ -462,7 +444,7 @@ Mark their provenance with SOURCE, defaulting to `selector'."
       (copy-sequence models))
      (models (error "Provider profile has an invalid model catalog"))
      ((stringp model)
-      (unless (ende-provider--valid-model-id-p model)
+      (unless (ende-valid-model-id-p model)
         (error "Provider profile has an invalid model ID"))
       (list model))
      (model (error "Provider profile has an invalid model ID"))
@@ -1046,7 +1028,7 @@ selection without starting another model-list request."
   "Return normalized metadata for model ENTRY, or nil without a valid ID."
   (let ((id (ende-protocol-json-get "id" entry))
         (name (ende-protocol-json-get "name" entry)))
-    (when (ende-provider--valid-model-id-p id)
+    (when (ende-valid-model-id-p id)
       (append (list :id id
                     :name (ende-provider--display-label name)
                     :pricing (ende-provider--model-pricing entry))
@@ -1167,7 +1149,7 @@ The returned plist contains `:models', `:details', `:error', and
                     (let* ((detail (cond ((stringp model) (list :id model))
                                          ((listp model) (copy-sequence model))))
                            (id (plist-get detail :id)))
-                      (when (ende-provider--valid-model-id-p id)
+                      (when (ende-valid-model-id-p id)
                         (when (plist-member detail :name)
                           (setq detail
                                 (plist-put detail :name

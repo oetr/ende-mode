@@ -128,9 +128,9 @@
             '("org/model:v1.2_test-x")))
     (let ((ende-provider--max-model-count 1))    (dolist (character '(#x7f #x85 #x2028 #x202e #x2066))
       (should-not
-       (ende-provider--valid-model-id-p
+       (ende-valid-model-id-p
         (concat "model" (string character)))))
-    (should-not (ende-provider--valid-model-id-p (make-string 513 ?x)))
+    (should-not (ende-valid-model-id-p (make-string 513 ?x)))
 
       (should-not (ende-provider--catalog-from-payload
                    (ende-protocol-json-read-string

@@ -349,6 +349,20 @@
             (should (string-search "entry.el:" message))
             (should (string-search "chat.org:" message))))))))
 
+(ert-deftest ende-test/chat-config-checks-model-id-syntax-without-a-catalog ()
+  (let* ((ende-providers nil)
+         (manual "org/custom model:v1.2-β")
+         (env (ende-test--agent-environment '(model " ") `(agent-config worker (model ,manual)))))
+    ;; Only the list-of-choices form requires a nonblank ID.
+    (should (equal (plist-get (plist-get env :access-policy) :model) " "))
+    (should (equal (plist-get (alist-get 'worker (plist-get env :registry)) :model) manual))
+    (dolist (form (list `(model ,(make-string 513 ?z))
+                        '(agent-config worker (model "CANARY\u202eID"))
+                        '(agent-config worker (models ("one") ("CANARY\u2028ID")))))
+      (let ((message (error-message-string (should-error (ende-test--agent-environment form)))))
+        (should (string-search "model ID" message))
+        (should-not (string-search "CANARY" message))))))
+
 (ert-deftest ende-test/agent-config-allowlists-are-local-sets-not-workflows ()
   (let* ((forms '((tools spawn_agent)
                   (agent-config worker (tools spawn_agent) (spawn-agent-config helper reviewer))
@@ -1778,6 +1792,49 @@
       (delete-directory root t))))
 
 
+
+(ert-deftest ende-test/chat-ask-checks-live-model-choices-at-start ()
+  (let* ((valid (make-string 512 ?z)) (unsafe (concat valid "z"))
+         (ende-providers '(local remote)) ; No static catalog for remote.
+         (ende-test--title-prelude t))
+    ;; Both breaking and repairing the config while queued take effect.
+    (dolist (live (list unsafe valid))
+      (ende-test--reset)
+      (let ((initial (if (equal live unsafe) valid unsafe))
+            (ende--queue-suspended t)
+            (ende-llm-function (ende-test--fake-llm '(:stall) t)))
+        (ende-test--with-buffer
+          (concat (ende-test--chat-config-block
+                   `((tools spawn_agent) (spawn-agent-config worker)
+                     (agent-config worker (models ("first") (,initial) :provider remote))))
+                  "* Question\nCheck.\n")
+          (org-mode)
+          (ende-test--chat-goto "* Question")
+          (let ((job (ende-ask)))
+            (should (eq (ende-job-state job) 'queued))
+            (ende-test--chat-goto "** Agent: Reply")
+            (should (equal (org-entry-get nil ende-chat-state-property) "pending"))
+            (goto-char (point-min))
+            (search-forward initial)
+            (replace-match live t t)
+            (setq ende--queue-suspended nil)
+            (ende-process-next)
+            (if (equal live valid)
+                (progn
+                  (should (eq (ende-job-state job) 'running))
+                  (should (= (length ende-test--calls) 1))
+                  (ende-abort-queue))
+              (should (eq (ende-job-state job) 'failed))
+              (should-not ende-test--calls)
+              (should-not (ende-job-children job))
+              (when-let* ((transcript (ende-job-transcript job)))
+                (should-not (cl-find 'capabilities (ende-transcript-entries transcript)
+                                     :key #'ende-transcript-entry-kind)))
+              (let ((message (ende-error-display-message (ende-job-error job))))
+                (should (string-search "model ID" message))
+                (should (string-search "agent-config worker" message))
+                (should (string-search (format "%s:4" (buffer-name)) message))
+                (should-not (string-search "zzzz" message))))))))))
 
 (ert-deftest ende-test/chat-config-dispatch-uses-live-scopes-and-freezes-tool-access ()
   (let* ((root (make-temp-file "ende-config-dispatch-" t))
