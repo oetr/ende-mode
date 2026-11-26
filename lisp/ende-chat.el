@@ -273,7 +273,7 @@ assistant role of its enclosing section."
 
 (cl-defstruct (ende-chat--document (:constructor ende-chat--make-document))
   "Parsed Org document and its headline relationships."
-  tree headlines parent children properties requests exclusions)
+  tree headlines parent children properties requests exclusions config-blocks)
 
 ;;;; Org document model
 
@@ -400,7 +400,8 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
            (ende-chat--make-document
             :tree tree :headlines headlines :parent parent :children children
             :properties properties :requests requests
-            :exclusions (make-hash-table :test #'eq))))
+            :exclusions (make-hash-table :test #'eq)
+            :config-blocks (ende-chat-config--local-blocks tree))))
       (ende-chat--collect-section-exclusions document)
       document)))
 
@@ -732,7 +733,7 @@ around rendered chat sections, not arbitrary text slices."
            (ende-chat--add-section-exclusion
             exclusions node (org-element-property :begin block)
             (org-element-property :end block)))))
-     (ende-chat-config--local-blocks tree))
+     (ende-chat--document-config-blocks document))
     (org-element-map
      tree 'property-drawer
      (lambda (drawer)
@@ -2285,7 +2286,8 @@ reference would obscure the inherited source at the reply destination."
 (defun ende-chat--environment (document headline)
   "Resolve the ordinary chat environment for HEADLINE in DOCUMENT."
   (ende-chat-config-resolve-environment
-   (ende-chat--document-tree document) (ende-chat--document-parent document) headline))
+   (ende-chat--document-tree document) (ende-chat--document-parent document) headline
+   (ende-chat--document-config-blocks document)))
 
 (defun ende-chat--preview-messages (document)
   "Return context at point, previewing draft inputs without persisting them."
