@@ -701,13 +701,6 @@ around rendered chat sections, not arbitrary text slices."
       (org-end-of-meta-data t)
       (ende-chat--hide-control-drawers-in-region begin (point)))))
 
-(defun ende-chat--hide-reasoning-section (headline)
-  "Hide HEADLINE's Org subtree without hiding its sibling reply."
-  (when (derived-mode-p 'org-mode)
-    (save-excursion
-      (goto-char (org-element-property :begin headline))
-      (org-fold-hide-subtree))))
-
 (defun ende-chat--hide-reasoning-section-at-marker (marker)
   "Hide the validated reasoning subtree starting at MARKER."
   (when (and (markerp marker) (eq (marker-buffer marker) (current-buffer)))
