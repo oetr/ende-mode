@@ -1425,21 +1425,19 @@ If an edited drawer is malformed, fall back to the line after the heading."
                   edits)))
         (ende-org--apply-edits text edits)))))
 
-(defun ende-chat--protocol-safe-body (headline &optional first-child)
-  "Read HEADLINE's safe Org body, bounded by FIRST-CHILD when supplied."
+(defun ende-chat--protocol-safe-body (headline)
+  "Read HEADLINE's whole safe Org body without the trailing separator."
   (let* ((start (ende-chat--protocol-body-start headline))
-         (end (or (and first-child
-                       (org-element-property :begin first-child))
-                  (org-element-property :end headline)))
+         (end (org-element-property :end headline))
          (text (buffer-substring-no-properties start end)))
     (when (string-suffix-p "\n\n" text)
       (setq text (substring text 0 -2)))
     text))
 
-(defun ende-chat--protocol-body-string (headline &optional first-child)
+(defun ende-chat--protocol-body-string (headline)
   "Restore HEADLINE's text presentation without interpreting decoded text."
   (ende-chat--restore-response-parts
-   (ende-chat--protocol-safe-body headline first-child)
+   (ende-chat--protocol-safe-body headline)
    (ende-chat--protocol-transform headline)))
 
 (defun ende-chat--protocol-tool-call (document assistant call execution)
@@ -1494,8 +1492,8 @@ Decoded text is never sent back to artifact discovery."
       'disabled)))
 
 (defun ende-chat--protocol-assistant-message
-    (document headline &optional text complete continuation)
-  "Restore HEADLINE's assistant TEXT, or its body when TEXT is nil.
+    (document headline text complete continuation)
+  "Restore HEADLINE's assistant TEXT in DOCUMENT.
 COMPLETE means TEXT reaches the wrapper's end.  A CONTINUATION after an
 edited role boundary does not own a second copy of its native reasoning."
   (let ((request-id (ende-chat--property document headline :request-id))
@@ -1506,12 +1504,10 @@ edited role boundary does not own a second copy of its native reasoning."
              (org-element-property :raw-value headline)
              ende-chat-role-property ende-chat-request-id-property))
     (let ((transform (ende-chat--protocol-transform headline)))
-      (if (null text)
-          (setq text (ende-chat--protocol-safe-body headline))
-        (when (and complete (string-suffix-p "\n\n" text))
-          (setq text (substring text 0 -2)))
-        (unless complete
-          (setq transform (plist-put transform :synthetic-end nil))))
+      (if complete
+          (when (string-suffix-p "\n\n" text)
+            (setq text (substring text 0 -2)))
+        (setq transform (plist-put transform :synthetic-end nil)))
       (let ((content (ende-chat--restore-response-parts
                       (ende-chat--content document headline text 'assistant) transform)))
         (if-let* ((ref (and (not continuation) (ende-chat--reasoning-reference document headline))))
