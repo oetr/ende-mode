@@ -321,9 +321,10 @@ Supported settings are `:max-concurrency' and `:parallel'."
             control value "Control preference"))
   preferences)
 
-(defun ende-provider-profile-with-control-preferences (profile preferences)
+(defun ende-provider-profile-with-control-preferences (profile preferences &optional source)
   "Return PROFILE with explicit control PREFERENCES applied.
-Present preference keys override PROFILE even when their value is nil."
+Present preference keys override supported controls even when nil.
+Mark their provenance with SOURCE, defaulting to `selector'."
   (ende-provider--validate-control-preferences preferences)
   (let ((resolved (copy-tree profile)))
     (dolist (control ende-controls--names)
@@ -332,7 +333,7 @@ Present preference keys override PROFILE even when their value is nil."
         (setq resolved
               (plist-put resolved control (plist-get preferences control))
               resolved (plist-put resolved :provenance
-                                  (plist-put (plist-get resolved :provenance) control 'selector)))))
+                                  (plist-put (plist-get resolved :provenance) control (or source 'selector))))))
     resolved))
 
 (defun ende-provider-profile-for-selection (name model preferences &optional api connection)

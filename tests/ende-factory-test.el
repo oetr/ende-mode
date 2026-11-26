@@ -709,6 +709,29 @@
         (dolist (literal (list root "fixture-command" "FILE-PATTERN-CANARY" "TOKEN-CANARY" "PURPOSE-CANARY"))
           (should-not (string-search literal (buffer-string))))))))
 
+(ert-deftest ende-test/factory-verifies-purpose-and-effort-only-for-reachable-roles ()
+  (ende-test--with-factory
+    (let ((ende-providers '(deepseek))
+          (ende-builtin-provider-settings '((deepseek :models ("deepseek-flash")))))
+      (cl-labels ((write-roles (purpose effort unused)
+                    (with-temp-file config
+                      (insert (ende-test--chat-config-block
+                               `((agent-config planner (tools spawn_agent) (spawn-agent-config builder reviewer))
+                                 (agent-config builder)
+                                 (agent-config reviewer (purpose ,purpose) (model "deepseek-flash" :reasoning-effort ,effort))
+                                 (agent-config unused (purpose ,unused)) (factory-role schedule planner)
+                                 (factory-role work builder) (factory-role review reviewer)))))))
+        (write-roles "Inspect" "high" "Private")
+        (ende-factory-register "studio" config (list source))
+        (let ((registration (cdr (assoc "studio" (ende-factory-store-registrations source)))))
+          (dolist (case '(("Inspect" "high" "Changed" t) ("Inspect" "max" "Private" nil) ("Audit" "high" "Private" nil)))
+            (pcase-let ((`(,purpose ,effort ,unused ,matches) case))
+              (write-roles purpose effort unused)
+              (let ((verified (ende-factory--verified-capabilities 'studio registration)))
+                (should (assq 'work verified))
+                (should (eq (not (null (assq 'schedule verified))) matches))
+                (should (eq (not (null (assq 'review verified))) matches))))))))))
+
 (ert-deftest ende-test/factory-configured-model-inheritance-needs-no-account ()
   (ende-test--with-factory
     (let ((ende-providers '(openai-codex remote))

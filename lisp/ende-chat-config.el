@@ -728,12 +728,13 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                                              :start-ref :pr-target) value))))
     (plist-put configuration :factory settings)))
 
-(defun ende-chat-config--apply-form (form configuration)
-  "Apply supported operation FORM to CONFIGURATION."
+(defun ende-chat-config--apply-form (form configuration role)
+  "Apply supported operation FORM to CONFIGURATION for ROLE, or an Org scope."
   (unless (ende-chat-config--proper-list-p form)
     (ende-chat-config--error "configuration form must be a list: %S" form))
   (pcase (car form)
     ((pred (lambda (op) (memq op ende-chat-config--factory-forms)))
+     (when role (ende-chat-config--error "%s belongs outside agent-config" (car form)))
      (ende-chat-config--factory-form form configuration))
     ('root
      (unless (and (= (length form) 2) (stringp (cadr form)))
@@ -757,6 +758,7 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                  (mapcar (lambda (name) (ende-chat-config--name name "agent config"))
                          (cdr form)))))
     ('purpose
+     (unless role (ende-chat-config--error "purpose belongs inside agent-config"))
      (unless (and (= (length form) 2) (stringp (cadr form))
                   (not (string-blank-p (cadr form))))
        (ende-chat-config--error "purpose expects one nonblank string"))
@@ -768,10 +770,18 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
        (ende-chat-config--error "provider expects a configured provider name"))
      (plist-put configuration :provider (cadr form)))
     ('model
-     (unless (and (= (length form) 2) (stringp (cadr form))
-                  (not (string-empty-p (cadr form))))
-       (ende-chat-config--error "model expects one non-empty model string"))
-     (plist-put configuration :model (cadr form)))
+     (let ((model (cadr form)) (options (cddr form)))
+       (unless (and (stringp model) (not (string-empty-p model)))
+         (ende-chat-config--error "model expects a non-empty model string"))
+       (when options
+         (unless role (ende-chat-config--error "model options belong inside agent-config"))
+         (unless (and (= (length options) 2) (eq (car options) :reasoning-effort)
+                      (stringp (cadr options)) (not (string-blank-p (cadr options))))
+           (ende-chat-config--error "model accepts only :reasoning-effort and a nonblank string")))
+       ;; Replacing a model replaces its options, including an omitted effort.
+       (setf (plist-get configuration :model) model
+             (plist-get configuration :reasoning-effort) (cadr options))
+       configuration))
     ('group (ende-chat-config--define-group form configuration))
     ('resource (ende-chat-config--define-resource form configuration))
     ('tools
@@ -844,10 +854,10 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
          (ende-chat-config--location previous)))
       (puthash key source declarations))))
 
-(defun ende-chat-config--apply-forms (forms configuration context)
-  "Apply ordinary FORMS to CONFIGURATION, identifying errors with CONTEXT.
-CONTEXT is \"block\" or \"agent-config NAME\".  Stage definitions, root and
-image first for forward references, then apply other forms in source order.
+(defun ende-chat-config--apply-forms (forms configuration &optional role)
+  "Apply ordinary FORMS to CONFIGURATION in an Org block or named ROLE.
+Stage definitions, root and image first for forward references, then apply
+other forms in source order.
 Duplicate declarations are local to this evaluation, not inherited state."
   (let ((declarations (make-hash-table :test #'equal))
         (sources (plist-get configuration :sources)))
@@ -860,25 +870,21 @@ Duplicate declarations are local to this evaluation, not inherited state."
                 (ende-chat-config--error
                  "configuration form must be a list: %S" form))
               (ende-chat-config--declare source declarations)
-              (when (and (eq (car form) 'purpose) (equal context "block"))
-                (ende-chat-config--error "purpose belongs inside agent-config"))
-              (when (and (memq (car form) ende-chat-config--factory-forms)
-                         (not (equal context "block")))
-                (ende-chat-config--error "%s belongs outside agent-config" (car form)))
               (unless (assoc (ende-chat-config--form-file source) sources)
                 (push (cons (ende-chat-config--form-file source)
                             (ende-chat-config--form-line source)) sources))
               (when (memq (car form) '(group resource root podman-image))
                 (setq configuration
-                      (ende-chat-config--apply-form form configuration)))))
+                      (ende-chat-config--apply-form form configuration role)))))
           (dolist (source forms)
             (let ((ende-chat-config--current-form source)
                   (form (ende-chat-config--form-value source)))
               (unless (memq (car form) '(group resource root podman-image))
                 (setq configuration
-                      (ende-chat-config--apply-form form configuration))))))
+                      (ende-chat-config--apply-form form configuration role))))))
       (error
-       (error "%s (in %s)" (error-message-string failure) context)))
+       (error "%s (in %s)" (error-message-string failure)
+              (if role (format "agent-config %s" role) "block"))))
     (plist-put configuration :sources sources)))
 
 (defun ende-chat-config--empty ()
@@ -903,6 +909,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :purpose (plist-get configuration :purpose)
           :provider (plist-get configuration :provider)
           :model (plist-get configuration :model)
+          :reasoning-effort (plist-get configuration :reasoning-effort)
           :podman-image (plist-get configuration :podman-image)
           :groups (plist-get configuration :groups)
           :resources (plist-get configuration :resources)
@@ -978,9 +985,7 @@ Copy only group and resource definitions from VISIBLE."
           (copy-tree (plist-get visible :groups))
           (plist-get configuration :resources)
           (copy-tree (plist-get visible :resources)))
-    (setq configuration
-          (ende-chat-config--apply-forms
-           body configuration (format "agent-config %s" name)))
+    (setq configuration (ende-chat-config--apply-forms body configuration name))
     (condition-case failure
         (ende-chat-config--validate-spawn-roles
          (ende-chat-config--finalize-policy configuration) registry-names)
@@ -1092,8 +1097,9 @@ Visit each role once, including across branches, shared delegates and cycles."
           `((sandbox-image ,(plist-get policy :podman-image))))
       ,@(when (plist-get policy :provider)
           `((provider ,(plist-get policy :provider))))
-      ,@(when (plist-get policy :model)
-          `((model ,(plist-get policy :model))))
+      ,@(when-let* ((model (plist-get policy :model)))
+          `((model ,model ,@(when-let* ((effort (plist-get policy :reasoning-effort)))
+                              (list :reasoning-effort effort)))))
       ,@(when-let* ((roles (ende-chat-config-spawn-roles policy)))
           `((spawn-agent-config ,@roles))))))
 
@@ -1174,7 +1180,7 @@ PARENT-TABLE supplies ancestry.  Optionally reuse TREE's BLOCKS-BY-NODE index."
             (setq configuration
                   (ende-chat-config--apply-forms
                    (nreverse ordinary-forms)
-                   (ende-chat-config--copy configuration) "block")
+                   (ende-chat-config--copy configuration))
                   definitions
                   (ende-chat-config--merge-agent-definitions
                    definitions (nreverse local-definitions)))))))

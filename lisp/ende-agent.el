@@ -79,16 +79,27 @@ If REQUESTED is omitted, exactly one role must be directly callable."
 (defun ende-agent-select-profile (template policy resolve)
   "Select POLICY's frozen, inherited or overridden profile relative to TEMPLATE.
 For an override, call RESOLVE with the provider and model.  A change of
-provider does not inherit TEMPLATE's model: nil selects the new default."
-  (let* ((configured-provider (plist-get policy :provider))
-         (provider (or configured-provider (plist-get template :name)))
-         (model (plist-get policy :model)))
-    (or (plist-get policy :inference-profile)
-        (if (or configured-provider model)
-            (funcall resolve provider (or model (and (eq provider (plist-get template :name))
-                                                     (plist-get template :model))))
-          template)
-        (error "configured child provider is unavailable: %s" provider))))
+provider does not inherit TEMPLATE's model: nil selects the new default.
+Apply an explicit effort only to the resolved child model, before freezing."
+  (or (plist-get policy :inference-profile)
+      (let* ((configured-provider (plist-get policy :provider))
+             (provider (or configured-provider (plist-get template :name)))
+             (model (plist-get policy :model))
+             (profile (if (or configured-provider model)
+                          (funcall resolve provider (or model (and (eq provider (plist-get template :name))
+                                                                   (plist-get template :model))))
+                        template)))
+        (unless profile (error "configured child provider is unavailable: %s" provider))
+        (if-let* ((effort (plist-get policy :reasoning-effort)))
+            (let ((resolved (ende-provider-profile-with-control-preferences
+                             profile (list :reasoning-effort effort) 'agent-config)))
+              ;; Selector preferences may be dormant or unmapped; an explicit
+              ;; model option must actually take effect, or fail before dispatch.
+              (unless (equal effort (ende-provider-active-reasoning-effort resolved))
+                (error "Cannot apply :reasoning-effort %S to %s/%s" effort provider model))
+              (ende-provider-validate-controls resolved)
+              resolved)
+          profile))))
 
 (defun ende-agent-profile-from-template (template policy)
   "Derive a detached inference profile for POLICY using TEMPLATE."

@@ -523,6 +523,51 @@
           (should (equal (assq 'provider shown) '(provider remote)))
           (should (equal (assq 'model shown) '(model "child-model"))))))))
 
+(ert-deftest ende-test/agent-config-freezes-effort-on-the-resolved-child-model ()
+  (let* ((ende-providers '(remote))
+         (ende-custom-providers
+          (ende-test--custom-profile
+           'remote :models '("parent" "child") :reasoning-effort "low"
+           :model-settings '(("child" :reasoning-effort "medium"))
+           :controls '((:reasoning-effort :path ("reasoning" "effort")
+                                          :values (("low" . 1) ("medium" . 2) ("max" . 3))))))
+         (template (ende-provider-profile-for-model 'remote "parent"))
+         (family (ende--make-job-family :inference-template template))
+         (env (ende-test--agent-environment
+               '(tools spawn_agent) '(spawn-agent-config worker reviewer)
+               '(agent-config worker (provider remote) (model "child" :reasoning-effort "max"))
+               '(agent-config reviewer (model "parent" :reasoning-effort "max") (model "child"))
+               '(agent-config inherited)))
+         (registry (ende-agent-freeze-registry family (plist-get env :registry)))
+         (agents (cdr (assq 'agents (cdr (read (ende-chat-config-capabilities env)))))))
+    (should (equal (assq 'model (alist-get 'worker agents)) '(model "child" :reasoning-effort "max")))
+    (should (equal (assq 'model (alist-get 'reviewer agents)) '(model "child")))
+    ;; Changing the live settings after capture cannot change these requests.
+    (let ((ende-custom-providers nil))
+      (dolist (case '((worker "child" "max" 3) (reviewer "child" "medium" 2) (inherited "parent" "low" 1)))
+        (pcase-let* ((`(,role ,model ,effort ,wire) case)
+                     (profile (ende-agent-profile-for-policy family (alist-get role registry)))
+                     (body (ende-llm--request-body '(("user" . "Check")) profile)))
+          (should (equal (alist-get :model body) model))
+          (should (equal (plist-get profile :reasoning-effort) effort))
+          (should (equal (alist-get :effort (alist-get :reasoning body)) wire)))))
+    (should (equal (plist-get template :reasoning-effort) "low"))
+    (should (equal (plist-get (ende-provider-profile-for-model 'remote "child") :reasoning-effort) "medium"))))
+
+(ert-deftest ende-test/agent-config-rejects-invalid-or-ineffective-effort ()
+  (should-error (ende-test--agent-environment '(model "parent" :reasoning-effort "max")))
+  (dolist (options '((:reasoning-effort) (:reasoning-effort nil) (:reasoning-effort 3)
+                     (:reasoning-effort " \t") (:other "max") (:reasoning-effort "max" :reasoning-effort "low")))
+    (should-error (ende-test--agent-environment `(agent-config worker (model "child" ,@options)))))
+  (let ((ende-providers '(deepseek))
+        (ende-builtin-provider-settings '((deepseek :models ("deepseek-flash" "unmapped") :thinking on))))
+    (dolist (case '(("deepseek-flash" "unsupported") ("deepseek-flash" "none") ("unmapped" "max")))
+      (should-error (ende-agent-profile-from-template
+                     '(:name deepseek) (list :model (car case) :reasoning-effort (cadr case)))))
+    (let ((ende-builtin-provider-settings '((deepseek :models ("deepseek-flash") :thinking off))))
+      (should-error (ende-agent-profile-from-template
+                     '(:name deepseek) '(:model "deepseek-flash" :reasoning-effort "high"))))))
+
 (ert-deftest ende-test/agent-config-nearer-definition-replaces-and-sibling-is-hidden ()
   (let ((root-a (make-temp-file "ende-agent-a-" t))
         (root-b (make-temp-file "ende-agent-b-" t)))
