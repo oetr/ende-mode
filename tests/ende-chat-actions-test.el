@@ -863,7 +863,7 @@
 
 (ert-deftest ende-test/chat-rejects-unauthorized-spawns-before-publishing-any-child ()
   (ende-test--reset)
-  (let* ((roles '(nil "unknown" "catalog-only" "transitive" "" 42 :null))
+  (let* ((roles '(nil "unknown" "catalog-only" "transitive" "" 42))
          (calls (cl-loop for role in roles for index from 1
                          collect (list :id (format "invalid-%d" index) :name "spawn_agent"
                                        :arguments (json-encode `((title . "Check") (task . "Check it")
@@ -891,6 +891,42 @@
              (should (eq (gethash "ok" data) :false))
              (should (gethash "error" data)))))
        (ende-test--complete-call (cadr ende-test--calls))
+       (should (eq (ende-job-state root) 'completed))))))
+
+(ert-deftest ende-test/chat-rejects-null-spawn-role-but-defaults-an-omitted-role ()
+  (ende-test--reset)
+  (let ((ende-llm-function
+         (ende-test--fake-llm
+          '((:tool-calls ((:id "null-role" :name "spawn_agent"
+                           :arguments "{\"title\":\"Check\",\"task\":\"Check it.\",\"role\":null}")))
+            (:tool-calls ((:id "omitted-role" :name "spawn_agent"
+                           :arguments "{\"title\":\"Check\",\"task\":\"Check it.\"}")))
+            "Checked." "Done.") t)))
+    (ende-test--with-buffer
+     (concat (ende-test--chat-config-block
+              '((tools spawn_agent) (spawn-agent-config worker) (agent-config worker)))
+             "* Question\nDelegate a check.\n")
+     (org-mode)
+     (ende-test--chat-goto "* Question")
+     (let ((root (ende-ask)))
+       (ende-test--complete-call (car ende-test--calls))
+       (should-not (ende-job-children root))
+       (should (zerop (ende-job-next-child-index root)))
+       ;; The only new request carries the rejection back to the parent.
+       (should (= (length ende-test--calls) 2))
+       (let* ((retry (cadr ende-test--calls))
+              (result (cl-find "tool" (plist-get retry :messages) :key #'ende-content-role :test #'equal)))
+         (should (equal (plist-get result :tool-call-id) "null-role"))
+         (let ((data (ende-protocol-json-read-string (plist-get result :content))))
+           (should (eq (gethash "ok" data) :false))
+           (should (gethash "error" data)))
+         (ende-test--complete-call retry))
+       (let ((child (car (ende-job-children root))))
+         (should child)
+         (should (eq (plist-get (ende-job-instruction child) :role) 'worker))
+         (ende-test--complete-call (nth 2 ende-test--calls))
+         (should (equal (ende-job-result child) "Checked.")))
+       (ende-test--complete-call (nth 3 ende-test--calls))
        (should (eq (ende-job-state root) 'completed))))))
 
 (ert-deftest ende-test/chat-cancelling-suspended-batch-invalidates-late-children ()
