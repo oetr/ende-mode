@@ -813,6 +813,54 @@
        (should-not (string-match-p "Sibling A final" (buffer-string)))
        (should-not (string-match-p "Sibling B final" (buffer-string)))))))
 
+(ert-deftest ende-test/chat-dispatches-each-spawned-role-with-its-inference-settings ()
+  (ende-test--reset)
+  (let* ((controls '((:reasoning-effort :path ("reasoning" "effort"))))
+         (ende-providers '(local remote))
+         (ende-custom-providers
+          (append (ende-test--custom-profile
+                   'local :models '("lead-model" "draft-model")
+                   :controls controls :reasoning-effort "low")
+                  (ende-test--custom-profile
+                   'remote :base-url "https://remote.test/v1"
+                   :models '("remote-default" "audit-model") :controls controls)))
+         (ende-llm-function
+          (ende-test--fake-llm
+           '((:tool-calls
+              ((:id "draft" :name "spawn_agent"
+                    :arguments "{\"title\":\"Draft\",\"task\":\"Outline the proposal.\",\"role\":\"writer\"}")
+               (:id "audit" :name "spawn_agent"
+                    :arguments "{\"title\":\"Audit\",\"task\":\"Check the figures.\",\"role\":\"reviewer\"}")))
+             "Child answer." "Child answer." "Both done.") t)))
+    (ende-test--with-buffer
+     (concat (ende-test--chat-config-block
+              '((tools spawn_agent) (spawn-agent-config reviewer writer)
+                (agent-config writer (model "draft-model" :reasoning-effort "medium"))
+                (agent-config reviewer (provider remote) (model "audit-model" :reasoning-effort "high"))))
+             "* Question\nDelegate both tasks.\n")
+     (org-mode)
+     (ende-test--chat-goto "* Question")
+     (let ((root (ende-ask (ende-provider-profile-for-model 'local "lead-model"))))
+       (ende-test--complete-call (car ende-test--calls))
+       (should (= (length (ende-job-children root)) 2))
+       (dolist (index '(1 2 3))
+         (ende-test--complete-call (nth index ende-test--calls)))
+       (should (eq (ende-job-state root) 'completed))
+       (should (= (length ende-test--calls) 4))
+       ;; Identify the backend call by its user task, not by sibling run order.
+       (cl-flet ((settings-for (task)
+                   (let* ((call (cl-find-if
+                                 (lambda (call)
+                                   (string-search task (ende-test--user-message (plist-get call :messages))))
+                                 ende-test--calls))
+                          (options (plist-get call :options)))
+                     (should call)
+                     (list (plist-get options :name) (plist-get options :model)
+                           (plist-get options :reasoning-effort)))))
+         (should (equal (settings-for "Delegate both tasks.") '(local "lead-model" "low")))
+         (should (equal (settings-for "Outline the proposal.") '(local "draft-model" "medium")))
+         (should (equal (settings-for "Check the figures.") '(remote "audit-model" "high"))))))))
+
 (ert-deftest ende-test/chat-rejects-unauthorized-spawns-before-publishing-any-child ()
   (ende-test--reset)
   (let* ((roles '(nil "unknown" "catalog-only" "transitive" "" 42 :null))
