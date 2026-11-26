@@ -1604,8 +1604,6 @@ edited role boundary does not own a second copy of its native reasoning."
           (funcall flush)
           (setq response-id id))
         (cond
-         ((equal (ende-chat--property document child :visibility)
-                 "reasoning_summary"))
          ((ende-chat--host-reference-p document child)
           (push (ende-chat--protocol-host-message document child) messages))
          ((ende-chat--opaque-reference-p document child)
