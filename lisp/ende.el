@@ -146,6 +146,7 @@
      "config FILE... — Prepend configuration files to this body. Paths are relative to the buffer directory, or the importing file's directory for nested imports. Duplicate declarations are errors.")
     ("root" top-level "root PATH — Set the configuration root directory.")
     ("agent-config" top-level "agent-config ROLE FORM... — Define a named role with its own tool policy. Visible roles are not implicit spawn grants.")
+    ("spawn-agent-config" top-level "spawn-agent-config ROLE... — Replace this caller's role allowlist. Requires an active spawn_agent to delegate; the list does not schedule work.")
     ("purpose" rule "purpose STRING — Describe this role to the caller and to the child receiving its task.")
     ("factory" top-level "factory NAME — Select a registered factory for explicit submission.")
     ("factory-role" top-level "factory-role ROLE CONFIG — Bind schedule, work or review to a visible named agent-config. Only the registered factory configuration sets schedule.")

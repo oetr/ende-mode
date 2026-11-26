@@ -36,10 +36,9 @@
 (require 'ende-work-buffer)
 (require 'ende-target)
 (require 'ende-provider)
+(require 'ende-chat-config)
 (require 'ende-compact)
 (require 'subr-x)
-
-(declare-function ende-chat-config-capabilities "ende-chat-config" (environment &optional isolated))
 
 (defvar ende-agent--project-caches (make-hash-table :test #'eq :weakness 'key)
   "Disposable project policy caches owned by actual job objects.")
@@ -65,18 +64,17 @@
      ((and (listp calls) (proper-list-p calls)) calls)
      (t (error "Malformed tool calls returned by the provider")))))
 
-(defun ende-agent--selected-role (parent)
-  "Return PARENT's selected (ROLE . POLICY) registry entry, or signal."
-  (let* ((configuration (ende-job-access-policy parent))
-         (selected (plist-get configuration :spawn-agent-config))
-         (entry (and selected
-                     (assq selected
-                           (ende-job-family-registry
-                            (ende-job-family parent))))))
-    (unless (and (memq 'spawn_agent (plist-get configuration :active-tools))
-                 selected entry)
-      (error "spawn_agent requires active delegation and a selected policy"))
-    entry))
+(defun ende-agent--selected-role (parent requested)
+  "Return PARENT's allowed (ROLE . POLICY) entry for REQUESTED role ID.
+If REQUESTED is omitted, exactly one role must be directly callable."
+  (let* ((allowed (ende-chat-config-spawn-roles (ende-job-access-policy parent)))
+         (role (cond ((not allowed) (error "spawn_agent is not enabled with any roles"))
+                     (requested (or (cl-find requested allowed :key #'symbol-name :test #'equal)
+                                    (error "spawn_agent role is not allowed: %s" requested)))
+                     ((cdr allowed) (error "spawn_agent requires a role when several are allowed"))
+                     (t (car allowed)))))
+    (or (assq role (ende-job-family-registry (ende-job-family parent)))
+        (error "spawn_agent has no configuration for role: %s" role))))
 
 (defun ende-agent-select-profile (template policy resolve)
   "Select POLICY's frozen, inherited or overridden profile relative to TEMPLATE.
@@ -120,37 +118,39 @@ provider does not inherit TEMPLATE's model: nil selects the new default."
 (defconst ende-agent--spawn-title-max-length 40)
 
 (defun ende-agent--decode-spawn (arguments)
-  "Decode tool ARGUMENTS as exactly two nonblank strings: title and task."
-  (let ((object (if (hash-table-p arguments)
-                    arguments
-                  (and (stringp arguments)
-                       (json-parse-string arguments :object-type 'hash-table))))
-        title task)
+  "Decode tool ARGUMENTS as (TITLE TASK ROLE), with an optional role ID."
+  (let* ((object (if (hash-table-p arguments)
+                     arguments
+                   (and (stringp arguments)
+                        (json-parse-string arguments :object-type 'hash-table))))
+         (role (and (hash-table-p object) (gethash "role" object :absent)))
+         title task)
     (unless (and (hash-table-p object)
-                 (= (hash-table-count object) 2)
+                 (= (hash-table-count object) (if (eq role :absent) 2 3))
+                 (or (eq role :absent) (and (stringp role) (not (string-blank-p role))))
                  (stringp (setq title (gethash "title" object)))
                  (not (string-blank-p title))
                  (stringp (setq task (gethash "task" object)))
                  (not (string-blank-p task)))
-      (error "spawn_agent requires exactly two nonblank strings: title and task"))
+      (error "spawn_agent expects nonblank title and task strings and an optional role ID"))
     (unless (<= (length title) ende-agent--spawn-title-max-length)
       (error "spawn_agent title must be at most %d characters" ende-agent--spawn-title-max-length))
-    (list title task)))
+    (list title task (unless (eq role :absent) role))))
 
 (defun ende-agent--spawn-tool (arguments _root callback)
   "Publish the delegated child specified by ARGUMENTS.
 CALLBACK receives the child's final answer and no transcript."
   (unless (and (functionp callback) ende-tools--execution-owner)
     (error "spawn_agent requires an active Ende tool execution"))
-  (let* ((owner ende-tools--execution-owner)
-         (parent (ende-queue-live-job-by-id owner))
-         (handoff (ende-agent--decode-spawn arguments))
-         (generation (and parent (ende-job-execution-generation parent))))
+  (pcase-let* ((owner ende-tools--execution-owner)
+               (parent (ende-queue-live-job-by-id owner))
+               (`(,title ,task ,role) (ende-agent--decode-spawn arguments))
+               (generation (and parent (ende-job-execution-generation parent))))
     (unless (and parent (= owner (ende-job-id parent))
                  (ende-job-execution-current-p parent generation))
       (error "spawn_agent requires a current live chat or agent"))
     (ende-agent--make-child
-     parent (car handoff) (cadr handoff)
+     parent title task role
      (lambda (child)
        (when (ende-job-live-p parent)
          (funcall callback (ende-agent--terminal-answer
@@ -159,7 +159,7 @@ CALLBACK receives the child's final answer and no transcript."
 
 (ende-tool-register
  'spawn_agent
- "Spawn an independent agent with fresh conversation context using the configured access policy. The child receives its own instructions, configured capabilities, and the supplied task. It does not inherit the caller's conversation history, previous tool results, observations, decisions, or findings. Provide a self-contained task containing the objective, relevant background, findings, concrete starting points and file paths, constraints, user decisions, and expected output. Include only task-relevant information; do not copy entire conversations. The child can independently inspect resources permitted by its configuration. The user has configured the agent's permissions, but make sure they are aligned with the task."
+ "Spawn an independent agent in an allowed role. The child receives its role ID and configured purpose, its own instructions and capabilities, and the supplied task. It does not inherit the caller's conversation history, previous tool results, observations, decisions, or findings. Provide a self-contained task containing the objective, relevant background, findings, concrete starting points and file paths, constraints, user decisions, and expected output. Include only task-relevant information; do not copy entire conversations. Choose a role whose configured permissions fit the task."
  `((:type . "object")
    (:properties . ((:title . ((:type . "string")
                               (:description . "Concise, human-readable title for the delegated task.")
@@ -167,37 +167,34 @@ CALLBACK receives the child's final answer and no transcript."
                               (:maxLength . ,ende-agent--spawn-title-max-length)))
                    (:task . ((:type . "string")
                              (:description . "Self-contained work description. Assume zero knowledge.")
+                             (:minLength . 1)))
+                   (:role . ((:type . "string")
+                             (:description . "Role ID from self's spawn-agent-config. Required if more than one role is allowed.")
                              (:minLength . 1)))))
    (:required . ["title" "task"])
    (:additionalProperties . :json-false))
  #'ende-agent--spawn-tool nil :no-resource
  '(:requires-root nil :requires-resources nil :async t))
 
-(defun ende-agent--make-child (parent title task &optional settlement)
-  "Create and publish a private child with TITLE for TASK owned by PARENT."
+(defun ende-agent--make-child (parent title task &optional role settlement)
+  "Publish PARENT's private child for ROLE with TITLE, TASK and SETTLEMENT."
   (unless (and (ende-job-current-p parent)
                (memq (ende-job-type parent) '(chat agent))
                (stringp title) (not (string-blank-p title))
                (stringp task) (not (string-blank-p task)))
     (error "spawn_agent requires a live chat or agent and nonblank title and task"))
   (let* ((family (ende-job-family parent))
-         (entry (ende-agent--selected-role parent))
+         (entry (ende-agent--selected-role parent role))
          (policy (cdr entry))
-         (profile (ende-agent-profile-for-policy family policy))
-         (path (ende-job-next-child-path parent))
-         (child nil))
-    (setq child
-          (ende-job-publish-child
-           parent
-           (cons 'agent
-                 (list :profile profile
-                       :title (substring-no-properties title)
-                       :access-policy (copy-tree policy)
-                       :instruction (list :role (car entry) :task (substring-no-properties task))
-                       :delegated-settlement settlement
-                       :prepare #'ende-agent-private-target))
-           path))
-    child))
+         (profile (ende-agent-profile-for-policy family policy)))
+    (ende-job-publish-child
+     parent
+     (cons 'agent
+           (list :profile profile :title (substring-no-properties title)
+                 :access-policy (copy-tree policy)
+                 :instruction (list :role (car entry) :task (substring-no-properties task))
+                 :delegated-settlement settlement :prepare #'ende-agent-private-target))
+     (ende-job-next-child-path parent))))
 
 (defun ende-agent--terminal-answer (event)
   "Return a child terminal EVENT as one concise tool-result string."
@@ -313,8 +310,6 @@ clarification; do not proceed with the disputed change.\n\n"
 (defun ende-agent--capability-environment (job)
   "Return JOB's isolated policy with the immutable family registry."
   (list :access-policy (ende-job-access-policy job)
-        :spawn-agent-config
-        (plist-get (ende-job-access-policy job) :spawn-agent-config)
         :registry (ende-job-family-registry (ende-job-family job))))
 
 (defun ende-agent--run-child (job)

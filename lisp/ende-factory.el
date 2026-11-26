@@ -80,7 +80,7 @@ With no configured provider, retain MODEL without inventing a default."
   ;; one can contain runtime credentials, the other literal access constraints.
   (let ((profile (ende-agent-select-profile template policy #'ende-factory--config-profile)))
     (append (list :provider (plist-get profile :name) :model (plist-get profile :model))
-            (ende-chat-config-grant-identities policy (plist-get policy :spawn-agent-config)))))
+            (ende-chat-config-grant-identities policy))))
 
 (defun ende-factory--role-identities (environment bindings)
   "Resolve BINDINGS and their reachable delegates in ENVIRONMENT for storage."
@@ -91,8 +91,7 @@ With no configured provider, retain MODEL without inventing a default."
       (mapcar
        (lambda (binding)
          (let* ((name (cdr binding)) (child (cdr (assq name registry)))
-                (agents (ende-chat-config-reachable-agents
-                         child (plist-get child :spawn-agent-config) registry)))
+                (agents (ende-chat-config-reachable-agents child registry)))
            (append (list (car binding) :config name)
                    (ende-factory--policy-identity template child)
                    (when agents
@@ -104,7 +103,7 @@ With no configured provider, retain MODEL without inventing a default."
   "Return the canonical capabilities of NAME and its delegates in REGISTRY."
   (let ((policy (alist-get name registry)))
     (ende-chat-config-capabilities
-     (list :access-policy policy :spawn-agent-config (plist-get policy :spawn-agent-config) :registry registry) t)))
+     (list :access-policy policy :registry registry) t)))
 
 (defun ende-factory--capability-digest (capabilities)
   "Fingerprint CAPABILITIES without retaining any literal constraints."

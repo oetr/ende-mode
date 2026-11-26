@@ -191,7 +191,9 @@
     (let ((checkout (expand-file-name "checkout" fixture)) (import (expand-file-name "roles.ende" dir)))
       (make-directory checkout)
       (with-temp-file import
-        (insert (format "(agent-config leaf (root %S))\n(agent-config runner (tools spawn_agent) (spawn-agent-config leaf))" checkout)))
+        (insert (ende-test--chat-config-block
+                 `((agent-config leaf (root ,checkout)) (agent-config idle)
+                   (agent-config runner (tools spawn_agent) (spawn-agent-config idle leaf))))))
       (dolist (forms `(((root ,checkout)) ((config ,import) (factory-role work runner))
                        ((config ,import) (tools spawn_agent) (spawn-agent-config runner))))
         (with-temp-file source
@@ -684,8 +686,8 @@
       (with-temp-file config
         (insert (ende-test--chat-config-block
                  `((resource files (include "FILE-PATTERN-CANARY/**"))
-                   (agent-config planner (tools spawn_agent) (spawn-agent-config helper))
-                   (agent-config helper (model "delegate") (root ,root) (tools read_file run_host_command)
+                   (agent-config planner (tools spawn_agent) (spawn-agent-config worker helper))
+                   (agent-config helper (purpose "PURPOSE-CANARY") (model "delegate") (root ,root) (tools read_file run_host_command)
                                  (set-tool-resources read_file :resources files)
                                  (restrict-host-commands (:fixed-args "fixture-command" "TOKEN-CANARY")))
                    (agent-config worker) (factory-role schedule planner) (factory-role work worker) (factory-role review worker)))))
@@ -698,11 +700,13 @@
           (let* ((summary (ende-test--factory-inspect)) (ticket (ende-factory-store-ticket (save-current-buffer (ende-factory-submit))))
                  (planner (alist-get 'schedule (plist-get summary :roles))) (helper (alist-get 'helper (plist-get planner :agents))))
             (should (equal (plist-get ticket :settings) summary)) (should-not (plist-get planner :provider))
+            (should (equal (plist-get planner :spawn-agent-config) '(helper worker)))
+            (should (assq 'worker (plist-get planner :agents)))
             (should (equal (plist-get helper :model) "delegate")) (should (equal (plist-get helper :grants) '((read_file files))))
             (should (eq (plist-get helper :host-commands) 'allowlist)))))
       (with-temp-buffer
         (insert-file-contents-literally ende-factory-store-file)
-        (dolist (literal (list root "fixture-command" "FILE-PATTERN-CANARY" "TOKEN-CANARY"))
+        (dolist (literal (list root "fixture-command" "FILE-PATTERN-CANARY" "TOKEN-CANARY" "PURPOSE-CANARY"))
           (should-not (string-search literal (buffer-string))))))))
 
 (ert-deftest ende-test/factory-configured-model-inheritance-needs-no-account ()

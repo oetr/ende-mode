@@ -45,7 +45,7 @@
   "Return a fresh policy fixture with active and inactive permissions."
   (copy-tree
    '(:access-policy
-     (:root "/project/" :provider configured :model "line\nmodel"
+     (:root "/project/" :provider configured :model "line\nmodel" :spawn-roles nil
       :podman-image "sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       :active-tools (run_sandbox_command web_fetch read_file file_info
                     about_thinking run_host_command)
@@ -125,11 +125,11 @@
   (let* ((environment (ende-test--capability-environment))
          (policy (plist-get environment :access-policy))
          (worker '(:root "/child/" :active-tools (read_file spawn_agent)
-                   :spawn-agent-config reviewer :tool-resources ((read_file source))
+                   :spawn-roles (reviewer) :tool-resources ((read_file source))
                    :resources ((source :type file :include ("child/**")))))
-         (reviewer '(:active-tools (spawn_agent) :spawn-agent-config worker)))
+         (reviewer '(:active-tools (spawn_agent) :spawn-roles (worker))))
     (push 'spawn_agent (plist-get policy :active-tools))
-    (setf (plist-get environment :spawn-agent-config) 'worker
+    (setf (plist-get policy :spawn-roles) '(worker)
           (plist-get environment :registry)
           (list (cons 'worker (copy-tree worker))
                 (cons 'unused (plist-put (copy-tree policy) :purpose "Unused role"))
@@ -162,7 +162,7 @@
   (let* ((environment (ende-test--capability-environment))
          (policy (plist-get environment :access-policy)))
     (push 'spawn_agent (plist-get policy :active-tools))
-    (setf (plist-get environment :spawn-agent-config) 'worker
+    (setf (plist-get policy :spawn-roles) '(worker)
           (plist-get environment :registry) (list (cons 'worker (copy-tree policy))))
     (let ((snapshot (ende-chat-config-capabilities environment)))
       (dolist (target (list environment policy
@@ -281,6 +281,39 @@
                   (agent-config worker (purpose "One") (purpose "Two"))))
     (should-error (ende-test--agent-environment form))))
 
+(ert-deftest ende-test/agent-config-allowlists-are-local-sets-not-workflows ()
+  (let* ((forms '((tools spawn_agent)
+                  (agent-config worker (tools spawn_agent) (spawn-agent-config helper reviewer))
+                  (agent-config reviewer (tools spawn_agent) (spawn-agent-config helper))
+                  (agent-config helper (tools spawn_agent) (spawn-agent-config worker))
+                  (agent-config idle (spawn-agent-config worker))))
+         (env (apply #'ende-test--agent-environment '(spawn-agent-config worker reviewer) forms))
+         (snapshot (ende-chat-config-capabilities env))
+         (self (cdr (assq 'self (cdr (read snapshot)))))
+         (reachable (ende-chat-config-reachable-agents (plist-get env :access-policy) (plist-get env :registry))))
+    (should (equal (assq 'spawn-agent-config self) '(spawn-agent-config reviewer worker)))
+    (should (equal (sort (mapcar #'car reachable) #'string<) '(helper reviewer worker)))
+    (should (equal (ende-chat-config-spawn-roles (alist-get 'reviewer reachable)) '(helper)))
+    (should-not (ende-chat-config-spawn-roles (alist-get 'idle (plist-get env :registry))))
+    (should (equal snapshot (ende-chat-config-capabilities
+                             (apply #'ende-test--agent-environment '(spawn-agent-config reviewer worker reviewer) forms))))
+    (with-temp-buffer
+      (org-mode)
+      (insert (ende-test--chat-config-block (cons '(spawn-agent-config worker reviewer) forms))
+              "* Narrower\n" (ende-test--chat-config-block '((spawn-agent-config helper))))
+      (let* ((doc (ende-chat--build-document))
+             (local (ende-chat--environment doc (car (ende-chat--document-headlines doc)))))
+        (should (equal (ende-chat-config-spawn-roles (plist-get local :access-policy)) '(helper)))))))
+
+(ert-deftest ende-test/agent-config-validates-every-role-even-when-inactive ()
+  (dolist (selection '((spawn-agent-config) (spawn-agent-config worker nil)
+                       (spawn-agent-config worker "reviewer") (spawn-agent-config worker :reviewer)
+                       (spawn-agent-config worker missing)))
+    (should-error (ende-test--agent-environment '(agent-config worker) selection))
+    (should-error (ende-test--agent-environment `(agent-config worker ,selection))))
+  (dolist (form '((tools spawn_agent) (agent-config worker (tools spawn_agent)) (agent-config nil)))
+    (should-error (ende-test--agent-environment form))))
+
 (ert-deftest ende-test/agent-config-registry-is-isolated-and-symbolic ()
   (let ((root-a (make-temp-file "ende-agent-a-" t))
         (root-b (make-temp-file "ende-agent-b-" t)))
@@ -312,10 +345,8 @@
                            (file-name-as-directory
                             (ende-project-normalize-root root-b))))
             (should (equal (plist-get worker :active-tools) '(about_thinking)))
-            (should (eq (plist-get (cdr (assq 'A registry)) :spawn-agent-config)
-                        'B))
-            (should (eq (plist-get (cdr (assq 'B registry)) :spawn-agent-config)
-                        'A))
+            (should (equal (plist-get (cdr (assq 'A registry)) :spawn-roles) '(B)))
+            (should (equal (plist-get (cdr (assq 'B registry)) :spawn-roles) '(A)))
             (let ((presentation
                    (read (ende-chat-config-capabilities environment))))
               (should (eq (car presentation) 'capabilities))
@@ -388,7 +419,7 @@
                               :include)
                              '("https://docs.example.com/**")))
               (dolist (field '(:root :podman-image :provider :model
-                                    :spawn-agent-config))
+                                    :spawn-roles))
                 (should-not (plist-get policy field)))
               (should (eq (plist-get policy :host-command-policy) :inactive)))))
       (delete-directory root t))))
@@ -573,9 +604,8 @@
            (question (car (ende-chat--document-headlines document)))
            (tree (ende-chat--document-tree document))
            (parents (ende-chat--document-parent document)))
-      (should (eq (plist-get (ende-chat-config-resolve tree parents question)
-                             :spawn-agent-config)
-                  'missing))
+      (should (equal (plist-get (ende-chat-config-resolve tree parents question) :spawn-roles)
+                     '(missing)))
       (should-error (ende-chat-config-resolve-environment tree parents question)
                     :type 'error))))
 

@@ -253,7 +253,7 @@ PARENT identifies the importing form, if any."
 
 (defun ende-chat-config--agent-definition (form)
   "Validate and return the (NAME . BODY) definition in FORM."
-  (unless (and (ende-chat-config--proper-list-p form) (>= (length form) 2))
+  (unless (and (ende-chat-config--proper-list-p form) (cadr form))
     (ende-chat-config--error "malformed agent-config definition: %S" form))
   (let ((name (ende-chat-config--name (nth 1 form) "agent config"))
         (body (cddr form)))
@@ -750,12 +750,12 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
      (plist-put configuration :podman-image
                 (ende-chat-config--podman-image (cadr form))))
     ('spawn-agent-config
-     (unless (and (= (length form) 2)
-                  (symbolp (cadr form))
-                  (not (keywordp (cadr form))))
-       (ende-chat-config--error "spawn-agent-config expects one name"))
-     (plist-put configuration :spawn-agent-config
-                (ende-chat-config--name (cadr form) "agent config")))
+     (unless (and (cdr form) (not (memq nil (cdr form))))
+       (ende-chat-config--error "spawn-agent-config expects one or more role IDs"))
+     (plist-put configuration :spawn-roles
+                (ende-chat-config--capability-set
+                 (mapcar (lambda (name) (ende-chat-config--name name "agent config"))
+                         (cdr form)))))
     ('purpose
      (unless (and (= (length form) 2) (stringp (cadr form))
                   (not (string-blank-p (cadr form))))
@@ -910,7 +910,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :host-command-policy
           (or configured-policy
               (if (memq 'run_host_command active-tools) :unrestricted :inactive))
-          :spawn-agent-config (plist-get configuration :spawn-agent-config)
+          :spawn-roles (plist-get configuration :spawn-roles)
           :tool-resources
           (mapcar (lambda (entry)
                     (cons (car entry) (delete-dups (mapcar #'car (cdr entry)))))
@@ -959,6 +959,16 @@ Duplicate declarations are local to this evaluation, not inherited state."
                                    sources ", "))
               "")))))
 
+(defun ende-chat-config--validate-spawn-roles (policy names)
+  "Return POLICY after checking its delegation allowlist against visible NAMES."
+  (let ((roles (plist-get policy :spawn-roles)))
+    (dolist (role roles)
+      (unless (memq role names)
+        (ende-chat-config--error "unknown agent-config %s" role)))
+    (when (and (memq 'spawn_agent (plist-get policy :active-tools)) (null roles))
+      (ende-chat-config--error "active spawn_agent requires spawn-agent-config")))
+  policy)
+
 (defun ende-chat-config--normalize-named-policy
     (name body registry-names visible)
   "Normalize isolated named agent policy NAME with symbolic REGISTRY-NAMES.
@@ -972,18 +982,8 @@ Copy only group and resource definitions from VISIBLE."
           (ende-chat-config--apply-forms
            body configuration (format "agent-config %s" name)))
     (condition-case failure
-        (let ((normalized (ende-chat-config--finalize-policy configuration)))
-          (when (and (memq 'spawn_agent (plist-get normalized :active-tools))
-                     (null (plist-get configuration :spawn-agent-config)))
-            (ende-chat-config--error
-             "agent-config %s enables spawn_agent without a selected policy" name))
-          (when (and (plist-get configuration :spawn-agent-config)
-                     (not (memq (plist-get configuration :spawn-agent-config)
-                                registry-names)))
-            (ende-chat-config--error
-             "unknown agent-config %s"
-             (plist-get configuration :spawn-agent-config)))
-          normalized)
+        (ende-chat-config--validate-spawn-roles
+         (ende-chat-config--finalize-policy configuration) registry-names)
       (error
        (error "%s (in agent-config %s)" (error-message-string failure) name)))))
 
@@ -993,8 +993,13 @@ Copy only group and resource definitions from VISIBLE."
         (lambda (left right)
           (string< (prin1-to-string left) (prin1-to-string right)))))
 
-(defun ende-chat-config-grant-identities (policy selected)
-  "Return storage-safe grant identities for normalized POLICY with SELECTED child.
+(defun ende-chat-config-spawn-roles (policy)
+  "Return role IDs directly callable under normalized POLICY."
+  (when (memq 'spawn_agent (plist-get policy :active-tools))
+    (plist-get policy :spawn-roles)))
+
+(defun ende-chat-config-grant-identities (policy)
+  "Return storage-safe grant identities for normalized POLICY.
 Never include literal command rules, paths or resource definitions."
   (let ((tools (ende-chat-config--capability-set (plist-get policy :active-tools)))
         (assignments (plist-get policy :tool-resources))
@@ -1007,17 +1012,19 @@ Never include literal command rules, paths or resource definitions."
      (when (memq 'run_host_command tools)
        (list :host-commands (if (and (listp commands) (plist-get commands :restricted))
                                 'allowlist 'unrestricted)))
-     (when (memq 'spawn_agent tools) (list :spawn-agent-config selected)))))
+     (when-let* ((roles (ende-chat-config-spawn-roles policy)))
+       ;; Preserve the storage spelling of existing single-role registrations.
+       (list :spawn-agent-config (if (cdr roles) roles (car roles)))))))
 
-(defun ende-chat-config-reachable-agents (policy selected registry)
-  "Return named entries of REGISTRY reachable from POLICY's SELECTED child.
-Follow only active delegation and visit each selected config once."
-  (let (agents)
-    (while (and selected (memq 'spawn_agent (plist-get policy :active-tools))
-                (not (assq selected agents)))
-      (setq policy (ende-chat-config--lookup selected registry))
-      (when policy (push (cons selected policy) agents))
-      (setq selected (plist-get policy :spawn-agent-config)))
+(defun ende-chat-config-reachable-agents (policy registry)
+  "Return entries of REGISTRY reachable from POLICY by active delegation.
+Visit each role once, including across branches, shared delegates and cycles."
+  (let ((pending (ende-chat-config-spawn-roles policy)) agents)
+    (while pending
+      (let ((entry (assq (pop pending) registry)))
+        (when (and entry (not (assq (car entry) agents)))
+          (push entry agents)
+          (setq pending (append (ende-chat-config-spawn-roles (cdr entry)) pending)))))
     (nreverse agents)))
 
 (defun ende-chat-config--capability-resource (name policy)
@@ -1046,9 +1053,9 @@ Follow only active delegation and visit each selected config once."
   (when-let* ((purpose (plist-get policy :purpose)))
     `((purpose ,purpose))))
 
-(defun ende-chat-config--capability-policy (policy selected)
-  "Return whitelisted capability data for POLICY with SELECTED child config."
-  (let* ((identities (ende-chat-config-grant-identities policy selected))
+(defun ende-chat-config--capability-policy (policy)
+  "Return whitelisted capability data for POLICY."
+  (let* ((identities (ende-chat-config-grant-identities policy))
          (tools (plist-get identities :tools))
          (commands (plist-get policy :host-command-policy))
          groups referenced)
@@ -1087,8 +1094,8 @@ Follow only active delegation and visit each selected config once."
           `((provider ,(plist-get policy :provider))))
       ,@(when (plist-get policy :model)
           `((model ,(plist-get policy :model))))
-      ,@(when (plist-member identities :spawn-agent-config)
-          `((spawn-agent-config ,selected))))))
+      ,@(when-let* ((roles (ende-chat-config-spawn-roles policy)))
+          `((spawn-agent-config ,@roles))))))
 
 (defun ende-chat-config-capabilities (environment &optional isolated)
   "Format canonical model-visible capabilities in frozen ENVIRONMENT.
@@ -1100,16 +1107,14 @@ has no view of unrelated entries in its family's registry."
          (print-escape-newlines t)
          (policy (plist-get environment :access-policy))
          (registry (plist-get environment :registry))
-         (selected (plist-get environment :spawn-agent-config))
-         (reachable (ende-chat-config-reachable-agents policy selected registry))
+         (reachable (ende-chat-config-reachable-agents policy registry))
          (agents (cl-loop for (name . child) in (if isolated reachable registry)
                           collect (cons name (if (assq name reachable)
-                                                 (ende-chat-config--capability-policy
-                                                  child (plist-get child :spawn-agent-config))
+                                                 (ende-chat-config--capability-policy child)
                                                (ende-chat-config--capability-purpose child))))))
     (prin1-to-string
      `(capabilities
-       (self ,@(ende-chat-config--capability-policy policy selected))
+       (self ,@(ende-chat-config--capability-policy policy))
        (agents ,@(ende-chat-config--capability-set agents))))))
 
 (defun ende-chat-config--agent-registry (definitions visible)
@@ -1181,23 +1186,16 @@ Optionally reuse TREE's BLOCKS-BY-NODE index."
   (let* ((scopes (ende-chat-config--resolve-scopes tree parent-table headline blocks-by-node))
          (configuration (car scopes))
          (definitions (cdr scopes))
-         (registry-names (mapcar #'car definitions))
          (registry (ende-chat-config--agent-registry definitions configuration))
-         (selected (plist-get configuration :spawn-agent-config))
-         (policy (ende-chat-config--finalize-policy configuration))
-         (active (memq 'spawn_agent (plist-get policy :active-tools))))
-    (when (and selected (not (memq selected registry-names)))
-      (ende-chat-config--error "unknown agent-config %s" selected))
-    (when (and active (null selected))
-      (ende-chat-config--error
-       "active spawn_agent requires spawn-agent-config"))
+         (policy (ende-chat-config--validate-spawn-roles
+                  (ende-chat-config--finalize-policy configuration) (mapcar #'car registry))))
     (let ((factory (plist-get configuration :factory)))
       (dolist (role (plist-get factory :roles))
         (unless (assq (cdr role) registry)
           (let ((ende-chat-config--current-form (alist-get (car role) (plist-get configuration :factory-role-sources))))
             (ende-chat-config--error "factory-role %s selects unknown agent-config %s"
                                      (car role) (cdr role)))))
-      (append (list :access-policy policy :spawn-agent-config selected :registry registry)
+      (append (list :access-policy policy :registry registry)
               (when factory (list :factory factory))))))
 
 (defun ende-chat-config-resolve (tree parent-table headline)

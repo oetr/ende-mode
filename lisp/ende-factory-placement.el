@@ -27,8 +27,7 @@
                                  (plist-get (plist-get env :factory) :roles)))))
     (delete-dups (append policies
                          (cl-loop for policy in policies append
-                                  (mapcar #'cdr (ende-chat-config-reachable-agents
-                                                 policy (plist-get policy :spawn-agent-config) registry)))))))
+                                  (mapcar #'cdr (ende-chat-config-reachable-agents policy registry)))))))
 
 (defun ende-factory-placement--check-tool (files tool root)
   "Refuse FILES reachable through TOOL's grants at ROOT in either case mode."

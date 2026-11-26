@@ -461,7 +461,7 @@
 (ert-deftest ende-test/agent-guidance-follows-job-boundaries ()
   (ende-test--reset)
   (let* ((policy '(:active-tools (about_thinking spawn_agent)
-                   :spawn-agent-config worker))
+                   :spawn-roles (worker)))
          (guidance '("First instruction.\nKeep this exact."
                      "Second instruction." "During work." "Before finishing."))
          (ende-llm-function
@@ -631,6 +631,7 @@
         root child answer settle-count)
     (let ((properties (alist-get :properties (ende-tool-parameters (ende-tool--find 'spawn_agent)))))
       (should (= (alist-get :maxLength (alist-get :title properties)) 40))
+      (should (equal (alist-get :type (alist-get :role properties)) "string"))
       (should-not (alist-get :maxLength (alist-get :task properties))))
     (ende-test--with-buffer "agent origin"
       (setq root
@@ -639,7 +640,7 @@
                       :url "https://remote.test/v1/chat/completions" :model "fixture"))))
       (setf (ende-job-family-policy-frozen-p (ende-job-family root)) t
             (ende-job-access-policy root)
-            '(:active-tools (spawn_agent) :spawn-agent-config worker))
+            '(:active-tools (spawn_agent) :spawn-roles (worker)))
       (setf (ende-job-family-registry (ende-job-family root))
             '((worker . (:root nil :active-tools (about_thinking)
                          :tool-resources nil))))
@@ -661,6 +662,10 @@
          (funcall (ende-tool-handler (ende-tool--find 'spawn_agent))
                   "{\"title\":\"Inspect\",\"task\":\"Inspect resources\",\"extra\":true}"
                   nil (lambda (&rest _) nil)))
+        ;; A visible and configured singleton still requires active delegation.
+        (setf (ende-job-access-policy root) '(:spawn-roles (worker)))
+        (should-error (ende-agent--spawn-tool "{\"title\":\"Inspect\",\"task\":\"Check\",\"role\":\"worker\"}" nil #'ignore))
+        (setf (ende-job-access-policy root) '(:active-tools (spawn_agent) :spawn-roles (worker)))
         (should-error
          (funcall (ende-tool-handler (ende-tool--find 'spawn_agent))
                   (json-encode `(("title" . ,(concat title "x")) ("task" . ,task)))
@@ -711,7 +716,7 @@
             '((worker . (:root nil :active-tools (about_thinking)
                          :tool-resources nil)))
             (ende-job-access-policy root)
-            '(:active-tools (spawn_agent) :spawn-agent-config worker)
+            '(:active-tools (spawn_agent) :spawn-roles (worker))
             ende--active-jobs (list root)
             ende-queue (delq root ende-queue))
       (setf (ende-job-state root) 'running
@@ -759,7 +764,7 @@
                       :profile '(:name remote :api openai-chat-completions :auth-method none
                       :url "https://remote.test/v1/chat/completions" :model "fixture")
                       :access-policy '(:active-tools (spawn_agent)
-                                       :spawn-agent-config worker)
+                                       :spawn-roles (worker))
                       :execution-generation 1))
         (setf (ende-job-family-root family) parent
               (ende-job-family-registry family)
@@ -886,7 +891,7 @@
                       (list :id id :name "spawn_agent"
                             :arguments (json-encode `((title . ,id) (task . ,task))))))
          (policy '(:root nil :active-tools (about_thinking spawn_agent)
-                   :tool-resources nil :spawn-agent-config worker))
+                   :tool-resources nil :spawn-roles (worker)))
          (profile '(:name remote :api openai-chat-completions :auth-method none
                       :url "https://remote.test/v1/chat/completions" :model "fixture" :parallel t
                     :max-concurrency 2))
