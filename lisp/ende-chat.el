@@ -1823,16 +1823,8 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
 
 (defun ende-chat--context-with-metadata (job messages)
   "Add JOB's original source metadata once to canonical MESSAGES."
-  (let ((block (plist-get (ende-job-instruction job) :context-source-metadata))
-        added)
-    (mapcar (lambda (message)
-              (if (and block (not added) (ende-content-user-task-p message))
-                  (progn
-                    (setq added t)
-                    (ende-chat--message 'user
-                                        (ende-content-concat (list block (ende-content-body message)))))
-                message))
-            messages)))
+  (ende-content-prepend-source-metadata
+   messages (plist-get (ende-job-instruction job) :context-source-metadata)))
 
 (defmacro ende-chat--with-context-from (buffer &rest body)
   "Run BODY with BUFFER's effective choices for serializing chat history."

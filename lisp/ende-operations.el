@@ -257,26 +257,13 @@ ON-EVENT, when supplied, replaces ordinary job event routing."
     (ende-content-readable (ende-content-body latest))))
 
 (defun ende-operations--add-source-metadata (job messages)
-  "Prepend JOB's source metadata to the first user message in MESSAGES."
+  "Capture the latest task in MESSAGES and prefix the first with JOB's metadata."
   (let ((block (ende-operations--source-metadata-block job))
         (latest-user (ende-operations--latest-user-message messages)))
     (when latest-user
       ;; Capture before metadata is added so the dashboard can show user text.
       (ende-job-latest-user-set job latest-user))
-    (if (null block)
-        messages
-      (let ((added nil))
-        (mapcar
-         (lambda (message)
-           (if (and (not added) (ende-content-user-task-p message))
-               (progn
-                 (setq added t)
-                 (let ((content (ende-content-concat
-                                 (list block (ende-content-body message)))))
-                   (if (stringp content) (cons "user" content)
-                     (list :role "user" :content content))))
-             message))
-         messages)))))
+    (ende-content-prepend-source-metadata messages block)))
 
 (defun ende--send-llm (job messages on-done on-error no-begin)
   "Send prepared MESSAGES for JOB through the configured LLM function."

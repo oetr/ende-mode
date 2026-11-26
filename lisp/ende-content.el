@@ -80,6 +80,16 @@ enforces tool authorization and security."
                  (if (stringp content) (list (list :type :text :text content))
                    (copy-sequence content))) contents)))
 
+(defun ende-content-prepend-source-metadata (messages block)
+  "Prepend BLOCK to the first user task in MESSAGES, without modifying them.
+Return MESSAGES itself if BLOCK is nil or there is no user task."
+  (if-let* ((task (and block (cl-find-if #'ende-content-user-task-p messages))))
+      (let* ((content (ende-content-concat (list block (ende-content-body task))))
+             (decorated (if (stringp content) (cons "user" content)
+                          (list :role "user" :content content))))
+        (cl-substitute decorated task messages :test #'eq :count 1))
+    messages))
+
 (defun ende-content-readable (content)
   "Return an inspection-only rendering of CONTENT without encoded bytes."
   (if (stringp content) content
