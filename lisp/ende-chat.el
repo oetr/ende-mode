@@ -1978,19 +1978,32 @@ The snapshot is valid only for this running job, generation and source input."
                                request-id)))
                :identity (list canonical retained sources)))))))
 
+(defun ende-chat--render-context-fence
+    (level question-id request-id summary sources &optional transcript-properties)
+  "Render SUMMARY as an assistant fence at LEVEL for QUESTION-ID and REQUEST-ID.
+SOURCES, when non-nil, supplies the retained source identities.  A durable
+fence puts its TRANSCRIPT-PROPERTIES (ID and range) first and reversible
+content properties last; a prospective fence puts SOURCES last."
+  (let* ((normalized (ende-chat--normalize-response summary level))
+         (content-properties (ende-chat--normalized-response-properties normalized))
+         (source-property (when sources
+                            (ende-chat--response-property
+                             ende-chat-context-sources-property (json-encode sources)))))
+    (ende-chat--assistant-text
+     level question-id request-id
+     (if transcript-properties
+         (concat transcript-properties source-property content-properties)
+       (concat content-properties source-property))
+     normalized t)))
+
 (defun ende-chat--compaction-fence-text (snapshot summary &optional sources)
   "Render SNAPSHOT's prospective SUMMARY fence, optionally with SOURCES."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
-  (let* ((level (plist-get snapshot :level))
-         (normalized (ende-chat--normalize-response summary level))
-         (instruction (ende-job-instruction (plist-get snapshot :job))))
-    (ende-chat--assistant-text
-     level (plist-get instruction :question-id) (plist-get instruction :request-id)
-     (concat (ende-chat--normalized-response-properties normalized)
-             (when sources
-               (ende-chat--response-property ende-chat-context-sources-property (json-encode sources))))
-     normalized t)))
+  (let ((instruction (ende-job-instruction (plist-get snapshot :job))))
+    (ende-chat--render-context-fence
+     (plist-get snapshot :level) (plist-get instruction :question-id)
+     (plist-get instruction :request-id) summary sources)))
 
 (defun ende-chat-compaction-messages (snapshot summary include-recent)
   "Return SNAPSHOT's complete prospective input with SUMMARY, without effects.
@@ -4182,21 +4195,15 @@ The value `preview' renders only completed exchanges, without caching."
             (if (eq kind 'context-fence)
                 (progn
                   (flush (1- index))
-                  (let ((normalized (ende-chat--normalize-response
-                                     (ende-transcript-entry-content entry) level)))
-                    (push (ende-chat--assistant-text
-                           level question-id request-id
-                           (concat
-                            (ende-chat--response-property
-                             ende-chat-id-property
-                             (format "%s-fence-%d" request-id (ende-transcript-entry-id entry)))
-                            (ende-chat--transcript-range-properties index index)
-                            (when-let* ((sources (plist-get (ende-transcript-entry-data entry)
-                                                           :context-sources)))
-                              (ende-chat--response-property
-                               ende-chat-context-sources-property (json-encode sources)))
-                            (ende-chat--normalized-response-properties normalized))
-                           normalized t) sections))
+                  (push (ende-chat--render-context-fence
+                         level question-id request-id (ende-transcript-entry-content entry)
+                         (plist-get (ende-transcript-entry-data entry) :context-sources)
+                         (concat
+                          (ende-chat--response-property
+                           ende-chat-id-property
+                           (format "%s-fence-%d" request-id (ende-transcript-entry-id entry)))
+                          (ende-chat--transcript-range-properties index index)))
+                        sections)
                   (setq start (1+ index)))
               (when (memq kind '(capabilities skills summary progress tool-result response))
                 (let ((rendered (ende-chat--render-entry job entry (eq completed 'preview))))
