@@ -1130,6 +1130,19 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
    (lambda (headline) (ende-chat--final-reply-headline-p document headline))
    (ende-chat--request-headlines document request-id)))
 
+(defun ende-chat--linked-reasoning (document request-id)
+  "Return the unique Agent: Reasoning linked to REQUEST-ID in DOCUMENT, or nil.
+Signal on duplicates.  Linked reasoning uses :reasoning-for, not :request-id."
+  (let ((matches
+         (cl-remove-if-not
+          (lambda (headline)
+            (and (equal (org-element-property :raw-value headline) "Agent: Reasoning")
+                 (equal (ende-chat--property document headline :reasoning-for) request-id)))
+          (ende-chat--document-headlines document))))
+    (when (cdr matches)
+      (error "Multiple reasoning sections for chat request %s" request-id))
+    (car matches)))
+
 (defun ende-chat--referenced-reply-p (document headline &optional selected-work-p)
   "Return the Work segment that references sibling reply HEADLINE, if any.
 SELECTED-WORK-P, when supplied, limits references to selected segments."
@@ -2996,16 +3009,6 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                               (ende-chat--build-document-in-region
                                inserted-start inserted-end))
                              (replies (ende-chat--request-final-replies updated request-id))
-                             (reasoning
-                              (cl-remove-if-not
-                               (lambda (headline)
-                                 (and (equal
-                                       (org-element-property :raw-value headline)
-                                       "Agent: Reasoning")
-                                      (equal (ende-chat--property
-                                              updated headline :reasoning-for)
-                                             request-id)))
-                               (ende-chat--document-headlines updated)))
                              (reply (car replies)))
                         (unless (and (= (length replies) 1)
                                      (equal (ende-chat--property
@@ -3017,17 +3020,11 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                                      (= (org-element-property :level reply)
                                         anchor-level))
                           (error "Generated final Agent: Reply was not inserted"))
-                        (unless (<= (length reasoning) 1)
-                          (error "Multiple reasoning sections for chat request %s"
-                                 request-id))
-                        (setq reply-marker
-                              (copy-marker
-                               (org-element-property :begin reply))
-                              reasoning-marker
-                              (and reasoning
-                                   (copy-marker
-                                    (org-element-property
-                                     :begin (car reasoning)))))
+                        (let ((reasoning (ende-chat--linked-reasoning updated request-id)))
+                          (setq reply-marker (copy-marker (org-element-property :begin reply))
+                                reasoning-marker
+                                (and reasoning
+                                     (copy-marker (org-element-property :begin reasoning)))))
                         (goto-char reply-marker)
                         (org-entry-put nil ende-chat-state-property "pending"))
                       (ende-chat--hide-control-drawers-in-region
@@ -3583,17 +3580,6 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                                     (car (ende-chat--request-work-sections
                                           updated request-id)))
 				   (replies (ende-chat--request-final-replies updated request-id))
-				   (reasoning
-                                    (cl-remove-if-not
-                                     (lambda (headline)
-                                       (and (equal
-                                             (org-element-property :raw-value headline)
-                                             "Agent: Reasoning")
-                                            (equal
-                                             (ende-chat--property
-                                              updated headline :reasoning-for)
-                                             request-id)))
-                                     (ende-chat--document-headlines updated)))
 				   (reply (car replies)))
                               (ende-chat--validate-generated-work-section
                                updated updated-work)
@@ -3614,11 +3600,8 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                                            (null (ende-chat--property
                                                   updated reply :visibility)))
 				(error "Malformed rendered final Agent: Reply"))
-                              (unless (<= (length reasoning) 1)
-				(error "Multiple reasoning sections for chat request %s"
-                                       request-id))
-                              (when reasoning
-				(let ((section (car reasoning)))
+                              (let ((section (ende-chat--linked-reasoning updated request-id)))
+                                (when section
 				  (unless (and
 					   (equal (ende-chat--property
 						   updated section :role)
@@ -3635,15 +3618,12 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                                               (org-element-property :begin section))
 					   (< (org-element-property :begin section)
                                               (org-element-property :begin reply)))
-                                    (error "Malformed rendered Agent: Reasoning"))))
-                              (setq work-marker
-                                    (copy-marker
-                                     (org-element-property :begin updated-work))
-                                    reasoning-marker
-                                    (and reasoning
-					 (copy-marker
-					  (org-element-property
-					   :begin (car reasoning)))))))
+                                    (error "Malformed rendered Agent: Reasoning")))
+                                (setq work-marker
+                                      (copy-marker (org-element-property :begin updated-work))
+                                      reasoning-marker
+                                      (and section
+                                           (copy-marker (org-element-property :begin section)))))))
 			  (ende-chat--hide-control-drawers-in-region
 			   inserted-start inserted-end)
 			  (when (and work-marker (derived-mode-p 'org-mode))
@@ -4524,35 +4504,17 @@ FINAL includes retained tool images and trims compaction output."
                                   (let* ((updated-response
                                           (ende-chat--build-document-in-region
                                            start-marker end-marker))
-                                         (reasoning-headlines
-                                          (cl-remove-if-not
-                                           (lambda (headline)
-                                             (and
-                                              (equal
-                                               (org-element-property
-                                                :raw-value headline)
-                                               "Agent: Reasoning")
-                                              (equal
-                                               (ende-chat--property
-                                                updated-response headline
-                                                :reasoning-for)
-                                               request-id)))
-                                           (ende-chat--document-headlines
-                                            updated-response))))
-                                    (unless (<= (length reasoning-headlines) 1)
-                                      (error "Multiple reasoning sections for chat request %s"
-                                             request-id))
+                                         (section (ende-chat--linked-reasoning
+                                                   updated-response request-id)))
                                     (setq insertion-info
                                           (list :section-start
                                                 (copy-marker start-marker)
                                                 :section-end
                                                 (copy-marker end-marker)
                                                 :reasoning
-                                                (when reasoning-headlines
+                                                (when section
                                                   (copy-marker
-                                                   (org-element-property
-                                                    :begin
-                                                    (car reasoning-headlines))))))))
+                                                   (org-element-property :begin section)))))))
                               (when start-marker
                                 (set-marker start-marker nil))
                               (when end-marker
