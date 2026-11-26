@@ -1501,7 +1501,8 @@
                                    (ende-chat--prepare-tool-call
                                     (list :id (gethash "call_id" item) :name "read_file"
                                           :arguments (gethash "arguments" item)) store protocol))
-                                 (cdr items))))
+                                 (cdr items)))
+                  (ids-in-call-order (cl-map 'vector (lambda (call) (plist-get call :execution-id)) calls)))
              (ende-test--wait-for (lambda () ende-test--calls))
              (ende-test--complete-call (car ende-test--calls))
              (ende-test--wait-for (lambda () (= (length ende-test--calls) 2)))
@@ -1558,6 +1559,24 @@
                  (should (eq candidate (ende-chat-refresh-context job candidate))))
                (let ((source (buffer-string))
                      (request-id (plist-get (ende-job-instruction job) :request-id)))
+                 (when include-recent
+                   (ende-test--with-buffer source
+                     (org-mode)
+                     (setq-local ende-tool-store--local-file store)
+                     (let* ((pos (org-find-property ende-chat-context-fence-property "t"))
+                            (sources (json-parse-string (org-entry-get pos ende-chat-context-sources-property)
+                                                        :object-type 'plist)))
+                       (should (equal (plist-get sources :executions) ids-in-call-order))
+                       (org-entry-put pos ende-chat-context-sources-property
+                                      (json-encode (plist-put sources :executions (reverse ids-in-call-order))))
+                       (let ((document (ende-chat--build-document)))
+                         (goto-char pos)
+                         (let ((fence (ende-chat--headline-at-point document)))
+                           (cl-letf (((symbol-function 'ende-tool-store-load-execution)
+                                      (lambda (&rest _) (ert-fail "Read a tool payload before checking fence IDs"))))
+                             (should (string-search "Retained tool execution identities changed"
+                                                    (error-message-string
+                                                     (should-error (ende-chat--retained-fence-messages document fence)))))))))))
                  (with-temp-buffer
                    (org-mode)
                    (setq-local ende-tool-store--local-file store)
