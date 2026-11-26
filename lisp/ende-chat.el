@@ -2733,10 +2733,8 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
   (let ((matches
          (cl-remove-if-not
           (lambda (headline)
-            (and (equal (ende-chat--property document headline :request-id)
-                        request-id)
-                 (equal (ende-chat--property document headline :state) state)))
-          (ende-chat--document-headlines document))))
+            (equal (ende-chat--property document headline :state) state))
+          (ende-chat--request-headlines document request-id))))
     (when (> (length matches) 1)
       (error "Multiple %s sections for chat request %s: %s"
              state request-id
@@ -3340,12 +3338,7 @@ ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
   (let* ((instruction (ende-job-instruction job))
          (request-id (plist-get instruction :request-id))
          (question-id (plist-get instruction :question-id))
-         (request-headlines
-          (cl-remove-if-not
-           (lambda (candidate)
-             (equal (ende-chat--property document candidate :request-id)
-                    request-id))
-           (ende-chat--document-headlines document)))
+         (request-headlines (ende-chat--request-headlines document request-id))
          (frontier (ende-chat--materialized-through document headline))
          (question (ende-chat--find-by-property
                     document ende-chat-id-property question-id))
