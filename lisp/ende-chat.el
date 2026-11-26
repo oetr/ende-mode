@@ -3535,10 +3535,12 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
 			  (insert transcript)
 			  (setq inserted-end (copy-marker (point) t))
 			  (delete-region old-start old-end)
-			  (let* ((document (if (> frontier 0)
-                                                  (ende-chat--build-document)
-                                                (ende-chat--build-document-in-region
-                                                 inserted-start inserted-end)))
+			  (let* ((parse-document
+                                  (if (> frontier 0) #'ende-chat--build-document
+                                    (lambda () (ende-chat--build-document-in-region
+                                                inserted-start inserted-end))))
+                                 (document-tick (buffer-chars-modified-tick))
+                                 (document (funcall parse-document))
 				 (headlines (ende-chat--request-headlines document request-id))
 				 (work-headlines
 				  (cl-remove-if-not
@@ -3561,10 +3563,9 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                               (when (equal (ende-chat--property document section :state) "pending")
                                 (goto-char (org-element-property :begin section))
                                 (org-entry-delete nil ende-chat-state-property)))
-                            (let* ((updated (if (> frontier 0)
-                                                (ende-chat--build-document)
-                                              (ende-chat--build-document-in-region
-                                               inserted-start inserted-end)))
+                            (let* ((updated (if (= document-tick (buffer-chars-modified-tick))
+                                                document
+                                              (funcall parse-document)))
 				   (updated-work
                                     (car (ende-chat--request-work-sections
                                           updated request-id)))
