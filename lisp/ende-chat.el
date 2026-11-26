@@ -2818,32 +2818,31 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
           (when (file-exists-p temporary)
             (delete-file temporary)))))))
 
-(defun ende-chat--materialize-failure (job error &optional transcript)
-  "Commit completed work for JOB, retaining its failed reply indication."
-  (let ((transcript (or transcript (ende-chat--render-transcript job))))
-    (when (and transcript (eq (ende-job-type job) 'chat))
-      (if (ende-chat--transcript-final-reply-p job transcript)
-          (ende-chat--commit-transcript job transcript 'snapshot)
-        (let* ((instruction (ende-job-instruction job))
-               (level (plist-get instruction :response-level))
-               (request-id (plist-get instruction :request-id))
-               (question-id (plist-get instruction :question-id))
-               (reply
-                (concat (make-string level ?*) " Agent: Reply\n"
-                        ":PROPERTIES:\n"
-                        (ende-chat--response-property ende-chat-role-property
-                                                      "assistant")
-                        (ende-chat--response-property ende-chat-reply-to-property
-                                                      question-id)
-                        (ende-chat--response-property ende-chat-request-id-property
-                                                      request-id)
-                        (ende-chat--response-property ende-chat-state-property
-                                                      "failed")
-                        ":END:\n\n"
-                        (ende-chat--failure-text error))))
-          (ende-chat--commit-transcript
-           job (concat transcript reply)
-           'snapshot))))))
+(defun ende-chat--materialize-failure (job error transcript)
+  "Commit JOB's rendered TRANSCRIPT, adding a failed reply for ERROR if needed."
+  (when (and transcript (eq (ende-job-type job) 'chat))
+    (if (ende-chat--transcript-final-reply-p job transcript)
+        (ende-chat--commit-transcript job transcript 'snapshot)
+      (let* ((instruction (ende-job-instruction job))
+             (level (plist-get instruction :response-level))
+             (request-id (plist-get instruction :request-id))
+             (question-id (plist-get instruction :question-id))
+             (reply
+              (concat (make-string level ?*) " Agent: Reply\n"
+                      ":PROPERTIES:\n"
+                      (ende-chat--response-property ende-chat-role-property
+                                                    "assistant")
+                      (ende-chat--response-property ende-chat-reply-to-property
+                                                    question-id)
+                      (ende-chat--response-property ende-chat-request-id-property
+                                                    request-id)
+                      (ende-chat--response-property ende-chat-state-property
+                                                    "failed")
+                      ":END:\n\n"
+                      (ende-chat--failure-text error))))
+        (ende-chat--commit-transcript
+         job (concat transcript reply)
+         'snapshot)))))
 
 (defun ende-chat--recovery-files ()
   "Return persistent rendered-transcript snapshots."
@@ -4997,10 +4996,9 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
   (when (memq (ende-job-type job) '(chat chat-compact))
     (pcase (plist-get event :type)
       ((or :error :cancelled :skipped)
-       (if (and (eq (ende-job-type job) 'chat)
-                (ende-chat--render-transcript job))
-           (ende-chat--materialize-failure
-            job (plist-get event :error))
+       (if-let* (((eq (ende-job-type job) 'chat))
+                 (transcript (ende-chat--render-transcript job)))
+           (ende-chat--materialize-failure job (plist-get event :error) transcript)
          (ende-chat--mark-failed job (plist-get event :error))))
       (:settled
        (ende-chat--release-request-markers job)))))
