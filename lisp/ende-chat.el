@@ -1740,8 +1740,9 @@ FOLLOWING permits only FENCE's immediately following sibling task."
       (error "Missing, ambiguous or out-of-scope context source: %s" value))
     source))
 
-(defun ende-chat--tool-batch-children (document work response)
-  "Select RESPONSE's entire assistant/tool batch under WORK, or signal."
+(defun ende-chat--select-tool-batch (document work response)
+  "Return RESPONSE's batch under WORK, or signal if incomplete.
+:children are in document order; :executions are the IDs in call order."
   (let* ((children (ende-chat--children document work))
          (group (cl-remove-if-not
                  (lambda (node) (equal (ende-chat--property document node :response-id) response))
@@ -1766,13 +1767,14 @@ FOLLOWING permits only FENCE's immediately following sibling task."
                  (cl-every (lambda (node) (ende-chat--eligible-p document node))
                            (append calls results)))
       (error "Incomplete retained tool batch"))
-    (cl-remove-if-not (lambda (node) (or (memq node group) (memq node results))) children)))
+    (list :children (cl-remove-if-not (lambda (node) (or (memq node group) (memq node results)))
+                                     children)
+          :executions ids)))
 
-(defun ende-chat--tool-batch-messages (document work response)
-  "Replay one complete RESPONSE from WORK using the canonical reader."
-  (let* ((children (ende-chat--tool-batch-children document work response))
-         (ende-chat--expired-history-in-request nil)
-         (messages (ende-chat--protocol-work-messages document work children)))
+(defun ende-chat--tool-batch-messages (document work batch)
+  "Replay the selected BATCH from WORK using the canonical reader."
+  (let* ((ende-chat--expired-history-in-request nil)
+         (messages (ende-chat--protocol-work-messages document work (plist-get batch :children))))
     (when ende-chat--expired-history-in-request
       (error "Retained tool batch payloads have expired"))
     messages))
@@ -1850,7 +1852,8 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
          (response (plist-get sources :response))
          (executions (plist-get sources :executions))
          (cap (and cap-id (ende-chat--context-source document fence :protocol-item-id cap-id)))
-         (work (and work-id (ende-chat--context-source document fence :id work-id))))
+         (work (and work-id (ende-chat--context-source document fence :id work-id)))
+         batch)
     (unless (and (ende-chat--context-fence-p document fence)
                  (equal (ende-chat--property document fence :role) "assistant")
                  (equal (ende-chat--property document fence :reply-to) (plist-get sources :task))
@@ -1868,11 +1871,9 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
                        (ende-chat--property document fence :request-id) t))
         (error "Retained capability source is not the current host snapshot")))
     (when work
-      (unless (and (ende-chat--work-section-p document work)
-                   (equal executions
-                          (cl-loop for node in (ende-chat--tool-batch-children document work response)
-                                   when (ende-chat--tool-call-protocol-p document node)
-                                   collect (ende-chat--property document node :tool-execution-id))))
+      (setq batch (and (ende-chat--work-section-p document work)
+                       (ende-chat--select-tool-batch document work response)))
+      (unless (and batch (equal executions (plist-get batch :executions)))
         (error "Retained tool execution identities changed")))
     (append
      (ende-chat--fence-summary-messages document fence)
@@ -1880,7 +1881,7 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
        (ende-chat--selected-task-messages document task))
      (when cap (list (ende-chat--protocol-host-message document cap)))
      (when skills-id (list (ende-chat--retained-skills document fence skills-id)))
-     (when work (ende-chat--tool-batch-messages document work response)))))
+     (when batch (ende-chat--tool-batch-messages document work batch)))))
 
 (defun ende-chat--context-with-metadata (job messages)
   "Add JOB's original source metadata once to canonical MESSAGES."
@@ -2026,20 +2027,16 @@ The snapshot is valid only for this running job, generation and source input."
          (when (and (not recent) (< (org-element-property :begin node) end)
                     (eq (ende-chat--root document node) root)
                     (ende-chat--tool-call-protocol-p document node) (ende-chat--eligible-p document node))
-           (let* ((work (ende-chat--work-ancestor document node))
-                  (id (ende-chat--property document work :id))
-                  (response (ende-chat--property document node :response-id))
-                  (batch (and id (condition-case nil (ende-chat--tool-batch-messages document work response)
-                                   (error nil)))))
-             (when (and batch (cl-search batch context :test #'ende-chat--context-equal-p))
-               (setq recent batch
-                     sources (plist-put sources :work id)
-                     sources (plist-put sources :response response)
-                     sources (plist-put sources :executions
-                                        (vconcat
-                                         (cl-loop for child in (ende-chat--tool-batch-children document work response)
-                                                  when (ende-chat--tool-call-protocol-p document child)
-                                                  collect (ende-chat--property document child :tool-execution-id)))))))))
+           (when-let* ((work (ende-chat--work-ancestor document node))
+                       (id (ende-chat--property document work :id))
+                       (response (ende-chat--property document node :response-id))
+                       (batch (ignore-errors (ende-chat--select-tool-batch document work response)))
+                       (events (ignore-errors (ende-chat--tool-batch-messages document work batch)))
+                       ((cl-search events context :test #'ende-chat--context-equal-p)))
+             (setq recent events
+                   sources (plist-put sources :work id)
+                   sources (plist-put sources :response response)
+                   sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
        (let* ((canonical (ende-chat--context-with-metadata job (cons system context)))
               (retained (ende-chat--context-with-metadata
                          job (append (list system)
