@@ -861,6 +861,138 @@
          (should (equal (settings-for "Outline the proposal.") '(local "draft-model" "medium")))
          (should (equal (settings-for "Check the figures.") '(remote "audit-model" "high"))))))))
 
+(ert-deftest ende-test/chat-spawns-distinct-model-choices-under-one-role ()
+  (ende-test--reset)
+  (let* ((ende-providers '(local openai-codex))
+         (ende-builtin-provider-settings '((openai-codex :models ("audit-model"))))
+         (ende-custom-providers
+          (ende-test--custom-profile
+           'local :base-url "https://local.test/v1" :auth-method 'auth-source
+           :models '("lead-model" "draft-model")
+           :model-settings '(("draft-model" :reasoning-effort "medium"))
+           :controls '((:reasoning-effort :path ("reasoning" "effort")))))
+         (ende-llm-function
+          (ende-test--fake-llm
+           '((:tool-calls
+              ((:id "draft" :name "spawn_agent"
+                :arguments "{\"title\":\"Draft\",\"task\":\"Outline it.\",\"role\":\"worker\",\"model\":\"draft-model\"}")
+               (:id "audit" :name "spawn_agent"
+                :arguments "{\"title\":\"Audit\",\"task\":\"Check it.\",\"model\":\"audit-model\"}")))
+             "Child answer." "Child answer." "Both done.") t))
+         (secret "AUTH-SOURCE-CANARY")
+         (original '(:account default :auth-method codex-oauth :registration-id "REGISTRATION-CANARY"))
+         (registration original))
+    (cl-letf (((symbol-function 'ende-credentials--resolve) (lambda (_) (cons "fixture" secret)))
+              ((symbol-function 'ende-codex-auth-lookup) (lambda (&rest _) registration)))
+      (ende-test--with-buffer
+       (concat (ende-test--chat-config-block
+                '((tools spawn_agent) (spawn-agent-config worker)
+                  (agent-config worker
+                   (root ".") (tools spawn_agent run_host_command web_fetch)
+                   (resource docs :type url (include "https://example.test/**"))
+                   (set-tool-resources web_fetch :resources docs)
+                   (restrict-host-commands "git") (spawn-agent-config helper)
+                   (models ("draft-model" :purpose "Simple tasks")
+                           ("audit-model" :provider openai-codex :purpose "Complex tasks" :reasoning-effort "max")))
+                  (agent-config helper) (agent-config catalog)))
+               "* Question\nDelegate both tasks.\n")
+       (org-mode)
+       (ende-test--chat-goto "* Question")
+       (let ((root (ende-ask (ende-provider-profile-for-model 'local "lead-model"))))
+         (let* ((messages (plist-get (car ende-test--calls) :messages))
+                (snapshot (ende-content-body (cl-find-if #'ende-content-capabilities-p messages))))
+           (should (equal snapshot (ende-chat-config-capabilities (ende-agent--capability-environment root))))
+           (should-not (string-search "CANARY" snapshot)))
+         ;; Change credentials and remove live settings before either spawn executes.
+         (setq secret "replacement"
+               registration (plist-put (copy-sequence original) :registration-id "replacement"))
+         (let ((ende-custom-providers nil) (ende-builtin-provider-settings nil))
+           (ende-test--complete-call (car ende-test--calls))
+           (should (= (length (ende-job-children root)) 2))
+           (dolist (index '(1 2 3)) (ende-test--complete-call (nth index ende-test--calls))))
+         (should (eq (ende-job-state root) 'completed))
+         (should (= (length ende-test--calls) 4))
+         (let (grants models)
+           (dolist (call (seq-take (cdr ende-test--calls) 2))
+             (let* ((profile (plist-get call :options))
+                    (messages (plist-get call :messages))
+                    (snapshot (ende-content-body (cl-find-if #'ende-content-capabilities-p messages)))
+                    (data (cdr (read snapshot)))
+                    (self (alist-get 'self data)))
+               (should-not (string-search "CANARY" snapshot))
+               (should (equal (mapcar #'car (alist-get 'agents data)) '(helper)))
+               (should-not (assq 'models self))
+               (should (string-search "Role: worker" (ende-test--user-message messages)))
+               (push (assq-delete-all 'purpose (assq-delete-all 'model (assq-delete-all 'provider self))) grants)
+               (push (plist-get profile :model) models)
+               (pcase (plist-get profile :model)
+                 ("draft-model"
+                  (should (eq (plist-get profile :name) 'local))
+                  (should (equal (ende-provider-active-reasoning-effort profile) "medium"))
+                  (should (string-search "Purpose: Simple tasks" (ende-test--user-message messages)))
+                  (should-error (ende-credentials-secret profile)))
+                 ("audit-model"
+                  (should (eq (plist-get profile :name) 'openai-codex))
+                  (should (equal (ende-provider-active-reasoning-effort profile) "max"))
+                  (should (string-search "Purpose: Complex tasks" (ende-test--user-message messages)))
+                  (should-not (ende-codex--check-binding profile original))
+                  (should-error (ende-codex--check-binding profile registration)))
+                 (_ (ert-fail "Unexpected child model")))))
+           (should (equal (sort models #'string<) '("audit-model" "draft-model")))
+           (should (equal (car grants) (cadr grants)))
+           (should (assq 'host-commands (car grants)))
+           (should (assq 'spawn-agent-config (car grants)))
+           (should (cdr (assq 'grants (car grants))))))))))
+
+(ert-deftest ende-test/chat-validates-spawn-model-selection-before-publication ()
+  (ende-test--reset)
+  (let* ((cases '("\"role\":\"worker\""
+                  "\"role\":\"worker\",\"model\":\"spare\""
+                  "\"role\":\"catalog\",\"model\":\"test-model\""
+                  "\"model\":\"test-model\""
+                  "\"role\":\"legacy\",\"model\":\"spare\""
+                  "\"role\":\"worker\",\"model\":null"
+                  "\"role\":\"worker\",\"model\":\" \""
+                  "\"role\":\"worker\",\"model\":3"
+                  "\"role\":\"worker\",\"model\":\"test-model\",\"provider\":\"local\""
+                  "\"role\":\"worker\",\"model\":\"test-model\",\"reasoning-effort\":\"max\""))
+         (calls (cl-loop for extra in cases for n from 0
+                         collect (list :id (format "invalid-%d" n) :name "spawn_agent"
+                                       :arguments (concat "{\"title\":\"Check\",\"task\":\"Check it\"," extra "}"))))
+         (ende-custom-providers (ende-test--custom-profile 'local :models '("test-model" "second" "spare")))
+         (ende-llm-function
+          (ende-test--fake-llm
+           (list (list :tool-calls calls)
+                 '(:tool-calls ((:id "sole" :name "spawn_agent"
+                                 :arguments "{\"title\":\"Try again\",\"task\":\"Check it\",\"role\":\"single\"}")))
+                 "Child answer." "Done.") t)))
+    (ende-test--with-buffer
+     (concat (ende-test--chat-config-block
+              '((tools spawn_agent) (spawn-agent-config worker single legacy)
+                (agent-config worker (models ("test-model") ("second")))
+                (agent-config single (models ("spare")))
+                (agent-config legacy (model "test-model"))
+                (agent-config catalog (models ("test-model")))))
+             "* Question\nCheck permissions.\n")
+     (org-mode)
+     (ende-test--chat-goto "* Question")
+     (let ((root (ende-ask)))
+       (ende-test--complete-call (car ende-test--calls))
+       (should-not (ende-job-children root))
+       (should (zerop (ende-job-next-child-index root)))
+       (let* ((retry (cadr ende-test--calls))
+              (results (cl-remove-if-not (lambda (message) (equal (plist-get message :role) "tool"))
+                                         (ende-test--chat-protocol-messages (plist-get retry :messages)))))
+         (should (equal (mapcar (lambda (result) (plist-get result :tool-call-id)) results)
+                        (mapcar (lambda (call) (plist-get call :id)) calls)))
+         (dolist (result results)
+           (should (eq (gethash "ok" (ende-protocol-json-read-string (plist-get result :content))) :false)))
+         (ende-test--complete-call retry))
+       (should (= (length (ende-job-children root)) 1))
+       (should (equal (plist-get (ende-job-profile (car (ende-job-children root))) :model) "spare"))
+       (dolist (index '(2 3)) (ende-test--complete-call (nth index ende-test--calls)))
+       (should (eq (ende-job-state root) 'completed))))))
+
 (ert-deftest ende-test/chat-rejects-unauthorized-spawns-before-publishing-any-child ()
   (ende-test--reset)
   (let* ((roles '(nil "unknown" "catalog-only" "transitive" "" 42))

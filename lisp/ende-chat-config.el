@@ -184,6 +184,60 @@ PARENT identifies the importing form, if any."
       (ende-chat-config--error "internal tool cannot be configured: %s" name))
     name))
 
+(defun ende-chat-config--provider-name (value)
+  "Validate and return configured provider VALUE."
+  (unless (and (symbolp value) (not (keywordp value))
+               (memq value (ende-provider-names)))
+    (ende-chat-config--error "provider expects a configured provider name"))
+  value)
+
+(defun ende-chat-config--model-choice (entry)
+  "Parse ENTRY into one model choice in a named role."
+  (unless (and (ende-chat-config--proper-list-p entry)
+               (stringp (car entry)) (not (string-blank-p (car entry))))
+    (ende-chat-config--error "models expects entries starting with a nonblank model ID"))
+  (let* ((model (car entry))
+         (options (cdr entry))
+         (choice (list :model model)))
+    (unless (cl-evenp (length options))
+      (ende-chat-config--error "model %S expects option/value pairs" model))
+    (cl-loop for (key value) on options by #'cddr do
+             (unless (memq key '(:purpose :provider :reasoning-effort))
+               (ende-chat-config--error "unknown option %S for model %S" key model))
+             (when (plist-member choice key)
+               (ende-chat-config--error "model %S repeats %s" model key))
+             (if (eq key :provider)
+                 (ende-chat-config--provider-name value)
+               (unless (and (stringp value) (not (string-blank-p value)))
+                 (ende-chat-config--error "model %S expects a nonblank string for %s" model key)))
+             (setq choice (plist-put choice key value)))
+    (plist-put choice :model-source (ende-chat-config--location ende-chat-config--current-form))))
+
+(defun ende-chat-config--model-choices (arguments)
+  "Parse model choices and an optional trailing shared provider in ARGUMENTS."
+  (let ((seen (make-hash-table :test #'equal)) choices)
+    (while (consp (car arguments))
+      (let* ((choice (ende-chat-config--model-choice (pop arguments)))
+             (model (plist-get choice :model)))
+        (when (gethash model seen)
+          (ende-chat-config--error "duplicate model ID %S" model))
+        (puthash model t seen)
+        (push choice choices)))
+    (unless choices
+      (ende-chat-config--error "models expects one or more model entries"))
+    (when arguments
+      (unless (and (eq (car arguments) :provider) (= (length arguments) 2))
+        (ende-chat-config--error "models accepts only a single trailing :provider NAME"))
+      (let ((provider (ende-chat-config--provider-name (cadr arguments))))
+        (setq choices
+              (mapcar (lambda (choice)
+                        (when (plist-get choice :provider)
+                          (ende-chat-config--error "shared :provider conflicts with :provider for model %S"
+                                                   (plist-get choice :model)))
+                        (plist-put choice :provider provider))
+                      choices))))
+    (cl-sort choices #'string< :key (lambda (choice) (plist-get choice :model)))))
+
 (defun ende-chat-config--file-pattern (value resource)
   "Validate existing project-relative file pattern VALUE for RESOURCE."
   (unless (and (stringp value)
@@ -764,11 +818,9 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
        (ende-chat-config--error "purpose expects one nonblank string"))
      (plist-put configuration :purpose (cadr form)))
     ('provider
-     (unless (and (= (length form) 2) (symbolp (cadr form))
-                  (not (keywordp (cadr form)))
-                  (memq (cadr form) (ende-provider-names)))
+     (unless (= (length form) 2)
        (ende-chat-config--error "provider expects a configured provider name"))
-     (plist-put configuration :provider (cadr form)))
+     (plist-put configuration :provider (ende-chat-config--provider-name (cadr form))))
     ('model
      (let ((model (cadr form)) (options (cddr form)))
        (unless (and (stringp model) (not (string-empty-p model)))
@@ -782,6 +834,9 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
        (setf (plist-get configuration :model) model
              (plist-get configuration :reasoning-effort) (cadr options))
        configuration))
+    ('models
+     (unless role (ende-chat-config--error "models belongs inside agent-config"))
+     (plist-put configuration :models (ende-chat-config--model-choices (cdr form))))
     ('group (ende-chat-config--define-group form configuration))
     ('resource (ende-chat-config--define-resource form configuration))
     ('tools
@@ -835,8 +890,8 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
      (plist-put configuration :grants nil))
     (_ (ende-chat-config--error "unsupported form: %S" (car form)))))
 
-(defun ende-chat-config--declare (source declarations)
-  "Record SOURCE in DECLARATIONS, rejecting duplicate declarations."
+(defun ende-chat-config--declare (source declarations &optional role)
+  "Record SOURCE in DECLARATIONS, rejecting duplicate or conflicting forms in ROLE."
   (let* ((form (ende-chat-config--form-value source))
          (operation (car form))
          (key (pcase operation
@@ -844,8 +899,16 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                  (cons operation (cadr form)))
                 ((or 'factory 'factory-delivery 'factory-start-ref 'factory-pr-target
                      'root 'skills 'podman-image 'spawn-agent-config 'purpose
-                     'restrict-host-commands)
+                     'restrict-host-commands 'models)
                  operation))))
+    (when (and role (memq operation '(purpose provider model models)))
+      (let ((fixed (not (eq operation 'models))))
+        (when-let* ((previous (gethash (if fixed 'models :fixed-model) declarations)))
+          (ende-chat-config--error "%s conflicts with %s (at %s)" operation
+                                   (car (ende-chat-config--form-value previous))
+                                   (ende-chat-config--location previous)))
+        ;; Unlike models, legacy provider/model forms can replace earlier forms.
+        (when fixed (puthash :fixed-model source declarations))))
     (when key
       (when-let* ((previous (gethash key declarations)))
         (ende-chat-config--error
@@ -869,7 +932,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
               (unless (ende-chat-config--proper-list-p form)
                 (ende-chat-config--error
                  "configuration form must be a list: %S" form))
-              (ende-chat-config--declare source declarations)
+              (ende-chat-config--declare source declarations role)
               (unless (assoc (ende-chat-config--form-file source) sources)
                 (push (cons (ende-chat-config--form-file source)
                             (ende-chat-config--form-line source)) sources))
@@ -987,8 +1050,10 @@ Copy only group and resource definitions from VISIBLE."
           (copy-tree (plist-get visible :resources)))
     (setq configuration (ende-chat-config--apply-forms body configuration name))
     (condition-case failure
-        (ende-chat-config--validate-spawn-roles
-         (ende-chat-config--finalize-policy configuration) registry-names)
+        (let ((policy (ende-chat-config--finalize-policy configuration)))
+          (when-let* ((choices (plist-get configuration :models)))
+            (setf (plist-get policy :models) choices))
+          (ende-chat-config--validate-spawn-roles policy registry-names))
       (error
        (error "%s (in agent-config %s)" (error-message-string failure) name)))))
 
@@ -1053,10 +1118,20 @@ Visit each role once, including across branches, shared delegates and cycles."
           `((allow-private-addresses
              ,(plist-get resource :allow-private-addresses)))))))
 
-(defun ende-chat-config--capability-purpose (policy)
-  "Return only the public role description from POLICY, if configured."
-  (when-let* ((purpose (plist-get policy :purpose)))
-    `((purpose ,purpose))))
+(defun ende-chat-config--capability-description (policy &optional inference)
+  "Return public role descriptions from POLICY, if configured.
+With INFERENCE, include explicit provider and effort settings in model choices."
+  (append
+   (when-let* ((purpose (plist-get policy :purpose)))
+     `((purpose ,purpose)))
+   (when-let* ((choices (plist-get policy :models)))
+     (list
+      (cons 'models
+            (cl-loop for choice in choices
+                     collect (cons (plist-get choice :model)
+                                   (cl-loop for key in (if inference '(:purpose :provider :reasoning-effort) '(:purpose))
+                                            for value = (plist-get choice key)
+                                            when value append (list key value)))))))))
 
 (defun ende-chat-config--capability-policy (policy)
   "Return whitelisted capability data for POLICY."
@@ -1071,7 +1146,7 @@ Visit each role once, including across branches, shared delegates and cycles."
           (push (list names (car grant)) groups))
         (setq referenced (append names referenced))))
     `((tools ,@tools)
-      ,@(ende-chat-config--capability-purpose policy)
+      ,@(ende-chat-config--capability-description policy t)
       ,@(when (plist-get policy :root)
           `((root ,(plist-get policy :root))))
       (grants ,@(ende-chat-config--capability-set
@@ -1105,9 +1180,9 @@ Visit each role once, including across branches, shared delegates and cycles."
 
 (defun ende-chat-config-capabilities (environment &optional isolated)
   "Format canonical model-visible capabilities in frozen ENVIRONMENT.
-An Org scope advertises its visible role IDs and purposes, but only
-reachable roles expose their effective capabilities.  An ISOLATED role
-has no view of unrelated entries in its family's registry."
+An Org scope advertises visible roles and their descriptions, but only
+reachable roles expose their effective capabilities and inference settings.
+An ISOLATED role has no view of unrelated entries in its family's registry."
   (let* ((print-length nil)
          (print-level nil)
          (print-escape-newlines t)
@@ -1117,7 +1192,7 @@ has no view of unrelated entries in its family's registry."
          (agents (cl-loop for (name . child) in (if isolated reachable registry)
                           collect (cons name (if (assq name reachable)
                                                  (ende-chat-config--capability-policy child)
-                                               (ende-chat-config--capability-purpose child))))))
+                                               (ende-chat-config--capability-description child))))))
     (prin1-to-string
      `(capabilities
        (self ,@(ende-chat-config--capability-policy policy))
@@ -1197,9 +1272,13 @@ Optionally reuse TREE's BLOCKS-BY-NODE index."
                   (ende-chat-config--finalize-policy configuration) (mapcar #'car registry))))
     (let ((factory (plist-get configuration :factory)))
       (dolist (role (plist-get factory :roles))
-        (unless (assq (cdr role) registry)
-          (let ((ende-chat-config--current-form (alist-get (car role) (plist-get configuration :factory-role-sources))))
+        (let ((entry (assq (cdr role) registry))
+              (ende-chat-config--current-form (alist-get (car role) (plist-get configuration :factory-role-sources))))
+          (unless entry
             (ende-chat-config--error "factory-role %s selects unknown agent-config %s"
+                                     (car role) (cdr role)))
+          (when (cdr (plist-get (cdr entry) :models))
+            (ende-chat-config--error "factory-role %s requires one model; agent-config %s offers several"
                                      (car role) (cdr role)))))
       (append (list :access-policy policy :registry registry)
               (when factory (list :factory factory))))))

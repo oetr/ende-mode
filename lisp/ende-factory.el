@@ -74,12 +74,23 @@ With no configured provider, retain MODEL without inventing a default."
       (user-error "Factory input %s changed target; revisit and re-register it" buffer-file-name))
     file))
 
-(defun ende-factory--policy-identity (template policy)
-  "Return POLICY's provider, model and grant identities relative to TEMPLATE."
+(defun ende-factory--inference-identity (template policy)
+  "Return POLICY's provider and model identities relative to TEMPLATE."
   ;; Neither the profile nor the model-facing capabilities are storage formats:
   ;; one can contain runtime credentials, the other literal access constraints.
   (let ((profile (ende-agent-select-profile template policy #'ende-factory--config-profile)))
-    (append (list :provider (plist-get profile :name) :model (plist-get profile :model))
+    (list :provider (plist-get profile :name) :model (plist-get profile :model))))
+
+(defun ende-factory--policy-identity (template policy &optional direct)
+  "Return POLICY's inference and grant identities relative to TEMPLATE.
+A DIRECT factory binding can use a sole choice; only delegates have selectors."
+  (let ((choices (plist-get policy :models)))
+    (append (cond
+             ((not choices) (ende-factory--inference-identity template policy))
+             ((not direct)
+              (list :models (mapcar (lambda (choice) (ende-factory--inference-identity template choice)) choices)))
+             ((cdr choices) (user-error "Factory-bound role offers several models"))
+             (t (ende-factory--inference-identity template (car choices))))
             (ende-chat-config-grant-identities policy))))
 
 (defun ende-factory--role-identities (environment bindings)
@@ -93,7 +104,7 @@ With no configured provider, retain MODEL without inventing a default."
          (let* ((name (cdr binding)) (child (cdr (assq name registry)))
                 (agents (ende-chat-config-reachable-agents child registry)))
            (append (list (car binding) :config name)
-                   (ende-factory--policy-identity template child)
+                   (ende-factory--policy-identity template child t)
                    (when agents
                      (list :agents (cl-loop for (agent . policy) in agents
                                             collect (cons agent (ende-factory--policy-identity template policy))))))))

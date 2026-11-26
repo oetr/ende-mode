@@ -709,6 +709,58 @@
         (dolist (literal (list root "fixture-command" "FILE-PATTERN-CANARY" "TOKEN-CANARY" "PURPOSE-CANARY"))
           (should-not (string-search literal (buffer-string))))))))
 
+(ert-deftest ende-test/factory-rejects-ambiguous-model-choices-for-direct-bindings ()
+  (ende-test--with-factory
+    (let ((import (expand-file-name "models.el" dir))
+          (before (ende-factory-store-registrations source)))
+      (with-temp-file import
+        (insert "(agent-config ambiguous (models (\"one\") (\"baseline\")))\n"
+                "(factory-role work ambiguous)\n"))
+      (with-temp-file other
+        (insert (ende-test--chat-config-block '((config "models.el"))) "* Request\n"))
+      (let ((failure (should-error (ende-factory-register "studio" config (list source other)))))
+        (should (string-search (concat import ":2") (error-message-string failure)))
+        (should (string-search other (error-message-string failure))))
+      (should (equal before (ende-factory-store-registrations source))))))
+
+(ert-deftest ende-test/factory-persists-only-reachable-model-choice-identities ()
+  (ende-test--with-factory
+    (let* ((registration (cdr (assoc "studio" (ende-factory-store-registrations source))))
+           (before (plist-get registration :defaults))
+           (resolve (symbol-function 'ende-provider-config-resolve)))
+      (with-temp-file config
+        (insert (ende-test--chat-config-block
+                 '((provider local)
+                   (agent-config planner (provider local) (model "scheduler")
+                                 (tools spawn_agent) (spawn-agent-config worker))
+                   (agent-config worker (tools spawn_agent web_fetch) (spawn-agent-config helper)
+                                 (resource docs :type url (include "https://example.test/**"))
+                                 (set-tool-resources web_fetch :resources docs)
+                                 (models ("two" :provider remote :purpose "PURPOSE-CANARY") ("one")))
+                   (agent-config helper (models ("baseline") :provider local))
+                   (agent-config critic (provider remote) (model "reviewer"))
+                   (agent-config catalog (models ("baseline") ("scheduler")))
+                   (factory-role schedule planner) (factory-role work helper) (factory-role review critic)))))
+      (cl-letf (((symbol-function 'ende-credentials-capture) (lambda (&rest _) (ert-fail "Looked up credentials")))
+                ((symbol-function 'ende-provider-config-resolve)
+                 (lambda (&rest args) (plist-put (apply resolve args) :api-key "PROFILE-CANARY"))))
+        (ende-factory-register "studio" config (list source))
+        (with-current-buffer (find-file-noselect source)
+          (goto-char (point-max))
+          (let* ((ticket (ende-factory-store-ticket (save-current-buffer (ende-factory-submit))))
+                 (roles (plist-get (plist-get ticket :settings) :roles))
+                 (agents (plist-get (alist-get 'schedule roles) :agents))
+                 (worker (alist-get 'worker agents)))
+            (should (equal (mapcar #'car agents) '(worker helper)))
+            (should (equal (plist-get worker :models) '((:provider local :model "one") (:provider remote :model "two"))))
+            (should (equal (plist-get worker :grants) '((web_fetch docs))))
+            (should (equal (plist-get (alist-get 'helper agents) :models) '((:provider local :model "baseline"))))
+            (should (equal (plist-get (alist-get 'work roles) :model) "baseline"))
+            (should (equal (alist-get 'review roles) (alist-get 'review (plist-get before :roles)))))))
+      (with-temp-buffer
+        (insert-file-contents-literally ende-factory-store-file)
+        (should-not (string-search "CANARY" (buffer-string)))))))
+
 (ert-deftest ende-test/factory-verifies-purpose-and-effort-only-for-reachable-roles ()
   (ende-test--with-factory
     (let ((ende-providers '(deepseek))

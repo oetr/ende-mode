@@ -76,30 +76,51 @@ If REQUESTED is omitted, exactly one role must be directly callable."
     (or (assq role (ende-job-family-registry (ende-job-family parent)))
         (error "spawn_agent has no configuration for role: %s" role))))
 
+(defun ende-agent--selected-model (policy requested)
+  "Return REQUESTED model choice from the already authorized role POLICY.
+Omission is allowed for a sole choice or a legacy fixed/inherited role."
+  (let ((choices (plist-get policy :models)))
+    (cond
+     ((not choices)
+      (when requested (error "spawn_agent model is only valid for a role with model choices")))
+     (requested
+      (or (cl-find requested choices :test #'equal :key (lambda (choice) (plist-get choice :model)))
+          (error "spawn_agent model is not configured for this role: %s" requested)))
+     ((cdr choices) (error "spawn_agent requires a model when the role offers several choices"))
+     (t (car choices)))))
+
 (defun ende-agent-select-profile (template policy resolve)
   "Select POLICY's frozen, inherited or overridden profile relative to TEMPLATE.
 For an override, call RESOLVE with the provider and model.  A change of
 provider does not inherit TEMPLATE's model: nil selects the new default.
 Apply an explicit effort only to the resolved child model, before freezing."
+  (when (plist-get policy :models)
+    (error "Select a model choice before resolving this role's inference profile"))
   (or (plist-get policy :inference-profile)
-      (let* ((configured-provider (plist-get policy :provider))
-             (provider (or configured-provider (plist-get template :name)))
-             (model (plist-get policy :model))
-             (profile (if (or configured-provider model)
-                          (funcall resolve provider (or model (and (eq provider (plist-get template :name))
-                                                                   (plist-get template :model))))
-                        template)))
-        (unless profile (error "configured child provider is unavailable: %s" provider))
-        (if-let* ((effort (plist-get policy :reasoning-effort)))
-            (let ((resolved (ende-provider-profile-with-control-preferences
-                             profile (list :reasoning-effort effort) 'agent-config)))
-              ;; Selector preferences may be dormant or unmapped; an explicit
-              ;; model option must actually take effect, or fail before dispatch.
-              (unless (equal effort (ende-provider-active-reasoning-effort resolved))
-                (error "Cannot apply :reasoning-effort %S to %s/%s" effort provider model))
-              (ende-provider-validate-controls resolved)
-              resolved)
-          profile))))
+      (condition-case failure
+          (let* ((configured-provider (plist-get policy :provider))
+                 (provider (or configured-provider (plist-get template :name)))
+                 (model (plist-get policy :model))
+                 (profile (if (or configured-provider model)
+                              (funcall resolve provider (or model (and (eq provider (plist-get template :name))
+                                                                       (plist-get template :model))))
+                            template)))
+            (unless profile (error "configured child provider is unavailable: %s" provider))
+            (if-let* ((effort (plist-get policy :reasoning-effort)))
+                (let ((resolved (ende-provider-profile-with-control-preferences
+                                 profile (list :reasoning-effort effort) 'agent-config)))
+                  ;; Selector preferences may be dormant or unmapped; an explicit
+                  ;; model option must actually take effect, or fail before dispatch.
+                  (unless (equal effort (ende-provider-active-reasoning-effort resolved))
+                    (error "Cannot apply :reasoning-effort %S to %s/%s" effort provider model))
+                  (ende-provider-validate-controls resolved)
+                  resolved)
+              profile))
+        (error
+         (if-let* ((source (plist-get policy :model-source)))
+             (error "agent-config model %S (at %s): %s" (plist-get policy :model)
+                    source (error-message-string failure))
+           (signal (car failure) (cdr failure)))))))
 
 (defun ende-agent-profile-from-template (template policy)
   "Derive a detached inference profile for POLICY using TEMPLATE."
@@ -119,34 +140,42 @@ Apply an explicit effort only to the resolved child model, before freezing."
 
 (defun ende-agent-freeze-registry (family registry)
   "Capture inference profiles for FAMILY's complete delegation REGISTRY."
-  (mapcar (lambda (entry)
-            (cons (car entry)
-                  (plist-put (ende-provider-config-copy (cdr entry)) :inference-profile
-                             (ende-credentials-capture
-                              (ende-agent-profile-for-policy family (cdr entry))))))
-          registry))
+  (cl-flet ((freeze (policy &optional choice)
+              (let ((profile (ende-credentials-capture (ende-agent-profile-for-policy family policy))))
+                (when (and choice (eq (plist-get profile :service) 'openai-codex))
+                  ;; The queue preserves captured bindings, including missing credentials.
+                  (setq profile (ende-codex-capture-binding profile)))
+                (plist-put policy :inference-profile profile))))
+    (cl-loop for (name . raw) in registry
+             for policy = (ende-provider-config-copy raw)
+             for choices = (plist-get policy :models)
+             collect (cons name (if choices
+                                    (plist-put policy :models (mapcar (lambda (choice) (freeze choice t)) choices))
+                                  (freeze policy))))))
 
 (defconst ende-agent--spawn-title-max-length 40)
 
 (defun ende-agent--decode-spawn (arguments)
-  "Decode tool ARGUMENTS as (TITLE TASK ROLE), with an optional role ID."
+  "Decode tool ARGUMENTS as (TITLE TASK ROLE MODEL), with optional IDs."
   (let* ((object (if (hash-table-p arguments)
                      arguments
                    (and (stringp arguments)
                         (json-parse-string arguments :object-type 'hash-table))))
          (role (and (hash-table-p object) (gethash "role" object :absent)))
+         (model (and (hash-table-p object) (gethash "model" object :absent)))
          title task)
     (unless (and (hash-table-p object)
-                 (= (hash-table-count object) (if (eq role :absent) 2 3))
-                 (or (eq role :absent) (and (stringp role) (not (string-blank-p role))))
+                 (= (hash-table-count object) (+ 2 (if (eq role :absent) 0 1) (if (eq model :absent) 0 1)))
+                 (cl-every (lambda (id) (or (eq id :absent) (and (stringp id) (not (string-blank-p id)))))
+                           (list role model))
                  (stringp (setq title (gethash "title" object)))
                  (not (string-blank-p title))
                  (stringp (setq task (gethash "task" object)))
                  (not (string-blank-p task)))
-      (error "spawn_agent expects nonblank title and task strings and an optional role ID"))
+      (error "spawn_agent expects nonblank title and task strings and optional role and model IDs"))
     (unless (<= (length title) ende-agent--spawn-title-max-length)
       (error "spawn_agent title must be at most %d characters" ende-agent--spawn-title-max-length))
-    (list title task (unless (eq role :absent) role))))
+    (list title task (unless (eq role :absent) role) (unless (eq model :absent) model))))
 
 (defun ende-agent--spawn-tool (arguments _root callback)
   "Publish the delegated child specified by ARGUMENTS.
@@ -155,13 +184,13 @@ CALLBACK receives the child's final answer and no transcript."
     (error "spawn_agent requires an active Ende tool execution"))
   (pcase-let* ((owner ende-tools--execution-owner)
                (parent (ende-queue-live-job-by-id owner))
-               (`(,title ,task ,role) (ende-agent--decode-spawn arguments))
+               (`(,title ,task ,role ,model) (ende-agent--decode-spawn arguments))
                (generation (and parent (ende-job-execution-generation parent))))
     (unless (and parent (= owner (ende-job-id parent))
                  (ende-job-execution-current-p parent generation))
       (error "spawn_agent requires a current live chat or agent"))
     (ende-agent--make-child
-     parent title task role
+     parent title task role model
      (lambda (child)
        (when (ende-job-live-p parent)
          (funcall callback (ende-agent--terminal-answer
@@ -181,14 +210,17 @@ CALLBACK receives the child's final answer and no transcript."
                              (:minLength . 1)))
                    (:role . ((:type . "string")
                              (:description . "Role ID from self's spawn-agent-config. Required if more than one role is allowed.")
-                             (:minLength . 1)))))
+                             (:minLength . 1)))
+                   (:model . ((:type . "string")
+                              (:description . "Model ID from the selected role's models list. Required if that role offers several choices; omit for fixed or inherited models.")
+                              (:minLength . 1)))))
    (:required . ["title" "task"])
    (:additionalProperties . :json-false))
  #'ende-agent--spawn-tool nil :no-resource
  '(:requires-root nil :requires-resources nil :async t))
 
-(defun ende-agent--make-child (parent title task &optional role settlement)
-  "Publish PARENT's private child for ROLE with TITLE, TASK and SETTLEMENT."
+(defun ende-agent--make-child (parent title task &optional role model settlement)
+  "Publish PARENT's private child with TITLE, TASK, ROLE, MODEL and SETTLEMENT."
   (unless (and (ende-job-current-p parent)
                (memq (ende-job-type parent) '(chat agent))
                (stringp title) (not (string-blank-p title))
@@ -196,13 +228,20 @@ CALLBACK receives the child's final answer and no transcript."
     (error "spawn_agent requires a live chat or agent and nonblank title and task"))
   (let* ((family (ende-job-family parent))
          (entry (ende-agent--selected-role parent role))
-         (policy (cdr entry))
-         (profile (ende-agent-profile-for-policy family policy)))
+         (policy (copy-sequence (cdr entry)))
+         (choice (ende-agent--selected-model policy model)))
+    (when choice
+      (unless (plist-get choice :inference-profile)
+        (error "spawn_agent has no frozen profile for model %s" (plist-get choice :model)))
+      (cl-remf policy :models)
+      (dolist (key '(:model :provider :reasoning-effort :purpose))
+        (setf (plist-get policy key) (plist-get choice key))))
     (ende-job-publish-child
      parent
      (cons 'agent
-           (list :profile profile :title (substring-no-properties title)
-                 :access-policy (copy-tree policy)
+           (list :profile (ende-agent-profile-for-policy family (or choice policy))
+                 :title (substring-no-properties title)
+                 :access-policy (ende-provider-config-copy policy)
                  :instruction (list :role (car entry) :task (substring-no-properties task))
                  :delegated-settlement settlement :prepare #'ende-agent-private-target))
      (ende-job-next-child-path parent))))
