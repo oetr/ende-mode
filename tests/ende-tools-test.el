@@ -1234,6 +1234,28 @@
       (when (file-exists-p outside)
         (delete-file outside)))))
 
+(ert-deftest ende-test/file-grants-use-standard-filename-matching ()
+  (ende-test--with-project (root)
+    (let* ((ende-tools--access-config
+            (ende-test--tool-access-config
+             root '((tools read_file) (resource notes (include "[[:word:]] note.TXT"))
+                    (set-tool-resources read_file :resources notes))))
+           (case-fold-search t)
+           (context (ende-tools--prepare-path-context 'read_file root))
+           (allowed (expand-file-name "a note.txt" (upcase root)))
+           (other (expand-file-name "a_note.txt" (upcase root))))
+      ;; Exercise case-insensitive root containment on any host filesystem.
+      (setf (plist-get (car (plist-get context :scopes)) :ignore-case) t)
+      (dolist (custom '(nil t))
+        (with-temp-buffer
+          (when custom
+            (set-case-table (make-char-table 'case-table nil))
+            (set-syntax-table (copy-syntax-table (standard-syntax-table)))
+            (modify-syntax-entry ?a ".")
+            (setq-local search-spaces-regexp "_+"))
+          (should (ende-tools--matching-path-scopes context allowed t))
+          (should-not (ende-tools--matching-path-scopes context other t)))))))
+
 (ert-deftest ende-test/file-tools-read-authorized-external-resources ()
   (let* ((root (make-temp-file "ende-tools-resource-project-" t))
          (external-root (make-temp-file "ende-tools-resource-external-" t))

@@ -232,6 +232,26 @@
                    (root ,dir) (tools read_file) (set-tool-resources read_file :resources safe)))))
       (ende-factory-register "studio" config (list source)))))
 
+(ert-deftest ende-test/factory-storage-grants-do-not-depend-on-registration-buffer ()
+  (ende-test--with-factory
+    (cl-flet ((refuse (suffix &rest rules)
+                (with-temp-file source
+                  (insert (ende-test--chat-config-block
+                           `((resource state :root ,ende-factory-store-directory ,@rules)
+                             (root ,dir) (tools read_file) (set-tool-resources read_file :resources state)))))
+                (let ((err (should-error (ende-factory-register "studio" config (list source)) :type 'user-error)))
+                  (should (string-search (concat ende-factory-store-file suffix " is accessible to read_file")
+                                         (error-message-string err))))))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'sqlite-open) (lambda (&rest _) (ert-fail "Opened tool-accessible ledger"))))
+          (setq-local ende-project-excluded-path-patterns '("ledger"))
+          (refuse "" '(include "ledger.sqlite3"))
+          (setq-local ende-project-excluded-path-patterns nil)
+          (setq-local case-fold-search nil)
+          (refuse "-wal" '(include "LEDGER.sqlite3-wal"))
+          (setq-local case-fold-search t)
+          (refuse "-shm" '(include "ledger.sqlite3-shm") '(exclude "LEDGER.sqlite3-shm")))))))
+
 (ert-deftest ende-test/factory-publishes-only-a-committed-first-registration ()
   (ende-test--with-factory
     (let ((ende-factory-store-file (expand-file-name "fresh" ende-factory-store-directory))

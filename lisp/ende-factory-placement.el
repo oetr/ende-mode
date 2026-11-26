@@ -30,6 +30,19 @@
                                   (mapcar #'cdr (ende-chat-config-reachable-agents
                                                  policy (plist-get policy :spawn-agent-config) registry)))))))
 
+(defun ende-factory-placement--check-tool (files tool root)
+  "Refuse FILES reachable through TOOL's grants at ROOT in either case mode."
+  (let ((context (ende-tools--prepare-path-context tool root)))
+    ;; Dispatch can drop project exclusions.  Case folding can widen either
+    ;; an include or an exclude, so check the complete grant in each mode.
+    (setf (plist-get context :excluded) nil)
+    (dolist (fold '(nil t))
+      (setf (plist-get context :case-fold) fold)
+      (dolist (file files)
+        (when (ende-tools--matching-path-scopes context file t)
+          (user-error "Factory storage %s is accessible to %s; choose a location outside its grants"
+                      file tool))))))
+
 (defun ende-factory-placement-check-grants (files policies)
   "Refuse FILES exposed by the active file grants of POLICIES."
   (dolist (policy policies)
@@ -37,10 +50,7 @@
       (dolist (tool (plist-get policy :active-tools))
         (when (and (eq 'file (ende-tool-resource-kind (ende-tool--find tool)))
                    (alist-get tool (plist-get policy :tool-resources)))
-          (let ((context (ende-tools--prepare-path-context tool root)))
-            (dolist (file files)
-              (when (ende-tools--matching-path-scopes context file t)
-                (user-error "Factory storage %s is accessible to %s; choose a location outside its grants" file tool)))))))))
+          (ende-factory-placement--check-tool files tool root))))))
 
 (defun ende-factory-placement-org-mode ()
   "Initialize a temporary inspection buffer using only its own Org options."

@@ -467,11 +467,16 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
              (deliver (ende-tool--failure-result tool caught)))))))))
 
 (defun ende-tools--resource-allows-p (relative resource)
-  "Return non-nil when RESOURCE permits root-relative path RELATIVE."
-  (and (cl-some (lambda (regexp) (string-match-p regexp relative))
-                (plist-get resource :include-regexps))
-       (not (cl-some (lambda (regexp) (string-match-p regexp relative))
-                     (plist-get resource :exclude-regexps)))))
+  "Return non-nil when RESOURCE permits root-relative path RELATIVE.
+Honor `case-fold-search', but interpret filename globs independently of
+the current buffer's character tables and interactive space matching."
+  (let ((search-spaces-regexp nil))
+    (with-case-table (standard-case-table)
+      (with-syntax-table (standard-syntax-table)
+        (and (cl-some (lambda (regexp) (string-match-p regexp relative))
+                      (plist-get resource :include-regexps))
+             (not (cl-some (lambda (regexp) (string-match-p regexp relative))
+                           (plist-get resource :exclude-regexps))))))))
 
 (defun ende-tools--file-resource-root (resource project-root)
   "Return RESOURCE's fixed root, or PROJECT-ROOT when it has none."

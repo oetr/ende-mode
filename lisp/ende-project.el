@@ -237,8 +237,10 @@ When LOCAL-ONLY is non-nil, skip remote filenames without resolving them."
   "Test canonical PATH's membership in canonical directory ROOT.
 IGNORE-CASE describes the filesystem at ROOT.  Both names must already be
 absolute and resolved; the trailing separator enforces component boundaries."
-  (string-prefix-p (file-name-as-directory root)
-                   (file-name-as-directory path) ignore-case))
+  (let ((prefix (file-name-as-directory root)) (name (file-name-as-directory path)))
+    (if ignore-case
+        (with-case-table (standard-case-table) (string-prefix-p prefix name t))
+      (string-prefix-p prefix name))))
 
 (defsubst ende-project--relative-name (path root)
   "Return known-contained PATH relative to absolute directory ROOT."
