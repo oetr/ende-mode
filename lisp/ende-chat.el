@@ -379,27 +379,14 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
                   (goto-char (org-element-property :begin headline))
                   (org-entry-properties nil 'standard)))
                (values
-                (cl-loop for descriptor in ende-chat--parsed-property-descriptors
-                         append (list (cdr descriptor)
-                                      (org-not-nil
-                                       (cdr (assoc (car descriptor)
-                                                   local-properties))))))
-               (local-role (plist-get values :role))
-               (local-visibility (plist-get values :visibility)))
-          (when local-role
-            (setq values
-                  (plist-put values :role
-                             (ende-chat--normalize-role local-role headline))
-                  values
-                  (plist-put values :role-marked t)))
-          (when local-visibility
-            (setq values
-                  (plist-put
-                   values :visibility
-                   (ende-chat--normalize-visibility
-                    local-visibility headline))
-                  values
-                  (plist-put values :visibility-marked t)))
+                (cl-loop for (name . key) in ende-chat--parsed-property-descriptors
+                         for value = (org-not-nil (cdr (assoc name local-properties)))
+                         when value append (list key value))))
+          (when-let* ((role (plist-get values :role)))
+            (setf (plist-get values :role) (ende-chat--normalize-role role headline)))
+          (when-let* ((visibility (plist-get values :visibility)))
+            (setf (plist-get values :visibility)
+                  (ende-chat--normalize-visibility visibility headline)))
           (puthash headline values properties)
           (push headline (gethash (plist-get values :request-id) requests)))
         (push headline stack)))
@@ -613,13 +600,10 @@ OMIT-P excludes subtrees belonging to a different selection."
 
 (defun ende-chat--independent-subtree-p (document headline)
   "Return non-nil when HEADLINE explicitly starts a separate subtree."
-  (let ((properties (gethash headline
-                             (ende-chat--document-properties document))))
-    (or (plist-get properties :role-marked)
-        (ende-chat--work-section-p document headline)
-        (ende-chat--context-fence-p document headline)
-        (and (plist-get properties :visibility-marked)
-             (not (equal (plist-get properties :visibility) "normal"))))))
+  (or (ende-chat--property document headline :role)
+      (ende-chat--work-section-p document headline)
+      (ende-chat--context-fence-p document headline)
+      (not (member (ende-chat--property document headline :visibility) '(nil "normal")))))
 
 (defun ende-chat--headline-end (document headline)
   "Return the end of HEADLINE's own section, before its first child."
@@ -883,13 +867,9 @@ Otherwise OMIT-P prunes subtrees before applying fences."
                    message-role nil
                    presentation-owner nil)))
          (walk (headline owner role presentation)
-           (let* ((properties (gethash
-                               headline
-                               (ende-chat--document-properties document)))
-                  (role-marked (plist-get properties :role-marked))
-                  (local-role (and role-marked (plist-get properties :role)))
-                  (next-owner (if role-marked headline owner))
-                  (next-role (if role-marked (intern local-role) role))
+           (let* ((local-role (ende-chat--property document headline :role))
+                  (next-owner (if local-role headline owner))
+                  (next-role (if local-role (intern local-role) role))
                   (assistant (ende-chat--assistant-protocol-p document headline))
                   (next-presentation
                    (and (eq next-role 'assistant)
@@ -900,7 +880,7 @@ Otherwise OMIT-P prunes subtrees before applying fences."
                           (ende-chat--eligible-p document headline)))))
              (when (>= (org-element-property :begin headline) end)
                (throw 'ende-chat--sections-read nil))
-             (when (and selected role-marked)
+             (when (and selected local-role)
                (flush))
              (cond
               ((and selected (not ende-chat--reading-reply-reference)
