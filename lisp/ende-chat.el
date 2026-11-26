@@ -1130,11 +1130,21 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
       (setq parent (ende-chat--parent document parent)))
     parent))
 
+(defun ende-chat--final-reply-headline-p (document headline)
+  "Return non-nil for an Agent: Reply headline outside generated Work."
+  (and (equal (org-element-property :raw-value headline) "Agent: Reply")
+       (not (ende-chat--work-ancestor document headline))))
+
+(defun ende-chat--request-final-replies (document request-id)
+  "Return REQUEST-ID's final reply headlines in document order."
+  (cl-remove-if-not
+   (lambda (headline) (ende-chat--final-reply-headline-p document headline))
+   (ende-chat--request-headlines document request-id)))
+
 (defun ende-chat--referenced-reply-p (document headline &optional selected-work-p)
   "Return the Work segment that references sibling reply HEADLINE, if any.
 SELECTED-WORK-P, when supplied, limits references to selected segments."
-  (and (equal (org-element-property :raw-value headline) "Agent: Reply")
-       (not (ende-chat--work-ancestor document headline))
+  (and (ende-chat--final-reply-headline-p document headline)
        (cl-find-if
         (lambda (work)
           (and (eq (ende-chat--parent document work) (ende-chat--parent document headline))
@@ -1151,11 +1161,7 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
          (references (cl-remove-if-not
                       (lambda (node) (ende-chat--property document node :reply-reference))
                       (ende-chat--request-headlines document request-id)))
-         (replies (cl-remove-if-not
-                   (lambda (headline)
-                     (and (equal (org-element-property :raw-value headline) "Agent: Reply")
-                          (not (ende-chat--work-ancestor document headline))))
-                   (ende-chat--request-headlines document request-id)))
+         (replies (ende-chat--request-final-replies document request-id))
          (reply (car replies)))
     (unless (and (= (length references) 1) (= (length replies) 1)
                  (eq reference (car references))
@@ -1323,10 +1329,8 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
     (dolist (headline sections)
       (let* ((parent (ende-chat--parent document headline))
              (final-reply
-              (and (null (ende-chat--work-ancestor document headline))
-                   (ende-chat--assistant-protocol-p document headline)
-                   (equal (org-element-property :raw-value headline)
-                          "Agent: Reply")))
+              (and (ende-chat--final-reply-headline-p document headline)
+                   (ende-chat--assistant-protocol-p document headline)))
              (fence (ende-chat--property document headline :context-fence))
              (valid (or (memq headline works)
                         fence
@@ -3002,20 +3006,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                       (let* ((updated
                               (ende-chat--build-document-in-region
                                inserted-start inserted-end))
-                             (headlines
-                              (ende-chat--document-headlines updated))
-                             (replies
-                              (cl-remove-if-not
-                               (lambda (headline)
-                                 (and (equal
-                                       (org-element-property :raw-value headline)
-                                       "Agent: Reply")
-                                      (equal (ende-chat--property
-                                              updated headline :request-id)
-                                             request-id)
-                                      (null (ende-chat--work-ancestor
-                                             updated headline))))
-                               headlines))
+                             (replies (ende-chat--request-final-replies updated request-id))
                              (reasoning
                               (cl-remove-if-not
                                (lambda (headline)
@@ -3025,7 +3016,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                                       (equal (ende-chat--property
                                               updated headline :reasoning-for)
                                              request-id)))
-                               headlines))
+                               (ende-chat--document-headlines updated)))
                              (reply (car replies)))
                         (unless (and (= (length replies) 1)
                                      (equal (ende-chat--property
@@ -3035,9 +3026,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                                              updated reply :reply-to)
                                             question-id)
                                      (= (org-element-property :level reply)
-                                        anchor-level)
-                                     (null (ende-chat--work-ancestor
-                                            updated reply)))
+                                        anchor-level))
                           (error "Generated final Agent: Reply was not inserted"))
                         (unless (<= (length reasoning) 1)
                           (error "Multiple reasoning sections for chat request %s"
@@ -3458,12 +3447,8 @@ not choose or replace the provider's live context."
            (request-id
             (plist-get (ende-job-instruction job) :request-id)))
       (cl-some
-       (lambda (headline)
-         (and (equal (org-element-property :raw-value headline) "Agent: Reply")
-              (equal (ende-chat--property document headline :request-id)
-                     request-id)
-              (null (ende-chat--work-ancestor document headline))))
-       (ende-chat--document-headlines document)))))
+       (lambda (headline) (ende-chat--final-reply-headline-p document headline))
+       (ende-chat--request-headlines document request-id)))))
 
 (defun ende-chat--transcript-suffix (job transcript frontier)
   "Return only TRANSCRIPT's sections after JOB's durable FRONTIER.
@@ -3604,24 +3589,10 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                                                 (ende-chat--build-document)
                                               (ende-chat--build-document-in-region
                                                inserted-start inserted-end)))
-				   (updated-headlines
-                                    (ende-chat--document-headlines updated))
 				   (updated-work
                                     (car (ende-chat--request-work-sections
                                           updated request-id)))
-				   (replies
-                                    (cl-remove-if-not
-                                     (lambda (headline)
-                                       (and (equal
-                                             (org-element-property :raw-value headline)
-                                             "Agent: Reply")
-                                            (equal
-                                             (ende-chat--property
-                                              updated headline :request-id)
-                                             request-id)
-                                            (null (ende-chat--work-ancestor
-						   updated headline))))
-                                     updated-headlines))
+				   (replies (ende-chat--request-final-replies updated request-id))
 				   (reasoning
                                     (cl-remove-if-not
                                      (lambda (headline)
@@ -3632,7 +3603,7 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                                              (ende-chat--property
                                               updated headline :reasoning-for)
                                              request-id)))
-                                     updated-headlines))
+                                     (ende-chat--document-headlines updated)))
 				   (reply (car replies)))
                               (ende-chat--validate-generated-work-section
                                updated updated-work)
@@ -3640,9 +3611,6 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
 					   (equal (ende-chat--property
 						   updated reply :role)
 						  "assistant")
-					   (equal (ende-chat--property
-						   updated reply :request-id)
-						  request-id)
 					   (equal (ende-chat--property
 						   updated reply :reply-to)
 						  question-id)
