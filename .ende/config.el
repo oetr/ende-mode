@@ -34,6 +34,11 @@
 (tools spawn_agent)
 
 (agent-config worker
+	      (models ("gpt-6.2-sol" :reasoning-effort "max"
+		                     :purpose "Use for complex tasks. Describe the task normally. Use for code reviews, ")
+		      ("gpt-6-luna" :reasoning-effort "max"
+		                    :purpose "Use for very straightforward tasks. This agent needs very detailed and well-detailed instructions to be successful.")
+		      :provider openai-codex)
 	      (root ".")
 	      (tools read-only  write-only)
 	      (set-tool-resources read-only write-only 
@@ -46,9 +51,9 @@
 	       (:prefix-args "make" "check")
 	       (:prefix-args "make" "test")
 	       ;; gh
-	       (:prefix-args "gh" "pr" "create")
+	       ;;(:prefix-args "gh" "pr" "create")
 	       (:prefix-args "gh" "pr" "view")
-	       (:prefix-args "gh" "pr" "merge")
+	       ;;(:prefix-args "gh" "pr" "merge")
 	       (:prefix-args "gh" "run" "view")
 	       )
 
