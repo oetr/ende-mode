@@ -723,9 +723,8 @@ around rendered chat sections, not arbitrary text slices."
 
 (defun ende-chat--collect-section-exclusions (document)
   "Collect host-metadata ranges for every headline in DOCUMENT."
-  (let* ((tree (ende-chat--document-tree document))
-         (exclusions (ende-chat--document-exclusions document))
-         (removed-drawers (make-hash-table :test #'eq)))
+  (let ((tree (ende-chat--document-tree document))
+        (exclusions (ende-chat--document-exclusions document)))
     (maphash
      (lambda (node blocks)
        (when (eq (org-element-type node) 'headline)
@@ -737,14 +736,17 @@ around rendered chat sections, not arbitrary text slices."
     (org-element-map
      tree 'property-drawer
      (lambda (drawer)
-       (let ((properties (org-element-map drawer 'node-property #'identity))
-             (headline (ende-chat--lineage-headline drawer)))
-         (when (and headline (cl-every #'ende-chat--reserved-property-p properties))
-           (puthash drawer t removed-drawers)
-           (ende-chat--add-section-exclusion
-            exclusions headline
-            (org-element-property :begin drawer)
-            (org-element-property :end drawer)))))
+       (when-let* ((headline (ende-chat--lineage-headline drawer)))
+         (let (reserved has-custom)
+           ;; Org only parses node properties as direct property-drawer children.
+           (dolist (property (org-element-contents drawer))
+             (if (ende-chat--reserved-property-p property)
+                 (push property reserved)
+               (setq has-custom t)))
+           (dolist (element (if has-custom reserved (list drawer)))
+             (ende-chat--add-section-exclusion
+              exclusions headline (org-element-property :begin element)
+              (org-element-property :end element))))))
      nil nil nil)
     (org-element-map
      tree 'drawer
@@ -764,19 +766,6 @@ around rendered chat sections, not arbitrary text slices."
           exclusions (ende-chat--lineage-headline element)
           (org-element-property :begin element)
           (org-element-property :end element))))
-     nil nil nil)
-    (org-element-map
-     tree 'node-property
-     (lambda (element)
-       (let* ((headline (ende-chat--lineage-headline element))
-              (drawer (org-element-lineage element '(property-drawer) t)))
-         (when (and headline
-                    (ende-chat--reserved-property-p element)
-                    (not (gethash drawer removed-drawers)))
-           (ende-chat--add-section-exclusion
-            exclusions headline
-            (org-element-property :begin element)
-            (org-element-property :end element)))))
      nil nil nil)
     document))
 
