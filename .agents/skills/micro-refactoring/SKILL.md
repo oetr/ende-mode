@@ -1,15 +1,31 @@
 ---
 name: micro-refactoring
-description: Use for a read-only micro-refactoring or cleanup review of named files or a random source file. Recommend small changes that clarify code, remove obsolete compatibility paths, or improve efficiency without changing current user-facing behavior.
+description: Use for a micro-refactoring or cleanup review of named files or when asked to pick a source file to review. Recommend small behavior-preserving improvements without editing source, and record completed reviews in shared project history.
 ---
 
 # Micro-refactoring review
 
-Review the requested files for opportunities to improve their internal design. If no file is named, choose one at random from the project-maintained source files you can list and read. Exclude generated or vendored files, build outputs, and lockfiles. Name the selected file in the opening assessment. If no suitable file is accessible, ask for a target instead. Follow related callers, data producers, and tests as needed to check a finding; a random-file review need not become a project-wide audit.
+Review the files the user names, even if their current versions have already been reviewed. Stay within those targets. If no file is named, use the selection procedure below. Follow callers, data producers, and tests as needed to check a finding; reading a file for context does not count as reviewing it.
 
 The goal is to find **micro-level and modest macro-level improvements** that make the code easier to read, understand, maintain, extend, and, where relevant, more efficient.
 
 Do not redesign the application or propose a different product architecture. Work primarily with the code and responsibilities already present in these files.
+
+## Shared review history
+
+Use the Git-tracked `.agents/skills/micro-refactoring/review-history.jsonl`. It starts empty. After each completed target review, append one JSON object on its own line with these fields:
+
+- `path`: project-relative path, as returned by the file listing.
+- `digest`: the full on-disk content digest from `read_file` for the version actually reviewed, not a commit ID or timestamp.
+- `outcome`: `clean` if nothing is worth recommending, otherwise `findings`. This records a review, not an applied change.
+
+Record named targets too. Never mark an unreadable, partially reviewed, or merely consulted file as covered. If the contents change between reads, don't record a review assembled from different versions. The history is the only file a review may write, and only with permission. Preserve existing entries; if an update fails, report what was not saved. Do not reset the history or commit on the user's behalf.
+
+## Choosing a target when none is named
+
+1. **Exclude covered versions.** List the project-maintained source files you can read. Exclude generated or vendored files, build outputs, lockfiles, and the history itself. Read the complete history and compare it to the current on-disk digests from `list_project_files` with metadata or `file_info`. Skip a `(path, digest)` pair recorded with either outcome. A new path or new file contents can qualify; unrelated commits do not affect coverage. If history cannot be read reliably, say so rather than treating it as empty. Split a truncated listing by directory or glob before declaring coverage complete.
+2. **Rank the remaining files, highest first.** Count distinct touches per file across the last 20 non-merge commits that touched project-maintained source. Count a saved working-tree change (staged, unstaged, or new) as one extra touch total. If Git history is unavailable or not permitted, omit this signal; don't infer it from checkout timestamps. Break activity ties by the number of distinct other project modules importing or calling the file's code, using observable references rather than raw match counts. Break remaining ties by on-disk line count, larger first. Pick randomly only among exact ties. These signals order the candidates; none is a reason to exclude a file or invent a finding.
+3. **Review in that order, without a file-count limit.** After a `clean` review, record it and immediately try the next candidate in the same request. Stop at the first target with worthwhile findings, record it, and give its normal review, naming the file in the opening assessment. If no eligible version remains, report exhaustion rather than recycling files or lowering the bar. Distinguish what was covered from anything you could not list or review; if no source is accessible, ask for a target.
 
 ## What to examine
 
