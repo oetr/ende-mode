@@ -1129,46 +1129,6 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
    (lambda (headline) (ende-chat--work-section-p document headline))
    (ende-chat--request-headlines document request-id)))
 
-(defun ende-chat--newest-tool-execution-in-history
-    (document request-id include-name-p)
-  "Return the newest stored execution referenced by REQUEST-ID's Org history.
-INCLUDE-NAME-P, when non-nil, selects candidates by their Org tool name.
-The returned semantic execution includes :result-reference-present-p, which
-reflects Org history rather than the existence of a stored result payload."
-  (let ((works (reverse (ende-chat--request-work-sections document request-id)))
-        selected)
-    (while (and works (not selected))
-      (let* ((children (ende-chat--children document (pop works)))
-             (results (cl-remove-if-not
-                       (lambda (headline)
-                         (ende-chat--tool-result-protocol-p document headline))
-                       children))
-             (calls (reverse
-                     (cl-remove-if-not
-                      (lambda (headline)
-                        (ende-chat--tool-call-protocol-p document headline))
-                      children))))
-        (while (and calls (not selected))
-          (let* ((call (pop calls))
-                 (name (ende-chat--property document call :tool-name)))
-            (when (or (null include-name-p) (funcall include-name-p name))
-              (let* ((execution-id
-                      (ende-chat--property document call :tool-execution-id))
-                     (execution
-                      (ende-tool-store-load-execution execution-id))
-                     (result-reference
-                      (cl-find-if
-                       (lambda (headline)
-                         (equal execution-id
-                                (ende-chat--property
-                                 document headline :tool-execution-id)))
-                       results)))
-                (setq selected (plist-put execution :history-name name))
-                (setq selected
-                      (plist-put selected :result-reference-present-p
-                                 (and result-reference t)))))))))
-    selected))
-
 (defun ende-chat--work-ancestor (document headline)
   "Return HEADLINE's generated Agent: Work ancestor, if any."
   (let ((parent (ende-chat--parent document headline)))
