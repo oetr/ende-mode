@@ -2,3 +2,4 @@
 {"path":"lisp/ende-chat.el","digest":"434683c34d1482a000614df84fe302365cfd88c170501638eb29c9a6d2a53ade","outcome":"findings"}
 {"path":"lisp/ende-chat.el","digest":"c416b921de6bddb93aad0ad97d21a87d95510d1fe0b2eff943a00edba79d1f50","outcome":"findings"}
 {"path":"lisp/ende-content.el","digest":"4922006066e7589e76069a5f9c8c7d97248f3dfe6d5e92c30f108bd131aec6eb","outcome":"findings"}
+{"path":"tests/ende-chat-actions-test.el","digest":"827d854aa485249b512140c42bf8eb011299028fe45b543c3083c0dc5b919b11","outcome":"findings"}
