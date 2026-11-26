@@ -1976,8 +1976,7 @@ The snapshot is valid only for this running job, generation and source input."
                                                                               (plist-get sources :cap))
                                                    :request-id)
                                request-id)))
-               :identity (list canonical retained sources)
-               :stamp (ende-chat--context-stamp job)))))))
+               :identity (list canonical retained sources)))))))
 
 (defun ende-chat--compaction-fence-text (snapshot summary &optional sources)
   "Render SNAPSHOT's prospective SUMMARY fence, optionally with SOURCES."
