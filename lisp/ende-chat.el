@@ -4931,12 +4931,8 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
         :source-fence (ende-chat--context-fence-p document question)))
 
 (defun ende-chat--enqueue (document question profile &optional compact)
-  "Queue QUESTION in DOCUMENT using PROFILE.
+  "Queue QUESTION using PROFILE.  QUESTION must be a headline from DOCUMENT.
 COMPACT requests a context fence and archives the instruction section."
-  (setq question (or (cl-find (org-element-property :begin question)
-                              (ende-chat--document-headlines document)
-                              :key (lambda (h) (org-element-property :begin h)))
-                     question))
   (let* ((selected-profile
           (or profile (ende-provider-profile-for-buffer (current-buffer) t)))
          (data (if compact

@@ -1294,10 +1294,9 @@
            "* Other\n** Question\nKeep this pending.\n"
            (org-mode)
            (ende-test--chat-goto "** Question")
-           (let* ((job (ende-chat--enqueue
-                        (ende-chat--build-document)
-                        (ende-chat--headline-at-point
-                         (ende-chat--build-document)) nil))
+           (let* ((document (ende-chat--build-document))
+                  (question (ende-chat--headline-at-point document))
+                  (job (ende-chat--enqueue document question nil))
                   (before (buffer-string))
                   (inspection-buffer nil))
              (cl-letf (((symbol-function 'completing-read)
