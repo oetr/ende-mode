@@ -244,8 +244,8 @@ Check containment even when intermediate directories are symlinks."
               (setq offset end))))))
       (error "JPEG has no supported frame header"))))
 
-(defun ende-artifact--local-name (path)
-  "Expand local PATH against the source Org file without accessing the target."
+(defun ende-artifact--local-path (path)
+  "Resolve local PATH against the source Org file and check readability."
   (when (or (file-remote-p path)
             (and buffer-file-name (file-remote-p buffer-file-name)
                  (not (file-name-absolute-p path))))
@@ -257,11 +257,6 @@ Check containment even when intermediate directories are symlinks."
                              (file-name-directory buffer-file-name)))))
     (when (file-remote-p absolute)
       (error "Remote file attachments are unsupported: %s" path))
-    absolute))
-
-(defun ende-artifact--local-path (path)
-  "Resolve local PATH against the source Org file and check readability."
-  (let ((absolute (ende-artifact--local-name path)))
     (unless (and (file-regular-p absolute) (file-readable-p absolute))
       (error "Attachment is not a readable regular local file: %s" path))
     (file-truename absolute)))
@@ -327,11 +322,10 @@ Check containment even when intermediate directories are symlinks."
   '(("png" . "image/png") ("jpg" . "image/jpeg")
     ("jpeg" . "image/jpeg") ("svg" . "image/svg+xml")))
 
-(defun ende-artifact--image-media (path &optional noerror)
-  "Return PATH's supported image media type without reading its contents.
-If unsupported, return nil when NOERROR is non-nil, otherwise signal an error."
+(defun ende-artifact--image-media (path)
+  "Return PATH's supported image media type without reading its contents."
   (or (cdr (assoc (downcase (or (file-name-extension path) "")) ende-artifact--image-media-types))
-      (unless noerror (error "Unsupported image format: %s" path))))
+      (error "Unsupported image format: %s" path)))
 
 (defun ende-artifact--validate-image (path bytes)
   "Validate image BYTES for PATH and return path-based metadata."
@@ -410,15 +404,6 @@ If unsupported, return nil when NOERROR is non-nil, otherwise signal an error."
 (defun ende-artifact--load-image (path &optional expected)
   "Load PATH through the shared cache, optionally requiring EXPECTED media type."
   (copy-sequence (plist-get (ende-artifact--image-entry path expected) :info)))
-
-(defun ende-artifact-snapshot (path &optional expected)
-  "Capture validated original PATH as (PATH MEDIA BYTES), checking EXPECTED.
-Do not rasterize SVG or depend on the source remaining present."
-  (let* ((entry (ende-artifact--image-entry path expected))
-         (info (plist-get entry :info)) (path (plist-get info :path))
-         (bytes (or (plist-get entry :data) (ende-artifact--read-bytes path))))
-    (ende-artifact--check-signature path (plist-get entry :signature))
-    (list path (plist-get info :media-type) bytes)))
 
 (defun ende-artifact--image-data (path &optional expected)
   "Return validated raster bytes for PATH and EXPECTED at the provider boundary."
@@ -743,9 +728,6 @@ ATTACHMENTS includes ordinary user file links.  No files are read or written."
       (:text (ende-artifact--text-part path (plist-get source :target) signature))
       (_ (error "Unsupported attachment source")))))
 
-(defvar ende-artifact--record-image-link nil
-  "Optional function to capture a link target and its resolved image path.")
-
 (defun ende-artifact-content (text &optional resolve-file defer-threshold)
   "Read safe TEXT into ordered parts without altering its source.
 Explicit references use their file link; RESOLVE-FILE enables user attachments.
@@ -771,10 +753,7 @@ DEFER-THRESHOLD captures images and larger text files for worker validation."
                     (if (and defer-threshold (> (nth 1 signature) defer-threshold))
                         (list :type :source :kind :text :path path :target target
                               :signature signature)
-                      (ende-artifact--text-part path target signature))))))
-        (when-let* ((record ende-artifact--record-image-link) (part (plist-get reference :part))
-                    ((or (eq (plist-get part :type) :image) (eq (plist-get part :kind) :image))))
-          (funcall record target (plist-get part :path)))))
+                      (ende-artifact--text-part path target signature))))))))
     (if references (ende-artifact--parts text references) text)))
 
 (defun ende-artifact-prepare-text (text storage org-file &optional artifacts)

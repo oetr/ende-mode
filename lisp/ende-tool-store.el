@@ -185,24 +185,6 @@ FILENAME defaults to the current buffer's effective store."
                 (sqlite-close database)
               (ende-file-protect-sqlite filename))))))))
 
-(defvar ende-tool-store--captured-records nil
-  "Dynamically scoped table of raw records needed for a durable snapshot.")
-
-(defun ende-tool-store-capture (function)
-  "Call FUNCTION in a replay scope, returning (VALUE RECORDS).
-Capture only records actually read.  Unlike best-effort chat replay, a
-missing referenced payload is an error when building a durable archive."
-  (let ((ende-tool-store--captured-records (make-hash-table :test #'equal)))
-    (list (ende-tool-store-call-with-replay function)
-          (hash-table-values ende-tool-store--captured-records))))
-
-(defun ende-tool-store--capture (id kind payload &optional provider item-kind)
-  "Optionally archive ID's KIND and PAYLOAD with its PROVIDER and ITEM-KIND."
-  (when ende-tool-store--captured-records
-    (unless payload (user-error "Missing referenced %s payload for %s" kind id))
-    (puthash (cons id kind) (list id kind provider item-kind payload) ende-tool-store--captured-records))
-  payload)
-
 (defun ende-tool-store-put (execution-id kind payload &optional filename)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
@@ -230,14 +212,12 @@ missing referenced payload is an error when building a durable archive."
   "Return EXECUTION-ID's KIND payload from FILENAME, or nil if absent."
   (unless (and (stringp execution-id) (member kind '(request result)))
     (error "Invalid tool payload identity"))
-  (let ((type (symbol-name kind)))
-    (ende-tool-store--capture
-     execution-id type
-     (ende-tool-store--call-with-database
-      nil (lambda (database)
-            (caar (sqlite-select database
-                                 "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = ?"
-                                 (vector execution-id type)))) filename))))
+  (ende-tool-store--call-with-database
+   nil (lambda (database)
+         (caar (sqlite-select database
+                              "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = ?"
+                              (vector execution-id (symbol-name kind)))))
+   filename))
 
 (defun ende-tool-store--encode-payload (&rest fields)
   "Encode string-keyed FIELDS as the existing durable JSON representation."
@@ -402,7 +382,6 @@ Return nil if the database or item is missing."
                   "SELECT provider, kind, payload FROM protocol_items WHERE id = ?"
                   (vector id))))
           filename)))
-    (ende-tool-store--capture id "protocol" (nth 2 record) (car record) (nth 1 record))
     (when record
       (let ((stored-provider (nth 0 record))
             (stored-kind (nth 1 record))

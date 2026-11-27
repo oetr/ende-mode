@@ -32,25 +32,6 @@
   "Return FILENAME and its SQLite auxiliary filenames."
   (mapcar (lambda (suffix) (concat filename suffix)) '("" "-wal" "-shm" "-journal")))
 
-(defun ende-file-check-private-directory (directory boundary)
-  "Validate existing components from BOUNDARY through DIRECTORY, inclusive.
-Both names must be absolute local paths.  Do not follow links below the
-boundary, create directories, or repair unsafe permissions."
-  (let ((dir (directory-file-name (expand-file-name directory)))
-        (base (directory-file-name (expand-file-name boundary))))
-    (unless (string-prefix-p (file-name-as-directory base) (file-name-as-directory dir)
-                             (file-name-case-insensitive-p base))
-      (user-error "Keep private storage inside %s; relocate unsafe storage" base))
-    (while dir
-      (when-let* ((attrs (file-attributes dir 'integer)))
-        (unless (and (eq t (file-attribute-type attrs))
-                     (or (memq system-type '(ms-dos windows-nt))
-                         (and (equal (file-attribute-user-id attrs) (user-uid))
-                              (= (file-modes dir) #o700))))
-          (user-error "Expected a user-owned private directory (0700) at %s; relocate unsafe storage" dir)))
-      (setq dir (when (> (length dir) (length base))
-                  (directory-file-name (file-name-directory dir)))))))
-
 (defun ende-file--set-modes (file modes &optional check-only)
   "Ensure FILE has MODES without following a symbolic link.
 With CHECK-ONLY, never change permissions to enforce them."
