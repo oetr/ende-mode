@@ -56,10 +56,6 @@
 (defvar ende-chat-config--import-bytes-left 0
   "Remaining source budget for the current resolution.")
 
-(defvar ende-chat-config--check-input nil
-  "Optional pre-read check of a selected local filename and its truename.
-Factory inspection binds this; ordinary chat imports have no factory store.")
-
 (defun ende-chat-config--location (form)
   "Describe FORM's source and inclusion chain."
   (mapconcat
@@ -378,7 +374,6 @@ PARENT identifies the importing form, if any."
           (when (>= (length stack) ende-chat-config--max-import-depth)
             (ende-chat-config--error "config import depth exceeds %d"
                                      ende-chat-config--max-import-depth))
-          (when ende-chat-config--check-input (funcall ende-chat-config--check-input named file))
           (ende-chat-config--expand-body
            (ende-chat-config--read-config-file file)
            ;; Cycles use canonical identities; a relative import uses the
@@ -757,47 +752,11 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                      tool (delete-dups (append current grants)) assignments)))))
         (plist-put configuration :grants assignments)))))
 
-(defconst ende-chat-config--factory-forms
-  '(factory factory-role factory-delivery factory-start-ref factory-pr-target))
-
-(defun ende-chat-config--factory-form (form configuration)
-  "Apply a scoped factory declaration FORM to CONFIGURATION."
-  (let ((settings (plist-get configuration :factory))
-        (value (cadr form)))
-    (pcase (car form)
-      ('factory
-       (unless (and value (= (length form) 2))
-         (ende-chat-config--error "factory expects one registered factory name"))
-       (setf (plist-get settings :name) (ende-chat-config--name value "factory")))
-      ('factory-role
-       (unless (and (= (length form) 3) (memq value '(schedule work review))
-                    (nth 2 form))
-         (ende-chat-config--error
-          "factory-role expects schedule, work or review and an agent-config name; got %S" form))
-       (setf (plist-get settings :roles)
-             (ende-chat-config--put value (ende-chat-config--name (nth 2 form) "agent config")
-                                    (plist-get settings :roles))
-             (alist-get value (plist-get configuration :factory-role-sources)) ende-chat-config--current-form))
-      ('factory-delivery
-       (unless (and (= (length form) 2) (memq value '(git none)))
-         (ende-chat-config--error "factory-delivery expects git or none"))
-       (setf (plist-get settings :delivery) value))
-      ((or 'factory-start-ref 'factory-pr-target)
-       (unless (and (= (length form) 2) (stringp value) (not (string-blank-p value))
-                    (not (string-match-p "[[:cntrl:]]" value)))
-         (ende-chat-config--error "%s expects one nonblank Git ref string" (car form)))
-       (setq settings (plist-put settings (if (eq (car form) 'factory-start-ref)
-                                             :start-ref :pr-target) value))))
-    (plist-put configuration :factory settings)))
-
 (defun ende-chat-config--apply-form (form configuration role)
   "Apply supported operation FORM to CONFIGURATION for ROLE, or an Org scope."
   (unless (ende-chat-config--proper-list-p form)
     (ende-chat-config--error "configuration form must be a list: %S" form))
   (pcase (car form)
-    ((pred (lambda (op) (memq op ende-chat-config--factory-forms)))
-     (when role (ende-chat-config--error "%s belongs outside agent-config" (car form)))
-     (ende-chat-config--factory-form form configuration))
     ('root
      (unless (and (= (length form) 2) (stringp (cadr form)))
        (ende-chat-config--error "root expects one path string"))
@@ -901,10 +860,9 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
   (let* ((form (ende-chat-config--form-value source))
          (operation (car form))
          (key (pcase operation
-                ((or 'group 'resource 'agent-config 'factory-role)
+                ((or 'group 'resource 'agent-config)
                  (cons operation (cadr form)))
-                ((or 'factory 'factory-delivery 'factory-start-ref 'factory-pr-target
-                     'root 'skills 'podman-image 'spawn-agent-config 'purpose
+                ((or 'root 'skills 'podman-image 'spawn-agent-config 'purpose
                      'restrict-host-commands 'models)
                  operation))))
     (when (and role (memq operation '(purpose provider model models)))
@@ -1074,24 +1032,6 @@ Copy only group and resource definitions from VISIBLE."
   (when (memq 'spawn_agent (plist-get policy :active-tools))
     (plist-get policy :spawn-roles)))
 
-(defun ende-chat-config-grant-identities (policy)
-  "Return storage-safe grant identities for normalized POLICY.
-Never include literal command rules, paths or resource definitions."
-  (let ((tools (ende-chat-config--capability-set (plist-get policy :active-tools)))
-        (assignments (plist-get policy :tool-resources))
-        (commands (plist-get policy :host-command-policy)))
-    (append
-     (list :tools tools
-           :grants (cl-loop for tool in tools for grant = (assq tool assignments)
-                            when grant collect
-                            (cons tool (ende-chat-config--capability-set (cdr grant)))))
-     (when (memq 'run_host_command tools)
-       (list :host-commands (if (and (listp commands) (plist-get commands :restricted))
-                                'allowlist 'unrestricted)))
-     (when-let* ((roles (ende-chat-config-spawn-roles policy)))
-       ;; Preserve the storage spelling of existing single-role registrations.
-       (list :spawn-agent-config (if (cdr roles) roles (car roles)))))))
-
 (defun ende-chat-config-reachable-agents (policy registry)
   "Return entries of REGISTRY reachable from POLICY by active delegation.
 Visit each role once, including across branches, shared delegates and cycles."
@@ -1141,16 +1081,17 @@ With INFERENCE, include explicit provider and effort settings in model choices."
 
 (defun ende-chat-config--capability-policy (policy)
   "Return whitelisted capability data for POLICY."
-  (let* ((identities (ende-chat-config-grant-identities policy))
-         (tools (plist-get identities :tools))
-         (commands (plist-get policy :host-command-policy))
-         groups referenced)
-    (dolist (grant (plist-get identities :grants))
-      (let* ((names (cdr grant)) (group (assoc names groups)))
-        (if group
-            (push (car grant) (cdr group))
-          (push (list names (car grant)) groups))
-        (setq referenced (append names referenced))))
+  (let ((tools (ende-chat-config--capability-set (plist-get policy :active-tools)))
+        (commands (plist-get policy :host-command-policy))
+        groups referenced)
+    (dolist (tool tools)
+      (when-let* ((grant (assq tool (plist-get policy :tool-resources))))
+        (let* ((names (ende-chat-config--capability-set (cdr grant)))
+               (group (assoc names groups)))
+          (if group
+              (push tool (cdr group))
+            (push (list names tool) groups))
+          (setq referenced (append names referenced)))))
     `((tools ,@tools)
       ,@(ende-chat-config--capability-description policy t)
       ,@(when (plist-get policy :root)
@@ -1163,9 +1104,9 @@ With INFERENCE, include explicit provider and effort settings in model choices."
       (resources ,@(mapcar (lambda (name)
                              (ende-chat-config--capability-resource name policy))
                            (ende-chat-config--capability-set referenced)))
-      ,@(when-let* ((mode (plist-get identities :host-commands)))
+      ,@(when (memq 'run_host_command tools)
           (list
-           (if (eq mode 'allowlist)
+           (if (and (listp commands) (plist-get commands :restricted))
                `(host-commands allowlist
                                (open ,@(ende-chat-config--capability-set
                                         (plist-get commands :open)))
@@ -1276,18 +1217,7 @@ Optionally reuse TREE's BLOCKS-BY-NODE index."
          (registry (ende-chat-config--agent-registry definitions configuration))
          (policy (ende-chat-config--validate-spawn-roles
                   (ende-chat-config--finalize-policy configuration) (mapcar #'car registry))))
-    (let ((factory (plist-get configuration :factory)))
-      (dolist (role (plist-get factory :roles))
-        (let ((entry (assq (cdr role) registry))
-              (ende-chat-config--current-form (alist-get (car role) (plist-get configuration :factory-role-sources))))
-          (unless entry
-            (ende-chat-config--error "factory-role %s selects unknown agent-config %s"
-                                     (car role) (cdr role)))
-          (when (cdr (plist-get (cdr entry) :models))
-            (ende-chat-config--error "factory-role %s requires one model; agent-config %s offers several"
-                                     (car role) (cdr role)))))
-      (append (list :access-policy policy :registry registry)
-              (when factory (list :factory factory))))))
+    (list :access-policy policy :registry registry)))
 
 (defun ende-chat-config-resolve (tree parent-table headline)
   "Resolve chat tool configuration for HEADLINE in parsed Org TREE.

@@ -990,78 +990,33 @@
       (delete-directory root t)
       (delete-directory child-root t))))
 
-(ert-deftest ende-test/factory-config-inherits-only-ancestry ()
-  (with-temp-buffer
-    (org-mode)
-    (insert (ende-test--chat-config-block
-             '((factory studio) (agent-config builder) (agent-config critic)
-               (factory-role work builder) (factory-pr-target "stable")))
-            "* Parent\n" (ende-test--chat-config-block '((factory-start-ref "v1")))
-            "** Sibling\n" (ende-test--chat-config-block '((factory nope) (factory-pr-target "wrong")))
-            "** Task\n" (ende-test--chat-config-block '((factory-role review critic) (factory-delivery git))))
-    (let* ((doc (ende-chat--build-document))
-           (env (ende-chat-config-resolve-environment
-                 (ende-chat--document-tree doc) (ende-chat--document-parent doc)
-                 (ende-chat--headline-at-point doc)))
-           (settings (plist-get env :factory)))
-      (should (eq (plist-get settings :name) 'studio))
-      (should (equal (plist-get settings :roles) '((review . critic) (work . builder))))
-      (should (equal (plist-get settings :start-ref) "v1"))
-      (should (equal (plist-get settings :pr-target) "stable"))
-      (should (eq (plist-get settings :delivery) 'git)))))
-
-(ert-deftest ende-test/factory-config-diagnoses-invalid-bindings ()
-  (dolist (case '(((factory-role publish writer) "schedule, work or review")
-                  ((factory-role work missing) "work selects unknown agent-config missing")
-                  ((agent-config nested (factory studio)) "factory belongs outside agent-config")))
-    (with-temp-buffer
-      (org-mode)
-      (insert (ende-test--chat-config-block (list (car case))) "* Task\n")
-      (let ((doc (ende-chat--build-document)))
-        (should (string-match-p
-                 (cadr case)
-                 (error-message-string
-                  (should-error
-                   (ende-chat-config-resolve-environment
-                    (ende-chat--document-tree doc) (ende-chat--document-parent doc)
-                    (ende-chat--headline-at-point doc))))))))))
-
 (ert-deftest ende-test/chat-config-inspector-displays-resolved-policy ()
-  (let* ((root (make-temp-file "ende-config-inspector-" t))
-         (ende-factory-store-directory (expand-file-name "state" root))
-         (ende-factory-store-file (expand-file-name "factories.sqlite3" ende-factory-store-directory)))
+  (ende-test--with-project (root)
     (unwind-protect
         (with-temp-buffer
           (org-mode)
-          ;; A user's Emacs directory can itself be a checkout.  With no
-          ;; ledger, ordinary inspection does not require moving it.
-          (make-directory (expand-file-name ".git" root))
-          (setq buffer-file-name (expand-file-name "ordinary.org" root))
           (insert
            (ende-test--chat-config-block
             `((root ,root)
               (group development run_host_command)
-              (tools development)
-              (restrict-host-commands "git" (:fixed-args "make" "test"))))
-           "* Conversation\n** Inspect me\n")
-          (goto-char (point-max))
-          (let* ((document (ende-chat--build-document))
-                 (headline (ende-chat--headline-at-point document))
-                 (expected
-                  (ende-chat-config-resolve
-                   (ende-chat--document-tree document)
-                   (ende-chat--document-parent document) headline)))
+              (tools development)))
+           "* Conversation\n** Inspect me\n"
+           (ende-test--chat-config-block '((restrict-host-commands "git"))))
+          (ende-test--chat-goto "** Inspect me")
+          (org-narrow-to-subtree)
+          (save-window-excursion
             (ende-inspect-config-at-point)
             (with-current-buffer "*ende config*"
               (should (derived-mode-p 'special-mode))
               (should buffer-read-only)
               (goto-char (point-min))
               (search-forward "Ordinary chat:")
-              (should (equal (read (current-buffer)) expected))))
-          (should-not (file-exists-p ende-factory-store-directory))
-          (when (get-buffer "*ende config*")
-            (kill-buffer "*ende config*")))
-      (delete-directory root t))))
+              (let ((policy (read (current-buffer))))
+                (should (memq 'run_host_command (plist-get policy :active-tools)))
+                (should (equal (plist-get policy :host-command-policy)
+                               '(:restricted t :open ("git") :fixed nil)))))))
+      (when (get-buffer "*ende config*")
+        (kill-buffer "*ende config*")))))
 
 (ert-deftest ende-test/chat-config-supports-rootless-typed-url-resources ()
   (let ((tool-name 'ende-test-url-policy-probe)

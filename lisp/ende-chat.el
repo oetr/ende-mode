@@ -248,7 +248,7 @@ assistant role of its enclosing section."
 
 (defconst ende-chat--reserved-properties
   (append (mapcar #'car ende-chat--parsed-property-descriptors)
-          (list ende-org-factory-id-property ende-org-factory-ticket-property ende-org-factory-layout-property ende-chat-model-property
+          (list ende-chat-model-property
                 ende-chat-input-tokens-property
                 ende-chat-output-tokens-property
                 ende-chat-cached-tokens-property
@@ -2322,11 +2322,9 @@ reference would obscure the inherited source at the reply destination."
         (special-mode)))
     (pop-to-buffer buffer)))
 
-(declare-function ende-factory-describe-submission "ende-factory" ())
-
 ;;;###autoload
 (defun ende-inspect-config-at-point ()
-  "Show ordinary chat and factory submission configuration independently."
+  "Show the effective chat policy at the current Org heading."
   (interactive)
   (let* ((ordinary (condition-case err
                        (org-with-wide-buffer
@@ -2334,14 +2332,11 @@ reference would obscure the inherited source at the reply destination."
                                (env (ende-chat--environment doc (ende-chat--headline-at-point doc))))
                           (pp-to-string (plist-get env :access-policy))))
                      (error (error-message-string err))))
-         (factory (condition-case err
-                      (progn (require 'ende-factory) (ende-factory-describe-submission))
-                    (error (error-message-string err))))
          (buffer (get-buffer-create "*ende config*")))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert "Ordinary chat:\n" ordinary "\nFactory submission:\n" factory "\n")
+        (insert "Ordinary chat:\n" ordinary "\n")
         (special-mode)))
     (pop-to-buffer buffer)))
 
