@@ -95,7 +95,7 @@ By default, no project, web, or command tools are enabled; the progress tool rem
 Decide which tools and files an agent can use.
 For example, put this block in an Org chat file at your project root to allow searching and reading any Python file in the project without allowing edits or commands:
 
-#+begin_src org
+#+begin_src elisp
   ,#+begin_ende
   (root ".")
   (clear-tools)
@@ -115,14 +115,14 @@ Here, ~resource~ defines the allowed files, ~tools~ enables actions, and ~set-to
 
 Add these forms inside the same block to allow edits to the permitted files:
 
-#+begin_src org
+#+begin_src elisp
   (tools edit_file)
   (set-tool-resources edit_file :resources source)
 #+end_src
 
 ~edit_file~ changes files on disk, not unsaved visiting buffers. To allow fetching a particular documentation site, add:
 
-#+begin_src org
+#+begin_src elisp
   (resource docs :type url (include "https://docs.python.org/3/**"))
   (tools web_fetch)
   (set-tool-resources web_fetch :resources docs)
@@ -130,7 +130,7 @@ Add these forms inside the same block to allow edits to the permitted files:
 
 For a specific host command, enable it and give it an exact allowlist:
 
-#+begin_src org
+#+begin_src elisp
   (tools run_host_command)
   (restrict-host-commands (:fixed-args "git" "status" "--short"))
 #+end_src
@@ -139,7 +139,7 @@ Host commands run with Emacs's permissions and are not confined by file resource
 
 For builds and tests, you can instead grant a disposable sandbox. For sandbox-only commands, omit the host-command forms above. Add these forms, replacing the image placeholder with a locally available image and its SHA-256 digest:
 
-#+begin_src org
+#+begin_src elisp
   (resource build-files :type file (include "*.py") (include "Makefile"))
   (podman-image "your-image@sha256:YOUR-64-HEX-DIGEST")
   (tools run_sandbox_command)
@@ -154,7 +154,7 @@ To reuse a policy, save its forms in a local file and use ~(config ".ende/read-o
 
 You can also add a read-only reviewer to the example above:
 
-#+begin_src org
+#+begin_src elisp
   (agent-config reviewer
     (purpose "Review Python code without editing it.")
     (root ".")
