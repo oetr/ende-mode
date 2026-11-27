@@ -12,6 +12,7 @@
 	  (include "Makefile")
 	  (include "Containerfile")
 	  (include "LICENSE")
+	  (include "README.org")
 	  (include ".agents/skills/*")
 	  ;;(include "sandbox-tmp/*")
 	  (exclude ".ende/*"))
