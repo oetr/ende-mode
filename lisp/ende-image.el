@@ -434,8 +434,9 @@ CURRENT-P optionally rejects stale worker results before publication."
  'generate_image
  "Generate one or more images from a prompt using the user-configured image backend. Sampling options depend on that backend; omitted generation options use server defaults. Caption is optional local presentation metadata, never sent to the backend; an omitted or empty caption means no displayed caption. The result contains artifact filenames in the artifacts array. Emit one #+ENDE_ARTIFACT: FILENAME marker for each image being attached."
  #'ende-image--schema
- #'ende-image--generate :write :no-resource
- '(:requires-root nil :requires-resources nil :async t))
+ #'ende-image--generate
+ '(:resource-kind none :mutates-local t :requires-root nil
+   :requires-resources nil :async t))
 
 (provide 'ende-image)
 ;;; ende-image.el ends here

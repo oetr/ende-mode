@@ -175,24 +175,27 @@ Return non-nil if the originating agent job still accepts reports.")
 
 (define-error 'ende-tool-mutation-failure "Ende mutation failed")
 
-(defun ende-tool-register
-    (name description parameters handler &optional read-only resource-policy options)
+(defun ende-tool-register (name description parameters handler &optional options)
   "Register tool NAME with DESCRIPTION, PARAMETERS, and HANDLER.
 
 PARAMETERS is a JSON schema or a function receiving the resolved access config
-and provider API and returning a schema.  HANDLER receives arguments and a
-canonical project root.  NAME is exposed to model transports as a string.  Pass
-`:write' as READ-ONLY for a local-file-mutating tool.  RESOURCE-POLICY keeps
-the historic `:no-resource' registration form; OPTIONS may specify
-`:resource-kind' (`file', `url', or `none'), `:requires-resources',
-`:requires-root', `:async', `:internal-only', and `:always-available'.
-File and URL tools require resources by default; resource-free tools do not.
+and provider API and returning a schema.  HANDLER receives arguments and the
+canonical project root or nil; async handlers also receive a callback.
+NAME is exposed to model transports as a string.
+
+OPTIONS is a plist.  `:resource-kind' is `file' (the default), `url', or
+`none'.  `:requires-resources' defaults to t for file and URL tools and nil
+for resource-free tools.  `:requires-root' defaults to t independently of
+resource kind.  `:mutates-local', `:async', `:internal-only', and
+`:always-available' default to nil.  Set `:mutates-local' to t for tools
+that mutate local files.
 Always-available tools must be resource-free, rootless, and non-mutating;
 chat configuration cannot disable them."
   (unless (and (symbolp name) (functionp handler))
     (error "invalid ende tool registration: %s" name))
-  (let* ((kind (or (plist-get options :resource-kind)
-                   (if (eq resource-policy :no-resource) 'none 'file)))
+  (unless (plistp options)
+    (error "ende tool options must be a plist: %s" name))
+  (let* ((kind (or (plist-get options :resource-kind) 'file))
          (requires-resources
           (if (plist-member options :requires-resources)
               (plist-get options :requires-resources)
@@ -208,7 +211,7 @@ chat configuration cannot disable them."
                 :async (eq (plist-get options :async) t)
                 :always-available (eq (plist-get options :always-available) t)
                 :internal-only (eq (plist-get options :internal-only) t)
-                :mutates-local (eq read-only :write))))
+                :mutates-local (eq (plist-get options :mutates-local) t))))
     (unless (memq kind '(file url none))
       (error "invalid ende tool resource kind: %s" kind))
     (unless (memq requires-resources '(nil t))
@@ -3137,8 +3140,8 @@ process-group cancellation function with the active Ende job."
                              (:maxLength . ,ende-title-max-length)
                              (:description . "A concise, descriptive task title. Aim for 30–50 characters. Use plain text on one line, without markup or surrounding quotes.")))))
    (:required . ["title"]) (:additionalProperties . :json-false))
- #'ende-tools--generate-title nil :no-resource
- '(:requires-root nil :internal-only t))
+ #'ende-tools--generate-title
+ '(:resource-kind none :requires-root nil :internal-only t))
 
 (ende-tool-register
  'about_thinking
@@ -3161,15 +3164,15 @@ process-group cancellation function with the active Ende job."
                            "1-3 sentences about current activity, progress, or a blocker")))))
   (cons :required '("title" "status"))
   (cons :additionalProperties :json-false))
- #'ende-tools--about-thinking nil :no-resource
- '(:requires-root nil :always-available t))
+ #'ende-tools--about-thinking
+ '(:resource-kind none :requires-root nil :always-available t))
 
 (ende-tool-register
  'project_info
  "Return the current project root and compact source counts."
  ende-tools--empty-object-schema
  (apply-partially #'ende-tools--run-project-tool #'ende-tools--project-info)
- nil :no-resource '(:async t))
+ '(:resource-kind none :async t))
 
 (ende-tool-register
  'list_project_files
@@ -3184,7 +3187,7 @@ process-group cancellation function with the active Ende job."
        (:include_metadata . ((:type . "boolean")))))
    (:additionalProperties . :json-false))
  (apply-partially #'ende-tools--run-project-tool #'ende-tools--list-project-files)
- nil nil '(:async t))
+ '(:async t))
 
 (ende-tool-register
  'file_info
@@ -3230,37 +3233,37 @@ process-group cancellation function with the active Ende job."
  "Search allowed project files on disk. Exactly one search selector is required: query, patterns, or regexp (which uses Emacs regular-expression syntax, not PCRE). Each source line appears once, grouped by file; max_results counts lines and column identifies the first match. Multiline matches belong to their starting line. Use context_before and context_after for extra context, or read_file for more source."
  #'ende-tools--search-project-parameters
  #'ende-tools--search-project-async
- nil nil '(:async t))
+ '(:async t))
 
 (ende-tool-register
  'edit_file
  "Apply exact-anchor edits directly to an authorized disk file without changing visiting buffers."
  #'ende-tools--edit-file-parameters
- #'ende-tools--edit-file :write)
+ #'ende-tools--edit-file '(:mutates-local t))
 
 (ende-tool-register
  'create_file
  "Create a new authorized file; fail if it exists."
  ende-tools--create-file-schema
- #'ende-tools--create-file :write)
+ #'ende-tools--create-file '(:mutates-local t))
 
 (ende-tool-register
  'delete_file
  "Delete one authorized regular disk file without modifying visiting buffers."
  ende-tools--delete-file-schema
- #'ende-tools--delete-file :write)
+ #'ende-tools--delete-file '(:mutates-local t))
 
 (ende-tool-register
  'apply_patch
  "Apply an exact-context multi-file text patch to paths authorized for apply_patch."
  ende-tools--apply-patch-schema
- #'ende-tools--apply-patch :write)
+ #'ende-tools--apply-patch '(:mutates-local t))
 
 (ende-tool-register
  'web_fetch
  "Fetch bounded textual content from a URL explicitly permitted by this chat."
  ende-tools--web-fetch-schema
- #'ende-tools--web-fetch nil :no-resource
+ #'ende-tools--web-fetch
  '(:resource-kind url :requires-root nil :async t))
 
 (ende-tool-register
@@ -3271,7 +3274,7 @@ process-group cancellation function with the active Ende job."
          "in that workspace; use dedicated project mutation tools for desired "
          "host-project edits.")
  ende-tools--run-sandbox-command-schema
- #'ende-tools--run-sandbox-command nil nil
+ #'ende-tools--run-sandbox-command
  '(:resource-kind file :requires-resources nil :async t))
 
 (ende-tool-register
@@ -3287,13 +3290,13 @@ process-group cancellation function with the active Ende job."
          "snapshot for allowed commands. A prefix (\"make\" \"test\") accepts "
          "program \"make\" with args [\"test\", \"-k\"]. Examples are not permissions.")
  ende-tools--run-host-command-schema
- #'ende-tools--run-host-command nil :no-resource '(:async t))
+ #'ende-tools--run-host-command '(:resource-kind none :async t))
 
 (ende-tool-register
  'copy_from_sandbox
  "Copy one regular file from the job workspace to an independently authorized project path."
  ende-tools--copy-from-sandbox-schema
- #'ende-tools--copy-from-sandbox :write nil '(:async t))
+ #'ende-tools--copy-from-sandbox '(:mutates-local t :async t))
 
 (provide 'ende-tools)
 

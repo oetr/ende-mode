@@ -95,8 +95,8 @@
                       (:id "effect-work" :name "title_test_effect" :arguments "{}")))
                  '(:content "Actual answer")))))))
     (ende-tool-register 'title_test_effect "Test effect" '((:type . "object"))
-                        (lambda (&rest _) (cl-incf effects)) nil :no-resource
-                        '(:requires-root nil))
+                        (lambda (&rest _) (cl-incf effects))
+                        '(:resource-kind none :requires-root nil))
     (unwind-protect
         (with-temp-buffer
           (org-mode)

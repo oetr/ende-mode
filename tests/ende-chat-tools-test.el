@@ -459,7 +459,7 @@
            'ende_test_guidance_tool "Guidance ordering fixture"
            ende-tools--empty-object-schema
            (lambda (_arguments _root callback) (push callback pending))
-           nil :no-resource '(:requires-root nil :async t))
+           '(:resource-kind none :requires-root nil :async t))
           (cl-letf (((symbol-function #'ende-tools-call-async)
                      (lambda (call configuration callback)
                        (push (ende-tools-call-value call :name) executed-tools)

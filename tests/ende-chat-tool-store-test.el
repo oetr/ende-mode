@@ -947,8 +947,8 @@
 (defun ende-test--register-store-boundary-tool (handler)
   "Register a rootless side-effecting tool using HANDLER."
   (ende-tool-register 'ende_test_payload_boundary "Store boundary test tool"
-                      ende-tools--empty-object-schema handler nil :no-resource
-                      '(:requires-root nil)))
+                      ende-tools--empty-object-schema handler
+                      '(:resource-kind none :requires-root nil)))
 
 (ert-deftest ende-test/chat-switching-stores-preserves-context-and-freezes-async-storage ()
   (ende-test--reset)
@@ -963,7 +963,7 @@
     (ende-tool-register
      'ende_test_payload_boundary "Async store test" ende-tools--empty-object-schema
      (lambda (_arguments _root callback) (setq pending callback))
-     nil :no-resource '(:requires-root nil :async t))
+     '(:resource-kind none :requires-root nil :async t))
     (unwind-protect
         (with-temp-buffer
           (org-mode)

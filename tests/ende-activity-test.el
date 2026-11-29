@@ -218,7 +218,7 @@
          (lambda (_arguments _root callback)
            (setq observed-title (ende-job-activity-title job)
                  complete-work callback))
-         nil :no-resource '(:requires-root nil :async t))
+         '(:resource-kind none :requires-root nil :async t))
         (with-temp-buffer
           (org-mode)
           (insert (ende-test--chat-config-block '((tools ende_test_activity_work)))

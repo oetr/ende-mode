@@ -216,8 +216,8 @@ CALLBACK receives the child's final answer and no transcript."
                               (:minLength . 1)))))
    (:required . ["title" "task"])
    (:additionalProperties . :json-false))
- #'ende-agent--spawn-tool nil :no-resource
- '(:requires-root nil :requires-resources nil :async t))
+ #'ende-agent--spawn-tool
+ '(:resource-kind none :requires-root nil :requires-resources nil :async t))
 
 (defun ende-agent--make-child (parent title task &optional role model settlement)
   "Publish PARENT's private child with TITLE, TASK, ROLE, MODEL and SETTLEMENT."

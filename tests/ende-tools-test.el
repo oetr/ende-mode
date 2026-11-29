@@ -119,7 +119,7 @@
     (ende-tool-register
      'ende_test_stale_registration "Stale test tool"
      ende-tools--empty-object-schema
-     (lambda (_arguments _root) nil) nil :no-resource)
+     (lambda (_arguments _root) nil) '(:resource-kind none))
     (should (ende-tool--find 'ende_test_stale_registration))
     (load tools-file)
     (should-not (ende-tool--find 'ende_test_stale_registration))
@@ -941,7 +941,7 @@
        (funcall callback '(:accepted t) nil)
        (funcall callback nil "late failure")
        (error "failure after completion"))
-     nil :no-resource '(:requires-root nil :async t))
+     '(:resource-kind none :requires-root nil :async t))
     (ende-tool-call-async
      'ende_test_async nil nil nil
      (lambda (value)

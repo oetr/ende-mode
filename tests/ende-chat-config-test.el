@@ -1033,7 +1033,7 @@
                    (ende-tools--url-authorized-p
                     (ende-url-normalize
                      (ende-tools--required-string arguments "url")))))
-           nil nil '(:resource-kind url :requires-root nil))
+           '(:resource-kind url :requires-root nil))
           (with-temp-buffer
             (org-mode)
             (insert
@@ -1134,7 +1134,7 @@
           (ende-tool-register
            tool-name "Optional file-resource test tool"
            ende-tools--empty-object-schema
-           (lambda (_arguments _root) '(:ok t)) nil nil
+           (lambda (_arguments _root) '(:ok t))
            '(:resource-kind file :requires-resources nil))
           (should-not
            (ende-tool-requires-resources (ende-tool--find tool-name)))
@@ -1146,7 +1146,7 @@
            (ende-tool-register
             'ende_test_invalid_resource_requirement
             "Invalid resource requirement" ende-tools--empty-object-schema
-            (lambda (_arguments _root) '(:ok t)) nil nil
+            (lambda (_arguments _root) '(:ok t))
             '(:resource-kind none :requires-resources t)))
           (dolist (assignment
                    '(nil
