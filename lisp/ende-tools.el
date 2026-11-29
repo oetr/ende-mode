@@ -2315,12 +2315,6 @@ Return canonical target and root-relative/public path details."
   (ende-tools--apply-change-set-object
    (ende-tools--prepare-edit-file arguments root)))
 
-(defun ende-tools--create-file-path (path root)
-  "Return the canonical authorized creation PATH below project ROOT."
-  (let ((resolved (ende-tools--authorized-mutation-target
-                   path root (list ende-tools--access-tool))))
-    (plist-get resolved :path)))
-
 (defun ende-tools--assert-new-file-path (path root)
   "Signal if PATH already names a filesystem entry."
   (when (or (file-exists-p path) (file-symlink-p path))
@@ -2382,13 +2376,6 @@ No visiting buffer or review state is involved in this operation."
       (delete-region start end)
       (insert replacement)))
   t)
-
-(defun ende-tools--current-change-set-source (change-set)
-  "Resolve the current disk source represented by CHANGE-SET."
-  (ende-tools--resolve-disk-source
-   (list :path (ende-change-set-public-path change-set))
-   (or (ende-change-set-project-root change-set)
-       (ende-change-set-root change-set))))
 
 (defun ende-tools--apply-create-change-set-object (change-set)
   "Apply new-file CHANGE-SET without replacing an existing filesystem entry."
