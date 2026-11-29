@@ -1825,11 +1825,10 @@ Return canonical target and root-relative/public path details."
     (secure-hash 'sha256 (ende-tools--literal-file-bytes path))))
 
 (defun ende-tools--file-current-identity (path)
-  "Return PATH's stable file identifier, or nil if it cannot be read."
-  (condition-case nil
-      (and (file-regular-p path) (not (file-symlink-p path))
-           (file-attribute-file-identifier (file-attributes path)))
-    (error nil)))
+  "Return PATH's stable file identifier if it is a regular non-symlink file."
+  (when (and (file-regular-p path) (not (file-symlink-p path)))
+    (file-attribute-file-identifier
+     (or (file-attributes path) (error "Cannot inspect file identity: %s" path)))))
 
 (defun ende-tools--change-set-result-entry (change-set status)
   "Return a JSON-compatible per-file report for CHANGE-SET and STATUS."
@@ -1846,103 +1845,70 @@ Return canonical target and root-relative/public path details."
 (defvar ende-tools--mutation-retained-recovery nil
   "Absolute recovery filenames that must survive this mutation's cleanup.")
 
-(defun ende-tools--restore-change-set (change-set)
-  "Best-effort rollback for one CHANGE-SET; return its actual-state report."
+(defun ende-tools--rollback-version-p (path digest expected identity)
+  "Whether DIGEST and PATH's file ID match EXPECTED and captured IDENTITY."
+  (and digest (equal digest expected) (car identity)
+       (equal (ende-tools--file-current-identity path) (car identity))))
+
+(defun ende-tools--restore-target (change-set)
+  "Inspect and roll back CHANGE-SET's target; return its status or signal."
   (let* ((path (ende-change-set-absolute-path change-set))
          (exists (or (file-exists-p path) (file-symlink-p path)))
          (operation (ende-change-set-operation change-set))
-         (current-digest (and exists
-                              (ende-tools--file-current-raw-digest path)))
-         (original-p (and exists
-                          (equal current-digest
-                                 (ende-change-set-raw-digest change-set))
-                          (equal (ende-tools--file-current-identity path)
-                                 (car (ende-change-set-identity change-set)))))
-         (new-p (and exists
-                     (equal current-digest
-                            (ende-change-set-prepared-raw-digest change-set))
-                     (equal (ende-tools--file-current-identity path)
-                            (car (ende-change-set-committed-identity change-set)))))
-         (entry (ende-tools--change-set-result-entry change-set "not_applied")))
-    (condition-case caught
-        (cond
-         ((memq operation '(create add))
-          (cond
-           ((not exists) nil)
-           (new-p
-            (let ((delete-by-moving-to-trash nil))
-              (delete-file path))
-            (setq entry
-                  (ende-tools--change-set-result-entry change-set "restored")))
-           (t
-            (setq entry
-                  (ende-tools--change-set-result-entry
-                   change-set "concurrent_change_preserved")))))
-         ((eq operation 'delete)
-          (cond
-           (original-p nil)
-           ((not exists)
-            (let ((bytes (ende-tools--literal-file-bytes
-                          (ende-change-set-recovery-path change-set))))
-              (ende-tools--resolve-mutation-path
-               (ende-change-set-path change-set)
-               (ende-change-set-root change-set)
-               (ende-change-set-strict-path-policy change-set))
-              (ende-tools--write-raw-exclusive
-               path bytes (ende-change-set-file-mode change-set)))
-            (setq entry
-                  (ende-tools--change-set-result-entry change-set "restored")))
-           (t
-            (setq entry
-                  (ende-tools--change-set-result-entry
-                   change-set "concurrent_change_preserved")))))
-         (t
-          (cond
-           (original-p nil)
-           (new-p
-            (let* ((recovery (ende-change-set-recovery-path change-set))
-                   (bytes (ende-tools--literal-file-bytes recovery))
-                   (stage (make-temp-file
-                           (expand-file-name
-                            ".ende-restore-" (file-name-directory path)))))
-              (unwind-protect
-                  (progn
-                    (set-file-modes stage #o600)
-                    (ende-tools--write-private-bytes stage bytes)
-                    (unless (equal current-digest
-                                   (ende-tools--file-current-raw-digest path))
-                      (error "target changed during rollback"))
-                    (rename-file stage path t)
-                    (when (ende-change-set-file-mode change-set)
-                      (set-file-modes path
-                                      (ende-change-set-file-mode change-set)))
-                    (setq entry
-                          (ende-tools--change-set-result-entry
-                           change-set "restored")))
-                (when (file-exists-p stage)
-                  (delete-file stage)))))
-           (t
-            (setq entry
-                  (ende-tools--change-set-result-entry
-                   change-set "concurrent_change_preserved"))))))
-      (error
-       (setq entry (ende-tools--recovery-error-entry change-set caught)))
-      (quit
-       (setq entry (ende-tools--recovery-error-entry change-set caught))))
-    (when-let* ((recovery (ende-change-set-recovery-path change-set)))
-      (if (member (plist-get entry :status)
-                  '("recovery_needed" "concurrent_change_preserved"))
-          (progn
-            (push recovery ende-tools--mutation-retained-recovery)
-            (setq entry
-                  (append entry
-                          (list :recovery_file
-                                (file-relative-name
-                                 recovery (ende-change-set-root change-set))))))
-        (when (file-exists-p recovery)
-          (delete-file recovery))
-        (setf (ende-change-set-recovery-path change-set) nil)))
-    entry))
+         (digest (and exists (ende-tools--file-current-raw-digest path)))
+         (prepared (ende-change-set-prepared-raw-digest change-set))
+         (committed (ende-change-set-committed-identity change-set)))
+    (cond
+     ((memq operation '(create add))
+      (cond
+       ((not exists) "not_applied")
+       ((ende-tools--rollback-version-p path digest prepared committed)
+        (let ((delete-by-moving-to-trash nil)) (delete-file path))
+        "restored")
+       (t "concurrent_change_preserved")))
+     ((ende-tools--rollback-version-p path digest (ende-change-set-raw-digest change-set)
+                                      (ende-change-set-identity change-set))
+      "not_applied")
+     ((eq operation 'delete)
+      (if exists "concurrent_change_preserved"
+        (let ((bytes (ende-tools--literal-file-bytes
+                      (ende-change-set-recovery-path change-set))))
+          (ende-tools--resolve-mutation-path
+           (ende-change-set-path change-set) (ende-change-set-root change-set)
+           (ende-change-set-strict-path-policy change-set))
+          (ende-tools--write-raw-exclusive path bytes (ende-change-set-file-mode change-set)))
+        "restored"))
+     ((ende-tools--rollback-version-p path digest prepared committed)
+      (let* ((bytes (ende-tools--literal-file-bytes (ende-change-set-recovery-path change-set)))
+             (stage (make-temp-file
+                     (expand-file-name ".ende-restore-" (file-name-directory path)))))
+        (unwind-protect
+            (progn
+              (set-file-modes stage #o600)
+              (ende-tools--write-private-bytes stage bytes)
+              (unless (ende-tools--rollback-version-p
+                       path (ende-tools--file-current-raw-digest path) prepared committed)
+                (error "target changed during rollback"))
+              (rename-file stage path t)
+              (when-let* ((mode (ende-change-set-file-mode change-set)))
+                (set-file-modes path mode))
+              "restored")
+          (when (file-exists-p stage) (delete-file stage)))))
+     (t "concurrent_change_preserved"))))
+
+(defun ende-tools--restore-change-set (change-set)
+  "Best-effort rollback for one CHANGE-SET; return its actual-state report."
+  (let ((entry (condition-case caught
+                   (ende-tools--change-set-result-entry
+                    change-set (ende-tools--restore-target change-set))
+                 ((error quit) (ende-tools--recovery-error-entry change-set caught)))))
+    (if-let* ((recovery (ende-change-set-recovery-path change-set))
+              ((member (plist-get entry :status) '("recovery_needed" "concurrent_change_preserved"))))
+        (progn
+          (push recovery ende-tools--mutation-retained-recovery)
+          (append entry (list :recovery_file
+                              (file-relative-name recovery (ende-change-set-root change-set)))))
+      entry)))
 
 (defun ende-tools--rollback-change-sets (change-sets)
   "Roll back attempted CHANGE-SETS in reverse order and return a report."
@@ -1972,7 +1938,7 @@ Return canonical target and root-relative/public path details."
        (setf (ende-change-set-prepared-raw-digest change-set)
              (ende-tools--file-current-raw-digest path)
              (ende-change-set-committed-identity change-set)
-             (list (ende-tools--file-current-identity path))
+             (list (ignore-errors (ende-tools--file-current-identity path)))
              (ende-change-set-state change-set) 'applied))
       ('delete
        (if delete-by-moving-to-trash
