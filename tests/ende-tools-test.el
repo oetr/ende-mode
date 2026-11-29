@@ -136,6 +136,20 @@
                                            (alist-get :function definition)))
                               definitions))))))
 
+(ert-deftest ende-test/tool-registration-requires-boolean-mutates-local ()
+  (let ((ende-tools--registry nil))
+    (cl-flet ((register (&optional options)
+                (ende-tool-register 'custom "Custom tool" ende-tools--empty-object-schema
+                                    #'ignore options)))
+      (should-not (ende-tool-mutates-local (register)))
+      (should-not (ende-tool-mutates-local (register '(:mutates-local nil))))
+      (let ((valid (register '(:mutates-local t))))
+        (should (eq t (ende-tool-mutates-local valid)))
+        (should (string-match-p ":mutates-local"
+                                (error-message-string
+                                 (should-error (register '(:mutates-local :write))))))
+        (should (eq (ende-tool--find 'custom) valid))))))
+
 (defun ende-test--public-tool-schema (definitions name)
   "Return the public generated schema for tool NAME from DEFINITIONS."
   (let* ((definition

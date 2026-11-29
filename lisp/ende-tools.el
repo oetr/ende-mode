@@ -196,6 +196,7 @@ chat configuration cannot disable them."
   (unless (plistp options)
     (error "ende tool options must be a plist: %s" name))
   (let* ((kind (or (plist-get options :resource-kind) 'file))
+         (mutates-local (plist-get options :mutates-local))
          (requires-resources
           (if (plist-member options :requires-resources)
               (plist-get options :requires-resources)
@@ -211,7 +212,9 @@ chat configuration cannot disable them."
                 :async (eq (plist-get options :async) t)
                 :always-available (eq (plist-get options :always-available) t)
                 :internal-only (eq (plist-get options :internal-only) t)
-                :mutates-local (eq (plist-get options :mutates-local) t))))
+                :mutates-local mutates-local)))
+    (unless (booleanp mutates-local)
+      (error "invalid :mutates-local for %s (expected nil or t): %S" name mutates-local))
     (unless (memq kind '(file url none))
       (error "invalid ende tool resource kind: %s" kind))
     (unless (memq requires-resources '(nil t))
