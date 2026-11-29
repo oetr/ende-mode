@@ -2997,6 +2997,7 @@
                 (should (equal (plist-get first-report :status) "restored"))
                 (should (equal (plist-get second-report :status)
                                "not_applied")))
+              (should-not (directory-files root nil "\\`\\.ende-"))
               (dolist (path (list first second))
                 (should (equal (ende-test--disk-text path)
                                "before\nold\n"))))))

@@ -1840,6 +1840,9 @@ Return canonical target and root-relative/public path details."
   (append (ende-tools--change-set-result-entry change-set "recovery_needed")
           (list :recovery_error (error-message-string caught))))
 
+(defvar ende-tools--mutation-retained-recovery nil
+  "Absolute recovery filenames that must survive this mutation's cleanup.")
+
 (defun ende-tools--restore-change-set (change-set)
   "Best-effort rollback for one CHANGE-SET; return its actual-state report."
   (let* ((path (ende-change-set-absolute-path change-set))
@@ -1923,21 +1926,19 @@ Return canonical target and root-relative/public path details."
        (setq entry (ende-tools--recovery-error-entry change-set caught)))
       (quit
        (setq entry (ende-tools--recovery-error-entry change-set caught))))
-    (when (and (ende-change-set-recovery-path change-set)
-               (not (equal (plist-get entry :status) "recovery_needed"))
-               (not (equal (plist-get entry :status)
-                           "concurrent_change_preserved")))
-      (let ((recovery (ende-change-set-recovery-path change-set)))
+    (when-let* ((recovery (ende-change-set-recovery-path change-set)))
+      (if (member (plist-get entry :status)
+                  '("recovery_needed" "concurrent_change_preserved"))
+          (progn
+            (push recovery ende-tools--mutation-retained-recovery)
+            (setq entry
+                  (append entry
+                          (list :recovery_file
+                                (file-relative-name
+                                 recovery (ende-change-set-root change-set))))))
         (when (file-exists-p recovery)
           (delete-file recovery))
         (setf (ende-change-set-recovery-path change-set) nil)))
-    (when (ende-change-set-recovery-path change-set)
-      (setq entry
-            (append entry
-                    (list :recovery_file
-                          (file-relative-name
-                           (ende-change-set-recovery-path change-set)
-                           (ende-change-set-root change-set))))))
     entry))
 
 (defun ende-tools--rollback-change-sets (change-sets)
@@ -1999,26 +2000,10 @@ Return canonical target and root-relative/public path details."
                  (file-exists-p recovery))
         (condition-case nil (delete-file recovery) (error nil))))))
 
-(defvar ende-tools--mutation-retained-recovery nil
-  "Recovery files that must survive mutation cleanup.")
-
 (defun ende-tools--signal-mutation-commit-failure
     (change-sets caught)
   "Roll back CHANGE-SETS and signal a structured failure for CAUGHT."
   (let ((report (ende-tools--rollback-change-sets change-sets)))
-    (dolist (entry (append report nil))
-      (when (plist-get entry :recovery_file)
-        (let ((change-set
-               (cl-find-if
-                (lambda (candidate)
-                  (equal (or (ende-change-set-public-path candidate)
-                             (ende-change-set-path candidate))
-                         (plist-get entry :path)))
-                change-sets)))
-          (push (expand-file-name
-                 (plist-get entry :recovery_file)
-                 (ende-change-set-root change-set))
-                ende-tools--mutation-retained-recovery))))
     (signal 'ende-tool-mutation-failure
             (list (format "mutation commit failed: %s"
                           (error-message-string caught))
