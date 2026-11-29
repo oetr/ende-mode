@@ -57,6 +57,7 @@
 (require 'ende-org)
 (require 'ende-artifact)
 (require 'ende-content)
+(require 'ende-injection)
 (require 'ende-compact)
 (require 'ende-operation)
 (require 'ende-operations)
@@ -273,7 +274,7 @@ assistant role of its enclosing section."
 
 (cl-defstruct (ende-chat--document (:constructor ende-chat--make-document))
   "Parsed Org document and its headline relationships."
-  tree headlines parent children properties requests exclusions config-blocks)
+  tree headlines parent children properties requests exclusions config-blocks injections)
 
 ;;;; Org document model
 
@@ -787,12 +788,37 @@ around rendered chat sections, not arbitrary text slices."
                 (concat org-comment-string " ") "")
             (if tags (concat ":" (mapconcat #'identity tags ":") ":") ""))))
 
+(defun ende-chat--injection-lines (document headline)
+  "Return the file declaration lines owned by HEADLINE, or by the preamble."
+  (gethash headline (or (ende-chat--document-injections document)
+                        (setf (ende-chat--document-injections document)
+                              (ende-injection-keywords (ende-chat--document-tree document))))))
+
+(defun ende-chat--injection-plan (document build)
+  "Call BUILD for selected messages in DOCUMENT, retaining file request slots.
+Put preamble slots before the first retained user task, including after a fence."
+  (let* ((ende-injection--collecting t)
+         (messages (funcall build))
+         (preamble (and (cl-find-if #'ende-content-user-task-p messages)
+                        (cl-mapcan (lambda (line) (ende-injection--slots line nil))
+                                   (ende-chat--injection-lines document nil)))))
+    (ende-content-prepend-source-metadata messages preamble)))
+
 (defun ende-chat--section-text (document headline)
   "Return HEADLINE's own heading and body, without control material."
   (let* ((start (org-element-property :begin headline))
          (end (ende-chat--headline-end document headline))
          (text (buffer-substring-no-properties start end))
          (ranges (ende-chat--section-exclusions document headline start))
+         (lines (ende-chat--injection-lines document headline))
+         (_ (when (and lines (eq (ende-chat--effective-role document headline) 'user)
+                       (not (ende-chat--generated-section-owner document headline)))
+              (dolist (line lines)
+                (let ((begin (- (car line) start)) (finish (- (cadr line) start)))
+                  (if ende-injection--collecting
+                      (put-text-property begin finish 'ende-injection
+                                         (ende-injection--slots line start) text)
+                    (push (cons begin finish) ranges))))))
          (text (ende-chat--remove-ranges text ranges))
          (canonical-title
           (or (equal (ende-chat--property document headline :generated-title) "t")
@@ -808,8 +834,11 @@ around rendered chat sections, not arbitrary text slices."
 (defvar ende-chat--defer-attachments nil)
 
 (defun ende-chat--content (text)
-  "Reconstruct stored image artifacts in chat TEXT."
-  (ende-artifact-content text ende-chat--defer-attachments))
+  "Reconstruct stored images and retain any source-marked file slots in TEXT."
+  (if (and ende-injection--collecting
+           (text-property-not-all 0 (length text) 'ende-injection nil text))
+      (ende-injection-content text ende-chat--defer-attachments)
+    (ende-artifact-content text ende-chat--defer-attachments)))
 
 (defun ende-chat--section-messages
     (document root start end &optional include-p selected-headlines omit-p)
