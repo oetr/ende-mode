@@ -244,8 +244,8 @@ Check containment even when intermediate directories are symlinks."
               (setq offset end))))))
       (error "JPEG has no supported frame header"))))
 
-(defun ende-artifact--local-path (path)
-  "Resolve local PATH against the source Org file and check readability."
+(defun ende-artifact--absolute-path (path)
+  "Expand local PATH against the source Org file without opening it."
   (when (or (file-remote-p path)
             (and buffer-file-name (file-remote-p buffer-file-name)
                  (not (file-name-absolute-p path))))
@@ -257,6 +257,11 @@ Check containment even when intermediate directories are symlinks."
                              (file-name-directory buffer-file-name)))))
     (when (file-remote-p absolute)
       (error "Remote file attachments are unsupported: %s" path))
+    absolute))
+
+(defun ende-artifact--local-path (path)
+  "Resolve PATH to a readable, regular local file."
+  (let ((absolute (ende-artifact--absolute-path path)))
     (unless (and (file-regular-p absolute) (file-readable-p absolute))
       (error "Attachment is not a readable regular local file: %s" path))
     (file-truename absolute)))
@@ -582,21 +587,17 @@ Use a plain file link relative to ORG-FILE, or absolute without ORG-FILE."
                  (string-blank-p (buffer-substring-no-properties end (line-end-position))))
         link))))
 
-(cl-defun ende-artifact--references (text &optional generated attachments)
+(cl-defun ende-artifact--references (text &optional generated)
   "Discover active references in TEXT, using source buffer coordinates.
 GENERATED includes standalone SVG and bare generation-time names.
-ATTACHMENTS includes ordinary user file links.  No files are read or written."
-  ;; Org decides which candidates are active file links, including implicit
-  ;; paths in brackets and plain or angular file+APPLICATION links.
+Ordinary file links are prose.  No files are read or written."
   (let ((case-fold-search t))
-    (unless (or generated (string-match-p (if attachments (rx (or "[[" "file:" "file+" "#+ENDE_ARTIFACT:"))
-                                            (rx "#+ENDE_ARTIFACT:")) text))
+    (unless (or generated (string-match-p (rx "#+ENDE_ARTIFACT:") text))
       (cl-return-from ende-artifact--references nil)))
   (with-temp-buffer
     (org-mode)
     (insert (plist-get (ende-org--blocks text) :parse-content))
-    (let ((tree (org-element-parse-buffer))
-          (consumed (make-hash-table :test #'eql)) references)
+    (let ((tree (org-element-parse-buffer)) references)
       (org-element-map tree 'keyword
         (lambda (element)
           (when (equal (upcase (org-element-property :key element)) "ENDE_ARTIFACT")
@@ -613,7 +614,6 @@ ATTACHMENTS includes ordinary user file links.  No files are read or written."
                     (forward-line 1)))
                 (let ((link (ende-artifact--plain-file-link)))
                   (when link
-                    (puthash (org-element-property :begin link) t consumed)
                     (setq reference
                           (append reference
                                   (list :path (org-link-unescape (org-element-property :path link))
@@ -624,15 +624,6 @@ ATTACHMENTS includes ordinary user file links.  No files are read or written."
                 (while (and (< (point) (point-max)) (looking-at "[ \t]*$"))
                   (forward-line 1))
                 (push (plist-put reference :end (point)) references))))))
-      (when attachments
-        (org-element-map tree 'link
-          (lambda (link)
-            (when (and (equal (org-element-property :type link) "file")
-                       (not (gethash (org-element-property :begin link) consumed)))
-              (let ((end (- (org-element-property :end link)
-                            (org-element-property :post-blank link))))
-                (push (list :part nil :begin end :end end :attachment t
-                            :path (org-link-unescape (org-element-property :path link))) references))))))
       (when generated
         (goto-char (point-min))
         (let ((case-fold-search nil)
@@ -728,32 +719,48 @@ ATTACHMENTS includes ordinary user file links.  No files are read or written."
       (:text (ende-artifact--text-part path (plist-get source :target) signature))
       (_ (error "Unsupported attachment source")))))
 
-(defun ende-artifact-content (text &optional resolve-file defer-threshold)
-  "Read safe TEXT into ordered parts without altering its source.
-Explicit references use their file link; RESOLVE-FILE enables user attachments.
-DEFER-THRESHOLD captures images and larger text files for worker validation."
-  (let ((references (ende-artifact--references text nil resolve-file)))
+(defun ende-artifact-file-part (path &optional defer-threshold)
+  "Load approved PATH as one attachment part; never interpret its contents.
+With DEFER-THRESHOLD, capture images and larger text for worker validation."
+  (let* ((path (ende-artifact--local-path path))
+         (extension (downcase (or (file-name-extension path) ""))))
+    (cond
+     ((assoc extension ende-artifact--image-media-types)
+      (if defer-threshold (ende-artifact--image-source path)
+        (ende-artifact--load-image path)))
+     ((member extension '("gif" "webp" "bmp" "tif" "tiff" "avif" "heic"))
+      (error "Unsupported file attachment format; use PNG, JPEG, SVG or text: %s" path))
+     (t (let ((signature (ende-artifact--file-signature path)))
+          (if (and defer-threshold (> (nth 1 signature) defer-threshold))
+              (list :type :source :kind :text :path path :target path :signature signature)
+            (ende-artifact--text-part path path signature)))))))
+
+(defun ende-artifact--reference-path (reference)
+  "Resolve a complete generated REFERENCE only within artifact storage."
+  (let* ((name (plist-get reference :name))
+         (link (or (plist-get reference :path)
+                   (error "Artifact %s needs a following file link" name)))
+         (path (ende-artifact--absolute-path link))
+         (directory (directory-file-name (file-name-directory path)))
+         (id (file-name-nondirectory directory))
+         (base (ende-artifact-base)))
+    (unless (and (string-match-p (rx string-start "image-" (>= 3 digit) "."
+                                     (or "png" "jpg" "svg") string-end) name)
+                 (equal name (file-name-nondirectory path))
+                 (equal (file-truename (file-name-directory directory)) (file-truename base))
+                 (not (file-symlink-p path)))
+      (error "Not a stored Ende artifact: %s" link))
+    (expand-file-name name (ende-artifact-directory base id))))
+
+(defun ende-artifact-content (text &optional defer-threshold)
+  "Reconstruct stored images in TEXT, leaving ordinary links untouched.
+With DEFER-THRESHOLD, capture images for worker validation."
+  (let ((references (ende-artifact--references text)))
     (dolist (reference references)
-      (let* ((target (plist-get reference :path))
-             (path (if (plist-get reference :attachment)
-                       (funcall resolve-file target) target))
-             (extension (and path (downcase (or (file-name-extension path) "")))))
-        (unless path
-          (error "Artifact %s needs a following file link" (plist-get reference :name)))
+      (let ((path (ende-artifact--reference-path reference)))
         (setf (plist-get reference :part)
-              (if (or (not (plist-get reference :attachment))
-                      (assoc extension ende-artifact--image-media-types))
-                  (if defer-threshold (ende-artifact--image-source path)
-                    (ende-artifact--load-image path))
-                (progn
-                  (when (member extension '("gif" "webp" "bmp" "tif" "tiff" "avif" "heic"))
-                    (error "Unsupported file attachment format; use PNG, JPEG, SVG or text: %s" target))
-                  (let* ((path (ende-artifact--local-path path))
-                         (signature (ende-artifact--file-signature path)))
-                    (if (and defer-threshold (> (nth 1 signature) defer-threshold))
-                        (list :type :source :kind :text :path path :target target
-                              :signature signature)
-                      (ende-artifact--text-part path target signature))))))))
+              (if defer-threshold (ende-artifact--image-source path)
+                (ende-artifact--load-image path)))))
     (if references (ende-artifact--parts text references) text)))
 
 (defun ende-artifact-prepare-text (text storage org-file &optional artifacts)
@@ -771,7 +778,7 @@ The returned :edits retain TEXT coordinates and the resolved reference strings."
                          (plist-get generated :caption))))
              (path (plist-get reference :path))
              (part
-              (if path (ende-artifact--load-image path)
+              (if path (ende-artifact--load-image (ende-artifact--reference-path reference))
                 (pcase-let* ((`(,base ,id) (funcall storage))
                              (name (if (plist-get reference :svg)
                                        (ende-artifact-store
@@ -879,7 +886,7 @@ The returned :edits retain TEXT coordinates and the resolved reference strings."
             (when (plist-get reference :path)
               ;; A bad editor reference must not break unrelated previews.
               (condition-case nil
-                  (let* ((entry (ende-artifact--image-entry (plist-get reference :path)))
+                  (let* ((entry (ende-artifact--image-entry (ende-artifact--reference-path reference)))
                          (part (plist-get entry :info))
                          (path (plist-get part :path))
                          (width (plist-get part :width)) (height (plist-get part :height))

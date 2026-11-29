@@ -807,11 +807,9 @@ around rendered chat sections, not arbitrary text slices."
 
 (defvar ende-chat--defer-attachments nil)
 
-(defun ende-chat--content (document headline text &optional origin)
-  "Reconstruct image content in TEXT belonging to HEADLINE."
-  (ende-artifact-content text (when (eq (or origin (ende-chat--effective-role document headline)) 'user)
-                                #'ende-artifact--local-path)
-                         ende-chat--defer-attachments))
+(defun ende-chat--content (text)
+  "Reconstruct stored image artifacts in chat TEXT."
+  (ende-artifact-content text ende-chat--defer-attachments))
 
 (defun ende-chat--section-messages
     (document root start end &optional include-p selected-headlines omit-p)
@@ -840,8 +838,7 @@ Otherwise OMIT-P prunes subtrees before applying fences."
                           (not (eq first-section presentation-owner)))
                        (ende-chat--message
                         message-role
-                        (ende-chat--content document message-owner text
-                                            message-role)))))
+                        (ende-chat--content text)))))
                (when (or (plist-get message :reasoning-ref)
                          (not (ende-content-empty-p (ende-content-body message))))
                  (push message messages)))
@@ -1522,7 +1519,7 @@ edited role boundary does not own a second copy of its native reasoning."
             (setq text (substring text 0 -2)))
         (setq transform (plist-put transform :synthetic-end nil)))
       (let ((content (ende-chat--restore-response-parts
-                      (ende-chat--content document headline text 'assistant) transform)))
+                      (ende-chat--content text) transform)))
         (if-let* ((ref (and (not continuation) (ende-chat--reasoning-reference document headline))))
             (list :role "assistant" :content content :reasoning-ref ref)
           (ende-chat--message 'assistant content))))))
@@ -2121,7 +2118,7 @@ ROOT supplies the source scope when the destination is a new root sibling."
       (let* ((current-text (or current-text
                                (ende-chat--current-text
                                 document question nil reasoning-ancestors)))
-             (content (ende-chat--content document question current-text))
+             (content (ende-chat--content current-text))
              (messages
               (append prefix
                       (unless (ende-content-empty-p content)
