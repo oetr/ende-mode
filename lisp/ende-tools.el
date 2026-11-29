@@ -1419,7 +1419,7 @@ Multiline matches belong to their starting line; columns name its first match."
 
 (cl-defstruct (ende-change-set (:constructor ende-change-set--create))
   "A validated disk mutation, prepared separately from its commit."
-  operation root project-root source-kind path public-path base-digest anchor-edits edits
+  operation root project-root source-kind path public-path anchor-edits edits
   content absolute-path expected-exists original-content original-bytes
   raw-digest coding-system file-mode identity prepared-coding-system
   strict-path-policy strict-buffer-policy authorization-tools visiting-buffers
@@ -1471,11 +1471,11 @@ Multiline matches belong to their starting line; columns name its first match."
     (list :content (substring-no-properties content)
           :coding-system (or last-coding-system-used 'utf-8-unix))))
 
-(defun ende-tools--public-content-digest (content &optional coding-system)
-  "Return CONTENT's read_file digest using its captured CODING-SYSTEM."
+(defun ende-tools--snapshot-public-digest (snapshot)
+  "Return the read_file digest of SNAPSHOT using its captured coding system."
   (with-temp-buffer
-    (insert content)
-    (when coding-system (setq buffer-file-coding-system coding-system))
+    (insert (plist-get snapshot :content))
+    (setq buffer-file-coding-system (plist-get snapshot :coding-system))
     (ende-tools--source-digest)))
 
 (defun ende-tools--capture-file (path &optional retained-bytes)
@@ -1508,8 +1508,6 @@ RETAINED-BYTES is preparation data already held by the rest of the operation."
     (list :content (plist-get decoded :content)
           :bytes bytes
           :raw-digest raw-digest
-          :digest (ende-tools--public-content-digest
-                   (plist-get decoded :content) (plist-get decoded :coding-system))
           :coding-system (plist-get decoded :coding-system)
           :file-mode (file-modes path)
           :identity before-identity)))
@@ -1724,7 +1722,6 @@ Return canonical target and root-relative/public path details."
         (ende-change-set-original-bytes change-set) (plist-get snapshot :bytes)
         (ende-change-set-raw-digest change-set)
         (plist-get snapshot :raw-digest)
-        (ende-change-set-base-digest change-set) (plist-get snapshot :digest)
         (ende-change-set-coding-system change-set)
         (plist-get snapshot :coding-system)
         (ende-change-set-file-mode change-set) (plist-get snapshot :file-mode)
@@ -2514,7 +2511,8 @@ No visiting buffer or review state is involved in this operation."
                :strict-path-policy t :strict-buffer-policy t
                :authorization-tools '(delete_file))))
         (when (and expected
-                   (not (string-equal expected (plist-get snapshot :digest))))
+                   (not (string-equal expected
+                                      (ende-tools--snapshot-public-digest snapshot))))
           (error "expected_digest does not match the current file: %s" public-path))
         (ende-tools--set-snapshot change-set snapshot)
         (ende-tools--commit-change-sets (list change-set))

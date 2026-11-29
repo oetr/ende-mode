@@ -2068,9 +2068,6 @@
             (insert "café\nkeep\n")
             (let ((coding-system-for-write 'utf-8-dos))
               (write-region (point-min) (point-max) path nil nil)))
-          (let ((info (ende-test--tool-result "file_info" '(:path "main.txt") root)))
-            (should (equal (plist-get info :digest)
-                           (plist-get (ende-tools--capture-file path) :digest))))
           (let ((result
                  (ende-test--tool-result
                   "edit_file"
@@ -2586,11 +2583,12 @@
     (unwind-protect
         (progn
           (make-directory (file-name-directory path))
-          (with-temp-file path (insert "disk source\n"))
+          (let ((coding-system-for-write 'utf-8-dos))
+            (with-temp-file path (insert "disk café\n")))
           (make-symbolic-link outside link)
-          (let* ((info (ende-test--tool-result
-                        "file_info" '(("path" . "src/main.el")) root))
-                 (digest (plist-get info :digest))
+          (let* ((file-read (ende-test--tool-result
+                             "read_file" '(:path "src/main.el" :start_line 1) root))
+                 (digest (plist-get file-read :digest))
                  (stale (ende-tool-call
                          "delete_file"
                          (list :path "src/main.el" :expected_digest (make-string 64 ?0))
@@ -2629,7 +2627,7 @@
               (should-not (file-exists-p path))
               (should (buffer-live-p buffer))
               (with-current-buffer buffer
-                (should (equal (buffer-string) "disk source\n"))
+                (should (equal (buffer-string) "disk café\n"))
                 (should-not (buffer-modified-p))))
             (with-current-buffer buffer
               (erase-buffer)
