@@ -2632,14 +2632,21 @@
           (let ((coding-system-for-write 'utf-8-dos))
             (with-temp-file path (insert "disk café\n")))
           (make-symbolic-link outside link)
-          (let* ((file-read (ende-test--tool-result
+          (let* ((raw-digest (with-temp-buffer
+                               (set-buffer-multibyte nil)
+                               (insert-file-contents-literally path)
+                               (secure-hash 'sha256 (buffer-string))))
+                 ;; Hash the decoded buffer in a different coding than the disk file.
+                 (coding-system-for-write 'utf-16)
+                 (file-read (ende-test--tool-result
                              "read_file" '(:path "src/main.el" :start_line 1) root))
-                 (digest (plist-get file-read :digest))
-                 (stale (ende-tool-call
-                         "delete_file"
-                         (list :path "src/main.el" :expected_digest (make-string 64 ?0))
-                         root)))
-            (should-not (plist-get stale :ok))
+                 (public-digest (plist-get file-read :digest)))
+            (should-not (equal raw-digest public-digest))
+            (let ((rejected (ende-tool-call
+                             "delete_file" (list :path "src/main.el" :expected_digest raw-digest)
+                             root)))
+              (should-not (plist-get rejected :ok))
+              (should (string-match-p "expected_digest does not match" (plist-get rejected :error))))
             (should (file-exists-p path))
             (should
              (string-match-p
@@ -2659,7 +2666,7 @@
             (let ((deleted
                    (ende-tool-call
                     "delete_file"
-                    (list :path "src/main.el" :expected_digest digest) root)))
+                    (list :path "src/main.el" :expected_digest public-digest) root)))
               (should (plist-get deleted :ok))
               (let ((result (plist-get deleted :result)))
                 (should (equal (plist-get result :operation) "delete"))
@@ -2674,21 +2681,21 @@
               (should (buffer-live-p buffer))
               (with-current-buffer buffer
                 (should (equal (buffer-string) "disk café\n"))
-                (should-not (buffer-modified-p))))
+                (should-not (buffer-modified-p)))))
+          (with-current-buffer buffer
+            (erase-buffer)
+            (insert "unsaved text\n")
+            (set-buffer-modified-p t))
+          (with-temp-file path (insert "disk source\n"))
+          (let ((failure (ende-tool-call
+                          "delete_file" '(("path" . "src/main.el")) root)))
+            (should-not (plist-get failure :ok))
+            (should (string-match-p "unsaved visiting buffer"
+                                    (plist-get failure :error)))
+            (should (file-exists-p path))
             (with-current-buffer buffer
-              (erase-buffer)
-              (insert "unsaved text\n")
-              (set-buffer-modified-p t))
-            (with-temp-file path (insert "disk source\n"))
-            (let ((failure (ende-tool-call
-                            "delete_file" '(("path" . "src/main.el")) root)))
-              (should-not (plist-get failure :ok))
-              (should (string-match-p "unsaved visiting buffer"
-                                      (plist-get failure :error)))
-              (should (file-exists-p path))
-              (with-current-buffer buffer
-                (should (equal (buffer-string) "unsaved text\n"))
-                (should (buffer-modified-p))))))
+              (should (equal (buffer-string) "unsaved text\n"))
+              (should (buffer-modified-p)))))
       (when (buffer-live-p buffer)
         (set-buffer-modified-p nil)
         (kill-buffer buffer))
