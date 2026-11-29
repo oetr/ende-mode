@@ -674,34 +674,14 @@ When NO-FOLLOW-FINAL is non-nil, PATH's final component is not followed."
              name minimum maximum))
     value))
 
-(defun ende-tools--resolve-source (arguments root)
-  "Resolve one path or buffer_id in ARGUMENTS below ROOT.
-
-Return a plist containing `:kind', `:path', `:relative', and optionally
-`:buffer'.  This resolver is for buffer-oriented access; path-based file tools
-use `ende-tools--resolve-disk-source' instead."
-  (let* ((path (ende-tools--argument arguments "path"))
-         (buffer-id (ende-tools--argument arguments "buffer_id"))
-         (has-path (and (stringp path) (not (string-empty-p path))))
-         (has-buffer (and (stringp buffer-id)
-                          (not (string-empty-p buffer-id)))))
-    (when (eq has-path has-buffer)
-      (error "provide exactly one of path or buffer_id"))
-    (if has-buffer
-        (let* ((buffer (ende-project-buffer-for-id buffer-id root))
-               (buffer-path (ende-project-buffer-path buffer))
-               (relative (file-relative-name buffer-path root)))
-          (ende-tools--assert-path-authorized buffer-path root)
-          (list :kind 'buffer :buffer buffer :path buffer-path
-                :relative relative :buffer-id buffer-id))
-      (let* ((canonical
-              (ende-tools--assert-path-authorized
-               (ende-project-path path root) root))
-             (buffer (ende-project-visiting-buffer path root))
-             (relative (file-relative-name canonical root)))
-        (list :kind (if buffer 'buffer 'file)
-              :buffer buffer :path canonical :relative relative
-              :buffer-id (and buffer (ende-project-buffer-id buffer)))))))
+(defun ende-tools--resolve-buffer-source (buffer-id root)
+  "Resolve BUFFER-ID to an authorized live visiting buffer source below ROOT."
+  (let* ((buffer (ende-project-buffer-for-id buffer-id root))
+         (path (ende-project-buffer-path buffer))
+         (relative (file-relative-name path root)))
+    (ende-tools--assert-path-authorized path root)
+    (list :kind 'buffer :buffer buffer :path path
+          :relative relative :buffer-id buffer-id)))
 
 (defun ende-tools--resolve-disk-source (arguments root)
   "Resolve an authorized file in ARGUMENTS below project ROOT.
@@ -1188,8 +1168,7 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
 (defun ende-tools--read-buffer (arguments root)
   "Read a bounded range from one allowed visiting buffer."
   (let* ((buffer-id (ende-tools--required-string arguments "buffer_id"))
-         (source (ende-tools--resolve-source
-                  (list :buffer_id buffer-id) root))
+         (source (ende-tools--resolve-buffer-source buffer-id root))
          (start-line (ende-tools--bounded-integer
                       arguments "start_line" 1 most-positive-fixnum))
          (line-count (ende-tools--bounded-integer
