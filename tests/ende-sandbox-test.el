@@ -755,6 +755,7 @@
           (make-directory (expand-file-name "out" root) t)
           (with-temp-file first (insert "old\n"))
           (with-temp-file second (insert "old\n"))
+          (with-temp-file output (insert "previous output\n"))
           (setq sandbox
                 (ende-test--sandbox-fixture owner root (list first second)))
           (setf (ende-sandbox-container sandbox) container
@@ -797,7 +798,8 @@
                       '(("source" . "agent.log")
                         ("destination" . "out/generated.bin"))
                       root configuration owner)))
-                (should (plist-get copied :ok)))
+                (should (plist-get copied :ok))
+                (should (= (plist-get (plist-get copied :result) :edit_count) 0)))
               (should (eq sandbox (ende-sandbox-for-owner owner)))
               (should (equal container (ende-sandbox-container sandbox)))
               (should (equal (nreverse (copy-sequence actions))

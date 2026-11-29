@@ -2210,13 +2210,14 @@
           (should (equal (ende-test--disk-text path)
                          "one two"))
           (with-temp-file path (insert "one one"))
-          (should (plist-get
-                   (ende-test--edit-file-call
-                    "main.txt"
-                    (list (ende-test--anchor-edit
-                           "one" "replace" "ONE" '("all" . t)))
-                    root)
-                   :ok))
+          (let ((result (ende-test--tool-result
+                         "edit_file"
+                         (list :path "main.txt" :edits
+                               (list (ende-test--anchor-edit
+                                      "one" "replace" "ONE" '("all" . t))))
+                         root)))
+            (should (= (plist-get result :edit_count) 2))
+            (should (= (plist-get result :applied_edits) 2)))
           (should (equal (ende-test--disk-text path)
                          "ONE ONE"))
           (with-temp-file path (insert "one one"))

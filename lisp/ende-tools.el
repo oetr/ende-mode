@@ -1398,7 +1398,7 @@ Multiline matches belong to their starting line; columns name its first match."
 
 (cl-defstruct (ende-change-set (:constructor ende-change-set--create))
   "A validated disk mutation, prepared separately from its commit."
-  operation root project-root source-kind path public-path anchor-edits edits
+  operation root project-root source-kind path public-path patch-hunks (edit-count 0)
   content absolute-path expected-exists original-content original-bytes
   raw-digest coding-system file-mode identity prepared-coding-system
   strict-path-policy strict-buffer-policy authorization-tools visiting-buffers
@@ -2252,7 +2252,7 @@ Return canonical target and root-relative/public path details."
              edits))))
 
 (defun ende-tools--normalize-anchor-edits (raw-edits source)
-  "Resolve RAW-EDITS against SOURCE into validated change-set edits."
+  "Resolve RAW-EDITS against SOURCE into validated replacements."
   (let* ((parsed (ende-edit-parse-tool-replacements
                   raw-edits source ende-tools-max-edits))
          (failures (plist-get parsed :errors)))
@@ -2280,12 +2280,11 @@ Return canonical target and root-relative/public path details."
     (when (eq operation 'edit)
       (setq result
             (append result
-                    (list :edit_count
-                          (length (ende-change-set-edits change-set))))))
+                    (list :edit_count (ende-change-set-edit-count change-set)))))
     result))
 
-(defun ende-tools--edit-file (arguments root)
-  "Apply validated anchor edits directly to an authorized file on disk."
+(defun ende-tools--prepare-edit-file (arguments root)
+  "Prepare a disk change set from edit_file ARGUMENTS under ROOT."
   (ende-tools--assert-properties arguments '("path" "edits") "edit_file")
   (let* ((path (ende-tools--required-string arguments "path"))
          (anchor-edits (ende-tools--anchor-edits
@@ -2318,12 +2317,15 @@ Return canonical target and root-relative/public path details."
            :public-path (plist-get source :public-path)
            :absolute-path absolute-path
            :expected-exists t
-           :anchor-edits anchor-edits
-           :edits edits
+           :edit-count (length edits)
            :content result-content
            :authorization-tools '(edit_file))))
-    (ende-tools--set-snapshot change-set snapshot)
-    (ende-tools--apply-change-set-object change-set)))
+    (ende-tools--set-snapshot change-set snapshot)))
+
+(defun ende-tools--edit-file (arguments root)
+  "Apply validated anchor edits directly to an authorized file on disk."
+  (ende-tools--apply-change-set-object
+   (ende-tools--prepare-edit-file arguments root)))
 
 (defun ende-tools--create-file-path (path root)
   "Return the canonical authorized creation PATH below project ROOT."
@@ -2422,13 +2424,12 @@ No visiting buffer or review state is involved in this operation."
     (ende-tools--apply-edit-change-set-object change-set)))
 
 (defun ende-tools--apply-edit-change-set-object (change-set)
-  "Apply disk-file CHANGE-SET after revalidating its source and every edit."
+  "Commit prepared disk-file CHANGE-SET after revalidating its source."
   (let* ((application
           (progn
             (setf (ende-change-set-expected-exists change-set) t)
             (ende-tools--commit-change-sets (list change-set))
-            (list :applied_edits
-                  (length (ende-change-set-edits change-set)))))
+            (list :applied_edits (ende-change-set-edit-count change-set))))
          (visiting-buffer
           (car (ende-tools--visiting-buffers-for-path
                 (ende-change-set-absolute-path change-set))))
@@ -2514,7 +2515,7 @@ No visiting buffer or review state is involved in this operation."
      :expected-exists (not (eq kind 'add))
      :strict-path-policy t :strict-buffer-policy t
      :authorization-tools '(apply_patch)
-     :anchor-edits (plist-get operation :hunks)
+     :patch-hunks (plist-get operation :hunks)
      :content (plist-get operation :content)
      :prepared-coding-system (and (eq kind 'add) 'utf-8-unix))))
 
@@ -2563,7 +2564,8 @@ No visiting buffer or review state is involved in this operation."
                   (setf (ende-change-set-content change-set)
                         (ende-patch-apply-update
                          (plist-get snapshot :content)
-                         (ende-change-set-anchor-edits change-set))
+                         (ende-change-set-patch-hunks change-set))
+                        (ende-change-set-patch-hunks change-set) nil
                         (ende-change-set-prepared-coding-system change-set)
                         (plist-get snapshot :coding-system)))))
           (when (or (file-exists-p path) (file-symlink-p path))
@@ -2595,10 +2597,9 @@ No visiting buffer or review state is involved in this operation."
   (ende-tools--assert-properties arguments '("patch") "apply_patch")
   (let* ((patch (ende-tools--required-string arguments "patch"))
          ;; Parsing the complete language precedes all path and filesystem work.
-         (operations (ende-patch-parse patch))
          (change-sets (mapcar (lambda (operation)
                                 (ende-tools--patch-change-set operation root))
-                              operations)))
+                              (ende-patch-parse patch))))
     (ende-tools--patch-authorize-targets change-sets root)
     (ende-tools--prepare-patch-change-sets change-sets)
     (ende-tools--commit-change-sets change-sets)
