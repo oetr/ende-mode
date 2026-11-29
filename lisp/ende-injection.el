@@ -96,5 +96,104 @@ RESOLVE receives one slot and returns one permitted part, or nil to omit it."
            (if (stringp content) (cons "user" content) (list :role "user" :content content))))))
    messages))
 
+;;;; Live scopes and file choices
+
+(defvar-local ende-injection--document-choices nil)
+
+(defun ende-injection--heading-anchor (&optional create)
+  "Find the scope on the heading at point, or CREATE its live anchor.
+Anchor the separator after the stars, so ordinary title edits, adding child
+headings and promoting/demoting the subtree do not transfer permissions."
+  (save-excursion
+    (beginning-of-line)
+    (when (looking-at org-outline-regexp-bol)
+      (skip-chars-forward "*")
+      (or (cl-find-if (lambda (o) (overlay-get o 'ende-injection-scope)) (overlays-at (point)))
+          (when create
+            (let ((anchor (make-overlay (point) (1+ (point)) nil t nil)))
+              (overlay-put anchor 'ende-injection-scope t)
+              (overlay-put anchor 'evaporate t)
+              anchor))))))
+
+(defun ende-injection-scope (heading)
+  "Capture HEADING's identity, or the current document when HEADING is nil."
+  (if (not heading) (current-buffer)
+    (save-excursion
+      (goto-char heading)
+      (or (ende-injection--heading-anchor t) (error "File request scope is not an Org heading")))))
+
+(defun ende-injection-source (scope)
+  "Return the live Org buffer owning SCOPE, or signal if the scope is gone."
+  (let ((source (if (bufferp scope) scope (overlay-buffer scope))))
+    (unless (and (buffer-live-p source)
+                 (with-current-buffer source
+                   (and (derived-mode-p 'org-mode)
+                        (or (bufferp scope)
+                            (org-with-wide-buffer
+                             (goto-char (overlay-start scope))
+                             (eq scope (ende-injection--heading-anchor)))))))
+      (user-error "The file injection scope no longer exists"))
+    source))
+
+(defun ende-injection--target (file)
+  "Identify local FILE without opening it, including not-yet-existing files.
+Return nil when it cannot identify a local target in this Org buffer."
+  (condition-case nil
+      (let* ((absolute (ende-artifact--absolute-path file))
+             (target (let (file-name-handler-alist) (file-truename absolute))))
+        (unless (file-remote-p target) target))
+    (error nil)))
+
+(defun ende-injection-choice (scope file target)
+  "Resolve FILE's choice for TARGET, walking from asking SCOPE to document.
+A changed target requires fresh consent, even when a parent allowed the file."
+  (with-current-buffer (ende-injection-source scope)
+    (let ((decision
+           (or (when (overlayp scope)
+                 (org-with-wide-buffer
+                  (goto-char (overlay-start scope))
+                  (cl-loop for anchor = (ende-injection--heading-anchor)
+                           thereis (and anchor (assoc file (overlay-get anchor 'ende-injection-choices)))
+                           while (org-up-heading-safe))))
+               (assoc file ende-injection--document-choices))))
+      (if (and decision (equal target (nth 1 decision))) (nth 2 decision) 'ask))))
+
+(defun ende-injection-set (scope file target choice)
+  "Remember an explicit CHOICE for FILE and TARGET only in captured SCOPE."
+  (unless (memq choice '(include skip ask)) (error "Invalid file injection choice: %S" choice))
+  (with-current-buffer (ende-injection-source scope)
+    (if (bufferp scope)
+        (setf (alist-get file ende-injection--document-choices nil nil #'equal) (list target choice))
+      (let ((choices (overlay-get scope 'ende-injection-choices)))
+        (setf (alist-get file choices nil nil #'equal) (list target choice))
+        (overlay-put scope 'ende-injection-choices choices)))))
+
+(cl-defstruct ende-injection-row file target choice edit)
+
+(defun ende-injection-rows (scope requests)
+  "Resolve one row per distinct requested spelling in REQUESTS from SCOPE."
+  (with-current-buffer (ende-injection-source scope)
+    (cl-loop for file in (delete-dups (mapcar (lambda (slot) (plist-get slot :file)) requests))
+             for target = (ende-injection--target file)
+             collect (make-ende-injection-row :file file :target target
+                                              :choice (ende-injection-choice scope file target)))))
+
+(defun ende-injection-materialize (messages rows defer-threshold)
+  "Splice permitted ROWS into MESSAGES once per resolved target.
+Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
+  (let ((seen (make-hash-table :test #'equal)))
+    (ende-injection-render
+     messages
+     (lambda (slot)
+       (let* ((file (plist-get slot :file))
+              (row (cl-find file rows :key #'ende-injection-row-file :test #'equal))
+              (target (and row (ende-injection-row-target row))))
+         (when (and row (eq (ende-injection-row-choice row) 'include))
+           (unless (and target (equal target (ende-injection--target file)))
+             (error "File injection has no matching reviewed local target: %s" file))
+           (unless (gethash target seen)
+             (puthash target t seen)
+             (ende-artifact-file-part target defer-threshold))))))))
+
 (provide 'ende-injection)
 ;;; ende-injection.el ends here
