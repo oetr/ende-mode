@@ -807,6 +807,21 @@ task, including after a fence or when the task contains host source metadata."
                                    (ende-chat--injection-lines document nil)))))
     (ende-content-prepend-source-metadata (if decorate (funcall decorate messages) messages) preamble)))
 
+(defun ende-chat--manager-rows (scope)
+  "Discover current requests for the manager's captured SCOPE."
+  (with-current-buffer (ende-injection-source scope)
+    (org-with-wide-buffer
+     (ende-injection-rows
+      scope (if (bufferp scope)
+                (cl-mapcan (lambda (line) (ende-injection--slots line nil))
+                           (gethash nil (ende-injection-keywords (ende-chat--preamble-tree))))
+              (goto-char (overlay-start scope))
+              (let* ((doc (ende-chat--conversation-document))
+                     (heading (ende-chat--headline-at-point doc))
+                     (ende-chat--defer-attachments 0))
+                (ende-injection-requests
+                 (ende-chat--injection-plan doc (lambda () (ende-chat--context-messages doc heading))))))))))
+
 ;;;###autoload
 (defun ende-manage-file-injections-at-point ()
   "Manage the files requested in the selected Org chat context, without sending.
@@ -816,18 +831,11 @@ declaration applies to every chat.  Include, Skip and Ask are remembered only
 in this buffer, for the subtree at point (document-wide before a heading)."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "File injections require an Org buffer"))
-  (pcase-let ((`(,scope ,requests)
-               (org-with-wide-buffer
-                (if (org-before-first-heading-p)
-                    (list (current-buffer)
-                          (cl-mapcan (lambda (line) (ende-injection--slots line nil))
-                                     (gethash nil (ende-injection-keywords (ende-chat--preamble-tree)))))
-                  (let* ((doc (ende-chat--conversation-document))
-                         (heading (ende-chat--headline-at-point doc))
-                         (ende-chat--defer-attachments 0)
-                         (plan (ende-chat--injection-plan doc (lambda () (ende-chat--context-messages doc heading)))))
-                    (list (ende-injection-scope (org-element-begin heading)) (ende-injection-requests plan)))))))
-    (ende-injection-manage scope (ende-injection-rows scope requests))))
+  (let ((scope (org-with-wide-buffer
+                (ende-injection-scope (unless (org-before-first-heading-p) (org-back-to-heading t) (point))))))
+    (ende-injection-manage
+     scope (ende-chat--manager-rows scope)
+     (lambda (reviewed) (ende-injection-apply-rows scope reviewed (ende-chat--manager-rows scope))))))
 
 (defun ende-chat--section-text (document headline)
   "Return HEADLINE's own heading and body, without control material."
@@ -4851,10 +4859,11 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
          (manager
           (ende-injection-manage
            scope rows
-           (lambda (captured reviewed)
+           (lambda (reviewed)
              (when (ende-job-execution-current-p job generation)
                (ende-job-cancellation-set job nil generation)
-               (ende-chat--run job captured reviewed)))
+               (ende-chat--run job scope reviewed)))
+           t
            (lambda ()
              (when (ende-job-execution-current-p job generation)
                (ende-job-cancellation-set job nil generation)
@@ -4930,6 +4939,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
   (ende--call-with-job-error
    job
    (lambda ()
+     (when reviewed-scope (ende-injection-source reviewed-scope))
      (let* ((instruction (ende-job-instruction job))
             (compact (eq (ende-job-type job) 'chat-compact))
             (buffer (ende-target-buffer (ende-job-target job)))

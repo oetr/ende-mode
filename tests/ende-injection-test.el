@@ -187,6 +187,7 @@
   (save-window-excursion
     (with-temp-buffer
       (org-mode)
+      (setq buffer-file-name (expand-file-name "Roadmap.org"))
       (insert "#+ENDE_INJECT_FILES: /preamble\n* Root\n#+ENDE_INJECT_FILES: /root\n"
               "** Other\n#+ENDE_INJECT_FILES: /other\n** Question\nAsk\n#+ENDE_INJECT_FILES: /root\n")
       (let ((origin (current-buffer)) scope)
@@ -195,11 +196,13 @@
           (goto-char (point-min))
           (with-current-buffer (ende-manage-file-injections-at-point)
             (should buffer-read-only)
+            (should (string-search "Roadmap.org (document)" (buffer-string)))
             (should (equal (mapcar #'ende-injection-row-file ende-injection--rows) '("/preamble")))
             (ende-injection-test--key "i")
             (ende-injection-test--key "RET"))
           (with-current-buffer origin (ende-test--chat-goto "** Question") (setq scope (ende-injection-scope (point))))
           (with-current-buffer (with-current-buffer origin (ende-manage-file-injections-at-point))
+            (should (string-search "Roadmap.org › Root › Question (subtree)" (buffer-string)))
             (should (equal (mapcar #'ende-injection-row-file ende-injection--rows) '("/preamble" "/root" "/other")))
             (should (equal (ende-injection-test--cells) '("[X]" "[ ]" "[ ]")))
             (with-current-buffer origin (ende-test--chat-goto "** Other"))
@@ -244,6 +247,42 @@
   (let ((buffers (cl-remove-if-not (lambda (b) (eq (buffer-local-value 'major-mode b) 'ende-injection-mode))
                                    (buffer-list))))
     (should (= 1 (length buffers))) (car buffers)))
+
+(ert-deftest ende-injection-manage-rechecks-the-source-before-applying ()
+  (ende-injection-test--with-chat
+    (insert "* Task\n#+ENDE_INJECT_FILES: /notes\n")
+    (let* ((source (current-buffer)) (scope (ende-injection-scope 1))
+           (manager (ende-manage-file-injections-at-point)))
+      (with-current-buffer manager (ende-injection-test--key "i"))
+      (with-current-buffer source (goto-char 1) (forward-line) (delete-region (point) (point-max)))
+      (with-current-buffer manager
+        (should (string-match-p "review again" (error-message-string
+                                               (should-error (ende-injection-test--key "RET") :type 'user-error)))))
+      (should (eq (ende-injection-choice scope "/notes" "/notes") 'ask)))))
+
+(ert-deftest ende-injection-send-accepts-new-placement-not-new-permissions ()
+  (ende-injection-test--with-chat
+    (let* ((source (current-buffer)) (file (expand-file-name "notes.org" dir))
+           (ende-llm-function (ende-test--fake-llm '("Done"))))
+      (with-temp-file file (insert "Private notes"))
+      (insert "* Root\nFirst retained turn\n#+ENDE_INJECT_FILES: missing notes.org\n"
+              "** Answer\n:PROPERTIES:\n:ENDE_ROLE: assistant\n:END:\nA reply\n** Task\nPlease continue\n")
+      (let* ((task (ende-injection-scope (progn (ende-test--chat-goto "** Task") (point))))
+             (job (ende-ask)))
+        (with-current-buffer (ende-injection-test--review)
+          (dolist (key '("s" "n" "i")) (ende-injection-test--key key))
+          (with-current-buffer source
+            (goto-char 1) (search-forward "missing notes.org") (replace-match "missing missing" t t)
+            (goto-char 1) (insert "#+ENDE_INJECT_FILES: notes.org\n"))
+          (ende-injection-test--key "RET"))
+        (should (eq (ende-job-state job) 'completed))
+        (let ((body (ende-content-body (cl-find-if #'ende-content-user-task-p
+                                                   (plist-get (car ende-test--calls) :messages)))))
+          (should (string-prefix-p "\nAttached file contents:\nPrivate notes\nSource metadata:" body))
+          (should (string-search "First retained turn" body)))
+        (should (eq (ende-injection-choice task "notes.org" file) 'include))
+        (should (eq (ende-injection-choice task "missing" (expand-file-name "missing" dir)) 'skip))
+        (should (eq (ende-injection-choice source "notes.org" file) 'ask))))))
 
 (ert-deftest ende-injection-send-refreshes-and-deduplicates-retained-turns ()
   (ende-injection-test--with-chat
