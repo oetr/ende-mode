@@ -719,11 +719,14 @@ Ordinary file links are prose.  No files are read or written."
       (:text (ende-artifact--text-part path (plist-get source :target) signature))
       (_ (error "Unsupported attachment source")))))
 
-(defun ende-artifact-file-part (path &optional defer-threshold)
+(defun ende-artifact-file-part (path &optional defer-threshold expected-target)
   "Load approved PATH as one attachment part; never interpret its contents.
-With DEFER-THRESHOLD, capture images and larger text for worker validation."
+With DEFER-THRESHOLD, capture images and larger text for worker validation.
+Reject redirection away from EXPECTED-TARGET before loading."
   (let* ((path (ende-artifact--local-path path))
          (extension (downcase (or (file-name-extension path) ""))))
+    (when (and expected-target (not (equal path expected-target)))
+      (error "File injection target changed: %s" expected-target))
     (cond
      ((assoc extension ende-artifact--image-media-types)
       (if defer-threshold (ende-artifact--image-source path)

@@ -1947,11 +1947,27 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
                    (ende-chat--eligible-p document node))))
         nil omit)))))
 
+(defun ende-chat--job-file-context (job document build)
+  "Rebuild JOB's selected input with at most its originally permitted targets.
+BUILD runs in DOCUMENT, which can be a temporary projection.  Resolve decisions
+in the originating buffer, never in the projection or the selected sibling."
+  (let* ((instruction (ende-job-instruction job))
+         (included (plist-get instruction :injection-included)))
+    (if (or ende-injection--collecting (not included)) (funcall build)
+      (let* ((ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
+             (plan (ende-chat--injection-plan document build))
+             (rows (ende-injection-rows (plist-get instruction :injection-scope) (ende-injection-requests plan))))
+        (ende-injection-materialize
+         plan (cl-intersection rows included :test #'equal) ende-chat--defer-attachments)))))
+
 (defun ende-chat--pending-context (job document pending)
   "Read JOB's selected task and completed input before PENDING."
-  (ende-chat--request-context
-   document (ende-chat--context-source document pending :id (plist-get (ende-job-instruction job) :question-id))
-   pending))
+  (ende-chat--job-file-context
+   job document
+   (lambda ()
+     (ende-chat--request-context
+      document (ende-chat--context-source document pending :id (plist-get (ende-job-instruction job) :question-id))
+      pending))))
 
 (defun ende-chat--context-stamp (job)
   "Return a cheap invalidation stamp for JOB's effective context."
@@ -2014,7 +2030,8 @@ The snapshot is valid only for this running job, generation and source input."
        (let* ((canonical (ende-chat--context-with-metadata job (cons system context)))
               (retained (ende-chat--context-with-metadata
                          job (append (list system)
-                                     (ende-chat--selected-task-messages document task)
+                                     (ende-chat--job-file-context
+                                      job document (lambda () (ende-chat--selected-task-messages document task)))
                                      (delq nil (list caps skills))))))
          (list :job job :generation (or (ende-job-execution-generation job) 0)
                :messages canonical :retained retained :recent recent :sources sources
@@ -2213,6 +2230,15 @@ ROOT supplies the source scope when the destination is a new root sibling."
 (cl-defun ende-chat--context-messages
     (document headline &optional (owner (ende-chat--generated-section-owner document headline)))
   "Read context through HEADLINE's selected section in its stored roles."
+  (if ende-injection--collecting (ende-chat--stored-messages document headline owner)
+    (let* ((plan (ende-chat--injection-plan document (lambda () (ende-chat--stored-messages document headline owner))))
+           (requests (ende-injection-requests plan))
+           (asking (or (ende-chat--answer-task document owner) headline))
+           (rows (and requests (ende-injection-rows (ende-injection-scope (org-element-begin asking)) requests))))
+      (ende-injection-materialize plan rows ende-chat--defer-attachments))))
+
+(defun ende-chat--stored-messages (document headline owner)
+  "Read selected DOCUMENT messages at HEADLINE, optionally within generated OWNER."
   (let ((ende-chat--expired-history-in-request nil))
     (prog1
         (ende-tool-store-call-with-replay
@@ -2769,6 +2795,8 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
       (set-marker marker nil)
       (setq instruction (plist-put instruction :question-marker nil)))
     (setq instruction (plist-put instruction :generated-title-function nil))
+    (setq instruction (plist-put instruction :injection-scope nil)
+          instruction (plist-put instruction :injection-included nil))
     (setf (ende-job-instruction job) instruction)))
 
 (defun ende-chat--recovery-file (job)
@@ -4817,8 +4845,90 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
         :on-final (lambda (job result _messages)
                     (ende-chat--apply-result job result prepared)))))))
 
-(defun ende-chat--run (job)
-  "Serialize and dispatch a chat JOB at the moment it starts."
+(defun ende-chat--review-files (job scope rows)
+  "Pause JOB for a single batch review of ROWS in SCOPE."
+  (let* ((generation (or (ende-job-execution-generation job) 0))
+         (manager
+          (ende-injection-manage
+           scope rows
+           (lambda (captured reviewed)
+             (when (ende-job-execution-current-p job generation)
+               (ende-job-cancellation-set job nil generation)
+               (ende-chat--run job captured reviewed)))
+           (lambda ()
+             (when (ende-job-execution-current-p job generation)
+               (ende-job-cancellation-set job nil generation)
+               (ende-queue-cancel-ids (list (ende-job-id job))))))))
+    (ende--handle-llm-event job '(:type :status :status "Review file injections"))
+    (ende-job-cancellation-set
+     job (lambda () (when (buffer-live-p manager)
+                      (with-current-buffer manager
+                        (setq ende-injection--cancel nil)
+                        (ende-injection-close)))) generation)))
+
+(defun ende-chat--with-checked-files (job request send)
+  "Validate JOB's included attachments before SEND can start even a title call.
+Keep deferred content in the worker and pass no attachment bytes back.  Normal
+wire preparation still verifies the captured sources when it encodes REQUEST."
+  (let* ((instruction (ende-job-instruction job))
+         (included (plist-get instruction :injection-included))
+         (scope (plist-get instruction :injection-scope))
+         (buffer (current-buffer))
+         (tick (buffer-chars-modified-tick))
+         (generation (or (ende-job-execution-generation job) 0)))
+    (when included
+      (setq request (ende-content-prepend-source-metadata request (ende-operations--source-metadata-block job)))
+      (ende--validate-messages request))
+    (if (not (and included
+                  (cl-some (lambda (message)
+                             (let ((body (ende-content-body message)))
+                               (and (listp body) (cl-find :source body :key (lambda (p) (plist-get p :type))))))
+                           request)))
+        (funcall send)
+      (ende-worker-run
+       'ende-request #'ende-request-check-sources (list request) (list (cons 'ende-max-request-chars ende-max-request-chars))
+       (lambda (valid failure)
+         (when (ende-job-execution-current-p job generation)
+           (ende--call-with-job-error
+            job (lambda ()
+                  (unless valid (error "File injection validation failed: %s" failure))
+                  (with-current-buffer buffer
+                    (unless (and (= tick (buffer-chars-modified-tick))
+                                 (equal included (ende-injection-refresh-rows scope included)))
+                      (error "File injection context changed during validation; review again"))
+                    (funcall send))))))
+       (lambda (cancel) (ende-job-cancellation-set job cancel generation))))))
+
+(defun ende-chat--dispatch-context (job document question messages)
+  "Dispatch JOB after resolving injection consent in QUESTION's MESSAGES."
+  (let* ((compact (eq (ende-job-type job) 'chat-compact))
+         (instruction (ende-job-instruction job))
+         (buffer (current-buffer))
+         (question-id (plist-get instruction :question-id))
+         (environment (ende-chat--environment document question))
+         (policy (plist-get environment :access-policy))
+         (skills (unless compact (ende-chat--capture-skills document question policy)))
+         (request (cons (cons "system" (ende-chat--system-prompt document)) messages))
+         (snapshot (ende-chat--capability-update request environment document (unless compact question))))
+    (unless messages (error "Chat question has no eligible content"))
+    (unless compact
+      (setf (plist-get (ende-job-instruction job) :generated-title-function)
+            (lambda (title) (ende-chat--set-question-generated-title buffer question-id title))
+            (ende-job-access-policy job) policy
+            (ende-job-family-registry (ende-job-family job))
+            (ende-agent-freeze-registry (ende-job-family job) (plist-get environment :registry)))
+      (when snapshot (ende-transcript-record-capabilities job (ende-content-body snapshot)))
+      (when skills (ende-transcript-record-skills job (ende-content-body skills)))
+      (when (or snapshot skills) (ende-chat--checkpoint-transcript job)))
+    (setq request (append request (delq nil (list snapshot skills))))
+    (let ((instructions (and compact (ende-chat--compact-instructions document question (plist-get instruction :source-fence)))))
+      (ende-chat--with-checked-files
+       job request (lambda ()
+                     (if compact (ende-chat--summarize job request policy instructions)
+                       (ende-chat--dispatch-with-tools job request policy)))))))
+
+(defun ende-chat--run (job &optional reviewed-scope reviewed-rows)
+  "Serialize JOB at start, or revalidate REVIEWED-SCOPE and REVIEWED-ROWS."
   (ende--call-with-job-error
    job
    (lambda ()
@@ -4854,49 +4964,32 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                                     'user)
                                 (ende-chat--askable-p document question)))
                  (error "Chat question is no longer eligible"))
-               (let* ((environment (ende-chat--environment document question))
-                      (tool-configuration
-                       (plist-get environment :access-policy))
-                      (skills (unless compact (ende-chat--capture-skills document question tool-configuration)))
-                      (ende-chat--capability-origin (list nil))
-                      (messages
-                       (let ((ende-chat--defer-attachments
-                              (and (eq ende-llm-function #'ende-llm-default) 0)))
-                         (if compact
-                             (ende-chat--compact-messages
-                              document question
-                              (ende-chat--find-by-property
-                               document ende-chat-request-id-property
-                               (plist-get instruction :request-id))
-                              (plist-get instruction :source-fence))
-                           (ende-chat--serialize document question))))
-                      (system-prompt (ende-chat--system-prompt document))
-                      (request (cons (cons "system" system-prompt) messages))
-                      (snapshot (ende-chat--capability-update request environment document (unless compact question))))
-                 (unless compact
-                   (setf (ende-job-instruction job)
-                         (plist-put instruction :generated-title-function
-                                    (lambda (title)
-                                      (ende-chat--set-question-generated-title
-                                       buffer question-id title)))))
-                 (unless messages
-                   (error "Chat question has no eligible content"))
-                 (unless compact
-                   (setf (ende-job-access-policy job) tool-configuration
-                         (ende-job-family-registry (ende-job-family job))
-                         (ende-agent-freeze-registry
-                          (ende-job-family job) (plist-get environment :registry)))
-                   (when snapshot (ende-transcript-record-capabilities job (ende-content-body snapshot)))
-                   (when skills (ende-transcript-record-skills job (ende-content-body skills)))
-                   (when (or snapshot skills) (ende-chat--checkpoint-transcript job)))
-                 (setq request (append request (delq nil (list snapshot skills))))
-                 (if compact
-                     (ende-chat--summarize
-                      job request tool-configuration
-                      (ende-chat--compact-instructions
-                       document question (plist-get instruction :source-fence)))
-                   (ende-chat--dispatch-with-tools
-                    job request tool-configuration)))))))))))
+               (let* ((ende-chat--capability-origin (list nil))
+                      (ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
+                      (plan (ende-chat--injection-plan
+                             document
+                             (lambda ()
+                               (if compact
+                                   (ende-chat--compact-messages
+                                    document question
+                                    (ende-chat--find-by-property document :request-id (plist-get instruction :request-id))
+                                    (plist-get instruction :source-fence))
+                                 (ende-chat--serialize document question)))))
+                      (requests (ende-injection-requests plan))
+                      (scope (and requests (ende-injection-scope (org-element-begin question))))
+                      (rows (and scope (ende-injection-rows scope requests))))
+                 (when (and reviewed-scope (not (eq reviewed-scope scope)))
+                   (user-error "The reviewed file injection scope changed; review again"))
+                 (cond
+                  ((and (not reviewed-scope) (cl-find 'ask rows :key #'ende-injection-row-choice))
+                   (ende-chat--review-files job scope rows))
+                  (t
+                   (when reviewed-scope (ende-injection-apply-rows scope reviewed-rows rows))
+                   (setf (plist-get (ende-job-instruction job) :injection-scope) scope
+                         (plist-get (ende-job-instruction job) :injection-included)
+                         (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
+                   (ende-chat--dispatch-context
+                    job document question (ende-injection-materialize plan rows ende-chat--defer-attachments)))))))))))))
 
 (ende-register-job-handler 'chat #'ende-chat--run)
 (ende-register-job-handler 'chat-compact #'ende-chat--run)

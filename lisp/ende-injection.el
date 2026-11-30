@@ -178,6 +178,10 @@ A changed target requires fresh consent, even when a parent allowed the file."
              collect (make-ende-injection-row :file file :target target
                                               :choice (ende-injection-choice scope file target)))))
 
+(defun ende-injection-refresh-rows (scope rows)
+  "Recheck exactly ROWS' names in their original SCOPE."
+  (ende-injection-rows scope (mapcar (lambda (r) (list :file (ende-injection-row-file r))) rows)))
+
 (defun ende-injection-materialize (messages rows defer-threshold)
   "Splice permitted ROWS into MESSAGES once per resolved target.
 Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
@@ -193,7 +197,7 @@ Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
              (error "File injection has no matching reviewed local target: %s" file))
            (unless (gethash target seen)
              (puthash target t seen)
-             (ende-artifact-file-part target defer-threshold))))))))
+             (ende-artifact-file-part target defer-threshold target))))))))
 
 ;;;; Transactional manager
 
@@ -268,8 +272,7 @@ Return CURRENT with applied choices.  Untouched inherited choices stay inherited
     (setq ende-injection--cancel nil)
     (ende-injection-close)
     (if send (funcall send scope rows)
-      (ende-injection-apply-rows
-       scope rows (ende-injection-rows scope (mapcar (lambda (r) (list :file (ende-injection-row-file r))) rows))))))
+      (ende-injection-apply-rows scope rows (ende-injection-refresh-rows scope rows)))))
 
 (defvar-keymap ende-injection-mode-map
   "p" (lambda () (interactive) (ende-injection--move -1))
