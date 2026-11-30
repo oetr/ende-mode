@@ -62,7 +62,7 @@
 
 (defun ende-artifact-base ()
   "Return the document's local artifact base, independent of project roots."
-  (let ((base ".ende-artifacts/"))
+  (let ((base ".ende-artifacts/") (file (buffer-file-name (buffer-base-buffer))))
     (save-restriction
       (widen)
       (save-excursion
@@ -79,14 +79,13 @@
                 (setq base value)))))))
     (when (or (string-empty-p base) (file-remote-p base))
       (error "Artifact base must be a nonempty local directory"))
-    (unless (or (file-name-absolute-p base) buffer-file-name)
+    (unless (or (file-name-absolute-p base) file)
       (error "Relative artifact storage requires an Org buffer visiting a file"))
-    (when (and buffer-file-name (file-remote-p buffer-file-name)
+    (when (and file (file-remote-p file)
                (not (file-name-absolute-p base)))
       (error "Relative artifact storage is unavailable for remote Org files"))
     (file-name-as-directory
-     (expand-file-name base (and buffer-file-name
-                                 (file-name-directory buffer-file-name))))))
+     (expand-file-name base (and file (file-name-directory file))))))
 
 (defun ende-artifact-directory (base chat-id &optional create)
   "Resolve CHAT-ID under BASE, optionally CREATE directories.
@@ -246,18 +245,14 @@ Check containment even when intermediate directories are symlinks."
 
 (defun ende-artifact--absolute-path (path)
   "Expand local PATH against the source Org file without opening it."
-  (when (or (file-remote-p path)
-            (and buffer-file-name (file-remote-p buffer-file-name)
-                 (not (file-name-absolute-p path))))
-    (error "Remote file attachments are unsupported: %s" path))
-  (unless (or (file-name-absolute-p path) buffer-file-name)
-    (error "Relative file attachments require an Org file: %s" path))
-  (let ((absolute (expand-file-name
-                   path (and (not (file-name-absolute-p path)) buffer-file-name
-                             (file-name-directory buffer-file-name)))))
-    (when (file-remote-p absolute)
+  (let ((file (buffer-file-name (buffer-base-buffer))))
+    (when (or (file-remote-p path) (and file (file-remote-p file) (not (file-name-absolute-p path))))
       (error "Remote file attachments are unsupported: %s" path))
-    absolute))
+    (unless (or (file-name-absolute-p path) file)
+      (error "Relative file attachments require an Org file: %s" path))
+    (let ((absolute (expand-file-name path (and (not (file-name-absolute-p path)) (file-name-directory file)))))
+      (when (file-remote-p absolute) (error "Remote file attachments are unsupported: %s" path))
+      absolute)))
 
 (defun ende-artifact--local-path (path)
   "Resolve PATH to a readable, regular local file."

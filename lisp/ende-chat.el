@@ -831,8 +831,9 @@ task, including after a fence or when the task contains host source metadata."
 (defun ende-manage-file-injections-at-point ()
   "Manage the files requested in the selected Org chat context, without sending.
 Use #+ENDE_INJECT_FILES: \"notes.org\" \"path with spaces.txt\" on its own line.
-Names are literal, absolute or relative to the visiting Org file.  A preamble
-declaration applies to every chat.  Include, Skip and Ask are remembered only
+Names are literal, absolute or relative to the Org file (the base buffer's file
+in an indirect buffer).  A preamble declaration applies to every chat.
+Include, Skip and Ask are remembered only
 in this buffer, for the subtree at point (document-wide before a heading).
 Manage choices from the task or a follow-up, not from generated agent output."
   (interactive)
@@ -1911,7 +1912,7 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
                             job (or (ende-chat--render-transcript job (if preview 'preview t)) "") frontier))
                    (position (org-element-property :begin pending))
                    (text (buffer-substring-no-properties (point-min) (point-max)))
-                   (file buffer-file-name)
+                   (file (buffer-file-name (buffer-base-buffer)))
                    (directory default-directory)
                    (store (ende-tool-store--filename))
                    (source (current-buffer)))

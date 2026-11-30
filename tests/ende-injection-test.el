@@ -262,6 +262,39 @@
         (should (string-search "Please continue" input))
         (should-not (string-search "Drawer must not attach" input))))))
 
+(ert-deftest ende-injection-relative-path-in-clone-uses-file-not-consent-of-base ()
+  (ende-injection-test--with-chat
+    (let ((file (expand-file-name "notes" dir)) (base (current-buffer))
+          (ende-llm-function (ende-test--fake-llm '("Done"))))
+      (with-temp-file file (insert "Clone-only fixture"))
+      (insert "* Task\n#+ENDE_INJECT_FILES: notes\nQuestion\n")
+      (ende-injection-set base "notes" file 'skip)
+      (let ((clone (clone-indirect-buffer nil nil)))
+        (unwind-protect
+            (with-current-buffer clone
+              (should-not buffer-file-name)
+              (setq default-directory temporary-file-directory)
+              (let ((job (ende-ask)))
+                (with-current-buffer (ende-injection-test--review)
+                  (let ((row (ende-injection--row)))
+                    (should (equal (ende-injection-row-target row) file))
+                    (should (eq (ende-injection-row-choice row) 'ask)))
+                  (ende-injection-test--key "i") (ende-injection-test--key "RET"))
+                (should (eq (ende-job-state job) 'completed))
+                (should (string-search "Clone-only fixture" (ende-test--user-message (plist-get (car ende-test--calls) :messages))))))
+          (kill-buffer clone)))
+      (should (eq (ende-injection-choice (ende-injection-scope 1) "notes" file) 'skip))
+      (with-temp-buffer
+        (org-mode) (setq default-directory dir)
+        (insert "* Task\n#+ENDE_INJECT_FILES: notes\n")
+        (cl-letf (((symbol-function 'ende-artifact-file-part) #'ert-fail))
+          (let ((job (ende-ask)))
+            (with-current-buffer (ende-injection-test--review)
+              (should-not (ende-injection-row-target (ende-injection--row)))
+              (ende-injection-test--key "i") (ende-injection-test--key "RET"))
+            (should (eq (ende-job-state job) 'failed))
+            (should (= 1 (length ende-test--calls)))))))))
+
 (ert-deftest ende-injection-preamble-continues-after-literal-heading ()
   (ende-injection-test--with-chat
     (let ((source (current-buffer)) (file (expand-file-name "notes" dir))
