@@ -354,18 +354,15 @@ Omit accumulated arguments when METADATA-ONLY is non-nil."
 
 (defun ende-messages--start (session data _body record)
   "Start SESSION with prepared DATA and debug RECORD."
-  (let* ((profile (ende-messages--session-profile session))
-         (request (ende-curl-start-request
-                   :profile profile :name "ende-messages"
-                   :internal-headers '("anthropic-version: 2023-06-01")
-                   :command (lambda (headers config)
-                              (ende-curl-command profile headers config
-                                                 (and (listp data) (plist-get data :file))))
-                   :filter (apply-partially #'ende-messages--filter session)
-                   :sentinel (apply-partially #'ende-messages--sentinel session))))
-    (ende-transport-session-set-resources (ende-messages--lifecycle session) request)
+  (let ((profile (ende-messages--session-profile session)))
     (setf (ende-messages--session-debug-record session) record)
-    (ende-request-send (plist-get request :process) data)))
+    (ende-request-start-http
+     (ende-messages--lifecycle session) data :profile profile :name "ende-messages"
+     :internal-headers '("anthropic-version: 2023-06-01")
+     :command (lambda (headers config)
+                (ende-curl-command profile headers config (and (listp data) (plist-get data :file))))
+     :filter (apply-partially #'ende-messages--filter session)
+     :sentinel (apply-partially #'ende-messages--sentinel session))))
 
 (defun ende-messages-default (messages callbacks profile)
   "Send MESSAGES with CALLBACKS using resolved PROFILE."

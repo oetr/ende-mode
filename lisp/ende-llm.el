@@ -676,20 +676,6 @@ The :callbacks argument initializes the composed transport lifecycle."
          (profile (ende-llm--session-profile session)))
     (setf (ende-llm--session-messages session) messages)
     (setf (ende-llm--session-json-data session) json-data)
-    (let ((request
-           (ende-curl-start-request
-            :profile profile
-            :name (format "ende-curl-%s-%s"
-                          (or (plist-get profile :name) "request")
-                          (or (plist-get profile :job-id) "unknown"))
-            :command (lambda (headers-file config-file)
-                       (ende-curl-command
-                        profile headers-file config-file
-                        (and (listp json-data) (plist-get json-data :file))))
-            :filter (apply-partially #'ende-llm--process-filter session)
-            :sentinel (apply-partially #'ende-llm--process-sentinel session))))
-      (ende-transport-session-set-resources
-       (ende-llm--lifecycle session) request))
     (setf (ende-llm--session-debug-record session) record)
     (ende-llm--diagnose-request session request-body)
     (when (and (not (ende-llm--terminal-p session))
@@ -698,9 +684,14 @@ The :callbacks argument initializes the composed transport lifecycle."
        (ende-llm--lifecycle session)
        (ende-provider-discover
         profile (apply-partially #'ende-llm--discovery-result session))))
-    (unless (ende-llm--terminal-p session)
-      (ende-request-send
-       (ende-transport-session-process (ende-llm--lifecycle session)) json-data))))
+    (ende-request-start-http
+     (ende-llm--lifecycle session) json-data :profile profile
+     :name (format "ende-curl-%s-%s" (or (plist-get profile :name) "request")
+                   (or (plist-get profile :job-id) "unknown"))
+     :command (lambda (headers config)
+                (ende-curl-command profile headers config (and (listp json-data) (plist-get json-data :file))))
+     :filter (apply-partially #'ende-llm--process-filter session)
+     :sentinel (apply-partially #'ende-llm--process-sentinel session))))
 
 (defun ende-llm--start-session (session messages)
   "Allocate and start SESSION for MESSAGES."

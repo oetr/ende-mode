@@ -314,6 +314,17 @@ scope a fresh capture.  CALLBACK receives the prepared request."
     (process-send-string process data))
   (process-send-eof process))
 
+(defun ende-request-start-http (lifecycle data &rest options)
+  "Submit prepared DATA with curl OPTIONS, guarded by LIFECYCLE's input check."
+  (when-let* (((not (ende-transport-session-terminal lifecycle)))
+              (request (apply #'ende-curl-start-request
+                              :current-p (apply-partially #'ende-transport-session-input-valid-p lifecycle)
+                              options)))
+    (ende-transport-session-set-resources lifecycle request)
+    ;; A file body was offered at process creation.  Stdin is offered here.
+    (when (or (listp data) (ende-transport-session-input-valid-p lifecycle))
+      (ende-request-send (plist-get request :process) data))))
+
 (provide 'ende-request)
 
 ;;; ende-request.el ends here

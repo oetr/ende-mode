@@ -1718,18 +1718,14 @@ When APPEND is non-nil, append the argument delta to the stored value."
 
 (defun ende-responses--start-prepared (session body _request-body record)
   "Start a public Responses SESSION with prepared BODY and debug RECORD."
-  (let* ((profile (ende-codex--session-profile session))
-         (request
-          (ende-curl-start-request
-           :profile profile :name "ende-responses"
-           :command (lambda (headers config)
-                      (ende-curl-command profile headers config
-                                         (and (listp body) (plist-get body :file))))
-           :filter (apply-partially #'ende-codex--filter session)
-           :sentinel (apply-partially #'ende-codex--sentinel session))))
-    (ende-transport-session-set-resources (ende-codex--lifecycle session) request)
+  (let ((profile (ende-codex--session-profile session)))
     (setf (ende-codex--session-debug-record session) record)
-    (ende-request-send (plist-get request :process) body)))
+    (ende-request-start-http
+     (ende-codex--lifecycle session) body :profile profile :name "ende-responses"
+     :command (lambda (headers config)
+                (ende-curl-command profile headers config (and (listp body) (plist-get body :file))))
+     :filter (apply-partially #'ende-codex--filter session)
+     :sentinel (apply-partially #'ende-codex--sentinel session))))
 
 (defun ende-responses-default (messages callbacks profile)
   "Send MESSAGES using public Responses and PROFILE's explicit authentication."
@@ -1804,27 +1800,17 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
   "Start SESSION with AUTH, prepared DATA, BODY and debug RECORD."
   (let* ((default-directory (ende-curl-local-directory))
          (profile (ende-codex--session-profile session))
-         (url (ende-codex--validated-generation-url profile))
-         (request
-          (ende-curl-start-request
-           :profile profile
-           :url url
-           :internal-headers
-           (ende-codex--inference-headers (plist-get profile :auth-method) auth profile)
-           :name (format "ende-codex-%s"
-                         (or (plist-get profile :job-id) "request"))
-           :command (lambda (headers config)
-                      (ende-curl-command profile headers config
-                                         (and (listp data)
-                                              (plist-get data :file))))
-           :filter (apply-partially #'ende-codex--filter session)
-           :sentinel (apply-partially #'ende-codex--sentinel session))))
-    (ende-transport-session-set-resources
-     (ende-codex--lifecycle session) request)
-    (ende-codex--diagnose-request session body)
+         (url (ende-codex--validated-generation-url profile)))
     (setf (ende-codex--session-debug-record session) record)
-    (ende-request-send
-     (ende-transport-session-process (ende-codex--lifecycle session)) data)))
+    (ende-codex--diagnose-request session body)
+    (ende-request-start-http
+     (ende-codex--lifecycle session) data :profile profile :url url
+     :internal-headers (ende-codex--inference-headers (plist-get profile :auth-method) auth profile)
+     :name (format "ende-codex-%s" (or (plist-get profile :job-id) "request"))
+     :command (lambda (headers config)
+                (ende-curl-command profile headers config (and (listp data) (plist-get data :file))))
+     :filter (apply-partially #'ende-codex--filter session)
+     :sentinel (apply-partially #'ende-codex--sentinel session))))
 
 (defun ende-codex--start-generation (session messages auth)
   "Prepare the shared OAuth Responses generation for SESSION using AUTH."

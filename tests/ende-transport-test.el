@@ -48,6 +48,42 @@
     :controls ((:temperature :path ("temperature"))) :require-sse t)
   "Profile for default transport HTTP and settlement tests.")
 
+(ert-deftest ende-test/http-credential-resolution-cannot-submit-revoked-file ()
+  (dolist (file-backed '(nil t))
+    (unwind-protect
+        (progn
+          (ende-test--reset)
+          (ende-test--with-project (dir)
+            (with-temp-buffer
+              (org-mode) (setq buffer-file-name (expand-file-name "chat.org" dir))
+              (insert "* Task\n#+ENDE_INJECT_FILES: notes\nQuestion\n")
+              (let* ((scope (ende-injection-scope 1)) (file (expand-file-name "notes" dir))
+                     (real-process (symbol-function 'make-process))
+                     (ende-provider-discovery-enabled nil) resolved submissions
+                     (ende-llm-function
+                      (lambda (messages callbacks &optional _profile)
+                        (should (string-search "Included at assembly" (ende-test--user-message messages)))
+                        (should (eq (ende-request--worker-p messages) file-backed))
+                        (ende-llm-default messages callbacks ende-test--transport-profile))))
+                (with-temp-file file
+                  (insert "Included at assembly")
+                  (when file-backed (insert (make-string ende-request--worker-threshold ?x))))
+                (ende-injection-set scope "notes" file 'include)
+                (cl-letf (((symbol-function 'ende-curl--auth-secret)
+                           (lambda (_) (setq resolved t) (ende-injection-set scope "notes" file 'skip) nil))
+                          ((symbol-function 'make-process)
+                           (lambda (&rest args)
+                             (if (equal (car (plist-get args :command)) "curl")
+                                 (progn (push args submissions) (error "Unexpected curl submission"))
+                               (apply real-process args)))))
+                  (let ((job (ende-ask)))
+                    (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+                    (should resolved)
+                    (should-not submissions)
+                    (should (eq (ende-job-state job) 'failed))
+                    (should (string-search "review again" (ende-error-display-message (ende-job-error job))))))))))
+      (ende-abort-queue) (ende-test--reset))))
+
 
 
 (defun ende-test--with-idle-request (timeout function &optional command)
