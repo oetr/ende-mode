@@ -417,7 +417,7 @@ Estimates are not fit guarantees; a reduced summary may exceed :target and the
 caller must validate its full resumed input.  Cancellation or a superseded job
 generation silently discards continuations, including late provider callbacks."
   (let ((generation (or (ende-job-execution-generation job) 0))
-        (check (ende--capture-input-check job))
+        (check (plist-get (ende-job-instruction job) :check-input))
         (profile (ende-provider-config-copy (ende-job-profile job)))
         (llm-function ende-llm-function)
         (requests 0) (passes 0) settled pending draining result-data

@@ -221,20 +221,8 @@ A changed target requires fresh consent, even when a parent allowed the file."
                          (eq 'include (ende-injection-choice scope file target)))
                collect row))))
 
-(defun ende-injection-input-check (scope files)
-  "Capture a final check for immutable input built with FILES in SCOPE.
-After preparation, neither wire retries nor summary fragments can surgically
-remove a file.  Refuse stale input instead of sending it again."
-  (when-let* (files (source (ende-injection-source scope))
-              (tick (buffer-chars-modified-tick source)))
-    (lambda ()
-      (unless (and (buffer-live-p source) (= tick (buffer-chars-modified-tick source))
-                   (equal files (ende-injection-permitted scope files)))
-        (user-error "File injection context changed after preparation; review again")))))
-
-(defun ende-injection-materialize (messages rows defer-threshold)
-  "Splice permitted ROWS into MESSAGES once per resolved target.
-Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
+(defun ende-injection--render-files (messages rows part)
+  "Splice PART's value for each included row in MESSAGES, once per target."
   (let ((seen (make-hash-table :test #'equal)))
     (ende-injection-render
      messages
@@ -247,7 +235,38 @@ Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
              (error "File injection has no matching reviewed local target: %s" file))
            (unless (gethash target seen)
              (puthash target t seen)
-             (ende-artifact-file-part target defer-threshold target))))))))
+             (funcall part row))))))))
+
+(defun ende-injection-materialize (messages rows defer-threshold)
+  "Splice permitted ROWS into MESSAGES once per resolved target.
+Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
+  (ende-injection--render-files
+   messages rows (lambda (row)
+                   (let ((target (ende-injection-row-target row)))
+                     (ende-artifact-file-part target defer-threshold target)))))
+
+(defun ende-injection-selected-input (plan rows)
+  "Identify the actual file-bearing user turns in PLAN admitted by ROWS.
+Use the same splices as materialization, but retain file identities and
+placement in the outgoing task, never attachment bytes or Org positions."
+  (when rows
+    (let ((tasks (ende-injection--render-files
+                  (cl-remove-if-not #'ende-content-user-task-p plan) rows
+                  (lambda (row)
+                    (let ((target (ende-injection-row-target row)))
+                      (list :type :admitted :file (ende-injection-row-file row)
+                            :target target :signature (ende-artifact--file-signature target)))))))
+      (cl-loop for task in tasks for index from 0 for body = (ende-content-body task)
+               when (and (listp body) (cl-find :admitted body :key (lambda (p) (plist-get p :type))))
+               collect (cons index body)))))
+
+(defun ende-injection-input-check (plan rows reselect)
+  "Bind immutable PLAN to its selected ROWS.  RESELECT returns the live input.
+Neither wire retries nor summary fragments can surgically remove a stale file."
+  (when-let* ((expected (ende-injection-selected-input plan rows)))
+    (lambda ()
+      (unless (equal expected (funcall reselect))
+        (user-error "File injection context changed after preparation; review again")))))
 
 ;;;; Transactional manager
 

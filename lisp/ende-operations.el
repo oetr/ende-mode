@@ -167,11 +167,6 @@ result is applied."
       (funcall function)
     ((error quit) (ende-job-fail job caught))))
 
-(defun ende--capture-input-check (job)
-  "Capture JOB's optional check for a prepared input and its retries."
-  (when-let* ((capture (plist-get (ende-job-instruction job) :capture-input-check)))
-    (funcall capture)))
-
 (defun ende--llm-callbacks (job &optional on-done on-error on-event check-input)
   "Return standardized LLM callback plist for JOB's current execution.
 ON-EVENT, when supplied, replaces ordinary job event routing.
@@ -274,7 +269,7 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
 
 (defun ende--send-llm (job messages on-done on-error no-begin)
   "Send prepared MESSAGES for JOB through the configured LLM function."
-  (let ((check (unless (eq (ende-job-request-phase job) 'title) (ende--capture-input-check job)))
+  (let ((check (unless (eq (ende-job-request-phase job) 'title) (plist-get (ende-job-instruction job) :check-input)))
         (profile (ende-provider-config-copy (ende-job-profile job))))
     (unless no-begin
       (ende-job-emit-event job (list :type :begin :messages messages)))

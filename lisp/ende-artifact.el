@@ -291,7 +291,7 @@ Check containment even when intermediate directories are symlinks."
 (defun ende-artifact--file-signature (path)
   "Return PATH's practical file identity and mutable preconditions."
   (let ((attributes (file-attributes path 'integer)))
-    (unless attributes (error "Image file does not exist: %s" path))
+    (unless attributes (error "Attachment does not exist: %s" path))
     (list (file-attribute-file-identifier attributes)
           (file-attribute-size attributes)
           (file-attribute-modification-time attributes)

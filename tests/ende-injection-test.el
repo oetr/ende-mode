@@ -543,6 +543,30 @@
             (ende-test--complete-call (cadr ende-test--calls)))
           (should (eq (ende-job-state job) 'completed)))))))
 
+(ert-deftest ende-injection-deferred-validation-checks-selection-not-buffer-tick ()
+  :tags '(integration)
+  (dolist (edit '(unrelated selection))
+    (ende-injection-test--with-chat
+      (let* ((file (expand-file-name "notes" dir)) (ende-llm-function #'ende-llm-default)
+             (ende-test--title-prelude t)
+             (fake (ende-test--fake-llm
+                    '((:tool-calls ((:id "t" :name "generate_title" :arguments "{\"title\":\"Title\"}"))) "Done"))))
+        (with-temp-file file (insert "Deferred history fixture"))
+        (insert "* Other\nOutside\n* Root\n#+ENDE_INJECT_FILES: notes\n** Task\nQuestion\n")
+        (org-back-to-heading t)
+        (ende-injection-set (ende-injection-scope (point)) "notes" file 'include)
+        (cl-letf (((symbol-function 'ende-llm-default) fake))
+          (let ((job (ende-ask)))
+            (should-not ende-test--calls)
+            (if (eq edit 'unrelated) (progn (goto-char 1) (forward-line) (insert "Outside edit\n"))
+              (setq-local ende-chat-context-policy 'current-section-only))
+            (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+            (if (eq edit 'selection)
+                (progn (should (eq (ende-job-state job) 'failed)) (should-not ende-test--calls))
+              (should (eq (ende-job-state job) 'completed))
+              (let ((work (ende-content-resolve-messages (plist-get (cadr ende-test--calls) :messages))))
+                (should (string-search "Deferred history fixture" (ende-test--chat-context-text work)))))))))))
+
 (ert-deftest ende-injection-worker-valid-send-and-private-title ()
   :tags '(integration)
   (ende-injection-test--with-chat
@@ -579,6 +603,21 @@
         (goto-char 1)
         (with-current-buffer (ende-manage-file-injections-at-point)
           (ende-injection-test--key "s") (ende-injection-test--key "RET"))
+        (ende-test--callback initial :on-error
+                             (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
+        (should (eq (ende-job-state job) 'failed))
+        (should (string-search "review again" (ende-error-display-message (ende-job-error job))))
+        (should (= 1 (length ende-test--calls)))))))
+
+(ert-deftest ende-injection-compaction-rechecks-which-declarations-remain-selected ()
+  (ende-injection-test--with-chat
+    (let ((file (expand-file-name "notes" dir)) (ende-llm-function (ende-test--fake-llm nil t)))
+      (with-temp-file file (insert "Summary fragment fixture"))
+      (insert "* Root\n#+ENDE_INJECT_FILES: notes\n" (make-string 30000 ?x) "\n** Summarize\nKeep facts\n")
+      (ende-injection-set (current-buffer) "notes" file 'include)
+      (let* ((job (ende-compact)) (initial (car ende-test--calls)))
+        (should (string-search "Summary fragment fixture" (ende-test--user-message (plist-get initial :messages))))
+        (goto-char 1) (search-forward "#+ENDE_INJECT_FILES: notes\n") (replace-match "" t t)
         (ende-test--callback initial :on-error
                              (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
         (should (eq (ende-job-state job) 'failed))

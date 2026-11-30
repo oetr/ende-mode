@@ -99,6 +99,40 @@
       (should (string-search "Input revoked" (ende-error-display-message failure)))
       (should (= 1 (length wires))))))
 
+(ert-deftest ende-responses-ws-replays-only-equivalent-admitted-chat-input ()
+  :tags '(integration)
+  (unwind-protect
+      (progn
+        (ende-test--reset)
+        (ende-responses-ws-test--with-server
+          (ende-test--with-project (dir)
+            (with-temp-buffer
+              (org-mode) (setq buffer-file-name (expand-file-name "chat.org" dir))
+              (setq-local ende-chat-context-policy 'root-prefix)
+              (let ((file (expand-file-name "notes" dir)) (ende-llm-function #'ende-llm-default))
+                (with-temp-file file (insert "History attachment fixture"))
+                (insert "* Unrelated\nOther\n* Root\n#+ENDE_INJECT_FILES: notes\n** Task\nQuestion\n")
+                (org-back-to-heading t)
+                (ende-injection-set (ende-injection-scope (point)) "notes" file 'include)
+                (let ((job (ende-ask (ende-responses-ws-test--profile 1))))
+                  (ende-test--wait-for (lambda () (or wires (ende-job-terminal-p job))))
+                  (should (string-search "History attachment fixture" (json-encode (cdar wires))))
+                  ;; Shift every Org position in the request without changing its input.
+                  (goto-char 1) (forward-line) (insert "Unrelated edit\n")
+                  (ende-websocket-close (car sockets) 1012 "Service Restart")
+                  (ende-test--wait-for (lambda () (or (cdr wires) (ende-job-terminal-p job))))
+                  (should (= 2 (length wires)))
+                  (should (ende-protocol-json-equal-p (cdar wires) (cdadr wires)))
+                  (setq-local ende-chat-context-policy 'current-section-only)
+                  (goto-char 1) (search-forward "** Task")
+                  (should-not (string-search "History attachment fixture" (prin1-to-string (ende-chat-context-at-point))))
+                  (ende-websocket-close (car sockets) 1012 "Service Restart")
+                  (ende-test--wait-for (lambda () (or (nth 2 wires) (ende-job-terminal-p job))))
+                  (should (eq (ende-job-state job) 'failed))
+                  (should (string-search "review again" (ende-error-display-message (ende-job-error job))))
+                  (should (= 2 (length wires)))))))))
+    (ende-abort-queue) (ende-test--reset)))
+
 (ert-deftest ende-responses-ws-idle-tracks-payload-progress ()
   :tags '(integration)
   (ende-responses-ws-test--with-server

@@ -1968,31 +1968,42 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
 (defvar ende-chat--permitted-files :live
   "Rows captured for a single work projection, or :live to resolve them now.")
 
-(defun ende-chat--job-file-context (job document build)
+(defun ende-chat--materialize-files (plan rows)
+  "Materialize consented PLAN with ROWS for the configured provider."
+  (if (eq ende-llm-function #'ende-llm-default) (ende-injection-materialize plan rows 0)
+    (ende-injection-materialize (ende-content-resolve-messages plan) rows nil)))
+
+(defun ende-chat--job-file-plan (job document build)
+  "Select JOB's input from DOCUMENT with BUILD, without reading attachment bytes."
+  (let ((ende-chat--defer-attachments 0))
+    (ende-chat--injection-plan document build (lambda (m) (ende-chat--context-with-metadata job m)))))
+
+(defun ende-chat--job-file-context (job document build &optional bind-input)
   "Rebuild JOB's selected input with at most its originally permitted targets.
 BUILD runs in DOCUMENT, which can be a temporary projection.  Resolve decisions
-in the originating buffer, never in the projection or the selected sibling."
+in the originating buffer, never in the projection or the selected sibling.
+BIND-INPUT records the selection when actually replacing the work loop's input."
   (let* ((instruction (ende-job-instruction job))
          (included (plist-get instruction :injection-included)))
     (cond
      (ende-injection--collecting (funcall build))
      ((not included) (ende-chat--context-with-metadata job (funcall build)))
      (t
-      (let* ((ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
-             (plan (ende-chat--injection-plan document build (lambda (m) (ende-chat--context-with-metadata job m))))
+      (let* ((plan (ende-chat--job-file-plan job document build))
              (rows (if (eq ende-chat--permitted-files :live)
                        (ende-injection-permitted (plist-get instruction :injection-scope) included)
                      ende-chat--permitted-files)))
-        (ende-injection-materialize plan rows ende-chat--defer-attachments))))))
+        (when bind-input (ende-chat--bind-input-check job plan rows))
+        (ende-chat--materialize-files plan rows))))))
 
-(defun ende-chat--pending-context (job document pending)
-  "Read JOB's selected input before PENDING, including its user prefixes."
+(defun ende-chat--pending-context (job document pending &optional bind-input)
+  "Read JOB's input before PENDING in DOCUMENT.  Optionally BIND-INPUT for work."
   (ende-chat--job-file-context
    job document
    (lambda ()
      (ende-chat--request-context
       document (ende-chat--context-source document pending :id (plist-get (ende-job-instruction job) :question-id))
-      pending))))
+      pending)) bind-input))
 
 (defun ende-chat--source-stamp (job)
   "Return a cheap invalidation stamp for JOB's Org selection and consent."
@@ -2162,32 +2173,61 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
     (ende-chat--insert-context-fence job summary sources)
-    (let ((effective (ende-chat-refresh-context job candidate)))
+    (let ((effective (ende-chat-refresh-context job candidate t)))
       (unless (ende-chat--context-equal-p candidate effective)
         (error "Compacted input disagrees with durable context"))
       candidate)))
 
-(defun ende-chat--live-input (job messages)
-  "Rebuild JOB's live input, retaining the system prompt from MESSAGES."
+(defun ende-chat--live-input (job messages &optional bind-input)
+  "Rebuild JOB's live input with the system prompt from MESSAGES and BIND-INPUT."
   (ende-chat--context-projection
-   job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending)))))
+   job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending bind-input)))))
 
-(defun ende-chat-refresh-context (job messages)
+(defun ende-chat-refresh-context (job messages &optional bind-input)
   "Return effective live input after source edits, including uncommitted work.
 An unchanged context returns MESSAGES itself.  This never checkpoints work or
-resurrects deleted fences; normal serialization decides their eligibility."
+resurrects deleted fences; normal serialization decides their eligibility.
+BIND-INPUT captures a newly committed replacement's actual file selection."
   (let* ((stamp (ende-chat--context-stamp job))
          (instruction (ende-job-instruction job)))
-    (if (equal stamp (plist-get instruction :context-stamp)) messages
-      (let ((effective (ende-chat--live-input job messages)))
+    (if (and (not bind-input) (equal stamp (plist-get instruction :context-stamp))) messages
+      (let ((effective (ende-chat--live-input job messages bind-input)))
         (setf (plist-get (ende-job-instruction job) :context-stamp) stamp)
         effective))))
 
-(defun ende-chat--bind-input-check (job files)
-  "Bind retries of JOB's assembled input to the FILES used to build it."
-  (setf (plist-get (ende-job-instruction job) :capture-input-check)
-        (when files (apply-partially #'ende-injection-input-check
-                                     (plist-get (ende-job-instruction job) :injection-scope) files))))
+(defun ende-chat--selected-file-input (job scope admitted)
+  "Reselect authored input for JOB in SCOPE under its original ADMITTED rows.
+Generated transcript appends cannot author slots; durable fences and task
+sources are selected by the same builders used for work and manual compaction."
+  (with-current-buffer (ende-injection-source scope)
+    (org-with-wide-buffer
+     (goto-char (overlay-start scope))
+     (let* ((compact (eq (ende-job-type job) 'chat-compact))
+            (instruction (ende-job-instruction job))
+            (document (if compact (ende-chat--build-document) (ende-chat--conversation-document)))
+            (task (ende-chat--headline-at-point document))
+            (pending (ende-chat--request-state-headline document (plist-get instruction :request-id) "pending")))
+       (unless (and pending (equal (ende-chat--property document task :id) (plist-get instruction :question-id))
+                    (or compact (and (eq (ende-chat--effective-role document task) 'user)
+                                     (ende-chat--askable-p document task))))
+         (user-error "The file injection task changed; review again"))
+       (unless compact (ende-chat--check-question-section document task))
+       (ende-chat--validate-pending-placeholder job document pending)
+       (ende-injection-selected-input
+        (ende-chat--job-file-plan
+         job document (lambda () (if compact
+                                     (ende-chat--compact-messages document task pending (plist-get instruction :source-fence))
+                                   (ende-chat--request-context document task pending))))
+        (ende-injection-permitted scope admitted))))))
+
+(defun ende-chat--bind-input-check (job plan rows)
+  "Capture JOB's immutable submission check from the assembled PLAN and ROWS."
+  (let ((instruction (ende-job-instruction job)))
+    (setf (plist-get (ende-job-instruction job) :check-input)
+          (ende-injection-input-check
+           plan rows (apply-partially #'ende-chat--selected-file-input job
+                                      (plist-get instruction :injection-scope)
+                                      (plist-get instruction :injection-included))))))
 
 (defun ende-chat--refresh-work-context (job messages)
   "Refresh work input after source or consent changes, not on transcript appends."
@@ -2200,8 +2240,7 @@ resurrects deleted fences; normal serialization decides their eligibility."
     (prog1 (if (or (equal source previous)
                    (not (or previous (plist-get instruction :injection-included))))
                messages
-             (ende-chat--live-input job messages))
-      (ende-chat--bind-input-check job ende-chat--permitted-files)
+             (ende-chat--live-input job messages t))
       (setf (plist-get (ende-job-instruction job) :work-source) source
             (plist-get (ende-job-instruction job) :context-stamp) stamp))))
 
@@ -2841,7 +2880,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
     (setq instruction (plist-put instruction :task nil)
           instruction (plist-put instruction :injection-scope nil)
           instruction (plist-put instruction :injection-included nil)
-          instruction (plist-put instruction :capture-input-check nil)
+          instruction (plist-put instruction :check-input nil)
           instruction (plist-put instruction :work-source nil)
           instruction (plist-put instruction :context-stamp nil))
     (setf (ende-job-instruction job) instruction)))
@@ -4916,9 +4955,8 @@ Keep deferred content in the worker and pass no attachment bytes back.  Normal
 wire preparation still verifies the captured sources when it encodes REQUEST."
   (let* ((instruction (ende-job-instruction job))
          (included (plist-get instruction :injection-included))
-         (scope (plist-get instruction :injection-scope))
+         (check (plist-get instruction :check-input))
          (buffer (current-buffer))
-         (tick (buffer-chars-modified-tick))
          (generation (or (ende-job-execution-generation job) 0)))
     (when included (ende--validate-messages request))
     (if (not (and included
@@ -4935,9 +4973,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
             job (lambda ()
                   (unless valid (error "File injection validation failed: %s" failure))
                   (with-current-buffer buffer
-                    (unless (and (= tick (buffer-chars-modified-tick))
-                                 (equal included (ende-injection-permitted scope included)))
-                      (error "File injection context changed during validation; review again"))
+                    (when check (funcall check))
                     (funcall send))))))
        (lambda (cancel) (ende-job-cancellation-set job cancel generation))))))
 
@@ -5042,16 +5078,11 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                          (plist-get (ende-job-instruction job) :injection-scope) scope
                          (plist-get (ende-job-instruction job) :injection-included)
                          (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
-                   (ende-chat--bind-input-check job (plist-get (ende-job-instruction job) :injection-included))
+                   (ende-chat--bind-input-check job plan (plist-get (ende-job-instruction job) :injection-included))
                    (when (plist-get (ende-job-instruction job) :injection-included)
                      (setf (plist-get (ende-job-instruction job) :work-source) (ende-chat--source-stamp job)))
                    (when task (ende-job-latest-user-set job task))
-                   (ende-chat--dispatch-context
-                    job document question
-                    (if (eq ende-llm-function #'ende-llm-default)
-                        (ende-injection-materialize plan rows 0)
-                      ;; Custom providers expect resolved images, but only after review.
-                      (ende-injection-materialize (ende-content-resolve-messages plan) rows nil))))))))))))))
+                   (ende-chat--dispatch-context job document question (ende-chat--materialize-files plan rows)))))))))))))
 
 (ende-register-job-handler 'chat #'ende-chat--run)
 (ende-register-job-handler 'chat-compact #'ende-chat--run)
