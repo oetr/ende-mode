@@ -1853,9 +1853,8 @@
                    (insert source)
                    (let* ((document (ende-chat--build-document))
                           (pending (ende-chat--request-state-headline document request-id "pending")))
-                     (should (ende-chat--context-equal-p candidate
-                                    (ende-chat--context-with-metadata
-                                     job (cons (car input) (ende-chat--pending-context job document pending)))))
+                     (should (ende-chat--context-equal-p
+                              candidate (cons (car input) (ende-chat--pending-context job document pending))))
                      (goto-char (point-max))
                      (insert "* Duplicate source\n:PROPERTIES:\n:ENDE_CHAT_ID: "
                              (plist-get (ende-job-instruction job) :question-id) "\n:END:\n")
@@ -2454,6 +2453,8 @@
          (should (eq (ende-job-state second) 'queued))
          (ende-test--complete-call (nth 0 ende-test--calls))
          (should (eq (ende-job-state first) 'completed))
+         ;; The bounded scheduler can yield after starting the first job.
+         (ende-test--wait-for (lambda () (not (eq (ende-job-state second) 'queued))))
          (should (eq (ende-job-state second) 'running))
          (let ((context (ende-test--chat-context-text
                          (plist-get (nth 1 ende-test--calls) :messages))))

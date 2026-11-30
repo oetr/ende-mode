@@ -796,15 +796,16 @@ around rendered chat sections, not arbitrary text slices."
                         (setf (ende-chat--document-injections document)
                               (ende-injection-keywords (ende-chat--document-tree document))))))
 
-(defun ende-chat--injection-plan (document build)
+(defun ende-chat--injection-plan (document build &optional decorate)
   "Call BUILD for selected messages in DOCUMENT, retaining file request slots.
-Put preamble slots before the first retained user task, including after a fence."
+After optional DECORATE, put preamble slots first in the first retained user
+task, including after a fence or when the task contains host source metadata."
   (let* ((ende-injection--collecting t)
          (messages (funcall build))
          (preamble (and (cl-find-if #'ende-content-user-task-p messages)
                         (cl-mapcan (lambda (line) (ende-injection--slots line nil))
                                    (ende-chat--injection-lines document nil)))))
-    (ende-content-prepend-source-metadata messages preamble)))
+    (ende-content-prepend-source-metadata (if decorate (funcall decorate messages) messages) preamble)))
 
 ;;;###autoload
 (defun ende-manage-file-injections-at-point ()
@@ -1953,15 +1954,18 @@ BUILD runs in DOCUMENT, which can be a temporary projection.  Resolve decisions
 in the originating buffer, never in the projection or the selected sibling."
   (let* ((instruction (ende-job-instruction job))
          (included (plist-get instruction :injection-included)))
-    (if (or ende-injection--collecting (not included)) (funcall build)
+    (cond
+     (ende-injection--collecting (funcall build))
+     ((not included) (ende-chat--context-with-metadata job (funcall build)))
+     (t
       (let* ((ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
-             (plan (ende-chat--injection-plan document build))
+             (plan (ende-chat--injection-plan document build (lambda (m) (ende-chat--context-with-metadata job m))))
              (rows (ende-injection-rows (plist-get instruction :injection-scope) (ende-injection-requests plan))))
         (ende-injection-materialize
-         plan (cl-intersection rows included :test #'equal) ende-chat--defer-attachments)))))
+         plan (cl-intersection rows included :test #'equal) ende-chat--defer-attachments))))))
 
 (defun ende-chat--pending-context (job document pending)
-  "Read JOB's selected task and completed input before PENDING."
+  "Read JOB's selected input before PENDING, including its user prefixes."
   (ende-chat--job-file-context
    job document
    (lambda ()
@@ -2027,12 +2031,11 @@ The snapshot is valid only for this running job, generation and source input."
                    sources (plist-put sources :work id)
                    sources (plist-put sources :response response)
                    sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
-       (let* ((canonical (ende-chat--context-with-metadata job (cons system context)))
-              (retained (ende-chat--context-with-metadata
-                         job (append (list system)
-                                     (ende-chat--job-file-context
-                                      job document (lambda () (ende-chat--selected-task-messages document task)))
-                                     (delq nil (list caps skills))))))
+       (let* ((canonical (cons system context))
+              (retained (append (list system)
+                                (ende-chat--job-file-context
+                                 job document (lambda () (ende-chat--selected-task-messages document task)))
+                                (delq nil (list caps skills)))))
          (list :job job :generation (or (ende-job-execution-generation job) 0)
                :messages canonical :retained retained :recent recent :sources sources
                :level (plist-get (ende-job-instruction job) :response-level)
@@ -2127,8 +2130,7 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
        (let* ((updated (ende-chat--build-document))
               (destination (ende-chat--request-state-headline
                             updated (plist-get (ende-job-instruction job) :request-id) "pending"))
-              (projected (ende-chat--context-with-metadata
-                          job (cons (car candidate) (ende-chat--pending-context job updated destination)))))
+              (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
     (ende-chat--insert-context-fence job summary sources)
@@ -2147,8 +2149,7 @@ resurrects deleted fences; normal serialization decides their eligibility."
       (let ((effective
              (ende-chat--context-projection
               job (lambda (document pending)
-                    (ende-chat--context-with-metadata
-                     job (cons (car messages) (ende-chat--pending-context job document pending)))))))
+                    (cons (car messages) (ende-chat--pending-context job document pending))))))
         (setf (plist-get (ende-job-instruction job) :context-stamp) stamp)
         effective))))
 
@@ -2795,7 +2796,8 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
       (set-marker marker nil)
       (setq instruction (plist-put instruction :question-marker nil)))
     (setq instruction (plist-put instruction :generated-title-function nil))
-    (setq instruction (plist-put instruction :injection-scope nil)
+    (setq instruction (plist-put instruction :task nil)
+          instruction (plist-put instruction :injection-scope nil)
           instruction (plist-put instruction :injection-included nil))
     (setf (ende-job-instruction job) instruction)))
 
@@ -4666,13 +4668,12 @@ SOURCE-FENCE uses the default, never the earlier summary as instructions."
                                           (plist-get (ende-job-profile job) :api)))
         (ende-job-access-policy job) '(:active-tools nil)
         (ende-job-request-phase job) 'compact)
-  (let ((messages (ende-operations--add-source-metadata job request)))
-    (ende-compact-summarize
-     job messages (ende-compact-manual-budget (ende-job-profile job) messages instructions)
-     (lambda (summary metadata)
-       (ende-chat--apply-compact-result job (plist-put (copy-sequence metadata) :content summary)))
-     (lambda (failure) (ende-job-fail job failure))
-     instructions)))
+  (ende-compact-summarize
+   job request (ende-compact-manual-budget (ende-job-profile job) request instructions)
+   (lambda (summary metadata)
+     (ende-chat--apply-compact-result job (plist-put (copy-sequence metadata) :content summary)))
+   (lambda (failure) (ende-job-fail job failure))
+   instructions))
 
 (defun ende-chat--consume-user-guidance (job &optional assistant-result)
   "Consume JOB's pending guidance as a stored synthetic tool exchange.
@@ -4738,8 +4739,6 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
 
 (defun ende-chat--dispatch-with-tools (job messages configuration)
   "Dispatch JOB MESSAGES with frozen CONFIGURATION through the shared loop."
-  (setf (plist-get (ende-job-instruction job) :context-source-metadata)
-        (ende-operations--source-metadata-block job))
   (let ((maximum ende-chat-max-tool-rounds)
         prepared retried automatic)
     (unless (and (integerp maximum) (> maximum 0))
@@ -4748,6 +4747,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
       (ende-agent-run
        job messages configuration
        (list
+        :omit-source-metadata t ; Already placed after any preamble injections.
         :refresh-context
         (lambda (job input)
           (setq automatic t)
@@ -4876,9 +4876,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
          (buffer (current-buffer))
          (tick (buffer-chars-modified-tick))
          (generation (or (ende-job-execution-generation job) 0)))
-    (when included
-      (setq request (ende-content-prepend-source-metadata request (ende-operations--source-metadata-block job)))
-      (ende--validate-messages request))
+    (when included (ende--validate-messages request))
     (if (not (and included
                   (cl-some (lambda (message)
                              (let ((body (ende-content-body message)))
@@ -4966,6 +4964,8 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                  (error "Chat question is no longer eligible"))
                (let* ((ende-chat--capability-origin (list nil))
                       (ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
+                      (metadata (ende-operations--source-metadata-block job))
+                      task
                       (plan (ende-chat--injection-plan
                              document
                              (lambda ()
@@ -4974,7 +4974,14 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                                     document question
                                     (ende-chat--find-by-property document :request-id (plist-get instruction :request-id))
                                     (plist-get instruction :source-fence))
-                                 (ende-chat--serialize document question)))))
+                                 (ende-chat--serialize document question)))
+                             (lambda (messages)
+                               ;; Titles and dashboard labels describe the authored task,
+                               ;; not the contents of a local file or host metadata.
+                               (when-let* ((last (cl-find-if #'ende-content-user-task-p messages :from-end t)))
+                                 (setq task (ende-operations--latest-user-message
+                                             (ende-injection-render (list last) #'ignore))))
+                               (ende-content-prepend-source-metadata messages metadata))))
                       (requests (ende-injection-requests plan))
                       (scope (and requests (ende-injection-scope (org-element-begin question))))
                       (rows (and scope (ende-injection-rows scope requests))))
@@ -4985,7 +4992,10 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                    (ende-chat--review-files job scope rows))
                   (t
                    (when reviewed-scope (ende-injection-apply-rows scope reviewed-rows rows))
-                   (setf (plist-get (ende-job-instruction job) :injection-scope) scope
+                   (when task (ende-job-latest-user-set job task))
+                   (setf (plist-get (ende-job-instruction job) :task) task
+                         (plist-get (ende-job-instruction job) :context-source-metadata) metadata
+                         (plist-get (ende-job-instruction job) :injection-scope) scope
                          (plist-get (ende-job-instruction job) :injection-included)
                          (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
                    (ende-chat--dispatch-context
