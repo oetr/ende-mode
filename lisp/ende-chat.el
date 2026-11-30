@@ -2811,6 +2811,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
     (setq instruction (plist-put instruction :task nil)
           instruction (plist-put instruction :injection-scope nil)
           instruction (plist-put instruction :injection-included nil)
+          instruction (plist-put instruction :capture-input-check nil)
           instruction (plist-put instruction :work-source nil)
           instruction (plist-put instruction :context-stamp nil))
     (setf (ende-job-instruction job) instruction)))
@@ -5012,6 +5013,10 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                          (plist-get (ende-job-instruction job) :injection-scope) scope
                          (plist-get (ende-job-instruction job) :injection-included)
                          (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
+                   (when (plist-get (ende-job-instruction job) :injection-included)
+                     (setf (plist-get (ende-job-instruction job) :capture-input-check)
+                           (apply-partially #'ende-injection-input-check scope
+                                            (plist-get (ende-job-instruction job) :injection-included))))
                    (ende-chat--dispatch-context
                     job document question (ende-injection-materialize plan rows ende-chat--defer-attachments)))))))))))))
 

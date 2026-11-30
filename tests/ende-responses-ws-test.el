@@ -84,6 +84,21 @@
    socket (format "{\"type\":\"response.completed\",\"response\":{\"id\":\"%s\",\"output\":%s}}"
                   (or id "resp-fixture") (or output "[]"))))
 
+(ert-deftest ende-responses-ws-does-not-replay-revoked-input ()
+  :tags '(integration)
+  (ende-responses-ws-test--with-server
+    (let (revoked failure)
+      (ende-llm-default '(("user" . "Permitted for the first attempt"))
+                        (list :check-input (lambda () (when revoked (user-error "Input revoked")))
+                              :on-error (lambda (error) (setq failure error)))
+                        (ende-responses-ws-test--profile 1))
+      (ende-test--wait-for (lambda () wires))
+      (setq revoked t)
+      (ende-websocket-close (car sockets) 1012 "Service Restart")
+      (ende-test--wait-for (lambda () (or failure (cdr wires))))
+      (should (string-search "Input revoked" (ende-error-display-message failure)))
+      (should (= 1 (length wires))))))
+
 (ert-deftest ende-responses-ws-idle-tracks-payload-progress ()
   :tags '(integration)
   (ende-responses-ws-test--with-server

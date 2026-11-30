@@ -219,6 +219,18 @@ A changed target requires fresh consent, even when a parent allowed the file."
                          (eq 'include (ende-injection-choice scope file target)))
                collect row))))
 
+(defun ende-injection-input-check (scope admitted)
+  "Capture a final check for immutable input built from ADMITTED in SCOPE.
+After preparation, neither wire retries nor summary fragments can surgically
+remove a file.  Refuse stale input instead of sending it again."
+  (when-let* ((files (ende-injection-permitted scope admitted))
+              (source (ende-injection-source scope))
+              (tick (buffer-chars-modified-tick source)))
+    (lambda ()
+      (unless (and (buffer-live-p source) (= tick (buffer-chars-modified-tick source))
+                   (equal files (ende-injection-permitted scope files)))
+        (user-error "File injection context changed after preparation; review again")))))
+
 (defun ende-injection-materialize (messages rows defer-threshold)
   "Splice permitted ROWS into MESSAGES once per resolved target.
 Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."

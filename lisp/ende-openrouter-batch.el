@@ -745,6 +745,17 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
   (and (not (ende-openrouter-batch--group-terminal group))
        (eq lifecycle (ende-openrouter-batch--group-preparation group))))
 
+(defun ende-openrouter-batch--check-inputs (group)
+  "Withdraw stale members before preparing or submitting GROUP's payload."
+  (dolist (request (ende-openrouter-batch--active-requests group))
+    (let ((callbacks (ende-openrouter-batch--request-callbacks request)))
+      (when-let* ((check (plist-get callbacks :check-input)))
+        (condition-case failure (funcall check)
+          ((error quit)
+           (ende-openrouter-batch--cancel-request request)
+           (when-let* ((failed (plist-get callbacks :on-error)))
+             (funcall failed (ende-error-create :kind 'callback :message (error-message-string failure))))))))))
+
 (defun ende-openrouter-batch--prepared (group lifecycle data _body _record)
   "Submit prepared DATA while LIFECYCLE still owns GROUP."
   (when (ende-openrouter-batch--preparation-current-p group lifecycle)
@@ -756,6 +767,7 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
            (ende-openrouter-batch--group-profile group))
           (dolist (request (ende-openrouter-batch--active-requests group))
             (ende-openrouter-batch--diagnose-request request))
+          (ende-openrouter-batch--check-inputs group)
           (when (ende-openrouter-batch--preparation-current-p group lifecycle)
             (setf (ende-openrouter-batch--group-body group) data)
             (let ((started-at (float-time)))
@@ -781,6 +793,7 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
     (ende-openrouter-batch--cancel-timer (ende-openrouter-batch--group-timer group))
     (setf (ende-openrouter-batch--group-timer group) nil)
     (ende-openrouter-batch--status group "Submitting batch")
+    (ende-openrouter-batch--check-inputs group)
     (unless (ende-openrouter-batch--group-terminal group)
       (let* ((profile (ende-openrouter-batch--group-profile group))
              (lifecycle (ende-transport-session-create

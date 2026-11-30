@@ -417,6 +417,7 @@ Estimates are not fit guarantees; a reduced summary may exceed :target and the
 caller must validate its full resumed input.  Cancellation or a superseded job
 generation silently discards continuations, including late provider callbacks."
   (let ((generation (or (ende-job-execution-generation job) 0))
+        (check (ende--capture-input-check job))
         (profile (ende-provider-config-copy (ende-job-profile job)))
         (llm-function ende-llm-function)
         (requests 0) (passes 0) settled pending draining result-data
@@ -489,10 +490,10 @@ generation silently discards continuations, including late provider callbacks."
                          (:metadata (setq metadata (ende-plist-merge
                                                     metadata (plist-get event :metadata))))
                          (:usage (setq usage (plist-get event :usage))))
-                       (status event))))
+                       (status event)) check))
                    (ende-tools--request-phase 'compact))
                (condition-case caught
-                   (funcall llm-function request callbacks profile)
+                   (progn (when check (funcall check)) (funcall llm-function request callbacks profile))
                  ((error quit) (funcall (plist-get callbacks :on-error) caught))))))
          (chunk-pass (source)
            (when (>= passes ende-compact--max-passes)

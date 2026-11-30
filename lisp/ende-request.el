@@ -165,8 +165,8 @@ Bound the estimate by charging for string bytes and traversed structure."
                        (push item pending)) value)))))
       nil)))
 
-(defun ende-request-prepare (lifecycle library builder messages profile debug callback
-                                     &optional finalization file-backed retained baseline current-p)
+(cl-defun ende-request-prepare (lifecycle library builder messages profile debug callback
+                                          &optional finalization file-backed retained baseline current-p)
   "Prepare MESSAGES for PROFILE and call CALLBACK with data, body and record.
 Image-bearing and large requests use a worker and a file owned by LIFECYCLE.
 DEBUG contains transport, endpoint, and optional OAuth account continuity.
@@ -177,6 +177,7 @@ FILE-BACKED forces worker preparation.  RETAINED reuses a logical source;
 BASELINE protects the predecessor source while finalization reads it.
 CURRENT-P optionally checks that an asynchronous result still owns its attempt.
 Only source descriptors and serializable finalization data enter the worker."
+  (unless (ende-transport-session-input-valid-p lifecycle) (cl-return-from ende-request-prepare nil))
   (let* ((replay (and retained t))
          (context (ende-transport-session-diagnostics lifecycle))
          (started (and context (float-time)))
@@ -207,8 +208,8 @@ Only source descriptors and serializable finalization data enter the worker."
                   (setf (ende-request-retained-debug-origin retained)
                         (list :debug debug :preparation (plist-get data :debug-preparation) :counter counter)))
                 (setq data (plist-put data :retained retained)))
-              (if (or (ende-transport-session-terminal lifecycle)
-                      (and current-p (not (funcall current-p))))
+              (if (or (and current-p (not (funcall current-p)))
+                      (not (ende-transport-session-input-valid-p lifecycle)))
                   (ende-ignore-errors #'ende-debug-record-completion record 'discarded nil nil nil)
                 (ende-diagnostics-record 'prep-ready context
                                          :bytes (length (if finalization (plist-get data :data) data))
@@ -230,8 +231,8 @@ Only source descriptors and serializable finalization data enter the worker."
                  (when release-wire (funcall release-wire))
                  (when release-source (funcall release-source))
                  (when release-baseline (funcall release-baseline))
-                 (if (or (ende-transport-session-terminal lifecycle)
-                         (and current-p (not (funcall current-p))))
+                 (if (or (and current-p (not (funcall current-p)))
+                         (not (ende-transport-session-input-valid-p lifecycle)))
                      (progn
                        (ende-request-retained-release wire lifecycle)
                        (unless replay (ende-request-retained-release retained lifecycle))

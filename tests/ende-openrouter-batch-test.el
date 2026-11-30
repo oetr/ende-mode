@@ -588,6 +588,10 @@
          (callbacks (list :on-error (lambda (error) (setq failure error))))
          (first (ende-openrouter-batch-default '(("user" . "first")) callbacks profile))
          (second (ende-openrouter-batch-default '(("user" . "second")) callbacks profile))
+         revoked rejected
+         (_ (ende-openrouter-batch-default
+             '(("user" . "third")) (list :check-input (lambda () (when revoked (user-error "Withdrawn")))
+                                         :on-error (lambda (error) (setq rejected error))) profile))
          (group (car ende-openrouter-batch--known-groups))
          file payload)
     (cl-letf (((symbol-function 'ende-openrouter-batch--start-stage)
@@ -606,10 +610,12 @@
               (should (ende-transport-session-terminal old))
               (should-not (ende-transport-session-auxiliary-cancellers old))
               (ende-openrouter-batch--prepared group old "late" nil nil))
+            (setq revoked t)
             (should-not (ende-openrouter-batch--group-terminal group))
             (ende-test--wait-for (lambda () (or payload failure))
                                  :description "live batch preparation")
             (should-not failure)
+            (should (string-search "Withdrawn" (ende-error-display-message rejected)))
             (let ((members (ende-protocol-json-get "requests" payload)))
               (should (= (length members) 1))
               (should (equal (ende-protocol-json-get "custom_id" (aref members 0))

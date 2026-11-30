@@ -446,6 +446,22 @@
             (should (string-suffix-p "Before\n\nAttached file contents:\nPrivate file payload\nAfter\n\n"
                                      (ende-content-body (cl-find-if #'ende-content-user-task-p resolved))))))))))
 
+(ert-deftest ende-injection-compaction-rejects-stale-fragments-before-retry ()
+  (ende-injection-test--with-chat
+    (let ((file (expand-file-name "notes" dir)) (ende-llm-function (ende-test--fake-llm nil t)))
+      (with-temp-file file (insert "Private material"))
+      (insert "#+ENDE_INJECT_FILES: notes\n* Root\n" (make-string 9000 ?x) "\n** Summarize\nKeep facts\n")
+      (ende-injection-set (current-buffer) "notes" file 'include)
+      (let* ((job (ende-compact)) (initial (car ende-test--calls)))
+        (should (string-search "Private material" (ende-test--user-message (plist-get initial :messages))))
+        (goto-char 1)
+        (with-current-buffer (ende-manage-file-injections-at-point)
+          (ende-injection-test--key "s") (ende-injection-test--key "RET"))
+        (ende-test--callback initial :on-error
+                             (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
+        (should (eq (ende-job-state job) 'failed))
+        (should (= 1 (length ende-test--calls)))))))
+
 (ert-deftest ende-injection-compaction-reuses-only-permitted-user-files ()
   (ende-injection-test--with-chat
     (let* ((file (expand-file-name "context" dir))

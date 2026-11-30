@@ -465,7 +465,8 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
       (condition-case nil
           (let* ((data (ende-responses-ws-request-payload request))
                  (file (plist-get data :file)))
-            (when (ende-responses-ws--attempt-live-p request attempt socket)
+            (when (and (ende-responses-ws--attempt-live-p request attempt socket)
+                       (ende-transport-session-input-valid-p (ende-responses-ws-request-lifecycle request)))
               (if (ende-websocket-receive-pending-p socket)
                   (ende-responses-ws--retry request 'unsent-replacement)
                 (setf (ende-responses-ws-request-delivery request) 'sending)

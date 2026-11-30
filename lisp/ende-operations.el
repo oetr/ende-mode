@@ -167,13 +167,20 @@ result is applied."
       (funcall function)
     ((error quit) (ende-job-fail job caught))))
 
-(defun ende--llm-callbacks (job &optional on-done on-error on-event)
+(defun ende--capture-input-check (job)
+  "Capture JOB's optional check for a prepared input and its retries."
+  (when-let* ((capture (plist-get (ende-job-instruction job) :capture-input-check)))
+    (funcall capture)))
+
+(defun ende--llm-callbacks (job &optional on-done on-error on-event check-input)
   "Return standardized LLM callback plist for JOB's current execution.
-ON-EVENT, when supplied, replaces ordinary job event routing."
+ON-EVENT, when supplied, replaces ordinary job event routing.
+CHECK-INPUT signals if a deferred or retried submission is no longer valid."
   (let ((generation (or (ende-job-execution-generation job) 0))
         (settled nil)
         cancellation)
     (list
+     :check-input check-input
      :on-start (lambda (cancel-function)
                  (unless settled
                    (setq cancellation cancel-function)
@@ -267,15 +274,17 @@ ON-EVENT, when supplied, replaces ordinary job event routing."
 
 (defun ende--send-llm (job messages on-done on-error no-begin)
   "Send prepared MESSAGES for JOB through the configured LLM function."
-  (unless no-begin
-    (ende-job-emit-event job (list :type :begin :messages messages)))
-  (ende--handle-llm-event job '(:type :status :status "Thinking"))
-  (let ((profile (ende-provider-config-copy (ende-job-profile job))))
+  (let ((check (unless (eq (ende-job-request-phase job) 'title) (ende--capture-input-check job)))
+        (profile (ende-provider-config-copy (ende-job-profile job))))
+    (unless no-begin
+      (ende-job-emit-event job (list :type :begin :messages messages)))
+    (ende--handle-llm-event job '(:type :status :status "Thinking"))
     (setq profile (plist-put profile :request-phase
                              (or (ende-job-request-phase job) 'work)))
+    (when check (funcall check))
     (funcall ende-llm-function
              messages
-             (ende--llm-callbacks job on-done on-error)
+             (ende--llm-callbacks job on-done on-error nil check)
              profile)))
 
 (defun ende--dispatch-llm

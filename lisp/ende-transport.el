@@ -97,6 +97,17 @@ Freeze numeric correlation from optional PROFILE, without retaining it."
                :kind 'callback
                :message (error-message-string callback-error))))))))))
 
+(defun ende-transport-session-input-valid-p (session)
+  "Check SESSION's immutable input before preparing or offering it for delivery."
+  (and (not (ende-transport-session-terminal session))
+       (if-let* ((check (plist-get (ende-transport-session-callbacks session) :check-input)))
+           (condition-case failure (progn (funcall check) t)
+             ((error quit)
+              (funcall (ende-transport-session-callback-error-handler session)
+                       (ende-error-create :kind 'callback :message (error-message-string failure)))
+              nil))
+         t)))
+
 (defun ende-transport-session-add-canceller (session cancel)
   "Register CANCEL as an auxiliary resource owned by SESSION."
   (when (functionp cancel)
