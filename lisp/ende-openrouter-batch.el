@@ -443,7 +443,7 @@
          requests)
     (dolist (member members)
       (let ((request (ende-openrouter-batch--request-body
-                      (plist-get member :messages) profile
+                      (ende-request-resolve-messages (plist-get member :messages)) profile
                       (plist-get member :custom-id))))
         (when limit
           (cl-incf bytes (+ (if requests 1 0)
@@ -524,11 +524,16 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
     (error "Batch group already has an active HTTP stage"))
   (let* ((stage nil)
          (send-body (not (null body)))
+         (preparation (and send-body (ende-openrouter-batch--group-preparation group)))
          (input-file (and (listp body) (plist-get body :file)))
          (request
           (ende-curl-start-request
            :profile (ende-openrouter-batch--group-profile group)
            :url url
+           :current-p (lambda ()
+                        (if (not preparation) (not (ende-openrouter-batch--group-terminal group))
+                          (ende-openrouter-batch--check-inputs group)
+                          (ende-openrouter-batch--preparation-current-p group preparation)))
            :name (format "ende-openrouter-batch-%s"
                          (or (plist-get
                               (ende-openrouter-batch--group-profile group)
@@ -545,10 +550,19 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
            (lambda (process event)
              (ende-openrouter-batch--stage-sentinel
               group stage process event)))))
+    (unless request (cl-return-from ende-openrouter-batch--start-stage nil))
     (setq stage (list :request request :callback callback))
     (if (ende-openrouter-batch--group-terminal group)
         (ende-openrouter-batch--cleanup-stage stage)
       (setf (ende-openrouter-batch--group-stage group) stage)
+      ;; Curl can now read the file.  Until this point a withdrawn member
+      ;; invalidates the whole preparation; keep the survivors' inputs.
+      (when send-body
+        (setf (ende-openrouter-batch--group-body group) body)
+        (let ((start (or (plist-get request :started-at) (float-time))))
+          (dolist (member (ende-openrouter-batch--active-requests group))
+            (setf (ende-openrouter-batch--request-started-at member) start
+                  (ende-openrouter-batch--request-messages member) nil))))
       (ende-request-send (plist-get request :process) body))
     (setq body nil)
     request))
@@ -754,7 +768,7 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
           ((error quit)
            (ende-openrouter-batch--cancel-request request)
            (when-let* ((failed (plist-get callbacks :on-error)))
-             (funcall failed (ende-error-create :kind 'callback :message (error-message-string failure))))))))))
+             (ende-ignore-errors failed (ende-error-create :kind 'callback :message (error-message-string failure))))))))))
 
 (defun ende-openrouter-batch--prepared (group lifecycle data _body _record)
   "Submit prepared DATA while LIFECYCLE still owns GROUP."
@@ -769,11 +783,6 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
             (ende-openrouter-batch--diagnose-request request))
           (ende-openrouter-batch--check-inputs group)
           (when (ende-openrouter-batch--preparation-current-p group lifecycle)
-            (setf (ende-openrouter-batch--group-body group) data)
-            (let ((started-at (float-time)))
-              (dolist (request (ende-openrouter-batch--active-requests group))
-                (setf (ende-openrouter-batch--request-started-at request) started-at
-                      (ende-openrouter-batch--request-messages request) nil)))
             (ende-openrouter-batch--start-stage
              group "POST"
              (plist-get (ende-openrouter-batch--group-profile group) :batch-url)

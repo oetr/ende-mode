@@ -591,7 +591,7 @@
          revoked rejected
          (_ (ende-openrouter-batch-default
              '(("user" . "third")) (list :check-input (lambda () (when revoked (user-error "Withdrawn")))
-                                         :on-error (lambda (error) (setq rejected error))) profile))
+                                         :on-error (lambda (error) (setq rejected error) (error "Stale handler failed"))) profile))
          (group (car ende-openrouter-batch--known-groups))
          file payload)
     (cl-letf (((symbol-function 'ende-openrouter-batch--start-stage)
@@ -627,6 +627,51 @@
         (ende-openrouter-batch-abort)))))
 
 
+
+(ert-deftest ende-test/openrouter-batch-submits-only-current-resolved-members ()
+  (ende-test--with-project (dir)
+    (let* ((file (expand-file-name "notes" dir)) (real-process (symbol-function 'make-process))
+           (profile (plist-put (ende-provider-profile 'router-batch) :batch-window 60))
+           (ende-openrouter-batch--known-groups nil) (ende-openrouter-batch--groups (make-hash-table :test #'equal))
+           revoked rejected failure done submissions)
+      (with-temp-file file (insert "Approved batch attachment"))
+      (let* ((healthy (ende-openrouter-batch-default
+                       (list (list :role "user" :content (list (ende-artifact-file-part file 0 file))))
+                       (list :on-done (lambda (value) (setq done value)) :on-error (lambda (err) (setq failure err))) profile))
+             (id (ende-openrouter-batch--request-custom-id healthy))
+             (_ (ende-openrouter-batch-default
+                 '(("user" . "Withdrawn member"))
+                 (list :check-input (lambda () (when revoked (user-error "Withdrawn during credentials")))
+                       :on-error (lambda (err) (setq rejected err) (error "Stale handler failed"))) profile))
+             (group (car ende-openrouter-batch--known-groups)))
+        (cl-letf (((symbol-function 'ende-credentials-secret) (lambda (_) (setq revoked t) "fixture"))
+                  ((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (let ((command (plist-get args :command)))
+                       (if (not (equal (car command) "curl")) (apply real-process args)
+                         (with-temp-buffer
+                           (insert-file-contents (string-remove-prefix "@" (cadr (member "--data-binary" command))))
+                           (push (buffer-string) submissions))
+                         (apply real-process (plist-put args :command '("sleep" "30"))))))))
+          (unwind-protect
+              (progn
+                (ende-openrouter-batch--flush group)
+                (ende-test--wait-for (lambda () (or failure submissions)))
+                (should-not failure)
+                (should (string-search "Withdrawn during credentials" (ende-error-display-message rejected)))
+                (should (= 1 (length submissions)))
+                (let ((members (ende-protocol-json-get "requests" (ende-protocol-json-read-string (car submissions)))))
+                  (should (= (length members) 1))
+                  (should (equal id (ende-protocol-json-get "custom_id" (aref members 0)))))
+                (should (string-search "Approved batch attachment" (car submissions)))
+                (should-not (string-search "Withdrawn member" (car submissions)))
+                (ende-openrouter-batch--finish-completed
+                 group (ende-protocol-json-read-string
+                        (format (concat "{\"results\":[{\"custom_id\":%S,\"response\":{\"status_code\":200,"
+                                        "\"body\":{\"choices\":[{\"message\":{\"content\":\"done\"}}]}}}]}") id)))
+                (ende-test--wait-for (lambda () (or done failure)))
+                (should (equal "done" (plist-get done :content))))
+            (ende-openrouter-batch-abort)))))))
 
 (ert-deftest ende-test/openrouter-batch-submits-polls-and-settles ()
   (let* ((profile (plist-put (ende-provider-profile 'router-batch)

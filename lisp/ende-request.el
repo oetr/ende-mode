@@ -80,7 +80,7 @@
      lifecycle (lambda () (ende-request-retained-release retained lifecycle)))
     retained))
 
-(defun ende-request--resolve (messages)
+(defun ende-request-resolve-messages (messages)
   "Resolve deferred sources in MESSAGES and validate their actual size."
   (let ((resolved (ende-content-resolve-messages messages)))
     (unless (eq resolved messages)
@@ -90,13 +90,13 @@
 
 (defun ende-request-check-sources (messages)
   "Check MESSAGES before a preliminary provider call; return no file bytes."
-  (and (ende-request--resolve messages) t))
+  (and (ende-request-resolve-messages messages) t))
 
 (defun ende-request--encode (builder messages profile debug preparation &optional finalization replay)
   "Build MESSAGES for PROFILE with immutable debug PREPARATION.
 Return the outgoing bytes, encoded body, and optional capture record."
   (unless replay
-    (setq messages (ende-request--resolve messages)))
+    (setq messages (ende-request-resolve-messages messages)))
   (let* ((ende-debugging-enabled (and debug t))
          (ende-debug--session-directory (or (plist-get preparation :directory) ende-debug--session-directory))
          (body (funcall builder messages profile))
