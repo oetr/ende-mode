@@ -117,19 +117,22 @@ RESOLVE receives one slot and returns one permitted part, or nil to omit it."
 
 ;;;; Live scopes and file choices
 
-(defvar-local ende-injection--document-choices nil)
+(defvar-local ende-injection--choices nil
+  "Weak table of file choices keyed by this document or a live heading anchor.")
+
+(add-hook 'clone-indirect-buffer-hook (lambda () (kill-local-variable 'ende-injection--choices)))
 
 (defun ende-injection--heading-anchor (&optional create)
   "Find the scope on the heading at point, or CREATE its live anchor.
-Anchor the separator after the stars, so ordinary title edits, adding child
-headings and promoting/demoting the subtree do not transfer permissions."
+Anchor the stars and separator together: Org replaces the stars when changing
+levels and may replace the separator when titling a blank heading."
   (save-excursion
     (beginning-of-line)
     (when (looking-at org-outline-regexp-bol)
-      (skip-chars-forward "*")
-      (or (cl-find-if (lambda (o) (overlay-get o 'ende-injection-scope)) (overlays-at (point)))
+      (or (cl-find-if (lambda (o) (and (= (point) (overlay-start o))
+                                       (overlay-get o 'ende-injection-scope))) (overlays-at (point)))
           (when create
-            (let ((anchor (make-overlay (point) (1+ (point)) nil t nil)))
+            (let ((anchor (make-overlay (point) (match-end 0) nil t nil)))
               (overlay-put anchor 'ende-injection-scope t)
               (overlay-put anchor 'evaporate t)
               anchor))))))
@@ -168,24 +171,24 @@ Return nil when it cannot identify a local target in this Org buffer."
 A changed target requires fresh consent, even when a parent allowed the file."
   (with-current-buffer (ende-injection-source scope)
     (let ((decision
-           (or (when (overlayp scope)
-                 (org-with-wide-buffer
-                  (goto-char (overlay-start scope))
-                  (cl-loop for anchor = (ende-injection--heading-anchor)
-                           thereis (and anchor (assoc file (overlay-get anchor 'ende-injection-choices)))
-                           while (org-up-heading-safe))))
-               (assoc file ende-injection--document-choices))))
+           (when ende-injection--choices
+             (or (when (overlayp scope)
+                   (org-with-wide-buffer
+                    (goto-char (overlay-start scope))
+                    (cl-loop for anchor = (ende-injection--heading-anchor)
+                             thereis (assoc file (gethash anchor ende-injection--choices))
+                             while (org-up-heading-safe))))
+                 (assoc file (gethash (current-buffer) ende-injection--choices))))))
       (if (and decision (equal target (nth 1 decision))) (nth 2 decision) 'ask))))
 
 (defun ende-injection-set (scope file target choice)
   "Remember an explicit CHOICE for FILE and TARGET only in captured SCOPE."
   (unless (memq choice '(include skip ask)) (error "Invalid file injection choice: %S" choice))
   (with-current-buffer (ende-injection-source scope)
-    (if (bufferp scope)
-        (setf (alist-get file ende-injection--document-choices nil nil #'equal) (list target choice))
-      (let ((choices (overlay-get scope 'ende-injection-choices)))
-        (setf (alist-get file choices nil nil #'equal) (list target choice))
-        (overlay-put scope 'ende-injection-choices choices)))))
+    (unless ende-injection--choices
+      (setq ende-injection--choices (make-hash-table :test #'eq :weakness 'key)))
+    (setf (alist-get file (gethash scope ende-injection--choices) nil nil #'equal)
+          (list target choice))))
 
 (cl-defstruct ende-injection-row file target choice edit)
 

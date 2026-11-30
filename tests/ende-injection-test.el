@@ -106,6 +106,9 @@
       (should (eq (ende-injection-choice (current-buffer) "/note" "/note") 'skip))
       (should (eq (ende-injection-choice root "/note" "/redirected") 'ask))
       (should (equal (buffer-string) original))
+      (goto-char (overlay-start first))
+      (org-edit-headline "Renamed")
+      (should (eq (ende-injection-choice child "/note" "/note") 'ask))
       (goto-char (point-min))
       (insert "A preamble\n")
       (should (eq (ende-injection-choice second "/note" "/note") 'skip))
@@ -114,7 +117,9 @@
       (delete-region (point) (line-beginning-position 2))
       (insert "** Same\n")
       (should-error (ende-injection-source first) :type 'user-error)
-      (should (eq (ende-injection-choice child "/note" "/note") 'include)))))
+      (should (eq (ende-injection-choice child "/note" "/note") 'include))
+      (forward-line -1)
+      (should (eq (ende-injection-choice (ende-injection-scope (point)) "/note" "/note") 'include)))))
 
 (ert-deftest ende-injection-buffer-permissions-never-persist ()
   (ende-test--with-project (dir)
@@ -122,7 +127,17 @@
       (with-temp-file file (insert "* Same\n"))
       (let ((first (find-file-noselect file)))
         (with-current-buffer first
+          (ende-injection-set first "document" "/doc" 'include)
           (ende-injection-set (ende-injection-scope 1) "note" "/note" 'include)
+          (let ((clone (clone-indirect-buffer nil nil)))
+            (unwind-protect
+                (with-current-buffer clone
+                  (should (eq (ende-injection-choice clone "document" "/doc") 'ask))
+                  (let ((scope (ende-injection-scope 1)))
+                    (should (eq (ende-injection-choice scope "note" "/note") 'ask))
+                    (ende-injection-set scope "note" "/note" 'skip)))
+              (kill-buffer clone)))
+          (should (eq (ende-injection-choice (ende-injection-scope 1) "note" "/note") 'include))
           (should-not (buffer-modified-p)))
         (with-temp-buffer
           (org-mode) (setq buffer-file-name file) (insert "* Same\n")
