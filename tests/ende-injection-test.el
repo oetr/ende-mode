@@ -72,6 +72,8 @@
             "#+begin_src org\n#+ENDE_INJECT_FILES: src\n#+end_src\n"
             "#+begin_quote\n#+ENDE_INJECT_FILES: quote\n#+end_quote\n"
             "#+begin_ende\n#+ENDE_INJECT_FILES: config\n#+end_ende\n"
+            "#+BEGIN: generated\n#+ENDE_INJECT_FILES: dynamic\n*** Looks authored\n"
+            "#+ENDE_INJECT_FILES: still-generated\n#+END:\n"
             "#+RESULTS:\n#+ENDE_INJECT_FILES: result\n"
             "#+ENDE_INJECT_FILES: \"literal*.txt\" \"$(echo nothing)\"\n"
             "#+begin_example\n*** Unfinished literal\n#+ENDE_INJECT_FILES: unfinished\n")
@@ -83,6 +85,15 @@
       (should (equal (car messages) '("assistant" . "** Fence\nSummary\n")))
       (should (string-prefix-p "preamble** User\n" (ende-content-body (cadr messages))))
       (should (string-match-p (regexp-quote "#+ENDE_INJECT_FILES: quote\n") (ende-content-body (cadr messages)))))))
+
+(ert-deftest ende-injection-block-state-precedes-selected-root ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "#+ENDE_INJECT_FILES: global\n#+begin_example\n* Looks like a chat\n"
+            "#+ENDE_INJECT_FILES: in-example\n#+end_example\n#+ENDE_INJECT_FILES: authored\n")
+    (should (equal (mapcar (lambda (slot) (plist-get slot :file))
+                           (ende-injection-requests (ende-injection-test--plan)))
+                   '("global" "authored")))))
 
 (ert-deftest ende-injection-decisions-follow-live-asking-ancestry ()
   (with-temp-buffer

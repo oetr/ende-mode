@@ -41,28 +41,27 @@
 (defun ende-injection-keywords (tree)
   "Index authored injection keyword lines in Org TREE by owning headline.
 The nil key denotes the preamble.  Do not interpret paths until selection."
-  (let ((table (make-hash-table :test #'eq)))
-    (dolist (unit (org-element-contents tree))
-      (let ((keywords
-             (org-element-map unit 'keyword
-               (lambda (node)
-                 (and (equal (org-element-property :key node) "ENDE_INJECT_FILES")
-                      (not (cl-some (lambda (parent) (org-element-property :results parent))
-                                    (org-element-lineage node nil t)))
-                      node)) nil nil '(drawer property-drawer))))
-        (when keywords
-          ;; Org can expose keywords inside unfinished blocks, even across a
-          ;; heading.  Scan just this parsed root (or preamble), not other chats.
-          (save-restriction
-            (narrow-to-region (org-element-begin unit) (org-element-end (car (last keywords))))
-            (let ((ranges (plist-get (ende-org--scan-blocks) :ranges)))
-              (dolist (node keywords)
-                (let ((begin (org-element-post-affiliated node)))
-                  (while (and ranges (<= (cdar ranges) begin)) (pop ranges))
-                  (unless (and ranges (<= (caar ranges) begin))
-                    (push (list begin (save-excursion (goto-char begin) (forward-line) (point))
-                                (org-element-property :value node))
-                          (gethash (org-element-lineage node '(headline)) table))))))))))
+  (let ((table (make-hash-table :test #'eq))
+        (keywords (org-element-map tree 'keyword
+                    (lambda (node)
+                      (and (equal (org-element-property :key node) "ENDE_INJECT_FILES")
+                           (not (cl-some (lambda (parent) (org-element-property :results parent))
+                                         (org-element-lineage node nil t)))
+                           node)) nil nil '(drawer property-drawer dynamic-block))))
+    ;; A parsed root can start at a heading-looking line *inside* a block.
+    ;; Keep delimiter state from the actual document start, not that root.
+    (when keywords
+      (org-with-wide-buffer
+       (narrow-to-region (point-min) (org-element-end (car (last keywords))))
+       (let ((ranges (plist-get (ende-org--scan-blocks nil t) :ranges)))
+         (dolist (node keywords)
+           (let ((begin (org-element-post-affiliated node)))
+             (while (and ranges (<= (cdar ranges) begin)) (pop ranges))
+             (unless (and ranges (<= (caar ranges) begin))
+               (goto-char begin)
+               (forward-line)
+               (push (list begin (point) (org-element-property :value node))
+                     (gethash (org-element-lineage node '(headline)) table))))))))
     (maphash (lambda (owner lines) (puthash owner (nreverse lines) table)) table)
     table))
 
