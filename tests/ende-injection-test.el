@@ -406,6 +406,20 @@
           (should (eq (ende-job-state job) 'failed))
           (should-not calls))))))
 
+(ert-deftest ende-injection-first-work-check-does-not-adopt-an-already-revoked-input ()
+  (ende-injection-test--with-chat
+    (let* ((file (expand-file-name "note" dir))
+           (scope (progn (insert "* Task\n#+ENDE_INJECT_FILES: note\nQuestion\n") (ende-injection-scope 1)))
+           (ende-llm-function (ende-test--fake-llm '("Done")))
+           (ende-job-event-functions
+            (cons (lambda (_job event)
+                    (when (eq (plist-get event :type) :tool-call-count)
+                      (ende-injection-set scope "note" file 'skip))) ende-job-event-functions)))
+      (with-temp-file file (insert "Allowed only at admission"))
+      (ende-injection-set scope "note" file 'include)
+      (should (eq (ende-job-state (ende-ask)) 'completed))
+      (should-not (string-search "Allowed only at admission" (prin1-to-string (plist-get (car ende-test--calls) :messages)))))))
+
 (ert-deftest ende-injection-rechecks-admissions-between-title-and-work ()
   (dolist (policy '(nil (:tokens 1000000)))
     (ende-injection-test--with-chat

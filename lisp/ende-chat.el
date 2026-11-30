@@ -1958,6 +1958,9 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
                    (ende-chat--eligible-p document node))))
         nil omit)))))
 
+(defvar ende-chat--permitted-files :live
+  "Rows captured for a single work projection, or :live to resolve them now.")
+
 (defun ende-chat--job-file-context (job document build)
   "Rebuild JOB's selected input with at most its originally permitted targets.
 BUILD runs in DOCUMENT, which can be a temporary projection.  Resolve decisions
@@ -1970,7 +1973,9 @@ in the originating buffer, never in the projection or the selected sibling."
      (t
       (let* ((ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
              (plan (ende-chat--injection-plan document build (lambda (m) (ende-chat--context-with-metadata job m))))
-             (rows (ende-injection-permitted (plist-get instruction :injection-scope) included)))
+             (rows (if (eq ende-chat--permitted-files :live)
+                       (ende-injection-permitted (plist-get instruction :injection-scope) included)
+                     ende-chat--permitted-files)))
         (ende-injection-materialize plan rows ende-chat--defer-attachments))))))
 
 (defun ende-chat--pending-context (job document pending)
@@ -1986,10 +1991,10 @@ in the originating buffer, never in the projection or the selected sibling."
   "Return a cheap invalidation stamp for JOB's effective context."
   (list (with-current-buffer (ende-target-buffer (ende-job-target job))
           (let ((instruction (ende-job-instruction job)))
-            (list (buffer-chars-modified-tick) ende-chat-context-policy
-                  ende-chat-include-reasoning ende-chat-replay-opaque-reasoning
-                  (ende-injection-permitted (plist-get instruction :injection-scope)
-                                            (plist-get instruction :injection-included)))))
+            (list :tick (buffer-chars-modified-tick) :policy ende-chat-context-policy
+                  :reasoning ende-chat-include-reasoning :opaque ende-chat-replay-opaque-reasoning
+                  :files (ende-injection-permitted (plist-get instruction :injection-scope)
+                                                   (plist-get instruction :injection-included)))))
         (when-let* ((entry (car (ende-transcript-tail (ende-job-transcript job)))))
           (ende-transcript-entry-id entry))
         (ende-job-execution-generation job)))
@@ -2167,13 +2172,25 @@ resurrects deleted fences; normal serialization decides their eligibility."
         (setf (plist-get (ende-job-instruction job) :context-stamp) stamp)
         effective))))
 
+(defun ende-chat--bind-input-check (job files)
+  "Bind retries of JOB's assembled input to the FILES used to build it."
+  (setf (plist-get (ende-job-instruction job) :capture-input-check)
+        (when files (apply-partially #'ende-injection-input-check
+                                     (plist-get (ende-job-instruction job) :injection-scope) files))))
+
 (defun ende-chat--refresh-work-context (job messages)
   "Refresh work input after source or consent changes, not on transcript appends."
   (let* ((stamp (ende-chat--context-stamp job))
          (source (car stamp))
-         (previous (plist-get (ende-job-instruction job) :work-source)))
+         (instruction (ende-job-instruction job))
+         (previous (plist-get instruction :work-source))
+         (ende-chat--permitted-files (plist-get source :files)))
     ;; A projection prepared elsewhere does not update the work loop's input.
-    (prog1 (if (or (null previous) (equal source previous)) messages (ende-chat--live-input job messages))
+    (prog1 (if (if previous (equal source previous)
+                 (equal ende-chat--permitted-files (plist-get instruction :injection-included)))
+               messages
+             (ende-chat--live-input job messages))
+      (ende-chat--bind-input-check job ende-chat--permitted-files)
       (setf (plist-get (ende-job-instruction job) :work-source) source
             (plist-get (ende-job-instruction job) :context-stamp) stamp))))
 
@@ -5015,10 +5032,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                          (plist-get (ende-job-instruction job) :injection-scope) scope
                          (plist-get (ende-job-instruction job) :injection-included)
                          (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
-                   (when (plist-get (ende-job-instruction job) :injection-included)
-                     (setf (plist-get (ende-job-instruction job) :capture-input-check)
-                           (apply-partially #'ende-injection-input-check scope
-                                            (plist-get (ende-job-instruction job) :injection-included))))
+                   (ende-chat--bind-input-check job (plist-get (ende-job-instruction job) :injection-included))
                    (ende-chat--dispatch-context
                     job document question (ende-injection-materialize plan rows ende-chat--defer-attachments)))))))))))))
 

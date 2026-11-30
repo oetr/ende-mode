@@ -219,12 +219,11 @@ A changed target requires fresh consent, even when a parent allowed the file."
                          (eq 'include (ende-injection-choice scope file target)))
                collect row))))
 
-(defun ende-injection-input-check (scope admitted)
-  "Capture a final check for immutable input built from ADMITTED in SCOPE.
+(defun ende-injection-input-check (scope files)
+  "Capture a final check for immutable input built with FILES in SCOPE.
 After preparation, neither wire retries nor summary fragments can surgically
 remove a file.  Refuse stale input instead of sending it again."
-  (when-let* ((files (ende-injection-permitted scope admitted))
-              (source (ende-injection-source scope))
+  (when-let* (files (source (ende-injection-source scope))
               (tick (buffer-chars-modified-tick source)))
     (lambda ()
       (unless (and (buffer-live-p source) (= tick (buffer-chars-modified-tick source))
