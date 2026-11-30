@@ -195,5 +195,109 @@ Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
              (puthash target t seen)
              (ende-artifact-file-part target defer-threshold))))))))
 
+;;;; Transactional manager
+
+(defun ende-injection-apply-rows (scope reviewed current)
+  "Apply staged edits from REVIEWED to SCOPE only if CURRENT still agrees.
+Return CURRENT with applied choices.  Untouched inherited choices stay inherited."
+  (unless (and (= (length reviewed) (length current))
+               (cl-every (lambda (old new)
+                           (and (equal (ende-injection-row-file old) (ende-injection-row-file new))
+                                (equal (ende-injection-row-target old) (ende-injection-row-target new))
+                                (eq (ende-injection-row-choice old) (ende-injection-row-choice new))))
+                         reviewed current))
+    (user-error "File requests, targets or choices changed; review again"))
+  (cl-mapc (lambda (old row)
+             (when-let* ((edit (ende-injection-row-edit old)))
+               (ende-injection-set scope (ende-injection-row-file row) (ende-injection-row-target row) edit)
+               (setf (ende-injection-row-choice row) edit))) reviewed current)
+  current)
+
+(defvar-local ende-injection--scope nil)
+(defvar-local ende-injection--rows nil)
+(defvar-local ende-injection--send nil)
+(defvar-local ende-injection--cancel nil)
+
+(defconst ende-injection--columns "%-13s %-10s %-9s %s\n")
+
+(defun ende-injection--row ()
+  (get-text-property (line-beginning-position) 'ende-injection-row))
+
+(defun ende-injection--display (&optional selected)
+  "Draw the manager, leaving point on SELECTED's row."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert (format ende-injection--columns "Include (i)" "Skip (s)" "Ask (a)" "File"))
+    (dolist (row ende-injection--rows)
+      (let* ((choice (or (ende-injection-row-edit row) (ende-injection-row-choice row)))
+             (file (ende-injection-row-file row)) (target (ende-injection-row-target row))
+             (label (if (equal file target) file (format "%s → %s" file (or target "(not a local target)")))))
+        (insert (propertize (apply #'format ende-injection--columns
+                                   (append (mapcar (lambda (c) (if (eq choice c) "[X]" "[ ]"))
+                                                   '(include skip ask)) (list label)))
+                            'ende-injection-row row))))
+    (unless ende-injection--rows (insert "No requested files in this context.\n"))
+    (insert "\np/n: previous/next   RET: " (if ende-injection--send "Send included files" "Apply choices")
+            "   q/C-g: cancel\n")
+    (goto-char (or (text-property-any (point-min) (point-max) 'ende-injection-row
+                                      (or selected (car ende-injection--rows))) (point-min)))))
+
+(defun ende-injection--move (step)
+  (when-let* ((index (cl-position (ende-injection--row) ende-injection--rows))
+              (row (nth (max 0 (min (1- (length ende-injection--rows)) (+ index step))) ende-injection--rows)))
+    (goto-char (text-property-any (point-min) (point-max) 'ende-injection-row row))))
+
+(defun ende-injection--edit (choice)
+  (let ((row (or (ende-injection--row) (user-error "No requested file on this line"))))
+    (setf (ende-injection-row-edit row) choice)
+    (ende-injection--display row)))
+
+(defun ende-injection--cancelled ()
+  (when ende-injection--cancel (funcall ende-injection--cancel)))
+
+(defun ende-injection-close ()
+  "Close this manager without applying staged file choices."
+  (interactive)
+  (if-let* ((window (get-buffer-window (current-buffer)))) (quit-window 'kill window)
+    (kill-buffer (current-buffer))))
+
+(defun ende-injection-apply ()
+  "Apply staged choices; resume only the send that opened this manager."
+  (interactive)
+  (let ((scope ende-injection--scope) (rows ende-injection--rows) (send ende-injection--send))
+    (setq ende-injection--cancel nil)
+    (ende-injection-close)
+    (if send (funcall send scope rows)
+      (ende-injection-apply-rows
+       scope rows (ende-injection-rows scope (mapcar (lambda (r) (list :file (ende-injection-row-file r))) rows))))))
+
+(defvar-keymap ende-injection-mode-map
+  "p" (lambda () (interactive) (ende-injection--move -1))
+  "n" (lambda () (interactive) (ende-injection--move 1))
+  "i" (lambda () (interactive) (ende-injection--edit 'include))
+  "s" (lambda () (interactive) (ende-injection--edit 'skip))
+  "a" (lambda () (interactive) (ende-injection--edit 'ask))
+  "RET" #'ende-injection-apply
+  "q" #'ende-injection-close
+  "C-g" #'ende-injection-close)
+
+(define-derived-mode ende-injection-mode special-mode "Ende file injections"
+  "Review requested files.  Set Include, Skip or Ask, then apply or cancel."
+  (setq truncate-lines t)
+  (add-hook 'kill-buffer-hook #'ende-injection--cancelled nil t))
+
+(defun ende-injection-manage (scope rows &optional send cancel)
+  "Open a manager for ROWS in fixed SCOPE and return its buffer.
+SEND, when supplied, receives the captured scope and edited rows on RET.
+CANCEL is called if the review is dismissed instead."
+  (let ((buffer (generate-new-buffer "*Ende file injections*")))
+    (with-current-buffer buffer
+      (ende-injection-mode)
+      (setq ende-injection--scope scope ende-injection--rows rows
+            ende-injection--send send ende-injection--cancel cancel)
+      (ende-injection--display))
+    (pop-to-buffer buffer)
+    buffer))
+
 (provide 'ende-injection)
 ;;; ende-injection.el ends here

@@ -125,5 +125,56 @@
           (should (equal (ende-injection-materialize plan (ende-injection-rows scope (ende-injection-requests plan)) nil)
                          '(("user" . "* Task\nBefore\n\nAttached file contents:\n#+ENDE_INJECT_FILES: never\n[[file:secret]]\nAfter\nEnd\n")))))))))
 
+(defun ende-injection-test--key (key)
+  "Invoke the manager's actual binding for KEY."
+  (call-interactively (key-binding (kbd key))))
+
+(defun ende-injection-test--cells ()
+  "Return the three checkbox values on the current row."
+  (let ((begin (line-beginning-position)))
+    (mapcar (lambda (offset) (buffer-substring-no-properties (+ begin offset) (+ begin offset 3))) '(0 14 25))))
+
+(ert-deftest ende-injection-manager-stages-effective-choices-for-fixed-scope ()
+  (save-window-excursion
+    (with-temp-buffer
+      (org-mode)
+      (insert "#+ENDE_INJECT_FILES: /preamble\n* Root\n#+ENDE_INJECT_FILES: /root\n"
+              "** Other\n#+ENDE_INJECT_FILES: /other\n** Question\nAsk\n#+ENDE_INJECT_FILES: /root\n")
+      (let ((origin (current-buffer)) scope)
+        (cl-letf (((symbol-function 'ende-artifact-file-part) #'ert-fail)
+                  ((symbol-function 'ende-llm-default) #'ert-fail))
+          (goto-char (point-min))
+          (with-current-buffer (ende-manage-file-injections-at-point)
+            (should buffer-read-only)
+            (should (equal (mapcar #'ende-injection-row-file ende-injection--rows) '("/preamble")))
+            (ende-injection-test--key "i")
+            (ende-injection-test--key "RET"))
+          (with-current-buffer origin (ende-test--chat-goto "** Question") (setq scope (ende-injection-scope (point))))
+          (with-current-buffer (with-current-buffer origin (ende-manage-file-injections-at-point))
+            (should (equal (mapcar #'ende-injection-row-file ende-injection--rows) '("/preamble" "/root" "/other")))
+            (should (equal (ende-injection-test--cells) '("[X]" "[ ]" "[ ]")))
+            (with-current-buffer origin (ende-test--chat-goto "** Other"))
+            (ende-injection-test--key "a")
+            (ende-injection-test--key "a")
+            (should (equal (ende-injection-test--cells) '("[ ]" "[ ]" "[X]")))
+            (ende-injection-test--key "n")
+            (ende-injection-test--key "s")
+            (ende-injection-test--key "n")
+            (ende-injection-test--key "p")
+            (should (equal (ende-injection-row-file (ende-injection--row)) "/root"))
+            (should (equal (ende-injection-test--cells) '("[ ]" "[X]" "[ ]")))
+            (ende-injection-test--key "RET"))
+          (should (eq (ende-injection-choice scope "/preamble" "/preamble") 'ask))
+          (should (eq (ende-injection-choice origin "/preamble" "/preamble") 'include))
+          (should (eq (ende-injection-choice scope "/root" "/root") 'skip))
+          (with-current-buffer origin
+            (should (eq (ende-injection-choice (ende-injection-scope (point)) "/root" "/root") 'ask))
+            (ende-test--chat-goto "** Question"))
+          (dolist (key '("q" "C-g"))
+            (with-current-buffer (with-current-buffer origin (ende-manage-file-injections-at-point))
+              (ende-injection-test--key "i")
+              (ende-injection-test--key key))
+            (should (eq (ende-injection-choice scope "/preamble" "/preamble") 'ask))))))))
+
 (provide 'ende-injection-test)
 ;;; ende-injection-test.el ends here

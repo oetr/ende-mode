@@ -325,6 +325,15 @@ assistant role of its enclosing section."
   (ende-chat--build-document-from-tree
    (ende-chat--parse-complete-sections begin end)))
 
+(defun ende-chat--preamble-tree ()
+  "Parse just the document preamble, or return nil when it is empty."
+  (org-with-wide-buffer
+   (goto-char (point-min))
+   (let ((end (if (re-search-forward org-outline-regexp-bol nil t) (line-beginning-position) (point-max))))
+     (when (> end (point-min))
+       (narrow-to-region (point-min) end)
+       (org-element-parse-buffer 'element)))))
+
 (defun ende-chat--conversation-document (&optional outline)
   "Parse the conversation at point, including document configuration.
 OUTLINE reads only headlines for enqueueing, without historical bodies."
@@ -344,17 +353,8 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
                          (narrow-to-region begin end)
                          (org-element-parse-buffer 'headline))
                      (ende-chat--parse-complete-sections begin end))))
-        (unless outline
-          (goto-char (point-min))
-          (let ((preamble-end (if (re-search-forward org-outline-regexp-bol nil t)
-                                  (line-beginning-position)
-                                (point-max))))
-            (when (> preamble-end (point-min))
-              (let ((preamble (save-restriction
-                                (narrow-to-region (point-min) preamble-end)
-                                (org-element-parse-buffer 'element))))
-                (setq tree (apply #'org-element-adopt-elements
-                                  preamble (org-element-contents tree)))))))
+        (when-let* (((not outline)) (preamble (ende-chat--preamble-tree)))
+          (setq tree (apply #'org-element-adopt-elements preamble (org-element-contents tree))))
         (ende-chat--build-document-from-tree tree)))))
 
 (defun ende-chat--build-document-from-tree (tree)
@@ -788,6 +788,8 @@ around rendered chat sections, not arbitrary text slices."
                 (concat org-comment-string " ") "")
             (if tags (concat ":" (mapconcat #'identity tags ":") ":") ""))))
 
+(defvar ende-chat--defer-attachments nil)
+
 (defun ende-chat--injection-lines (document headline)
   "Return the file declaration lines owned by HEADLINE, or by the preamble."
   (gethash headline (or (ende-chat--document-injections document)
@@ -803,6 +805,28 @@ Put preamble slots before the first retained user task, including after a fence.
                         (cl-mapcan (lambda (line) (ende-injection--slots line nil))
                                    (ende-chat--injection-lines document nil)))))
     (ende-content-prepend-source-metadata messages preamble)))
+
+;;;###autoload
+(defun ende-manage-file-injections-at-point ()
+  "Manage the files requested in the selected Org chat context, without sending.
+Use #+ENDE_INJECT_FILES: \"notes.org\" \"path with spaces.txt\" on its own line.
+Names are literal, absolute or relative to the visiting Org file.  A preamble
+declaration applies to every chat.  Include, Skip and Ask are remembered only
+in this buffer, for the subtree at point (the document before its first heading)."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "File injections require an Org buffer"))
+  (pcase-let ((`(,scope ,requests)
+               (org-with-wide-buffer
+                (if (org-before-first-heading-p)
+                    (list (current-buffer)
+                          (cl-mapcan (lambda (line) (ende-injection--slots line nil))
+                                     (gethash nil (ende-injection-keywords (ende-chat--preamble-tree)))))
+                  (let* ((doc (ende-chat--conversation-document))
+                         (heading (ende-chat--headline-at-point doc))
+                         (ende-chat--defer-attachments 0)
+                         (plan (ende-chat--injection-plan doc (lambda () (ende-chat--context-messages doc heading)))))
+                    (list (ende-injection-scope (org-element-begin heading)) (ende-injection-requests plan)))))))
+    (ende-injection-manage scope (ende-injection-rows scope requests))))
 
 (defun ende-chat--section-text (document headline)
   "Return HEADLINE's own heading and body, without control material."
@@ -830,8 +854,6 @@ Put preamble slots before the first retained user task, including after a fence.
         (concat (ende-chat--empty-headline-text headline)
                 (if newline (substring text newline) ""))
       text)))
-
-(defvar ende-chat--defer-attachments nil)
 
 (defun ende-chat--content (text)
   "Reconstruct stored images and retain any source-marked file slots in TEXT."
