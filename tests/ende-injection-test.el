@@ -486,6 +486,27 @@
       (should (eq (ende-job-state (ende-ask)) 'completed))
       (should-not (string-search "Allowed only at admission" (prin1-to-string (plist-get (car ende-test--calls) :messages)))))))
 
+(ert-deftest ende-injection-first-work-omits-declaration-removed-before-first-refresh ()
+  (ende-injection-test--with-chat
+    (let* ((file (expand-file-name "note" dir)) (source (current-buffer))
+           (ende-test--title-prelude t)
+           (ende-llm-function (ende-test--fake-llm
+                               '((:tool-calls ((:id "t" :name "generate_title" :arguments "{\"title\":\"Title\"}"))) "Done")))
+           (ende-job-event-functions
+            (cons (lambda (_job event)
+                    (when (and (eq (plist-get event :type) :tool-call-count) (= 0 (plist-get event :count)))
+                      (with-current-buffer source
+                        (goto-char 1) (search-forward "#+ENDE_INJECT_FILES: note\n") (replace-match "" t t))))
+                  ende-job-event-functions)))
+      (with-temp-file file (insert "Removed before work"))
+      (insert "* Task\n#+ENDE_INJECT_FILES: note\nQuestion\n")
+      (ende-injection-set (ende-injection-scope 1) "note" file 'include)
+      (should (eq (ende-job-state (ende-ask)) 'completed))
+      (should (= 2 (length ende-test--calls)))
+      (dolist (call ende-test--calls)
+        (should (string-search "Question" (ende-test--user-message (plist-get call :messages))))
+        (should-not (string-search "Removed before work" (prin1-to-string (plist-get call :messages))))))))
+
 (ert-deftest ende-injection-rechecks-admissions-between-title-and-work ()
   (dolist (policy '(nil (:tokens 1000000)))
     (ende-injection-test--with-chat

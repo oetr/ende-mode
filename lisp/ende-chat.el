@@ -1994,14 +1994,18 @@ in the originating buffer, never in the projection or the selected sibling."
       document (ende-chat--context-source document pending :id (plist-get (ende-job-instruction job) :question-id))
       pending))))
 
+(defun ende-chat--source-stamp (job)
+  "Return a cheap invalidation stamp for JOB's Org selection and consent."
+  (with-current-buffer (ende-target-buffer (ende-job-target job))
+    (let ((instruction (ende-job-instruction job)))
+      (list :tick (buffer-chars-modified-tick) :policy ende-chat-context-policy
+            :reasoning ende-chat-include-reasoning :opaque ende-chat-replay-opaque-reasoning
+            :files (ende-injection-permitted (plist-get instruction :injection-scope)
+                                             (plist-get instruction :injection-included))))))
+
 (defun ende-chat--context-stamp (job)
   "Return a cheap invalidation stamp for JOB's effective context."
-  (list (with-current-buffer (ende-target-buffer (ende-job-target job))
-          (let ((instruction (ende-job-instruction job)))
-            (list :tick (buffer-chars-modified-tick) :policy ende-chat-context-policy
-                  :reasoning ende-chat-include-reasoning :opaque ende-chat-replay-opaque-reasoning
-                  :files (ende-injection-permitted (plist-get instruction :injection-scope)
-                                                   (plist-get instruction :injection-included)))))
+  (list (ende-chat--source-stamp job)
         (when-let* ((entry (car (ende-transcript-tail (ende-job-transcript job)))))
           (ende-transcript-entry-id entry))
         (ende-job-execution-generation job)))
@@ -2193,8 +2197,8 @@ resurrects deleted fences; normal serialization decides their eligibility."
          (previous (plist-get instruction :work-source))
          (ende-chat--permitted-files (plist-get source :files)))
     ;; A projection prepared elsewhere does not update the work loop's input.
-    (prog1 (if (if previous (equal source previous)
-                 (equal ende-chat--permitted-files (plist-get instruction :injection-included)))
+    (prog1 (if (or (equal source previous)
+                   (not (or previous (plist-get instruction :injection-included))))
                messages
              (ende-chat--live-input job messages))
       (ende-chat--bind-input-check job ende-chat--permitted-files)
@@ -5033,13 +5037,15 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                    (ende-chat--review-files job scope rows))
                   (t
                    (when reviewed-scope (ende-injection-apply-rows scope reviewed-rows rows))
-                   (when task (ende-job-latest-user-set job task))
                    (setf (plist-get (ende-job-instruction job) :task) task
                          (plist-get (ende-job-instruction job) :context-source-metadata) metadata
                          (plist-get (ende-job-instruction job) :injection-scope) scope
                          (plist-get (ende-job-instruction job) :injection-included)
                          (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
                    (ende-chat--bind-input-check job (plist-get (ende-job-instruction job) :injection-included))
+                   (when (plist-get (ende-job-instruction job) :injection-included)
+                     (setf (plist-get (ende-job-instruction job) :work-source) (ende-chat--source-stamp job)))
+                   (when task (ende-job-latest-user-set job task))
                    (ende-chat--dispatch-context
                     job document question
                     (if (eq ende-llm-function #'ende-llm-default)
