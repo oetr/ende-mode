@@ -1968,9 +1968,8 @@ in the originating buffer, never in the projection or the selected sibling."
      (t
       (let* ((ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
              (plan (ende-chat--injection-plan document build (lambda (m) (ende-chat--context-with-metadata job m))))
-             (rows (ende-injection-rows (plist-get instruction :injection-scope) (ende-injection-requests plan))))
-        (ende-injection-materialize
-         plan (cl-intersection rows included :test #'equal) ende-chat--defer-attachments))))))
+             (rows (ende-injection-permitted (plist-get instruction :injection-scope) included)))
+        (ende-injection-materialize plan rows ende-chat--defer-attachments))))))
 
 (defun ende-chat--pending-context (job document pending)
   "Read JOB's selected input before PENDING, including its user prefixes."
@@ -1984,8 +1983,11 @@ in the originating buffer, never in the projection or the selected sibling."
 (defun ende-chat--context-stamp (job)
   "Return a cheap invalidation stamp for JOB's effective context."
   (list (with-current-buffer (ende-target-buffer (ende-job-target job))
-          (list (buffer-chars-modified-tick) ende-chat-context-policy
-                ende-chat-include-reasoning ende-chat-replay-opaque-reasoning))
+          (let ((instruction (ende-job-instruction job)))
+            (list (buffer-chars-modified-tick) ende-chat-context-policy
+                  ende-chat-include-reasoning ende-chat-replay-opaque-reasoning
+                  (ende-injection-permitted (plist-get instruction :injection-scope)
+                                            (plist-get instruction :injection-included)))))
         (when-let* ((entry (car (ende-transcript-tail (ende-job-transcript job)))))
           (ende-transcript-entry-id entry))
         (ende-job-execution-generation job)))
@@ -2147,6 +2149,11 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
         (error "Compacted input disagrees with durable context"))
       candidate)))
 
+(defun ende-chat--live-input (job messages)
+  "Rebuild JOB's live input, retaining the system prompt from MESSAGES."
+  (ende-chat--context-projection
+   job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending)))))
+
 (defun ende-chat-refresh-context (job messages)
   "Return effective live input after source edits, including uncommitted work.
 An unchanged context returns MESSAGES itself.  This never checkpoints work or
@@ -2154,22 +2161,19 @@ resurrects deleted fences; normal serialization decides their eligibility."
   (let* ((stamp (ende-chat--context-stamp job))
          (instruction (ende-job-instruction job)))
     (if (equal stamp (plist-get instruction :context-stamp)) messages
-      (let ((effective
-             (ende-chat--context-projection
-              job (lambda (document pending)
-                    (cons (car messages) (ende-chat--pending-context job document pending))))))
+      (let ((effective (ende-chat--live-input job messages)))
         (setf (plist-get (ende-job-instruction job) :context-stamp) stamp)
         effective))))
 
 (defun ende-chat--refresh-work-context (job messages)
-  "Refresh edited Org input, retaining the exact live prefix otherwise."
+  "Refresh work input after source or consent changes, not on transcript appends."
   (let* ((stamp (ende-chat--context-stamp job))
-         (previous (plist-get (ende-job-instruction job) :context-stamp)))
-    (if (or (null previous) (equal (car stamp) (car previous)))
-        (progn
-          (setf (plist-get (ende-job-instruction job) :context-stamp) stamp)
-          messages)
-      (ende-chat-refresh-context job messages))))
+         (source (car stamp))
+         (previous (plist-get (ende-job-instruction job) :work-source)))
+    ;; A projection prepared elsewhere does not update the work loop's input.
+    (prog1 (if (or (null previous) (equal source previous)) messages (ende-chat--live-input job messages))
+      (setf (plist-get (ende-job-instruction job) :work-source) source
+            (plist-get (ende-job-instruction job) :context-stamp) stamp))))
 
 (defun ende-chat--context-prefix (document section &optional root)
   "Read SECTION's preceding context according to the configured policy.
@@ -2806,7 +2810,9 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
     (setq instruction (plist-put instruction :generated-title-function nil))
     (setq instruction (plist-put instruction :task nil)
           instruction (plist-put instruction :injection-scope nil)
-          instruction (plist-put instruction :injection-included nil))
+          instruction (plist-put instruction :injection-included nil)
+          instruction (plist-put instruction :work-source nil)
+          instruction (plist-put instruction :context-stamp nil))
     (setf (ende-job-instruction job) instruction)))
 
 (defun ende-chat--recovery-file (job)
@@ -4748,7 +4754,8 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
 (defun ende-chat--dispatch-with-tools (job messages configuration)
   "Dispatch JOB MESSAGES with frozen CONFIGURATION through the shared loop."
   (let ((maximum ende-chat-max-tool-rounds)
-        prepared retried automatic)
+        (live-context (or ende-auto-compact (plist-get (ende-job-instruction job) :injection-included)))
+        prepared retried)
     (unless (and (integerp maximum) (> maximum 0))
       (error "ende-chat-max-tool-rounds must be a positive integer"))
     (let ((ende-agent-max-tool-rounds maximum))
@@ -4756,10 +4763,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
        job messages configuration
        (list
         :omit-source-metadata t ; Already placed after any preamble injections.
-        :refresh-context
-        (lambda (job input)
-          (setq automatic t)
-          (ende-chat--refresh-work-context job input))
+        :refresh-context (when live-context #'ende-chat--refresh-work-context)
         :compaction-context #'ende-chat-compaction-context
         :validate-compaction #'ende-chat--validate-compaction
         :compaction-messages #'ende-chat-compaction-messages
@@ -4818,7 +4822,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                         (setf (ende-job-instruction job)
                               (plist-put (ende-job-instruction job) :reply-artifacts
                                          (append (plist-get (ende-job-instruction job) :reply-artifacts) pending)))
-                        (when automatic
+                        (when live-context
                           (ende-chat--record-response job '(:content "") nil prepared nil t))
                         (list (list :role "assistant" :content (plist-get prepared :parts)))))
                     (ende-chat--consume-user-guidance job))))
@@ -4840,7 +4844,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
               job '(:type :status :status "Correcting artifact"))
              (append messages
                      (let ((repair (ende-chat--artifact-repair-messages result failure)))
-                       (if automatic
+                       (if live-context
                            (ende-chat--record-user-guidance
                             job (list (ende-content-body (cadr repair)))
                             (list :reasoning-content (plist-get result :reasoning-content)
@@ -4901,7 +4905,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                   (unless valid (error "File injection validation failed: %s" failure))
                   (with-current-buffer buffer
                     (unless (and (= tick (buffer-chars-modified-tick))
-                                 (equal included (ende-injection-refresh-rows scope included)))
+                                 (equal included (ende-injection-permitted scope included)))
                       (error "File injection context changed during validation; review again"))
                     (funcall send))))))
        (lambda (cancel) (ende-job-cancellation-set job cancel generation))))))

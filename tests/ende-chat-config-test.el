@@ -2135,6 +2135,7 @@
         (should (eq (ende-job-state work) 'completed))
         (ende-test--chat-goto "** Summary")
         (let* ((job (ende-compact (ende-job-profile work)))
+               (_ (ende-test--wait-for (lambda () (cadr ende-test--calls))))
                (before (car ende-test--calls))
                (call (cadr ende-test--calls))
                (messages (plist-get call :messages))

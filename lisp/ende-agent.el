@@ -646,6 +646,8 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
          job messages state callbacks
          (lambda (input)
            (ende-agent--send-work job input configuration callbacks rounds base-messages)))
+      (unless (eq (ende-job-request-phase job) 'title)
+        (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)))
       (ende-agent--send-work job messages configuration callbacks rounds base-messages))))
 
 (defun ende-agent--send-work
@@ -1002,9 +1004,9 @@ Chat persistence and guidance stay in those callbacks."
                    (list :compaction-context
                          (lambda (child input) (ende-agent--compaction-context child input task))
                          :compaction-messages #'ende-agent--compaction-messages
-                         :apply-compaction #'ende-agent--apply-compaction)))))
-        (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)
-              base-messages messages))
+                         :apply-compaction #'ende-agent--apply-compaction))))))
+      (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)
+            base-messages messages)
       (when (null (ende-job-request-phase job))
         (pcase (ende-job-type job)
           ('agent (setf (ende-job-request-phase job) 'work))

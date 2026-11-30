@@ -209,9 +209,15 @@ A changed target requires fresh consent, even when a parent allowed the file."
              collect (make-ende-injection-row :file file :target target
                                               :choice (ende-injection-choice scope file target)))))
 
-(defun ende-injection-refresh-rows (scope rows)
-  "Recheck exactly ROWS' names in their original SCOPE."
-  (ende-injection-rows scope (mapcar (lambda (r) (list :file (ende-injection-row-file r))) rows)))
+(defun ende-injection-permitted (scope admitted)
+  "Return the ADMITTED rows still included for their original targets in SCOPE."
+  (when admitted
+    (with-current-buffer (ende-injection-source scope)
+      (cl-loop for row in admitted for file = (ende-injection-row-file row)
+               for target = (ende-injection-row-target row)
+               when (and target (equal target (ende-injection--target file))
+                         (eq 'include (ende-injection-choice scope file target)))
+               collect row))))
 
 (defun ende-injection-materialize (messages rows defer-threshold)
   "Splice permitted ROWS into MESSAGES once per resolved target.
