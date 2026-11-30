@@ -53,7 +53,9 @@ The nil key denotes the preamble.  Do not interpret paths until selection."
     (when keywords
       (org-with-wide-buffer
        (narrow-to-region (point-min) (org-element-end (car (last keywords))))
-       (let ((ranges (plist-get (ende-org--scan-blocks nil t) :ranges)))
+       (let* ((scan (ende-org--scan-blocks nil t))
+              (ranges (plist-get scan :ranges))
+              (preamble-end (plist-get scan :preamble-end)))
          (dolist (node keywords)
            (let ((begin (org-element-post-affiliated node)))
              (while (and ranges (<= (cdar ranges) begin)) (pop ranges))
@@ -61,7 +63,7 @@ The nil key denotes the preamble.  Do not interpret paths until selection."
                (goto-char begin)
                (forward-line)
                (push (list begin (point) (org-element-property :value node))
-                     (gethash (org-element-lineage node '(headline)) table))))))))
+                     (gethash (and (>= begin preamble-end) (org-element-lineage node '(headline))) table))))))))
     (maphash (lambda (owner lines) (puthash owner (nreverse lines) table)) table)
     table))
 

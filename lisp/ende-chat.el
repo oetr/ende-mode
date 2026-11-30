@@ -325,11 +325,15 @@ assistant role of its enclosing section."
   (ende-chat--build-document-from-tree
    (ende-chat--parse-complete-sections begin end)))
 
-(defun ende-chat--preamble-tree ()
-  "Parse just the document preamble, or return nil when it is empty."
+(defun ende-chat--preamble-end ()
+  "Return the first heading outside opaque regions, or the accessible end."
+  (plist-get (ende-org--scan-blocks nil t t) :preamble-end))
+
+(defun ende-chat--preamble-tree (&optional limit)
+  "Parse the document preamble up to LIMIT, or return nil when it is empty."
   (org-with-wide-buffer
-   (goto-char (point-min))
-   (let ((end (if (re-search-forward org-outline-regexp-bol nil t) (line-beginning-position) (point-max))))
+   (when limit (narrow-to-region (point-min) limit))
+   (let ((end (ende-chat--preamble-end)))
      (when (> end (point-min))
        (narrow-to-region (point-min) end)
        (org-element-parse-buffer 'element)))))
@@ -353,7 +357,7 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
                          (narrow-to-region begin end)
                          (org-element-parse-buffer 'headline))
                      (ende-chat--parse-complete-sections begin end))))
-        (when-let* (((not outline)) (preamble (ende-chat--preamble-tree)))
+        (when-let* (((not outline)) (preamble (ende-chat--preamble-tree begin)))
           (setq tree (apply #'org-element-adopt-elements preamble (org-element-contents tree))))
         (ende-chat--build-document-from-tree tree)))))
 
@@ -834,7 +838,9 @@ Manage choices from the task or a follow-up, not from generated agent output."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "File injections require an Org buffer"))
   (let ((scope (org-with-wide-buffer
-                (ende-injection-scope (unless (org-before-first-heading-p) (org-back-to-heading t) (point))))))
+                (let ((end (ende-chat--preamble-end)))
+                  (ende-injection-scope (when (and (< end (point-max)) (>= (point) end))
+                                          (org-back-to-heading t) (point)))))))
     (ende-injection-manage
      scope (ende-chat--manager-rows scope)
      (lambda (reviewed) (ende-injection-apply-rows scope reviewed (ende-chat--manager-rows scope))))))

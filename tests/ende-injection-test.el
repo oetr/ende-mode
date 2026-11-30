@@ -248,6 +248,39 @@
                                    (buffer-list))))
     (should (= 1 (length buffers))) (car buffers)))
 
+(ert-deftest ende-injection-results-drawer-cannot-reuse-document-include ()
+  (ende-injection-test--with-chat
+    (let ((file (expand-file-name "notes" dir))
+          (ende-llm-function (ende-test--fake-llm '("Done"))))
+      (with-temp-file file (insert "Drawer must not attach this fixture"))
+      (ende-injection-set (current-buffer) "notes" file 'include)
+      (insert "* Root\n#+RESULTS:\n:results:\n** Generated heading\n#+ENDE_INJECT_FILES: notes\n:end:\n"
+              "** Real question\nPlease continue\n")
+      (cl-letf (((symbol-function 'ende-artifact-file-part) #'ert-fail))
+        (should (eq (ende-job-state (ende-ask)) 'completed)))
+      (let ((input (ende-test--chat-context-text (plist-get (car ende-test--calls) :messages))))
+        (should (string-search "Please continue" input))
+        (should-not (string-search "Drawer must not attach" input))))))
+
+(ert-deftest ende-injection-preamble-continues-after-literal-heading ()
+  (ende-injection-test--with-chat
+    (let ((source (current-buffer)) (file (expand-file-name "notes" dir))
+          (ende-llm-function (ende-test--fake-llm '("Done"))))
+      (with-temp-file file (insert "Preamble fixture"))
+      (insert "#+begin_example\n* Not a task\n#+ENDE_INJECT_FILES: literal\n#+end_example\n"
+              "#+ENDE_INJECT_FILES: notes\n* Real task\nQuestion\n")
+      (goto-char (point-min)) (search-forward "FILES: notes")
+      (with-current-buffer (ende-manage-file-injections-at-point)
+        (should (string-suffix-p "(document)" ende-injection--label))
+        (should (equal (mapcar #'ende-injection-row-file ende-injection--rows) '("notes")))
+        (ende-injection-test--key "i") (ende-injection-test--key "RET"))
+      (with-current-buffer source
+        (ende-test--chat-goto "* Real task")
+        (should (eq (ende-job-state (ende-ask)) 'completed)))
+      (let ((input (ende-test--user-message (plist-get (car ende-test--calls) :messages))))
+        (should (string-prefix-p "\nAttached file contents:\nPreamble fixture\nSource metadata:" input))
+        (should (string-search "Question" input))))))
+
 (ert-deftest ende-injection-manage-rechecks-the-source-before-applying ()
   (ende-injection-test--with-chat
     (insert "* Task\n#+ENDE_INJECT_FILES: /notes\n")

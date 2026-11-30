@@ -109,9 +109,9 @@
         (truncate-string-to-width title width 0 nil "…")
       title)))
 
-(defun ende-org--block-directive (line &optional dynamic)
+(defun ende-org--block-directive (line &optional discovery)
   "Return the indented, case-insensitive block directive in LINE, or nil.
-With DYNAMIC, also recognize Org's generated dynamic blocks."
+For DISCOVERY, treat dynamic blocks and drawers as opaque too."
   (let ((case-fold-search t))
     (cond
      ((string-match
@@ -119,8 +119,10 @@ With DYNAMIC, also recognize Org's generated dynamic blocks."
       (cons 'begin (downcase (match-string 1 line))))
      ((string-match "\\`[ \t]*#\\+end_\\([[:alnum:]_-]+\\)[ \t\r]*\\'" line)
       (cons 'end (downcase (match-string 1 line))))
-     ((and dynamic (string-match-p org-dblock-start-re line)) '(begin . dynamic))
-     ((and dynamic (string-match-p org-dblock-end-re line)) '(end . dynamic)))))
+     ((and discovery (string-match-p org-dblock-start-re line)) '(begin . dynamic))
+     ((and discovery (string-match-p org-dblock-end-re line)) '(end . dynamic))
+     ((and discovery (string-match org-drawer-regexp line))
+      (if (equal (downcase (match-string 1 line)) "end") '(end . drawer) '(begin . drawer))))))
 
 (defun ende-org--mask-ranges (text ranges)
   "Mask buffer-position RANGES in TEXT, preserving newlines and coordinates."
@@ -134,20 +136,26 @@ With DYNAMIC, also recognize Org's generated dynamic blocks."
     (push (substring text offset) parts)
     (apply #'concat (nreverse parts))))
 
-(defun ende-org--scan-blocks (&optional repair dynamic)
+(defun ende-org--scan-blocks (&optional repair discovery preamble-only)
   "Find outer block ranges in the accessible buffer, including unfinished ones.
 With REPAIR, escape block bodies and close the final block in place.
-For read-only analysis, DYNAMIC includes generated dynamic blocks."
+For read-only DISCOVERY, include drawers and dynamic blocks, and report the
+first heading outside them as :preamble-end.  PREAMBLE-ONLY stops there."
   (save-excursion
-    (let ((case-fold-search t) open-block block-start synthetic-newline ranges edits (offset 0))
+    (let* ((case-fold-search t) (discovery (and discovery (not repair)))
+           (delimiter (if discovery "^[ \t]*\\(?:#\\+\\(?:begin\\|end\\)\\|:\\)" "^[ \t]*#\\+\\(?:begin\\|end\\)"))
+           (before-heading (concat delimiter "\\|" org-outline-regexp-bol))
+           open-block block-start heading synthetic-newline ranges edits (offset 0))
       (goto-char (point-min))
-      (while (and (< (point) (point-max))
-                  (or repair (re-search-forward "^[ \t]*#\\+\\(?:begin\\|end\\)" nil t)))
+      (while (and (< (point) (point-max)) (not (and preamble-only heading))
+                  (or repair (re-search-forward (if (and discovery (not heading)) before-heading delimiter) nil t)))
         (beginning-of-line)
+        (when (and discovery (not (or heading open-block)) (looking-at-p org-outline-regexp-bol))
+          (setq heading (point)))
         (let* ((line-start (point))
                (line-end (line-end-position))
                (directive (ende-org--block-directive
-                           (buffer-substring-no-properties line-start line-end) (and dynamic (not repair)))))
+                           (buffer-substring-no-properties line-start line-end) discovery)))
           (if open-block
               (if (and directive (eq (car directive) 'end)
                        (equal (cdr directive) open-block))
@@ -173,7 +181,7 @@ For read-only analysis, DYNAMIC includes generated dynamic blocks."
             (push (list position position suffix) edits)
             (insert suffix)))
         (push (cons block-start (point-max)) ranges))
-      (list :ranges (nreverse ranges) :edits (nreverse edits)
+      (list :ranges (nreverse ranges) :edits (nreverse edits) :preamble-end (or heading (point-max))
             :synthetic-end (and repair open-block)
             :synthetic-newline synthetic-newline))))
 
