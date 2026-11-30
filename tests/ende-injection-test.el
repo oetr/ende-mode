@@ -471,7 +471,7 @@
   (ende-injection-test--with-chat
     (let ((file (expand-file-name "notes" dir)) (ende-llm-function (ende-test--fake-llm nil t)))
       (with-temp-file file (insert "Private material"))
-      (insert "#+ENDE_INJECT_FILES: notes\n* Root\n" (make-string 9000 ?x) "\n** Summarize\nKeep facts\n")
+      (insert "#+ENDE_INJECT_FILES: notes\n* Root\n" (make-string 30000 ?x) "\n** Summarize\nKeep facts\n")
       (ende-injection-set (current-buffer) "notes" file 'include)
       (let* ((job (ende-compact)) (initial (car ende-test--calls)))
         (should (string-search "Private material" (ende-test--user-message (plist-get initial :messages))))
@@ -481,6 +481,7 @@
         (ende-test--callback initial :on-error
                              (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
         (should (eq (ende-job-state job) 'failed))
+        (should (string-search "review again" (ende-error-display-message (ende-job-error job))))
         (should (= 1 (length ende-test--calls)))))))
 
 (ert-deftest ende-injection-compaction-reuses-only-permitted-user-files ()
