@@ -284,6 +284,27 @@
         (should (eq (ende-injection-choice task "missing" (expand-file-name "missing" dir)) 'skip))
         (should (eq (ende-injection-choice source "notes.org" file) 'ask))))))
 
+(ert-deftest ende-injection-completed-reply-previews-but-cannot-edit-task-permissions ()
+  (ende-injection-test--with-chat
+    (let ((file (expand-file-name "notes" dir)) (source (current-buffer))
+          (ende-llm-function (ende-test--fake-llm '("Completed answer"))))
+      (with-temp-file file (insert "Task-only material"))
+      (insert "* Root\n** Task\n#+ENDE_INJECT_FILES: notes\nAsk\n")
+      (ende-test--chat-goto "** Task")
+      (let ((task (ende-injection-scope (point))))
+        (ende-injection-set task "notes" file 'include)
+        (should (eq (ende-job-state (ende-ask)) 'completed))
+        (should-not (ende-all-live-jobs))
+        (ende-test--chat-goto "** Agent: Reply")
+        (unwind-protect
+            (with-current-buffer (ende-inspect-context-at-point)
+              (should (string-search "Task-only material" (buffer-string))))
+          (kill-buffer "*ende context*"))
+        (with-current-buffer source
+          (let ((failure (should-error (ende-manage-file-injections-at-point) :type 'user-error)))
+            (should (string-search "Cannot ask from agent output" (error-message-string failure)))))
+        (should (eq (ende-injection-choice task "notes" file) 'include))))))
+
 (ert-deftest ende-injection-send-refreshes-and-deduplicates-retained-turns ()
   (ende-injection-test--with-chat
     (let* ((file (expand-file-name "a file.txt" dir))

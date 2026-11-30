@@ -449,7 +449,7 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
   (when-let* ((owner (ende-chat--generated-section-owner document question)))
     (user-error
      (concat "Cannot ask from agent output. "
-             "Create a follow-up section at the same heading level (%d), "
+             "Return to the task or create a follow-up section at the same heading level (%d), "
              "after this agent section.")
      (org-element-property :level owner))))
 
@@ -819,8 +819,9 @@ task, including after a fence or when the task contains host source metadata."
               (let* ((doc (ende-chat--conversation-document))
                      (heading (ende-chat--headline-at-point doc))
                      (ende-chat--defer-attachments 0))
+                (ende-chat--check-question-section doc heading)
                 (ende-injection-requests
-                 (ende-chat--injection-plan doc (lambda () (ende-chat--context-messages doc heading))))))))))
+                 (ende-chat--injection-plan doc (lambda () (ende-chat--stored-messages doc heading nil))))))))))
 
 ;;;###autoload
 (defun ende-manage-file-injections-at-point ()
@@ -828,7 +829,8 @@ task, including after a fence or when the task contains host source metadata."
 Use #+ENDE_INJECT_FILES: \"notes.org\" \"path with spaces.txt\" on its own line.
 Names are literal, absolute or relative to the visiting Org file.  A preamble
 declaration applies to every chat.  Include, Skip and Ask are remembered only
-in this buffer, for the subtree at point (document-wide before a heading)."
+in this buffer, for the subtree at point (document-wide before a heading).
+Manage choices from the task or a follow-up, not from generated agent output."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "File injections require an Org buffer"))
   (let ((scope (org-with-wide-buffer
