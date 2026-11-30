@@ -1,7 +1,26 @@
 ;;; ende-injection.el --- Explicit Org file requests -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Peter Samarin
+;;
+;; Author: Peter Samarin <peter.samarin@gmail.com>
+;; Maintainer: Peter Samarin <peter.samarin@gmail.com>
+;; Keywords: convenience, tools
+;; URL: https://github.com/oetr/ende-mode
 ;; SPDX-License-Identifier: AGPL-3.0-only
+
+;; This file is part of Ende.
+
+;; Ende is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU Affero General Public License as published
+;; by the Free Software Foundation, version 3 of the License.
+;;
+;; Ende is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU Affero General Public License for more details.
+;;
+;; You should have received a copy of the GNU Affero General Public License
+;; along with Ende.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
 
@@ -203,7 +222,7 @@ Only Include reaches the attachment loader, with its usual DEFER-THRESHOLD."
 
 (defun ende-injection-apply-rows (scope reviewed current)
   "Apply staged edits from REVIEWED to SCOPE only if CURRENT still agrees.
-Return CURRENT with applied choices.  Untouched inherited choices stay inherited."
+Return CURRENT with applied choices.  Untouched choices stay inherited."
   (unless (and (= (length reviewed) (length current))
                (cl-every (lambda (old new)
                            (and (equal (ende-injection-row-file old) (ende-injection-row-file new))

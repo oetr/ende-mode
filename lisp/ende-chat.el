@@ -813,7 +813,7 @@ task, including after a fence or when the task contains host source metadata."
 Use #+ENDE_INJECT_FILES: \"notes.org\" \"path with spaces.txt\" on its own line.
 Names are literal, absolute or relative to the visiting Org file.  A preamble
 declaration applies to every chat.  Include, Skip and Ask are remembered only
-in this buffer, for the subtree at point (the document before its first heading)."
+in this buffer, for the subtree at point (document-wide before a heading)."
   (interactive)
   (unless (derived-mode-p 'org-mode) (user-error "File injections require an Org buffer"))
   (pcase-let ((`(,scope ,requests)
