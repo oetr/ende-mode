@@ -406,6 +406,38 @@
       (should (equal path (plist-get (car (ende-artifact-content
                                          (ende-artifact-render base "figures" name buffer-file-name))) :path))))))
 
+(ert-deftest ende-artifact-custom-provider-reads-only-after-send-review ()
+  (unwind-protect
+      (save-window-excursion
+        (ende-test--reset)
+        (ende-artifact-test-with-files
+          (let* ((base (ende-artifact-base))
+                 (name (ende-artifact-store base "prior" ende-artifact-test-png "image/png"))
+                 (note (expand-file-name "notes" directory))
+                 (reader (symbol-function 'ende-artifact--read-bytes))
+                 (ende-llm-function (ende-test--fake-llm '("Done"))) reads)
+            (with-temp-file note (insert "Approved text fixture"))
+            (insert "* Root\n** Prior reply\n:PROPERTIES:\n:ENDE_ROLE: assistant\n:END:\n"
+                    (ende-artifact-render base "prior" name buffer-file-name)
+                    "\n** Task\n#+ENDE_INJECT_FILES: notes\nQuestion\n")
+            (ende-artifact-clear-cache)
+            (cl-letf (((symbol-function 'ende-artifact--read-bytes)
+                       (lambda (path) (push path reads) (funcall reader path))))
+              (let ((job (ende-ask)))
+                (with-current-buffer "*Ende file injections*"
+                  (should-not reads)
+                  (should-not ende-test--calls)
+                  (ende-injection--edit 'include)
+                  (ende-injection-apply))
+                (should (eq (ende-job-state job) 'completed))
+                (should (member note reads))
+                (should (member (expand-file-name name (ende-artifact-directory base "prior")) reads))
+                (let* ((messages (plist-get (car ende-test--calls) :messages))
+                       (wire (json-encode (ende-llm--request-body messages '(:model "fixture")))))
+                  (should (string-search (base64-encode-string ende-artifact-test-png t) wire))
+                  (should (string-search "Approved text fixture" wire))))))))
+    (ende-abort-queue) (ende-test--reset)))
+
 (ert-deftest ende-artifact-storage-and-isolation ()
   (ende-artifact-test-with-files
     (let* ((default-directory temporary-file-directory)

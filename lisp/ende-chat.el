@@ -5004,25 +5004,25 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                                 (ende-chat--askable-p document question)))
                  (error "Chat question is no longer eligible"))
                (let* ((ende-chat--capability-origin (list nil))
-                      (ende-chat--defer-attachments (and (eq ende-llm-function #'ende-llm-default) 0))
                       (metadata (ende-operations--source-metadata-block job))
                       task
-                      (plan (ende-chat--injection-plan
-                             document
-                             (lambda ()
-                               (if compact
-                                   (ende-chat--compact-messages
-                                    document question
-                                    (ende-chat--find-by-property document :request-id (plist-get instruction :request-id))
-                                    (plist-get instruction :source-fence))
-                                 (ende-chat--serialize document question)))
-                             (lambda (messages)
-                               ;; Titles and dashboard labels describe the authored task,
-                               ;; not the contents of a local file or host metadata.
-                               (when-let* ((last (cl-find-if #'ende-content-user-task-p messages :from-end t)))
-                                 (setq task (ende-operations--latest-user-message
-                                             (ende-injection-render (list last) #'ignore))))
-                               (ende-content-prepend-source-metadata messages metadata))))
+                      (plan (let ((ende-chat--defer-attachments 0))
+                              (ende-chat--injection-plan
+                               document
+                               (lambda ()
+                                 (if compact
+                                     (ende-chat--compact-messages
+                                      document question
+                                      (ende-chat--find-by-property document :request-id (plist-get instruction :request-id))
+                                      (plist-get instruction :source-fence))
+                                   (ende-chat--serialize document question)))
+                               (lambda (messages)
+                                 ;; Titles and dashboard labels describe the authored task,
+                                 ;; not the contents of a local file or host metadata.
+                                 (when-let* ((last (cl-find-if #'ende-content-user-task-p messages :from-end t)))
+                                   (setq task (ende-operations--latest-user-message
+                                               (ende-injection-render (list last) #'ignore))))
+                                 (ende-content-prepend-source-metadata messages metadata)))))
                       (requests (ende-injection-requests plan))
                       (scope (and requests (ende-injection-scope (org-element-begin question))))
                       (rows (and scope (ende-injection-rows scope requests))))
@@ -5041,7 +5041,11 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                          (cl-remove-if-not (lambda (row) (eq (ende-injection-row-choice row) 'include)) rows))
                    (ende-chat--bind-input-check job (plist-get (ende-job-instruction job) :injection-included))
                    (ende-chat--dispatch-context
-                    job document question (ende-injection-materialize plan rows ende-chat--defer-attachments)))))))))))))
+                    job document question
+                    (if (eq ende-llm-function #'ende-llm-default)
+                        (ende-injection-materialize plan rows 0)
+                      ;; Custom providers expect resolved images, but only after review.
+                      (ende-injection-materialize (ende-content-resolve-messages plan) rows nil))))))))))))))
 
 (ende-register-job-handler 'chat #'ende-chat--run)
 (ende-register-job-handler 'chat-compact #'ende-chat--run)
