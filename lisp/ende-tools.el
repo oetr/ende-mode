@@ -792,6 +792,9 @@ exists.  Visiting-buffer state is retained only as separate metadata."
       (setq path current))
     (ende-project-assert-readable-file path)
     (let ((before (file-attributes path)))
+      (when-let* ((expected (plist-get source :expected-identity)))
+        (unless (equal expected (ende-tools--file-identity before))
+          (error "source changed while reading: %s" path)))
       (prog1 (funcall function path before)
         (unless (equal (ende-tools--file-identity before)
                        (ende-tools--file-identity (file-attributes path)))
@@ -1020,7 +1023,8 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
             :cache-delta ende-tools--project-cache-delta))))
 
 (defun ende-tools--run-project-tool (function arguments root callback)
-  "Run disk FUNCTION in a worker, then return live metadata through CALLBACK."
+  "Run disk FUNCTION with prepared policy, returning live metadata via CALLBACK.
+File listings use only local stats; searches and project counts use workers."
   (let* ((tool ende-tools--access-tool)
          (excluded-path-patterns ende-project-excluded-path-patterns)
          (context (ende-tools--prepare-project-context arguments root))
@@ -1031,36 +1035,31 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
                          :memo (ende-tools--project-cache-snapshot cache context)
                          :room (- ende-project-cache-limit
                                   (hash-table-count (ende-project-cache-allowed cache))))))
-      (ende-worker-run-prewarmed
-       'ende-tools #'ende-tools--project-worker (list function request)
-       (append (when (eq tool 'search_project)
-                 (list (cons 'file-coding-system-alist (ende-browse-file-codings))
-                       (cons 'coding-system-for-read coding-system-for-read)))
-               (mapcar (lambda (variable) (cons variable (symbol-value variable)))
-               (pcase tool
-                 ('search_project
-                  '(ende-tools-max-search-files
-                    ende-tools-max-search-results ende-tools-max-browse-output-bytes
-                    ende-tools-max-search-context-lines))
-                 ('list_project_files
-                  '(ende-tools-max-listed-files ende-tools-max-browse-output-bytes)))))
-       (lambda (value error)
-         (if error
-             (funcall callback nil error)
-           (let ((reply
-                  (condition-case caught
-                      (progn
-                        (when commit
-                          (funcall commit (plist-get value :context-key)
-                                   (ende-tools--expand-project-memo
-                                    context (plist-get value :cache-delta))))
-                        (let ((case-fold-search (plist-get context :case-fold)))
-                          (list :value (ende-tools--project-result
-                                        tool (plist-get value :result)
-                                        root excluded-path-patterns))))
-                    ((error quit) (list :error (error-message-string caught))))))
-             (funcall callback (plist-get reply :value) (plist-get reply :error)))))
-       ende-tools--register-cancellation-function))))
+      (cl-flet
+          ((finish (value error)
+             (if error
+                 (funcall callback nil error)
+               (let ((reply
+                      (condition-case caught
+                          (progn
+                            (when commit
+                              (funcall commit (plist-get value :context-key)
+                                       (ende-tools--expand-project-memo context (plist-get value :cache-delta))))
+                            (let ((case-fold-search (plist-get context :case-fold)))
+                              (list :value (ende-tools--project-result tool (plist-get value :result)
+                                                                       root excluded-path-patterns))))
+                        ((error quit) (list :error (error-message-string caught))))))
+                 (funcall callback (plist-get reply :value) (plist-get reply :error))))))
+        (if (eq tool 'list_project_files)
+            (finish (ende-tools--project-worker function request) nil)
+          (ende-worker-run-prewarmed
+           'ende-tools #'ende-tools--project-worker (list function request)
+           (when (eq tool 'search_project)
+             (append (ende-browse-worker-bindings)
+                     (mapcar (lambda (variable) (cons variable (symbol-value variable)))
+                             '(ende-tools-max-search-files ende-tools-max-search-results
+                               ende-tools-max-browse-output-bytes ende-tools-max-search-context-lines))))
+           #'finish ende-tools--register-cancellation-function))))))
 
 (defun ende-tools--prepare-project-context (arguments root)
   "Prepare the current project read operation's policy and selector."
@@ -1222,16 +1221,30 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
        (ende-project-assert-readable-file (plist-get source :path))
        (ende-tools--file-record source (plist-get source :attributes) details)))))
 
-(defun ende-tools--file-info (arguments root)
-  "Describe a disk file, reading its contents only for requested metadata."
-  (let ((source (ende-tools--resolve-disk-source arguments root)))
-    (if (eq (ende-tools--argument arguments "include_content_metadata") t)
-        (ende-tools--with-disk-source
-         source (lambda (attributes)
-                  (append (ende-tools--file-record source attributes t)
-                          (list :line_count (count-lines (point-min) (point-max))
-                                :digest (ende-tools--source-digest)))))
-      (ende-tools--file-record source (file-attributes (plist-get source :path)) t))))
+(defun ende-tools--file-content-metadata (path identity)
+  "In a worker, describe the authorized PATH if it still has IDENTITY.
+The public digest deliberately retains the original full decoded-buffer
+hash semantics used by delete_file; only line counting is streamed."
+  (ende-tools--with-disk-source
+   (list :path path :expected-identity identity)
+   (lambda (attributes)
+     (let ((digest (ende-tools--source-digest)))
+       (erase-buffer)
+       (list :digest digest :line_count (ende-browse-count-lines path (file-attribute-size attributes)))))))
+
+(defun ende-tools--file-info (arguments root callback)
+  "Return authorized disk stats via CALLBACK, reading only on explicit opt-in."
+  (let* ((source (ende-tools--resolve-disk-source arguments root)) (path (plist-get source :path))
+         (attributes (file-attributes path)) (record (ende-tools--file-record source attributes t)))
+    (if (not (eq (ende-tools--argument arguments "include_content_metadata") t))
+        (funcall callback record nil)
+      ;; Pass only the already authorized canonical name and capture identity.
+      ;; `ende-tools--with-disk-file' fails closed on a retargeted path.
+      (ende-worker-run
+       'ende-tools #'ende-tools--file-content-metadata (list path (ende-tools--file-identity attributes))
+       (cons (cons 'coding-system-for-write coding-system-for-write) (ende-browse-worker-bindings))
+       (lambda (value error) (funcall callback (unless error (append record value)) error))
+       ende-tools--register-cancellation-function))))
 
 (defun ende-tools--read-file (arguments root)
   "Read a bounded range from disk, regardless of visiting-buffer contents."
@@ -3183,8 +3196,8 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'file_info
- "Return disk size, modification time, source version, and separate visiting-buffer state. Full content metadata is opt-in."
- ende-tools--file-info-schema #'ende-tools--file-info)
+ "Return disk size, modification time, source version, and separate visiting-buffer state without reading contents. Opt-in content metadata counts decoded content lines and computes the full decoded-content digest in a cancellable worker."
+ ende-tools--file-info-schema #'ende-tools--file-info '(:async t))
 
 (ende-tool-register
  'read_file

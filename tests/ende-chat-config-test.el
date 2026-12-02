@@ -1633,7 +1633,7 @@
                                  :ok)
                                 (nth 3 case)))
                     (should-not (plist-get
-                                 (ende-tool-call 'file_info
+                                 (ende-test--tool-call 'file_info
                                                  '(:path "private/secret.el")
                                                  root configuration)
                                  :ok))

@@ -88,6 +88,11 @@ Do not invoke detectors that may themselves open or inspect an entire file."
            when (and (stringp regexp) coding (coding-system-p coding))
            collect (cons regexp coding)))
 
+(defun ende-browse-worker-bindings ()
+  "Return the caller's trusted coding settings as serializable worker data."
+  (list (cons 'file-coding-system-alist (ende-browse-file-codings))
+        (cons 'coding-system-for-read coding-system-for-read)))
+
 (defun ende-browse--sample-coding (bytes final hint)
   "Choose a character coding from HINT, a BOM or the first block BYTES.
 FINAL means BYTES ends at EOF.  Ambiguous ASCII defaults to UTF-8."
@@ -204,6 +209,18 @@ When LINES is given, stop after that many lines plus one character."
 Whole-file Emacs autodetection can revise a coding or EOL decision based
 on later bytes.  Positions must use the same decoding as an early window."
   (ende-browse--map-text path size (lambda (text) (insert text) t)))
+
+(defun ende-browse-count-lines (path size)
+  "Count content lines in PATH of byte SIZE using the browsing decoder.
+A final LF makes the following position addressable, not a content line."
+  (let ((lines 0) last)
+    (ende-browse--map-text
+     path size (lambda (text)
+                 (unless (string-empty-p text)
+                   (cl-incf lines (cl-count ?\n text))
+                   (setq last (aref text (1- (length text)))))
+                 t))
+    (+ lines (if (or (null last) (= last ?\n)) 0 1))))
 
 (provide 'ende-browse)
 
