@@ -1222,6 +1222,28 @@
       (should (<= (string-bytes wire) ende-tools-max-browse-output-bytes))
       (should (eq (plist-get (json-parse-string wire :object-type 'plist) :ok) :false)))))
 
+(ert-deftest ende-test/listings-progress-past-unrepresentable-path-metadata ()
+  (ende-test--with-project (root)
+    (let ((ende-project-root-directory root) (ende-tools-max-browse-output-bytes 220))
+      (with-temp-file (expand-file-name (make-string 200 ?a) root) (insert "tiny"))
+      (let ((file (expand-file-name "large" root)))
+        (with-temp-file file (insert (make-string 50000 ?x)))
+        (find-file-noselect file))
+      (cl-labels ((page (i)
+                    (let* ((wire (ende-test--tool-response
+                                  (list :id "files" :name "list_project_files"
+                                        :arguments (json-encode (list :include_metadata t :start_index i))) nil))
+                           (reply (json-parse-string wire :object-type 'plist)))
+                      (should (<= (string-bytes wire) ende-tools-max-browse-output-bytes))
+                      (should (eq (plist-get reply :ok) t))
+                      (plist-get reply :result))))
+        (let* ((first (page 0)) (second (page (plist-get first :next_index)))
+               (file (aref (plist-get second :files) 0)))
+          (should (= (plist-get first :omitted_index) 0))
+          (should (equal (plist-get file :path) "large"))
+          (should (= (plist-get file :byte_count) 50000))
+          (should (eq (plist-get file :metadata_truncated) t)))))))
+
 (ert-deftest ende-test/browse-listings-page-the-final-annotated-json ()
   (ende-test--with-project (root)
     (let ((ende-project-root-directory root)

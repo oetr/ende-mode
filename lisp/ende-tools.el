@@ -921,11 +921,12 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
         (if info
             (plist-put result :buffer_count count)
           (seq-doseq (record files)
-            (let* ((path (expand-file-name (plist-get record :path) root))
-                   (buffer (gethash (if ignore-case (downcase path) path) visiting)))
-              (plist-put record :visiting_buffer (and buffer t))
-              (plist-put record :visiting_buffer_modified
-                         (and buffer (buffer-modified-p buffer)))))
+            (when (plist-member record :visiting_buffer)
+              (let* ((path (expand-file-name (plist-get record :path) root))
+                     (buffer (gethash (if ignore-case (downcase path) path) visiting)))
+                (plist-put record :visiting_buffer (and buffer t))
+                (plist-put record :visiting_buffer_modified
+                           (and buffer (buffer-modified-p buffer))))))
           result)))))
 
 (defun ende-tools--project-cache-snapshot (cache context)
@@ -1138,7 +1139,7 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
          (maximum (ende-tools--bounded-integer
                    arguments "max_results" ende-tools-max-listed-files
                    ende-tools-max-listed-files))
-         (index 0) records
+         (index 0) records omitted
          (bytes (ende-tools--browse-response-bytes
                  tool (list field [] :truncated nil :next_index (+ start maximum))))
          (complete
@@ -1148,15 +1149,25 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
              (cond ((< index start) (cl-incf index))
                    ((>= (- index start) maximum) nil)
                    (t
-                    (let ((record (funcall describe source)))
-                      (cl-incf bytes (+ (if records 1 0)
-                                        (ende-tools--browse-json-bytes record)))
-                      (cond ((<= bytes ende-tools-max-browse-output-bytes)
+                    (let* ((record (funcall describe source))
+                           (room (- ende-tools-max-browse-output-bytes bytes (if records 1 0)))
+                           (size (ende-tools--browse-json-bytes record)))
+                      (when (and (> size room) (null records))
+                        (setq record (append (list :path (plist-get record :path)
+                                                   :byte_count (plist-get record :byte_count)
+                                                   :metadata_truncated t)
+                                             (when-let* ((id (plist-get record :buffer_id)))
+                                               (list :buffer_id id)))
+                              size (ende-tools--browse-json-bytes record)))
+                      (cond ((<= size room)
+                             (cl-incf bytes (+ size (if records 1 0)))
                              (push record records) (cl-incf index))
                             (records nil)
-                            (t (error "Browse byte limit too small for one listing record"))))))))))
+                            ;; Even the path cannot fit.  Do not strand later records.
+                            (t (setq omitted index) (cl-incf index) nil)))))))))
     (append (list field (vconcat (nreverse records)) :truncated (not complete))
-            (unless complete (list :next_index index)))))
+            (unless complete (list :next_index index))
+            (when omitted (list :omitted_index omitted)))))
 
 (defun ende-tools--list-project-files (arguments root)
   "List current allowed files below ROOT, optionally filtered by a glob."
@@ -3120,7 +3131,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'list_project_files
- "List allowed regular files on disk below the project root."
+ "List authorized regular files and byte sizes without reading contents. Resume a truncated page with next_index. An omitted_index names a record whose path cannot fit the byte limit."
  `((:type . "object")
    (:properties
     . ((:glob . ((:type . "string") (:minLength . 1)
@@ -3151,7 +3162,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'list_project_buffers
- "List live visiting buffers whose files belong to the project; this reports buffers, not disk contents."
+ "List live visiting buffers, not disk contents. Resume with next_index; omitted_index means a record did not fit."
  `((:type . "object") (:properties . ,ende-tools--listing-properties)
    (:additionalProperties . :json-false))
  #'ende-tools--list-project-buffers)

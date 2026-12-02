@@ -492,7 +492,7 @@ Only buffer listings include live buffer identity and modification state."
                 (if (eq (ende-render--get result "truncated") t) " · truncated" ""))
         (ende-render--join
          (mapconcat (lambda (item) (ende-render--source-summary item (when buffers "buffer"))) items "\n")
-         (ende-render--fields result '("next_index"))))))
+         (ende-render--fields result '("next_index" "omitted_index"))))))
     ('metadata
      (ende-render--presentation
       (ende-render--source-summary result "disk")
