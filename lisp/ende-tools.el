@@ -1263,10 +1263,10 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
 
 (defun ende-tools--map-matching-lines (source regexp visit)
   "Call VISIT once per distinct matching line of disk SOURCE.
-Pass the line number, line bounds and first match bounds.  A nil return
-stops scanning; return non-nil if there was no uninspected remainder."
+Pass the checked capture attributes, line number, line bounds and first
+match bounds.  A nil return stops scanning; return non-nil if exhausted."
   (ende-tools--with-disk-source
-   source (lambda (_attributes)
+   source (lambda (attributes)
             (goto-char (point-min))
             (let ((line 1) (previous (point)) (more t) done)
               (while (and more (not done) (re-search-forward regexp nil t))
@@ -1274,9 +1274,8 @@ stops scanning; return non-nil if there was no uninspected remainder."
                        (bol (progn (goto-char start) (line-beginning-position)))
                        (eol (line-end-position)))
                   (setq done (= eol (point-max)))
-                  (unless (and (= bol (point-max)) (eq (char-before bol) ?\n))
-                    (cl-incf line (count-lines previous bol))
-                    (setq previous bol more (funcall visit line bol eol start end)))
+                  (cl-incf line (count-lines previous bol))
+                  (setq previous bol more (funcall visit attributes line bol eol start end))
                   ;; Never rewind a multiline match or revisit its starting line.
                   (unless done (goto-char (max (1+ eol) end)))))
               (or done more))) t))
@@ -1352,9 +1351,9 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
   (ende-tools--run-project-tool
    #'ende-tools--search-project (ende-tools--search-arguments arguments) root callback))
 
-(defun ende-tools--search-group (source)
-  "Return the empty wire record for a group of matches in SOURCE."
-  (append (list :path (plist-get source :project-relative) :source_kind "file")
+(defun ende-tools--search-group (source version)
+  "Return the empty wire record for matches in SOURCE at checked VERSION."
+  (append (list :path (plist-get source :project-relative) :source_kind "file" :source_version version)
           (ende-tools--source-buffer-metadata source) (list :matches [])))
 
 (defun ende-tools--search-project (arguments root)
@@ -1381,7 +1380,7 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
                         'search_project (list :files [] :files_inspected 0 :truncated nil))))
          (min-hit (ende-tools--browse-json-bytes '(:line 1 :char_offset 0 :match "")))
          (min-group (+ min-hit (ende-tools--browse-json-bytes
-                                (ende-tools--search-group '(:project-relative "")))))
+                                (ende-tools--search-group '(:project-relative "") ""))))
          (count 0) (inspected 0) (next-digit 10) files omitted)
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
@@ -1399,9 +1398,9 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
                   (prog1
                       (ende-tools--map-matching-lines
                        source regexp
-                       (lambda (line bol eol start end)
+                       (lambda (attributes line bol eol start end)
                          (unless file
-                           (setq file (ende-tools--search-group source)
+                           (setq file (ende-tools--search-group source (ende-tools--disk-version attributes))
                                  overhead (+ (if files 1 0) (ende-tools--browse-json-bytes file))))
                          (let ((record (ende-tools--search-record
                                         line bol eol start end context-before context-after
@@ -3219,7 +3218,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'search_project
- "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE). Each matching start line appears once. Use line as read_file's start_line and char_offset for its first match. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
+ "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE). Each matching start line appears once. Pass line as read_file's start_line, char_offset, and the file's source_version as expected_version. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
  #'ende-tools--search-project-parameters
  #'ende-tools--search-project-async
  '(:async t))
