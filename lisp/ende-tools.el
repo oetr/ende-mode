@@ -40,6 +40,7 @@
 (require 'ende-edit)
 (require 'ende-file)
 (require 'ende-project)
+(require 'ende-browse)
 (require 'ende-worker)
 (require 'ende-url)
 (require 'ende-patch)
@@ -763,31 +764,33 @@ exists.  Visiting-buffer state is retained only as separate metadata."
       (list :visiting_buffer (and buffer t)
             :visiting_buffer_modified modified))))
 
-(defun ende-tools--with-disk-source (source function)
-  "Call FUNCTION with detected coding system in a temporary disk buffer.
-
-SOURCE must be a disk source.  The temporary buffer does not visit the file or
-activate a major mode."
+(defun ende-tools--with-disk-file (source function)
+  "Call FUNCTION with SOURCE's checked path and attributes for one disk read."
   (let* ((path (plist-get source :path))
-         (current (and ende-tools--project-context (ende-project--file-truename path))))
-    (when (and current (not (equal current path)))
-      (unless (ende-tools--project-source
-               ende-tools--project-context current
-               (file-relative-name current (plist-get ende-tools--project-context :root))
-               (file-attributes current))
+         (current (ende-project--file-truename path)))
+    (unless (equal current path)
+      (unless (and ende-tools--project-context
+                   (ende-tools--project-source
+                    ende-tools--project-context current
+                    (file-relative-name current (plist-get ende-tools--project-context :root))
+                    (file-attributes current)))
         (error "project source target is no longer authorized: %s" path))
       (setq path current))
     (ende-project-assert-readable-file path)
     (let ((before (file-attributes path)))
-      (with-temp-buffer
-        (let ((coding-system-for-read 'undecided))
-          (insert-file-contents path))
-        (let ((ende-tools--disk-attributes (file-attributes path)))
-          (unless (and ende-tools--disk-attributes
-                       (equal (ende-tools--file-identity before)
-                              (ende-tools--file-identity ende-tools--disk-attributes)))
-            (error "source changed while reading: %s" path))
-          (funcall function (or last-coding-system-used 'utf-8-unix)))))))
+      (prog1 (funcall function path before)
+        (unless (equal (ende-tools--file-identity before)
+                       (ende-tools--file-identity (file-attributes path)))
+          (error "source changed while reading: %s" path))))))
+
+(defun ende-tools--with-disk-source (source function)
+  "Call FUNCTION with the detected coding system in a complete disk buffer."
+  (ende-tools--with-disk-file
+   source (lambda (path attributes)
+            (with-temp-buffer
+              (let ((coding-system-for-read 'undecided)) (insert-file-contents path))
+              (let ((ende-tools--disk-attributes attributes))
+                (funcall function (or last-coding-system-used 'utf-8-unix)))))))
 
 (defun ende-tools--with-source (source function)
   "Call FUNCTION with current source buffer selected for SOURCE.
@@ -875,19 +878,24 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
                      (ende-tools--bounded-integer arguments "char_count" most-positive-fixnum
                                                   most-positive-fixnum)))
          (expected (ende-tools--argument arguments "expected_version")))
-    (ende-tools--with-source
-     source
-     (lambda ()
-       (let ((version (if disk (ende-tools--disk-version ende-tools--disk-attributes)
-                        (number-to-string (buffer-chars-modified-tick)))))
-         (when (and expected (not (equal version expected)))
-           (error "Source changed since the requested version"))
-         (ende-tools--read-position line offset)
-         (ende-tools--read-at-point
-          tool (append (list :path (or (plist-get source :public-path) (plist-get source :relative))
-                             :source_kind (if disk "file" "buffer") :source_version version)
-                       (ende-tools--source-buffer-metadata source))
-          line offset lines chars))))))
+    (cl-labels ((metadata (version)
+                  (when (and expected (not (equal version expected)))
+                    (error "Source changed since the requested version"))
+                  (append (list :path (or (plist-get source :public-path) (plist-get source :relative))
+                                :source_kind (if disk "file" "buffer") :source_version version)
+                          (ende-tools--source-buffer-metadata source))))
+      (if disk
+          (ende-tools--with-disk-file
+           source (lambda (path attributes)
+                    (let ((info (metadata (ende-tools--disk-version attributes))))
+                      (with-temp-buffer
+                        (ende-browse-insert-window path (file-attribute-size attributes) line offset chars)
+                        (ende-tools--read-at-point tool info line offset lines chars)))))
+        (ende-tools--with-source
+         source (lambda ()
+                  (let ((info (metadata (number-to-string (buffer-chars-modified-tick)))))
+                    (ende-tools--read-position line offset)
+                    (ende-tools--read-at-point tool info line offset lines chars))))))))
 
 ;;;; Read tools
 
