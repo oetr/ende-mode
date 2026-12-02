@@ -970,11 +970,11 @@ FUNCTION receives no arguments and may return any value."
        (mapcar (lambda (variable) (cons variable (symbol-value variable)))
                (pcase tool
                  ('search_project
-                  '(ende-project-max-file-bytes ende-tools-max-search-files
+                  '(ende-tools-max-search-files
                     ende-tools-max-search-results ende-tools-max-search-output-bytes
                     ende-tools-max-search-context-lines))
                  ('list_project_files
-                  '(ende-project-max-file-bytes ende-tools-max-listed-files))))
+                  '(ende-tools-max-listed-files))))
        (lambda (value error)
          (if error
              (funcall callback nil error)
@@ -1088,15 +1088,20 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
           :name (file-name-nondirectory (directory-file-name root))
           :file_count count :buffer_count 0)))
 
-(defun ende-tools--file-record (source include-metadata)
-  "Return a compact disk record for authorized SOURCE."
-  (ende-project-assert-readable-file (plist-get source :path))
-  (if include-metadata
-      (ende-tools--source-metadata source)
-    (append (list :path (plist-get source :project-relative) :source_kind "file"
-                  :byte_count (file-attribute-size (file-attributes
-                                                    (plist-get source :path))))
-            (ende-tools--source-buffer-metadata source))))
+(defun ende-tools--disk-version (attributes)
+  "Return an opaque change token for file ATTRIBUTES, not a content digest."
+  (secure-hash 'sha1 (prin1-to-string (ende-tools--file-identity attributes))))
+
+(defun ende-tools--file-record (source attributes details)
+  "Describe authorized SOURCE from ATTRIBUTES, with optional stat DETAILS."
+  (append (list :path (or (plist-get source :project-relative)
+                          (plist-get source :public-path))
+                :source_kind "file" :byte_count (file-attribute-size attributes))
+          (when details
+            (list :disk_mtime (format-time-string "%Y-%m-%dT%H:%M:%S%z"
+                                                  (file-attribute-modification-time attributes))
+                  :source_version (ende-tools--disk-version attributes)))
+          (ende-tools--source-buffer-metadata source)))
 
 (defun ende-tools--list-project-files (arguments root)
   "List current allowed files below ROOT, optionally filtered by a glob."
@@ -1114,17 +1119,22 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
            ende-tools--project-context
            (lambda (source)
              (when (< count maximum)
-               (push (ende-tools--file-record source include-metadata) files)
+               (ende-project-assert-readable-file (plist-get source :path))
+               (push (ende-tools--file-record source (plist-get source :attributes)
+                                              include-metadata) files)
                (cl-incf count))))))
     (list :files (vconcat (nreverse files)) :truncated (not complete))))
 
 (defun ende-tools--file-info (arguments root)
-  "Return disk-derived metadata and separate visiting-buffer state."
-  (let* ((path-value (ende-tools--required-string arguments "path"))
-         (source (ende-tools--resolve-disk-source
-                  (list :path path-value) root))
-         (metadata (ende-tools--source-metadata source)))
-    (plist-put metadata :disk_byte_count (plist-get metadata :byte_count))))
+  "Describe a disk file, reading its contents only for requested metadata."
+  (let ((source (ende-tools--resolve-disk-source arguments root)))
+    (if (eq (ende-tools--argument arguments "include_content_metadata") t)
+        (ende-tools--with-disk-source
+         source (lambda (_coding)
+                  (append (ende-tools--file-record source ende-tools--disk-attributes t)
+                          (list :line_count (ende-tools--source-line-count)
+                                :digest (ende-tools--source-digest)))))
+      (ende-tools--file-record source (file-attributes (plist-get source :path)) t))))
 
 (defun ende-tools--read-file (arguments root)
   "Read a bounded range from disk, regardless of visiting-buffer contents."
@@ -1457,7 +1467,7 @@ Multiline matches belong to their starting line; columns name its first match."
           :coding-system (or last-coding-system-used 'utf-8-unix))))
 
 (defun ende-tools--snapshot-public-digest (snapshot)
-  "Return the read_file digest of SNAPSHOT using its captured coding system."
+  "Return the file_info digest of SNAPSHOT using its captured coding system."
   (with-temp-buffer
     (insert (plist-get snapshot :content))
     (setq buffer-file-coding-system (plist-get snapshot :coding-system))
@@ -2876,12 +2886,15 @@ process-group cancellation function with the active Ende job."
         (cons :properties (make-hash-table))
         (cons :additionalProperties :json-false)))
 
-(defconst ende-tools--path-schema
+(defconst ende-tools--file-info-schema
   '((:type . "object")
     (:properties
      . ((:path . ((:type . "string")
                   (:minLength . 1)
-                  (:description . "Project-relative path or authorized absolute path")))))
+                  (:description . "Project-relative path or authorized absolute path")))
+        (:include_content_metadata
+         . ((:type . "boolean")
+            (:description . "Read the entire file to add its decoded SHA-256 digest (for delete_file) and line count. Defaults to false.")))))
     (:required . ("path"))
     (:additionalProperties . :json-false)))
 
@@ -3140,15 +3153,16 @@ process-group cancellation function with the active Ende job."
        (:max_results . ((:type . "integer") (:minimum . 1)
                         (:maximum . ,ende-tools-max-listed-files)
                         (:description . "Defaults to the configured maximum.")))
-       (:include_metadata . ((:type . "boolean")))))
+       (:include_metadata . ((:type . "boolean")
+                             (:description . "Include modification time and source version; listing never reads file contents.")))))
    (:additionalProperties . :json-false))
  (apply-partially #'ende-tools--run-project-tool #'ende-tools--list-project-files)
  '(:async t))
 
 (ende-tool-register
  'file_info
- "Return disk-derived file metadata and separate visiting-buffer state."
- ende-tools--path-schema #'ende-tools--file-info)
+ "Return disk size, modification time, source version, and separate visiting-buffer state. Full content metadata is opt-in."
+ ende-tools--file-info-schema #'ende-tools--file-info)
 
 (ende-tool-register
  'read_file

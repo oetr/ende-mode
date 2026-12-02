@@ -57,9 +57,10 @@ may also pass a root directly to its dispatcher."
   :group 'ende)
 
 (defcustom ende-project-max-file-bytes (* 10 1024 1024)
-  "Maximum file size read into a tool request.
+  "Maximum source file size for disk mutations and skill loading.
 
-Nil permits files of any size."
+Nil disables this limit, not the separate mutation and skill limits.
+File browsing does not use this limit."
   :type '(choice (const :tag "Unlimited" nil)
                  (integer :tag "Maximum bytes"))
   :group 'ende)
@@ -173,15 +174,11 @@ existing project directory."
     (file-relative-name canonical (ende-project-normalize-root root))))
 
 (defun ende-project-assert-readable-file (path)
-  "Signal when PATH is not a readable regular file or exceeds its limit."
+  "Signal when PATH is not a readable regular file."
   (unless (file-regular-p path)
     (error "project source is not a regular file: %s" path))
   (unless (file-readable-p path)
     (error "project source is not readable: %s" path))
-  (when (and ende-project-max-file-bytes
-             (> (file-attribute-size (file-attributes path))
-                ende-project-max-file-bytes))
-    (error "project file is larger than the tool limit: %s" path))
   path)
 
 (defun ende-project-buffer-path (buffer &optional local-only)

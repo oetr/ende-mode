@@ -1229,7 +1229,7 @@
             (insert "TOKEN=secret\n"))
           (let ((ende-project-root-directory root))
             (let* ((info (ende-test--tool-result
-                          "file_info" '(("path" . "src/main.el")) root))
+                          "file_info" '(:path "src/main.el" :include_content_metadata t) root))
                    (files (ende-test--tool-result
                            "list_project_files" nil root)))
               (should (= (plist-get info :line_count) 3))
@@ -1247,6 +1247,28 @@
         (delete-directory root t))
       (when (file-exists-p outside)
         (delete-file outside)))))
+
+(ert-deftest ende-test/large-files-have-stat-only-listings-and-info ()
+  (ende-test--with-project (root)
+    (let ((ende-project-max-file-bytes 10))
+      (with-temp-file (expand-file-name "large.txt" root) (insert (make-string 20000 ?x)))
+      (with-temp-file (expand-file-name "small.txt" root) (insert "tiny"))
+      (cl-letf (((symbol-function 'insert-file-contents)
+                 (lambda (&rest _) (ert-fail "Stat-only browsing opened file contents")))
+                ((symbol-function 'insert-file-contents-literally)
+                 (lambda (&rest _) (ert-fail "Stat-only browsing opened file bytes"))))
+        (let ((info (ende-test--tool-result 'file_info '(:path "large.txt") root)))
+          (should (= (plist-get info :byte_count) 20000))
+          (should (stringp (plist-get info :source_version)))
+          (should-not (plist-member info :line_count))
+          (should-not (plist-member info :digest)))
+        (dolist (args '(nil (:include_metadata t :glob "*.txt")))
+          (let ((files (plist-get (ende-tools--list-project-files args root) :files)))
+            (should (equal (mapcar (lambda (file) (plist-get file :byte_count)) files)
+                           '(20000 4))))))
+      (let ((mutation (ende-tool-call 'delete_file '(:path "large.txt") root)))
+        (should-not (plist-get mutation :ok))
+        (should (string-match-p "larger than the tool limit" (plist-get mutation :error)))))))
 
 (ert-deftest ende-test/file-grants-use-standard-filename-matching ()
   (ende-test--with-project (root)
@@ -1474,7 +1496,7 @@
                      ("line_count" . 1))
                    root))
                  (info (ende-test--tool-result
-                        "file_info" '(("path" . "main.el")) root))
+                        "file_info" '(:path "main.el" :include_content_metadata t) root))
                  (files (ende-test--tool-result
                          "list_project_files"
                          '(("include_metadata" . t)) root))
@@ -1509,8 +1531,8 @@
                               (elt (plist-get files :files) 0) :source_kind)
                              "file"))
             (should (string= (plist-get
-                              (elt (plist-get files :files) 0) :digest)
-                             (plist-get info :digest)))
+                              (elt (plist-get files :files) 0) :source_version)
+                             (plist-get info :source_version)))
             (should (= (length (plist-get disk-search :files)) 1))
             (should (string= (plist-get
                               (elt (plist-get disk-search :files) 0)
@@ -1559,7 +1581,7 @@
                    (prog1 (apply read file args)
                      (when (equal file path)
                        (with-temp-file path (insert "changed contents\n")))))))
-        (let ((result (ende-tool-call "file_info" '(:path "source.txt") root)))
+        (let ((result (ende-tool-call "file_info" '(:path "source.txt" :include_content_metadata t) root)))
           (should-not (plist-get result :ok))
           (should (string-match-p "changed while reading" (plist-get result :error))))))))
 
@@ -2638,9 +2660,9 @@
                                (secure-hash 'sha256 (buffer-string))))
                  ;; Hash the decoded buffer in a different coding than the disk file.
                  (coding-system-for-write 'utf-16)
-                 (file-read (ende-test--tool-result
-                             "read_file" '(:path "src/main.el" :start_line 1) root))
-                 (public-digest (plist-get file-read :digest)))
+                 (info (ende-test--tool-result
+                        "file_info" '(:path "src/main.el" :include_content_metadata t) root))
+                 (public-digest (plist-get info :digest)))
             (should-not (equal raw-digest public-digest))
             (let ((rejected (ende-tool-call
                              "delete_file" (list :path "src/main.el" :expected_digest raw-digest)
