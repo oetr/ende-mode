@@ -118,9 +118,6 @@ Allow room for the tool and source metadata and at least one item or character."
 (defvar ende-tools--project-context nil
   "Prepared read policy for the current project operation.")
 
-(defvar ende-tools--disk-attributes nil
-  "Attributes belonging to the current operation's captured disk contents.")
-
 (defvar ende-tools--access-tool nil
   "Tool symbol currently being authorized by a handler.")
 
@@ -359,6 +356,19 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
 (defun ende-tools--browse-response-bytes (tool result)
   "Measure the complete serialized success response for TOOL's RESULT."
   (ende-tools--browse-json-bytes (ende-tool--success-result tool result)))
+
+(defun ende-tools--fit-window (low high build fits)
+  "Build the full window at HIGH, or shrink towards LOW until FITS.
+Return nil if even a minimal window cannot be represented."
+  (let ((full (funcall build high)) best)
+    (if (funcall fits full) full
+      (cl-decf high)
+      (while (<= low high)
+        (let* ((mid (/ (+ low high) 2)) (candidate (funcall build mid)))
+          (if (funcall fits candidate)
+              (setq best candidate low (1+ mid))
+            (setq high (1- mid)))))
+      best)))
 
 (defun ende-tools--json-encode-tool-result (result)
   "Serialize tool RESULT with boolean fields encoded as JSON booleans."
@@ -784,31 +794,12 @@ exists.  Visiting-buffer state is retained only as separate metadata."
           (error "source changed while reading: %s" path))))))
 
 (defun ende-tools--with-disk-source (source function)
-  "Call FUNCTION with the detected coding system in a complete disk buffer."
+  "Call FUNCTION with file attributes in a complete decoded disk buffer."
   (ende-tools--with-disk-file
    source (lambda (path attributes)
             (with-temp-buffer
               (let ((coding-system-for-read 'undecided)) (insert-file-contents path))
-              (let ((ende-tools--disk-attributes attributes))
-                (funcall function (or last-coding-system-used 'utf-8-unix)))))))
-
-(defun ende-tools--with-source (source function)
-  "Call FUNCTION with current source buffer selected for SOURCE.
-
-For a disk source, a temporary buffer is used and the file is not visited.
-FUNCTION receives no arguments and may return any value."
-  (if (eq (plist-get source :kind) 'buffer)
-      (let ((buffer (plist-get source :buffer)))
-        (unless (buffer-live-p buffer)
-          (error "project buffer is no longer available"))
-        (with-current-buffer buffer
-          (save-excursion
-            (save-restriction
-              (widen)
-              (funcall function)))))
-    (ende-tools--with-disk-source source
-				  (lambda (_coding-system)
-				    (funcall function)))))
+              (funcall function attributes)))))
 
 (defun ende-tools--source-digest ()
   "Return a SHA-256 digest of the complete current source buffer."
@@ -856,15 +847,8 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
                                      :expected_version (plist-get metadata :source_version))))))))
          (fits (result) (<= (ende-tools--browse-response-bytes tool result)
                             ende-tools-max-browse-output-bytes)))
-      (let ((full (page limit)))
-        (if (fits full) full
-          (let ((low (1+ beg)) (high (1- limit)) best)
-            (while (<= low high)
-              (let* ((mid (/ (+ low high) 2)) (candidate (page mid)))
-                (if (fits candidate)
-                    (setq best candidate low (1+ mid))
-                  (setq high (1- mid)))))
-            (or best (error "Browse byte limit too small for a source excerpt"))))))))
+      (or (ende-tools--fit-window (1+ beg) limit #'page #'fits)
+          (error "Browse byte limit too small for a source excerpt")))))
 
 (defun ende-tools--read-source (source arguments)
   "Return a bounded disk or buffer excerpt from SOURCE for ARGUMENTS."
@@ -891,11 +875,13 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
                       (with-temp-buffer
                         (ende-browse-insert-window path (file-attribute-size attributes) line offset chars)
                         (ende-tools--read-at-point tool info line offset lines chars)))))
-        (ende-tools--with-source
-         source (lambda ()
-                  (let ((info (metadata (number-to-string (buffer-chars-modified-tick)))))
-                    (ende-tools--read-position line offset)
-                    (ende-tools--read-at-point tool info line offset lines chars))))))))
+        (with-current-buffer (plist-get source :buffer)
+          (save-excursion
+            (save-restriction
+              (widen)
+              (let ((info (metadata (number-to-string (buffer-chars-modified-tick)))))
+                (ende-tools--read-position line offset)
+                (ende-tools--read-at-point tool info line offset lines chars)))))))))
 
 ;;;; Read tools
 
@@ -1184,8 +1170,8 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
   (let ((source (ende-tools--resolve-disk-source arguments root)))
     (if (eq (ende-tools--argument arguments "include_content_metadata") t)
         (ende-tools--with-disk-source
-         source (lambda (_coding)
-                  (append (ende-tools--file-record source ende-tools--disk-attributes t)
+         source (lambda (attributes)
+                  (append (ende-tools--file-record source attributes t)
                           (list :line_count (count-lines (point-min) (point-max))
                                 :digest (ende-tools--source-digest)))))
       (ende-tools--file-record source (file-attributes (plist-get source :path)) t))))
@@ -1218,63 +1204,49 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
   (ende-tools--read-source (ende-tools--resolve-buffer-source
                             (ende-tools--required-string arguments "buffer_id") root) arguments))
 
-(defun ende-tools--search-source
-    (source regexp context-before context-after maximum accept-match)
-  "Return at most MAXIMUM distinct lines whose matches start in SOURCE.
-ACCEPT-MATCH accepts each line record, or nil for an oversized line or context.
-Multiline matches belong to their starting line; columns name its first match."
-  (let (matches finished budget-exhausted
-        (match-count 0))
-    (ende-tools--with-source
-     source
-     (lambda ()
-       (goto-char (point-min))
-       (let ((line 1) (known-line-start (point-min)) match-start match-end)
-         (while (and (not finished) (< match-count maximum))
-           (if (not (re-search-forward regexp nil t))
-               (setq finished t)
-             (setq match-start (match-beginning 0)
-                   match-end (match-end 0))
-             (goto-char match-start)
-             (let* ((column (current-column))
-                    (line-start (line-beginning-position))
-                    (line-end (line-end-position))
-                    (context-start
-                     (and (or (> context-before 0) (> context-after 0))
-                          (save-excursion
-                            (beginning-of-line)
-                            (forward-line (- context-before))
-                            (point))))
-                    (context-end
-                     (and context-start
-                          (save-excursion
-                            (forward-line context-after)
-                            (line-end-position)))))
-               (cl-incf line (count-lines known-line-start line-start))
-               (setq known-line-start line-start)
-               (if (or (> (- line-end line-start) ende-tools-max-browse-output-bytes)
-                       (and context-start
-                            (> (- context-end context-start)
-                               ende-tools-max-browse-output-bytes)))
-                   (unless (funcall accept-match nil)
-                     (setq finished t budget-exhausted t))
-                 (let ((record
-                        (append (list :line line :column column
-                                      :match (buffer-substring-no-properties
-                                              line-start line-end))
-                                (and context-start
-                                     (list :context (buffer-substring-no-properties
-                                                     context-start context-end))))))
-                   (if (funcall accept-match record)
-                       (progn (push record matches) (cl-incf match-count))
-                     (setq finished t budget-exhausted t))))
-               ;; Advance past the returned line without rewinding a multiline
-               ;; match.  Saved boundaries also survive callbacks' match data.
-               (if (= line-end (point-max))
-                   (setq finished t)
-                 (goto-char (max (1+ line-end) match-end)))))))))
-    (list :matches (nreverse matches) :budget_exhausted budget-exhausted
-          :complete (and finished (not budget-exhausted)))))
+(defun ende-tools--map-matching-lines (source regexp visit)
+  "Call VISIT once per distinct matching line of disk SOURCE.
+Pass the line number, line bounds and first match bounds.  A nil return
+stops scanning; return non-nil if there was no uninspected remainder."
+  (ende-tools--with-disk-source
+   source (lambda (_attributes)
+            (goto-char (point-min))
+            (let ((line 1) (previous (point)) (more t) done)
+              (while (and more (not done) (re-search-forward regexp nil t))
+                (let* ((start (match-beginning 0)) (end (match-end 0))
+                       (bol (progn (goto-char start) (line-beginning-position)))
+                       (eol (line-end-position)))
+                  (setq done (= eol (point-max)))
+                  (unless (and (= bol (point-max)) (eq (char-before bol) ?\n))
+                    (cl-incf line (count-lines previous bol))
+                    (setq previous bol more (funcall visit line bol eol start end)))
+                  ;; Never rewind a multiline match or revisit its starting line.
+                  (unless done (goto-char (max (1+ eol) end)))))
+              (or done more)))))
+
+(defun ende-tools--search-record (line bol eol start end before after bytes)
+  "Describe the first match START..END on LINE within BYTES.
+BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
+  (when (> bytes 0)
+    (let* ((width (- eol bol)) (context (or (> before 0) (> after 0)))
+           (record
+            (ende-tools--fit-window
+             1 (min width bytes)
+             (lambda (n)
+               (let* ((hit-width (min n (- (min eol end) start)))
+                      (beg (max bol (min (- eol n) (- start (/ (- n hit-width) 2))))))
+                 (append (list :line line :char_offset (- start bol)
+                               :match (buffer-substring-no-properties beg (+ beg n)))
+                         (when (< n width) (list :partial_line t :snippet_offset (- beg bol)))
+                         (when context (list :context_truncated t)))))
+             (lambda (candidate) (<= (ende-tools--browse-json-bytes candidate) bytes)))))
+      (if (not (and record context)) record
+        (let* ((beg (save-excursion (goto-char bol) (forward-line (- before)) (point)))
+               (stop (save-excursion (goto-char bol) (forward-line after) (line-end-position)))
+               (full (and (<= (- stop beg) bytes)
+                          (append (butlast record 2)
+                                  (list :context (buffer-substring-no-properties beg stop))))))
+          (if (and full (<= (ende-tools--browse-json-bytes full) bytes)) full record))))))
 
 (defun ende-tools--search-regexp (arguments)
   "Normalize one search form from ARGUMENTS into an Emacs regexp."
@@ -1323,6 +1295,11 @@ Multiline matches belong to their starting line; columns name its first match."
   (ende-tools--run-project-tool
    #'ende-tools--search-project (ende-tools--search-arguments arguments) root callback))
 
+(defun ende-tools--search-group (source)
+  "Return the empty wire record for a group of matches in SOURCE."
+  (append (list :path (plist-get source :project-relative) :source_kind "file")
+          (ende-tools--source-buffer-metadata source) (list :matches [])))
+
 (defun ende-tools--search-project (arguments root)
   "Search allowed project files on disk with an Emacs regexp."
   (let* ((regexp (ende-tools--search-regexp arguments))
@@ -1340,90 +1317,47 @@ Multiline matches belong to their starting line; columns name its first match."
          (maximum (ende-tools--bounded-integer
                    arguments "max_results" (min 30 ende-tools-max-search-results)
                    ende-tools-max-search-results))
-         (files-result nil)
-         (files-result-count 0)
-         (files-array-bytes 2)
-         (envelope-bytes
-          (- (ende-tools--browse-response-bytes 'search_project
-              (list :files []
-                    :files_inspected
-                    ende-tools-max-search-files
-                    :truncated :json-false))
-             2))
-         (matches-count 0)
-         (files-inspected 0)
-         (truncated nil))
+         ;; A giant hit must leave space for other matching lines.
+         (per-hit (max 128 (/ ende-tools-max-browse-output-bytes 4)))
+         (remaining (- ende-tools-max-browse-output-bytes
+                       (ende-tools--browse-response-bytes
+                        'search_project (list :files [] :files_inspected ende-tools-max-search-files
+                                              :truncated nil))))
+         (min-hit (ende-tools--browse-json-bytes '(:line 1 :char_offset 0 :match "")))
+         (min-group (+ min-hit (ende-tools--browse-json-bytes
+                                (ende-tools--search-group '(:project-relative "")))))
+         (count 0) (inspected 0) files omitted)
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
     (let ((complete
            (ende-tools--map-project-sources
             ende-tools--project-context
             (lambda (source)
-              (if (or (>= files-inspected ende-tools-max-search-files)
-                      (>= matches-count maximum))
-                  nil
-                (cl-incf files-inspected)
-                (let* ((file-metadata
-                        (append (list :path (plist-get source :project-relative)
-                                      :source_kind "file")
-                                (ende-tools--source-buffer-metadata source)))
-                       (file-base-bytes nil)
-                       (file-match-count 0)
-                       (file-bytes 0)
-                       (search-result
-                        (ende-tools--search-source
-                         source regexp context-before context-after
-                         (- maximum matches-count)
-                         (lambda (record)
-                           (if (null record)
-                               nil
-                             (let* ((record-bytes
-                                     (ende-tools--browse-json-bytes record))
-                                    (first-match (= file-match-count 0))
-                                    (base-delta
-                                     (if first-match
-                                         (progn
-                                           (unless file-base-bytes
-                                             (setq file-base-bytes
-                                                   (ende-tools--browse-json-bytes
-                                                    (append file-metadata
-                                                            (list :matches [])))))
-                                           (+ file-base-bytes record-bytes))
-                                       (1+ record-bytes)))
-                                    (candidate-file-bytes
-                                     (+ file-bytes base-delta))
-                                    (candidate-bytes
-                                     (+ envelope-bytes files-array-bytes
-                                        (if (and first-match
-                                                 (> files-result-count 0))
-                                            1 0)
-                                        candidate-file-bytes)))
-                               (when (<= candidate-bytes
-                                         ende-tools-max-browse-output-bytes)
-                                 (setq file-bytes candidate-file-bytes)
-                                 (cl-incf file-match-count)
-                                 t))))))
-                       (file-matches (plist-get search-result :matches)))
-                  (when file-matches
-                    (push (append file-metadata
-                                  (list :matches (vconcat file-matches)))
-                          files-result)
-                    (cl-incf files-array-bytes
-                             (+ file-bytes (if (> files-result-count 0) 1 0)))
-                    (cl-incf files-result-count)
-                    (cl-incf matches-count (length file-matches)))
-                  (and (not (plist-get search-result :budget_exhausted))
-                       (or (< matches-count maximum)
-                           (plist-get search-result :complete)))))))))
-      (setq truncated (not complete)))
-    (let ((result (list :files (vconcat (nreverse files-result))
-                        :files_inspected files-inspected
-                        :truncated truncated)))
-      ;; Keep a final guard around the incremental accounting above.
-      (when (> (ende-tools--browse-response-bytes 'search_project result)
-               ende-tools-max-browse-output-bytes)
-        (error "search_project result exceeded its configured output byte limit"))
-      result)))
+              (when (and (< inspected ende-tools-max-search-files) (< count maximum)
+                         (>= remaining min-group))
+                (cl-incf inspected)
+                (let (file overhead matches)
+                  (prog1
+                      (ende-tools--map-matching-lines
+                       source regexp
+                       (lambda (line bol eol start end)
+                         (unless file
+                           (setq file (ende-tools--search-group source)
+                                 overhead (+ (if files 1 0) (ende-tools--browse-json-bytes file))))
+                         (let ((record (ende-tools--search-record
+                                        line bol eol start end context-before context-after
+                                        (min per-hit (- remaining overhead)))))
+                           (if (null record) (setq omitted t)
+                             (push record matches)
+                             (cl-incf count)
+                             (cl-decf remaining (+ overhead (ende-tools--browse-json-bytes record)))
+                             (setq overhead 1))
+                           (and (< count maximum) (>= remaining min-hit)))))
+                    (when matches
+                      (plist-put file :matches (vconcat (nreverse matches)))
+                      (push file files)))))))))
+      (list :files (vconcat (nreverse files)) :files_inspected inspected
+            :truncated (or omitted (not complete))))))
 
 ;;;; Change sets and writes
 
@@ -3226,7 +3160,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'search_project
- "Search allowed project files on disk. Exactly one search selector is required: query, patterns, or regexp (which uses Emacs regular-expression syntax, not PCRE). Each source line appears once, grouped by file; max_results counts lines and column identifies the first match. Multiline matches belong to their starting line. Use context_before and context_after for extra context, or read_file for more source."
+ "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE). Each matching start line appears once. Use line as read_file's start_line and char_offset for its first match. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
  #'ende-tools--search-project-parameters
  #'ende-tools--search-project-async
  '(:async t))

@@ -399,7 +399,7 @@ Only buffer listings include live buffer identity and modification state."
              (ende-render--join
               (concat (ende-render--marked
                        (format "%s:%s  " (ende-render--get match "line")
-                               (ende-render--get match "column")) 'ende-render-subdued-face)
+                               (ende-render--get match "char_offset")) 'ende-render-subdued-face)
                       (ende-render--get match "match"))
               (when (ende-render--has match "context")
                 (concat "Context:\n" (ende-render--get match "context")))))
