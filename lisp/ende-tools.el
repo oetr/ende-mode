@@ -47,7 +47,7 @@
 (require 'ende-sandbox)
 
 (defcustom ende-tools-max-listed-files 200
-  "Maximum files returned by one `list_project_files' call."
+  "Maximum records returned by a file or visiting-buffer listing."
   :type 'integer
   :group 'ende)
 
@@ -66,8 +66,9 @@
   :type 'integer
   :group 'ende)
 
-(defcustom ende-tools-max-search-output-bytes 16384
-  "Maximum serialized bytes returned by one `search_project' call."
+(defcustom ende-tools-max-browse-output-bytes 16384
+  "Maximum serialized bytes per project browsing response, including its envelope.
+Allow room for the tool and source metadata and at least one item or character."
   :type 'integer
   :group 'ende)
 
@@ -340,9 +341,36 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
   "Copy tool RESULT with semantically boolean fields JSON-normalized."
   (ende-tools--json-normalize-value result))
 
+(defconst ende-tools--browse-names
+  '("project_info" "list_project_files" "file_info" "read_file"
+    "list_project_buffers" "read_buffer" "search_project"))
+
+(defun ende-tool--success-result (name result)
+  "Wrap RESULT for a successful tool NAME."
+  (list :ok t :tool (symbol-name name) :result result))
+
+(defun ende-tools--browse-json (value)
+  "Encode VALUE exactly as in the compact browsing protocol."
+  (let ((json-encoding-pretty-print nil))
+    (json-encode (ende-tools--json-tool-result value))))
+
+(defun ende-tools--browse-json-bytes (value)
+  "Measure one encoded browsing VALUE in bytes."
+  (string-bytes (ende-tools--browse-json value)))
+
+(defun ende-tools--browse-response-bytes (tool result)
+  "Measure the complete serialized success response for TOOL's RESULT."
+  (ende-tools--browse-json-bytes (ende-tool--success-result tool result)))
+
 (defun ende-tools--json-encode-tool-result (result)
   "Serialize tool RESULT with boolean fields encoded as JSON booleans."
-  (json-encode (ende-tools--json-tool-result result)))
+  (if (not (member (plist-get result :tool) ende-tools--browse-names))
+      (json-encode (ende-tools--json-tool-result result))
+    (let ((encoded (ende-tools--browse-json result)))
+      (if (<= (string-bytes encoded) ende-tools-max-browse-output-bytes) encoded
+        ;; Fixed metadata (including a path in an error) may itself not fit.
+        (ende-tools--browse-json (list :ok nil :tool (plist-get result :tool)
+                                       :error "Browse metadata exceeds byte limit"))))))
 
 (defun ende-tools-call-value (call key)
   "Return KEY from normalized tool CALL."
@@ -428,8 +456,7 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                        (ende-sandbox-for-owner ende-tools--execution-owner))
               (error "tool %s requires asynchronous dispatch with a sandbox"
                      tool-name))
-            (list :ok t :tool (symbol-name tool-name)
-                  :result (funcall (ende-tool-handler tool) arguments root)))
+            (ende-tool--success-result tool-name (funcall (ende-tool-handler tool) arguments root)))
         ((ende-tool-mutation-failure error quit)
          (ende-tool--failure-result tool caught))))))
 
@@ -460,8 +487,7 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                           (ende-tool--failure-result
                            tool (if (consp error) error
                                   (list 'error (format "%s" error))))
-                        (list :ok t :tool (symbol-name tool-name)
-                              :result value))))))
+                        (ende-tool--success-result tool-name value))))))
                  ((and (ende-tool-mutates-local tool)
                        ende-tools--execution-owner
                        (ende-sandbox-for-owner ende-tools--execution-owner))
@@ -971,10 +997,10 @@ FUNCTION receives no arguments and may return any value."
                (pcase tool
                  ('search_project
                   '(ende-tools-max-search-files
-                    ende-tools-max-search-results ende-tools-max-search-output-bytes
+                    ende-tools-max-search-results ende-tools-max-browse-output-bytes
                     ende-tools-max-search-context-lines))
                  ('list_project_files
-                  '(ende-tools-max-listed-files))))
+                  '(ende-tools-max-listed-files ende-tools-max-browse-output-bytes))))
        (lambda (value error)
          (if error
              (funcall callback nil error)
@@ -1103,27 +1129,45 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
                   :source_version (ende-tools--disk-version attributes)))
           (ende-tools--source-buffer-metadata source)))
 
+(defun ende-tools--list-page (tool field arguments map-sources describe)
+  "Collect one FIELD page from MAP-SOURCES using DESCRIBE and TOOL's limits."
+  (let* ((start (ende-tools--bounded-integer arguments "start_index" 0 most-positive-fixnum 0))
+         (maximum (ende-tools--bounded-integer
+                   arguments "max_results" ende-tools-max-listed-files
+                   ende-tools-max-listed-files))
+         (index 0) records
+         (bytes (ende-tools--browse-response-bytes
+                 tool (list field [] :truncated nil :next_index (+ start maximum))))
+         (complete
+          (funcall
+           map-sources
+           (lambda (source)
+             (cond ((< index start) (cl-incf index))
+                   ((>= (- index start) maximum) nil)
+                   (t
+                    (let ((record (funcall describe source)))
+                      (cl-incf bytes (+ (if records 1 0)
+                                        (ende-tools--browse-json-bytes record)))
+                      (cond ((<= bytes ende-tools-max-browse-output-bytes)
+                             (push record records) (cl-incf index))
+                            (records nil)
+                            (t (error "Browse byte limit too small for one listing record"))))))))))
+    (append (list field (vconcat (nreverse records)) :truncated (not complete))
+            (unless complete (list :next_index index)))))
+
 (defun ende-tools--list-project-files (arguments root)
   "List current allowed files below ROOT, optionally filtered by a glob."
   (let* ((ende-tools--access-tool 'list_project_files)
          (ende-tools--project-context
           (or ende-tools--project-context
               (ende-tools--prepare-project-context arguments root)))
-         (include-metadata (eq (ende-tools--argument arguments "include_metadata") t))
-         (maximum (ende-tools--bounded-integer
-                   arguments "max_results" ende-tools-max-listed-files
-                   ende-tools-max-listed-files))
-         files (count 0)
-         (complete
-          (ende-tools--map-project-sources
-           ende-tools--project-context
-           (lambda (source)
-             (when (< count maximum)
-               (ende-project-assert-readable-file (plist-get source :path))
-               (push (ende-tools--file-record source (plist-get source :attributes)
-                                              include-metadata) files)
-               (cl-incf count))))))
-    (list :files (vconcat (nreverse files)) :truncated (not complete))))
+         (details (eq (ende-tools--argument arguments "include_metadata") t)))
+    (ende-tools--list-page
+     'list_project_files :files arguments
+     (apply-partially #'ende-tools--map-project-sources ende-tools--project-context)
+     (lambda (source)
+       (ende-project-assert-readable-file (plist-get source :path))
+       (ende-tools--file-record source (plist-get source :attributes) details)))))
 
 (defun ende-tools--file-info (arguments root)
   "Describe a disk file, reading its contents only for requested metadata."
@@ -1154,32 +1198,24 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
                (ende-tools--source-buffer-metadata source)
                (ende-tools--line-slice start-line line-count))))))
 
-(defun ende-tools--buffer-record (buffer root)
-  "Return metadata for allowed project BUFFER."
-  (let ((path (ende-project-buffer-path buffer)))
-    (ende-tools--source-metadata
-     (list :kind 'buffer :buffer buffer :path path
-           :relative (file-relative-name path root)
-           :buffer-id (ende-project-buffer-id buffer)))))
-
-(defun ende-tools--list-project-buffers (_arguments root)
-  "List all allowed live visiting buffers below ROOT."
-  (list :buffers
-        (vconcat
-         (mapcar
-          (lambda (buffer)
-            (with-current-buffer buffer
-              (append (list :name (buffer-name buffer))
-                      (ende-tools--buffer-record buffer root))))
-          (sort
-           (cl-remove-if-not
-            (lambda (buffer)
-              (ende-tools--path-authorized-p
-               (ende-project-buffer-path buffer) root))
-            (ende-project-buffers root))
-           (lambda (left right)
-             (string< (or (buffer-file-name left) "")
-                      (or (buffer-file-name right) ""))))))))
+(defun ende-tools--list-project-buffers (arguments root)
+  "List a page of allowed live visiting buffers below ROOT."
+  (ende-tools--list-page
+   'list_project_buffers :buffers arguments
+   (lambda (visit)
+     (seq-every-p visit (sort (cl-remove-if-not
+                               (lambda (buffer)
+                                 (ende-tools--path-authorized-p (ende-project-buffer-path buffer) root))
+                               (ende-project-buffers root))
+                              (lambda (a b) (string< (buffer-file-name a) (buffer-file-name b))))))
+   (lambda (buffer)
+     (with-current-buffer buffer
+       (save-restriction
+         (widen)
+         (list :name (buffer-name) :path (file-relative-name (ende-project-buffer-path buffer) root)
+               :source_kind "buffer" :buffer_id (ende-project-buffer-id buffer)
+               :buffer_modified (buffer-modified-p)
+               :byte_count (- (position-bytes (point-max)) (position-bytes (point-min)))))))))
 
 (defun ende-tools--read-buffer (arguments root)
   "Read a bounded range from one allowed visiting buffer."
@@ -1233,10 +1269,10 @@ Multiline matches belong to their starting line; columns name its first match."
                             (line-end-position)))))
                (cl-incf line (count-lines known-line-start line-start))
                (setq known-line-start line-start)
-               (if (or (> (- line-end line-start) ende-tools-max-search-output-bytes)
+               (if (or (> (- line-end line-start) ende-tools-max-browse-output-bytes)
                        (and context-start
                             (> (- context-end context-start)
-                               ende-tools-max-search-output-bytes)))
+                               ende-tools-max-browse-output-bytes)))
                    (unless (funcall accept-match nil)
                      (setq finished t budget-exhausted t))
                  (let ((record
@@ -1256,10 +1292,6 @@ Multiline matches belong to their starting line; columns name its first match."
                  (goto-char (max (1+ line-end) match-end)))))))))
     (list :matches (nreverse matches) :budget_exhausted budget-exhausted
           :complete (and finished (not budget-exhausted)))))
-
-(defun ende-tools--search-json-bytes (value)
-  "Return serialized byte length of search result VALUE."
-  (string-bytes (ende-tools--json-encode-tool-result value)))
 
 (defun ende-tools--search-regexp (arguments)
   "Normalize one search form from ARGUMENTS into an Emacs regexp."
@@ -1329,7 +1361,7 @@ Multiline matches belong to their starting line; columns name its first match."
          (files-result-count 0)
          (files-array-bytes 2)
          (envelope-bytes
-          (- (ende-tools--search-json-bytes
+          (- (ende-tools--browse-response-bytes 'search_project
               (list :files []
                     :files_inspected
                     ende-tools-max-search-files
@@ -1363,14 +1395,14 @@ Multiline matches belong to their starting line; columns name its first match."
                            (if (null record)
                                nil
                              (let* ((record-bytes
-                                     (ende-tools--search-json-bytes record))
+                                     (ende-tools--browse-json-bytes record))
                                     (first-match (= file-match-count 0))
                                     (base-delta
                                      (if first-match
                                          (progn
                                            (unless file-base-bytes
                                              (setq file-base-bytes
-                                                   (ende-tools--search-json-bytes
+                                                   (ende-tools--browse-json-bytes
                                                     (append file-metadata
                                                             (list :matches [])))))
                                            (+ file-base-bytes record-bytes))
@@ -1384,7 +1416,7 @@ Multiline matches belong to their starting line; columns name its first match."
                                             1 0)
                                         candidate-file-bytes)))
                                (when (<= candidate-bytes
-                                         ende-tools-max-search-output-bytes)
+                                         ende-tools-max-browse-output-bytes)
                                  (setq file-bytes candidate-file-bytes)
                                  (cl-incf file-match-count)
                                  t))))))
@@ -1405,8 +1437,8 @@ Multiline matches belong to their starting line; columns name its first match."
                         :files_inspected files-inspected
                         :truncated truncated)))
       ;; Keep a final guard around the incremental accounting above.
-      (when (> (ende-tools--search-json-bytes result)
-               ende-tools-max-search-output-bytes)
+      (when (> (ende-tools--browse-response-bytes 'search_project result)
+               ende-tools-max-browse-output-bytes)
         (error "search_project result exceeded its configured output byte limit"))
       result)))
 
@@ -2886,6 +2918,12 @@ process-group cancellation function with the active Ende job."
         (cons :properties (make-hash-table))
         (cons :additionalProperties :json-false)))
 
+(defconst ende-tools--listing-properties
+  `((:start_index . ((:type . "integer") (:minimum . 0)
+                     (:description . "Zero-based record index. Use next_index to resume an unchanged listing.")))
+    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-tools-max-listed-files)
+                     (:description . "Defaults to the configured maximum.")))))
+
 (defconst ende-tools--file-info-schema
   '((:type . "object")
     (:properties
@@ -3150,9 +3188,7 @@ process-group cancellation function with the active Ende job."
    (:properties
     . ((:glob . ((:type . "string") (:minLength . 1)
                  (:description . "Optional project-relative wildcard")))
-       (:max_results . ((:type . "integer") (:minimum . 1)
-                        (:maximum . ,ende-tools-max-listed-files)
-                        (:description . "Defaults to the configured maximum.")))
+       ,@ende-tools--listing-properties
        (:include_metadata . ((:type . "boolean")
                              (:description . "Include modification time and source version; listing never reads file contents.")))))
    (:additionalProperties . :json-false))
@@ -3182,7 +3218,9 @@ process-group cancellation function with the active Ende job."
 (ende-tool-register
  'list_project_buffers
  "List live visiting buffers whose files belong to the project; this reports buffers, not disk contents."
- ende-tools--empty-object-schema #'ende-tools--list-project-buffers)
+ `((:type . "object") (:properties . ,ende-tools--listing-properties)
+   (:additionalProperties . :json-false))
+ #'ende-tools--list-project-buffers)
 
 (ende-tool-register
  'read_buffer

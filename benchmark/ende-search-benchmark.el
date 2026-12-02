@@ -104,7 +104,7 @@ Return an independent in-memory manifest of paths and block counts."
                :truncated (plist-get value :truncated))))
     (unless (equal projection expected)
       (error "Search benchmark validation failed: expected %S, got %S" expected projection))
-    (when (> (string-bytes (json-encode value)) ende-tools-max-search-output-bytes)
+    (when (> (ende-tools--browse-response-bytes 'search_project value) ende-tools-max-browse-output-bytes)
       (error "Search benchmark exceeded its output byte limit"))
     (unless (natnump (plist-get value :files_inspected))
       (error "Search benchmark invalid inspection count"))))
@@ -225,7 +225,7 @@ Return an independent in-memory manifest of paths and block counts."
                              (append (cdr workload) '(("max_results" . 20000)))))
                (expected (ende-search-benchmark--oracle manifest workload))
                (cache (ende-project-cache-create))
-               (ende-tools-max-search-output-bytes (if (eq (car workload) 'byte-cap) 300 10000000))
+               (ende-tools-max-browse-output-bytes (if (eq (car workload) 'byte-cap) 300 10000000))
                (ende-tools--access-config configuration)
                (ende-tools--access-tool 'search_project)
                (ende-tools--project-context
@@ -283,7 +283,7 @@ Return an independent in-memory manifest of paths and block counts."
                        (ende-search-benchmark--invoke layer arguments root configuration cache) layer)
                       expected)))))
           (list :workload (symbol-name (car workload)) :arguments arguments
-                :output_byte_limit ende-tools-max-search-output-bytes
+                :output_byte_limit ende-tools-max-browse-output-bytes
                 :layer (symbol-name layer) :cache (symbol-name state)
                 :prewarmed_entries prewarmed-entries
                 :samples (vconcat (reverse samples))
@@ -312,7 +312,6 @@ Worker-json is cold; worker-json-ready excludes readiness waits."
         (gc-cons-percentage 0.1)
         (case-fold-search nil)
         (ende-project-excluded-path-patterns '("\\`excluded/"))
-        (ende-project-max-file-bytes 10000000)
         (ende-tools-max-search-files 1000000)
         (ende-tools-max-search-results 20000)
         (ende-tools-max-search-context-lines 20)
@@ -351,7 +350,6 @@ Worker-json is cold; worker-json-ready excludes readiness waits."
                                  :samples ende-search-benchmark-samples :case_fold :json-false
                                  :parent_gc_threshold gc-cons-threshold
                                  :parent_gc_percentage gc-cons-percentage
-                                 :max_file_bytes ende-project-max-file-bytes
                                  :max_search_files ende-tools-max-search-files
                                  :max_results ende-tools-max-search-results
                                  :context_limit ende-tools-max-search-context-lines
