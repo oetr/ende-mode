@@ -1054,7 +1054,7 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
     (ende-project-cache-merge
      ende-tools--project-cache
      (ende-tools--expand-project-memo ende-tools--project-context (plist-get request :memo)))
-    (let ((result (ende-browse-call-with-coding-priority
+    (let ((result (ende-browse-call-with-worker-settings
                    function (plist-get request :arguments) (plist-get ende-tools--project-context :root))))
       (list :result result :context-key key
             :cache-delta ende-tools--project-cache-delta))))
@@ -1270,7 +1270,7 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
   "In a worker, describe the authorized PATH if it still has IDENTITY.
 The public digest uses exactly the same decoded snapshot as delete_file;
 line counting uses the bounded browsing decoder."
-  (ende-browse-call-with-coding-priority
+  (ende-browse-call-with-worker-settings
    #'ende-tools--with-disk-file
    (list :path path :expected-identity identity)
    (lambda (checked attributes)

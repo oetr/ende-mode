@@ -124,27 +124,35 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 
 (defun ende-browse-worker-bindings ()
   "Return the caller's trusted coding settings as serializable worker data."
-  (list (cons 'file-coding-system-alist (ende-browse-file-codings))
-        ;; A worker may not have the host's handlers installed.  Transfer
-        ;; only their filename rules for detecting unsupported content.
-        (cons 'ende-browse--host-handlers
-              (cl-loop for (re . handler) in file-name-handler-alist
-                       for ops = (and (symbolp handler) (get handler 'operations))
-                       when (and (stringp re) handler (or (null ops) (memq 'insert-file-contents ops)))
-                       collect (cons re t)))
+  (list (cons 'ende-browse--worker-rules
+              (list :codings (ende-browse-file-codings)
+                    :read (ende-browse-canonical-coding coding-system-for-read)
+                    :syntax (unless (eq (syntax-table) (standard-syntax-table)) (syntax-table))
+                    :case (unless (eq (current-case-table) (standard-case-table)) (current-case-table))
+                    :category (unless (eq (category-table) (standard-category-table)) (category-table))
+                    :fold case-fold-search :spaces search-spaces-regexp
+                    ;; Send the active content rules, never the handler functions.
+                    :handlers (cl-loop for (re . handler) in file-name-handler-alist
+                                       for ops = (and (symbolp handler) (get handler 'operations))
+                                       when (and (stringp re) handler (or (null ops) (memq 'insert-file-contents ops))
+                                                 (not (and (eq inhibit-file-name-operation 'insert-file-contents)
+                                                           (memq handler inhibit-file-name-handlers))))
+                                       collect (cons re t))))
         (cons 'ende-browse--worker-priorities
-              (mapcar #'ende-browse-canonical-coding (coding-system-priority-list)))
-        (cons 'coding-system-for-read (ende-browse-canonical-coding coding-system-for-read))))
+              (mapcar #'ende-browse-canonical-coding (coding-system-priority-list)))))
 
-(defvar ende-browse--host-handlers nil
-  "Data-only filename rules for the host's content handlers in a worker.")
+(defvar ende-browse--worker-rules nil
+  "Host filename rules and their matching environment for a browsing worker.")
+
+(defvar ende-browse--rule-buffer nil
+  "Worker buffer used only for matching the host's browsing filename rules.")
 
 (defun ende-browse-handled-file-p (path)
   "Return non-nil if browsing PATH could invoke a content handler."
-  (or (find-file-name-handler path 'insert-file-contents)
-      (and ende-browse--host-handlers
-           (let ((file-name-handler-alist ende-browse--host-handlers))
-             (find-file-name-handler path 'insert-file-contents)))))
+  (if (not ende-browse--rule-buffer) (find-file-name-handler path 'insert-file-contents)
+    (with-current-buffer ende-browse--rule-buffer
+      (let ((file-name-handler-alist (plist-get ende-browse--worker-rules :handlers)))
+        (find-file-name-handler path 'insert-file-contents)))))
 
 (defun ende-browse-assert-plain-file (path)
   "Reject PATH if a handler could transform unbounded content before slicing."
@@ -154,9 +162,12 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 (defun ende-browse--plain-file-coding (path)
   "Check that PATH is plain and resolve its coding hint, or `undecided'."
   (ende-browse-assert-plain-file path)
-  (or (ende-browse-canonical-coding coding-system-for-read)
-      (assoc-default path (ende-browse-file-codings) #'string-match-p)
-      'undecided))
+  (with-current-buffer (or ende-browse--rule-buffer (current-buffer))
+    (or (if ende-browse--rule-buffer (plist-get ende-browse--worker-rules :read)
+          (ende-browse-canonical-coding coding-system-for-read))
+        (assoc-default path (if ende-browse--rule-buffer (plist-get ende-browse--worker-rules :codings)
+                              (ende-browse-file-codings)) #'string-match-p)
+        'undecided)))
 
 (cl-defmacro ende-browse-with-file-buffer ((coding path) &body body)
   "Check plain PATH and bind CODING before running BODY in a temporary buffer."
@@ -167,11 +178,20 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 (defvar ende-browse--worker-priorities nil
   "Host coding priorities captured for this single-use browsing worker.")
 
-(defun ende-browse-call-with-coding-priority (function &rest arguments)
-  "Call FUNCTION with ARGUMENTS under the caller's coding priorities."
-  (if ende-browse--worker-priorities
-      (with-coding-priority ende-browse--worker-priorities (apply function arguments))
-    (apply function arguments)))
+(defun ende-browse-call-with-worker-settings (function &rest arguments)
+  "Call FUNCTION with ARGUMENTS under the captured browsing settings."
+  (if (not ende-browse--worker-rules) (apply function arguments)
+    (let ((caller (current-buffer)))
+      (with-temp-buffer
+        (when-let* ((table (plist-get ende-browse--worker-rules :syntax))) (set-syntax-table table))
+        (when-let* ((table (plist-get ende-browse--worker-rules :case))) (set-case-table table))
+        (when-let* ((table (plist-get ende-browse--worker-rules :category))) (set-category-table table))
+        (setq-local case-fold-search (plist-get ende-browse--worker-rules :fold)
+                    search-spaces-regexp (plist-get ende-browse--worker-rules :spaces))
+        (let ((ende-browse--rule-buffer (current-buffer)))
+          ;; Do not change the tables used for path authorization or text search.
+          (with-current-buffer caller
+            (with-coding-priority ende-browse--worker-priorities (apply function arguments))))))))
 
 (defun ende-browse--sample-coding (bytes final hint)
   "Choose a character coding from HINT, a BOM or the first block BYTES.

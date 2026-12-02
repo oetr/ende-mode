@@ -2017,6 +2017,23 @@
           (should (= (plist-get hit :char_offset) 2)))
         (ende-test--check-versioned-hit root "ambiguous.txt" "X" 1 2)))))
 
+(ert-deftest ende-test/browse-workers-match-filenames-with-caller-syntax ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (dolist (name '("plain@.txt" "handled@.txt"))
+        (write-region (unibyte-string #xc3 #xa9 ?X) nil (expand-file-name name root) nil 'silent)))
+    (with-temp-buffer
+      (set-syntax-table (copy-syntax-table))
+      (modify-syntax-entry ?@ "w")
+      (setq-local file-coding-system-alist '(("/plain\\sw\\.txt\\'" . iso-latin-1))
+                  file-name-handler-alist (cons '("/handled\\sw\\.txt\\'" . jka-compr-handler) file-name-handler-alist))
+      (ende-test--check-versioned-hit root "plain@.txt" "X" 1 2)
+      (should (string-match-p "Unsupported file content handler"
+                              (plist-get (ende-test--tool-call 'read_file '(:path "handled@.txt") root) :error)))
+      (let ((result (ende-test--tool-result 'search_project '(:query "X") root)))
+        (should (= (plist-get result :files_inspected) 1))
+        (should (equal (mapcar (lambda (f) (plist-get f :path)) (plist-get result :files)) '("plain@.txt")))))))
+
 (ert-deftest ende-test/disk-search-and-window-freeze-the-same-coding-and-newlines ()
   (ende-test--with-project (root)
     (let ((path (expand-file-name "mixed.log" root)) (coding-system-for-write 'binary))
