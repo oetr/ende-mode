@@ -1052,7 +1052,7 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
 
 (defun ende-tools--run-project-tool (function arguments root callback)
   "Run disk FUNCTION with prepared policy, returning live metadata via CALLBACK.
-File listings use only local stats; searches and project counts use workers."
+Only an exact single-file listing is local; traversal uses a cancellable worker."
   (let* ((tool ende-tools--access-tool)
          (excluded-path-patterns ende-project-excluded-path-patterns)
          (context (ende-tools--prepare-project-context arguments root))
@@ -1078,16 +1078,20 @@ File listings use only local stats; searches and project counts use workers."
                                                                        root excluded-path-patterns))))
                         ((error quit) (list :error (error-message-string caught))))))
                  (funcall callback (plist-get reply :value) (plist-get reply :error))))))
-        (if (eq tool 'list_project_files)
+        (if (and (eq tool 'list_project_files) (plist-get context :literal))
             (finish (ende-tools--project-worker function request) nil)
           (ende-worker-run-prewarmed
            'ende-tools #'ende-tools--project-worker (list function request)
-           (when (eq tool 'search_project)
-             (append (ende-browse-worker-bindings)
-                     (list (cons 'ende-tools-max-browse-output-bytes (ende-tools--browse-byte-limit "search_project")))
-                     (mapcar (lambda (variable) (cons variable (symbol-value variable)))
-                             '(ende-tools-max-search-files ende-tools-max-search-results
-                               ende-tools-max-search-context-lines))))
+           (pcase tool
+             ('list_project_files
+              (list (cons 'ende-tools-max-listed-files ende-tools-max-listed-files)
+                    (cons 'ende-tools-max-browse-output-bytes ende-tools-max-browse-output-bytes)))
+             ('search_project
+              (append (ende-browse-worker-bindings)
+                      (list (cons 'ende-tools-max-browse-output-bytes (ende-tools--browse-byte-limit "search_project")))
+                      (mapcar (lambda (variable) (cons variable (symbol-value variable)))
+                              '(ende-tools-max-search-files ende-tools-max-search-results
+                                ende-tools-max-search-context-lines)))))
            #'finish ende-tools--register-cancellation-function))))))
 
 (defun ende-tools--prepare-project-context (arguments root)
