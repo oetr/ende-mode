@@ -1321,12 +1321,11 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
          (per-hit (max 128 (/ ende-tools-max-browse-output-bytes 4)))
          (remaining (- ende-tools-max-browse-output-bytes
                        (ende-tools--browse-response-bytes
-                        'search_project (list :files [] :files_inspected ende-tools-max-search-files
-                                              :truncated nil))))
+                        'search_project (list :files [] :files_inspected 0 :truncated nil))))
          (min-hit (ende-tools--browse-json-bytes '(:line 1 :char_offset 0 :match "")))
          (min-group (+ min-hit (ende-tools--browse-json-bytes
                                 (ende-tools--search-group '(:project-relative "")))))
-         (count 0) (inspected 0) files omitted)
+         (count 0) (inspected 0) (next-digit 10) files omitted)
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
     (let ((complete
@@ -1336,6 +1335,9 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
               (when (and (< inspected ende-tools-max-search-files) (< count maximum)
                          (>= remaining min-group))
                 (cl-incf inspected)
+                (when (= inspected next-digit)
+                  (cl-decf remaining)
+                  (setq next-digit (* next-digit 10)))
                 (let (file overhead matches)
                   (prog1
                       (ende-tools--map-matching-lines
