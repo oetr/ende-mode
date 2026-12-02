@@ -58,5 +58,27 @@
       (should (eq (plist-get presentation :state) 'neutral))))
   (should (equal (ende-render-readable "{incomplete") "{incomplete")))
 
+(ert-deftest ende-render-distinguishes-character-fragments-from-whole-lines ()
+  (let* ((result (ende-render-tool-response
+                  "read_file" '(:ok t :result (:path "big.txt" :start_line 80 :end_line 80
+                                               :char_offset 90000 :content "\t😀" :truncated t
+                                               :partial_start t :partial_end t
+                                               :next_position (:start_line 80 :char_offset 90002)))))
+         (summary (plist-get result :summary)))
+    (should (string-search "partial line 80" summary))
+    (should (string-search "[90000,90002)" summary))
+    (should (string-search "Next Position:" (plist-get result :body))))
+  (let ((whole (ende-render-tool-response
+                "read_buffer" '(:ok t :result (:buffer_id "b" :start_line 3 :end_line 4
+                                               :content "a\nb\n" :truncated t)))))
+    (should (string-search "lines 3–4" (plist-get whole :summary)))
+    (should-not (string-search "partial" (plist-get whole :summary))))
+  (let ((body (plist-get (ende-render-tool-response
+                          "search_project" '(:ok t :result (:files [(:path "big.txt" :matches
+                            [(:line 3 :char_offset 60 :match "found" :partial_line t :snippet_offset 58
+                              :context_truncated t)])]))) :body)))
+    (should (string-search "3:60 (partial line from offset 58)" body))
+    (should (string-search "Context omitted" body))))
+
 (provide 'ende-render-test)
 ;;; ende-render-test.el ends here

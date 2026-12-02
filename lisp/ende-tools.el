@@ -2883,7 +2883,7 @@ process-group cancellation function with the active Ende job."
                   (:description . "Project-relative path or authorized absolute path")))
         (:expected_digest . ((:type . "string")
                              (:pattern . "^[0-9a-fA-F]{64}$")
-                             (:description . "Optional SHA-256 precondition")))))
+                             (:description . "Optional decoded SHA-256 from file_info with include_content_metadata enabled.")))))
     (:required . ("path"))
     (:additionalProperties . :json-false)))
 

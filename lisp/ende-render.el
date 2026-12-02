@@ -51,7 +51,7 @@
 
 (defconst ende-render--tools
   '(("project_info" project "file_count")
-    ("list_project_files" files "files") ("file_info" metadata "line_count")
+    ("list_project_files" files "files") ("file_info" metadata "byte_count")
     ("list_project_buffers" buffers "buffers")
     ("read_file" read "content") ("read_buffer" read "content")
     ("search_project" search "files")
@@ -277,18 +277,22 @@ Only buffer listings include live buffer identity and modification state."
   "Format the decoded request ARGS for static tool NAME."
   (let ((target (ende-render--target args)) summary body)
     (pcase (cadr (assoc name ende-render--tools))
-      ((or 'project 'buffers) (setq summary ""))
-      ('files
+      ('project (setq summary ""))
+      ((or 'files 'buffers)
        (setq summary (or (ende-render--get args "glob") "")
-             body (ende-render--fields args '("glob" "max_results" "include_metadata"))))
-      ('metadata (setq summary target))
+             body (ende-render--fields args '("glob" "start_index" "max_results" "include_metadata"))))
+      ('metadata (setq summary target body (ende-render--fields args '("include_content_metadata"))))
       ('read
        (let ((start (ende-render--get args "start_line" 1))
-             (count (ende-render--get args "line_count")))
+             (count (ende-render--get args "line_count"))
+             (offset (ende-render--get args "char_offset"))
+             (chars (ende-render--get args "char_count")))
          (setq summary (concat target " · "
-                               (if count (format "lines %d–%d" start (+ start count -1))
-                                 (format "from line %d" start)))
-               body (ende-render--fields args '("start_line" "line_count")))))
+                               (cond ((or offset chars) (format "from line %d, offset %d" start (or offset 0)))
+                                     (count (format "lines %d–%d" start (+ start count -1)))
+                                     (t (format "from line %d" start)))
+                               (when chars (format " · up to %d characters" chars)))
+               body (ende-render--fields args '("start_line" "char_offset" "line_count" "char_count" "expected_version")))))
       ('search
        (let* ((selector (cl-find-if (lambda (key) (ende-render--has args key))
                                     '("query" "patterns" "regexp")))
@@ -365,19 +369,27 @@ Only buffer listings include live buffer identity and modification state."
   "Present the returned source range in RESULT for NAME and ARGS."
   (let* ((start (ende-render--get result "start_line"))
          (end (ende-render--get result "end_line"))
+         (offset (ende-render--get result "char_offset" 0))
+         (content (ende-render--get result "content"))
+         (first (eq (ende-render--get result "partial_start") t))
+         (last (eq (ende-render--get result "partial_end") t))
          (empty (< end start))
          (excerpt (or (eq (ende-render--get result "truncated") t)
-                      (> start 1))))
+                      (> start 1) first)))
     (ende-render--presentation
      (format "%s %s · %s%s"
              (if (equal name "read_file") "Disk" "Buffer")
              (ende-render--target result args)
-             (if empty "empty" (format "lines %d–%d" start end))
+             (cond (empty "no characters")
+                   ((and (= start end) (or first last))
+                    (format "partial line %d · offsets [%d,%d)" start offset (+ offset (length content))))
+                   (t (concat (format "lines %d–%d" start end)
+                              (cond ((and first last) " · partial first and last lines")
+                                    (first " · partial first line") (last " · partial last line")))))
              (if excerpt " · excerpt" ""))
      (ende-render--join
-      (ende-render--fields result '("source_kind" "start_line" "end_line" "total_lines"))
-      (if empty "(empty source)"
-        (ende-render--numbered (ende-render--get result "content") start))))))
+      (ende-render--fields result '("source_kind" "start_line" "char_offset" "end_line" "next_position"))
+      (unless empty (ende-render--numbered content start))))))
 
 (defun ende-render--search-result (result)
   "Present returned matching source lines from RESULT, not inspected totals."
@@ -398,11 +410,14 @@ Only buffer listings include live buffer identity and modification state."
            (lambda (match)
              (ende-render--join
               (concat (ende-render--marked
-                       (format "%s:%s  " (ende-render--get match "line")
-                               (ende-render--get match "char_offset")) 'ende-render-subdued-face)
+                       (format "%s:%s%s  " (ende-render--get match "line")
+                               (ende-render--get match "char_offset")
+                               (if (eq (ende-render--get match "partial_line") t)
+                                   (format " (partial line from offset %d)" (ende-render--get match "snippet_offset"))
+                                 "")) 'ende-render-subdued-face)
                       (ende-render--get match "match"))
-              (when (ende-render--has match "context")
-                (concat "Context:\n" (ende-render--get match "context")))))
+              (cond ((ende-render--has match "context") (concat "Context:\n" (ende-render--get match "context")))
+                    ((eq (ende-render--get match "context_truncated") t) "Context omitted (byte limit)"))))
            (ende-render--items (ende-render--get file "matches")) "\n\n")))
        files "\n\n")))))
 
@@ -475,13 +490,13 @@ Only buffer listings include live buffer identity and modification state."
        (ende-render--presentation
         (concat (ende-render--count (length items) (if buffers "buffer" "file")) " returned"
                 (if (eq (ende-render--get result "truncated") t) " · truncated" ""))
-        (mapconcat (lambda (item)
-                     (ende-render--source-summary item (when buffers "buffer")))
-                   items "\n"))))
+        (ende-render--join
+         (mapconcat (lambda (item) (ende-render--source-summary item (when buffers "buffer"))) items "\n")
+         (ende-render--fields result '("next_index"))))))
     ('metadata
      (ende-render--presentation
       (ende-render--source-summary result "disk")
-      (ende-render--fields result '("disk_mtime"))))
+      (ende-render--fields result '("disk_mtime" "source_version" "digest"))))
     ('read (ende-render--read-result name result args))
     ('search (ende-render--search-result result))
     ((or 'edit 'create 'delete 'copy 'patch)
