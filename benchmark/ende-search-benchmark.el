@@ -98,6 +98,8 @@ Return an independent in-memory manifest of paths and block counts."
   (let ((projection
          (list :files
                (mapcar (lambda (file)
+                         (unless (stringp (plist-get file :source_version))
+                           (error "Search benchmark missing captured source version"))
                          (list :path (plist-get file :path)
                                :matches (plist-get file :matches)))
                        (plist-get value :files))
@@ -225,7 +227,8 @@ Return an independent in-memory manifest of paths and block counts."
                              (append (cdr workload) '(("max_results" . 20000)))))
                (expected (ende-search-benchmark--oracle manifest workload))
                (cache (ende-project-cache-create))
-               (ende-tools-max-browse-output-bytes (if (eq (car workload) 'byte-cap) 300 10000000))
+               ;; One versioned contextual hit uses 356 bytes; two use 443.
+               (ende-tools-max-browse-output-bytes (if (eq (car workload) 'byte-cap) 360 10000000))
                (ende-tools--access-config configuration)
                (ende-tools--access-tool 'search_project)
                (ende-tools--project-context

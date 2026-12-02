@@ -80,5 +80,13 @@
     (should (string-search "3:60 (partial line from offset 58)" body))
     (should (string-search "Context omitted" body))))
 
+(ert-deftest ende-render-stored-search-locations-distinguish-display-columns ()
+  (let* ((stored "{\"ok\":true,\"result\":{\"files\":[{\"path\":\"old.txt\",\"matches\":[{\"line\":1,\"char_offset\":0,\"column\":8,\"match\":\"new\"},{\"line\":2,\"column\":12,\"match\":\"old\"},{\"line\":3,\"match\":\"unknown\"}]}]}}")
+         (body (plist-get (ende-render-tool-response "search_project" stored) :body)))
+    (should (string-search "1:0  new" body))
+    (should (string-search "2 (display column 12)  old" body))
+    (should (string-search "3  unknown" body))
+    (should-not (string-search ":nil" body))))
+
 (provide 'ende-render-test)
 ;;; ende-render-test.el ends here

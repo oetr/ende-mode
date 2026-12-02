@@ -391,6 +391,14 @@ Only buffer listings include live buffer identity and modification state."
       (ende-render--fields result '("source_kind" "start_line" "char_offset" "end_line" "next_position"))
       (unless empty (ende-render--numbered content start))))))
 
+(defun ende-render--search-location (match)
+  "Describe MATCH's location without reinterpreting a stored display column."
+  (let ((line (ende-render--get match "line")) (offset (ende-render--get match "char_offset"))
+        (column (ende-render--get match "column")))
+    (cond ((natnump offset) (format "%s:%d" line offset))
+          ((natnump column) (format "%s (display column %d)" line column))
+          (t (format "%s" line)))))
+
 (defun ende-render--search-result (result)
   "Present returned matching source lines from RESULT, not inspected totals."
   (let* ((files (ende-render--items (ende-render--get result "files")))
@@ -410,8 +418,7 @@ Only buffer listings include live buffer identity and modification state."
            (lambda (match)
              (ende-render--join
               (concat (ende-render--marked
-                       (format "%s:%s%s  " (ende-render--get match "line")
-                               (ende-render--get match "char_offset")
+                       (format "%s%s  " (ende-render--search-location match)
                                (if (eq (ende-render--get match "partial_line") t)
                                    (format " (partial line from offset %d)" (ende-render--get match "snippet_offset"))
                                  "")) 'ende-render-subdued-face)

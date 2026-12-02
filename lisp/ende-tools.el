@@ -74,6 +74,33 @@ The smallest representable failure response needs 12 bytes."
   :type '(restricted-sexp :match-alternatives ((lambda (n) (and (integerp n) (>= n 12)))))
   :group 'ende)
 
+;; On an in-place reload, the old defcustom may still be bound solely by
+;; its former standard initialization.  Do not convert that into a permanent
+;; explicit search ceiling.  Never edit Custom's saved settings or init file.
+(let* ((old 'ende-tools-max-search-output-bytes) (standard (get old 'standard-value)))
+  (when (and (default-boundp old) (equal (default-toplevel-value old) 16384)
+             standard (equal (eval (car standard) t) 16384)
+             (not (or (get old 'saved-value) (get old 'customized-value) (get old 'theme-value))))
+    (set-default-toplevel-value old nil)))
+
+(defcustom ende-tools-max-search-output-bytes nil
+  "Legacy search-only ceiling, or nil to use `ende-tools-max-browse-output-bytes'.
+An explicit value can further limit search, but cannot enlarge the shared
+ceiling or affect reads or listings.  Prefer the shared option in new setups."
+  :type '(choice (const :tag "Use the shared browse limit" nil) (integer :tag "Legacy search limit"))
+  :group 'ende)
+
+(defvar ende-tools--legacy-search-limit-warned nil)
+
+(defun ende-tools--browse-byte-limit (tool)
+  "Return the effective complete response byte limit for TOOL's name."
+  (if (not (and (equal tool "search_project") ende-tools-max-search-output-bytes))
+      ende-tools-max-browse-output-bytes
+    (unless ende-tools--legacy-search-limit-warned
+      (setq ende-tools--legacy-search-limit-warned t)
+      (display-warning 'ende "Legacy ende-tools-max-search-output-bytes limits search only; prefer ende-tools-max-browse-output-bytes for all browsing."))
+    (min ende-tools-max-browse-output-bytes ende-tools-max-search-output-bytes)))
+
 (defcustom ende-tools-max-search-context-lines 20
   "Maximum context lines returned around one search match."
   :type 'integer
@@ -371,17 +398,18 @@ FITS on BUILD's results below HIGH must be monotone."
             (setq high (1- mid)))))
       best)))
 
-(defun ende-tools--json-encode-tool-result (result)
-  "Serialize tool RESULT with boolean fields encoded as JSON booleans."
+(defun ende-tools--json-encode-tool-result (result &optional limit)
+  "Serialize tool RESULT, using a dispatch-time browsing LIMIT when supplied."
   (if (not (and (listp result) (member (plist-get result :tool) ende-tools--browse-names)))
       (json-encode (ende-tools--json-tool-result result))
-    (let ((encoded (ende-tools--browse-json result)))
-      (if (<= (string-bytes encoded) ende-tools-max-browse-output-bytes) encoded
+    (let ((encoded (ende-tools--browse-json result))
+          (limit (or limit (ende-tools--browse-byte-limit (plist-get result :tool)))))
+      (if (<= (string-bytes encoded) limit) encoded
         ;; Fixed metadata (including a path in an error) may itself not fit.
         (let ((failure (ende-tools--browse-json (list :ok nil :tool (plist-get result :tool)
                                                       :error "Browse metadata exceeds byte limit"))))
-          (cond ((<= (string-bytes failure) ende-tools-max-browse-output-bytes) failure)
-                ((>= ende-tools-max-browse-output-bytes 12) "{\"ok\":false}")
+          (cond ((<= (string-bytes failure) limit) failure)
+                ((>= limit 12) "{\"ok\":false}")
                 (t (error "Browse byte limit must be at least 12"))))))))
 
 (defun ende-tools-call-value (call key)
@@ -401,6 +429,7 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                  (stringp arguments))
       (error "Malformed provider tool call: %S" call))
     (let* ((context ende-tools--diagnostics-context)
+           (limit (and (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
            (call-id (and context (ende-ignore-errors #'ende-diagnostics-next-call)))
            (started (and call-id (float-time)))
            (register ende-tools--register-cancellation-function))
@@ -414,7 +443,7 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                                      :elapsed (and started (- (float-time) started))))))
            (deliver (result)
              (record (if (plist-get result :ok) 'tool-done 'tool-failed))
-             (funcall callback (ende-tools--json-encode-tool-result result))))
+             (funcall callback (ende-tools--json-encode-tool-result result limit))))
         (ende-ignore-errors #'ende-diagnostics-record 'tool-started context
                             :tool name :call call-id)
         (let ((ende-tools--register-cancellation-function
@@ -844,12 +873,13 @@ MORE means there is text after this page."
 Use the wire encoder for each distinct character (including raw Emacs byte
 characters), not a serialization of each successively larger substring."
   (let ((widths (make-hash-table :test #'eql)) (bytes (make-vector (1+ (length text)) 0)))
-    (dotimes (i (length text) bytes)
+    (dotimes (i (length text))
       (let* ((ch (aref text i))
              (width (or (gethash ch widths)
                         (puthash ch (- (ende-tools--browse-json-bytes (substring text i (1+ i))) 2)
                                  widths))))
-        (aset bytes (1+ i) (+ (aref bytes i) width))))))
+        (aset bytes (1+ i) (+ (aref bytes i) width))))
+    bytes))
 
 (defun ende-tools--fit-excerpt (tool metadata line offset text at-eof)
   "Return the longest legal page of TEXT for TOOL, or nil if none fits.
@@ -1056,9 +1086,10 @@ File listings use only local stats; searches and project counts use workers."
            'ende-tools #'ende-tools--project-worker (list function request)
            (when (eq tool 'search_project)
              (append (ende-browse-worker-bindings)
+                     (list (cons 'ende-tools-max-browse-output-bytes (ende-tools--browse-byte-limit "search_project")))
                      (mapcar (lambda (variable) (cons variable (symbol-value variable)))
                              '(ende-tools-max-search-files ende-tools-max-search-results
-                               ende-tools-max-browse-output-bytes ende-tools-max-search-context-lines))))
+                               ende-tools-max-search-context-lines))))
            #'finish ende-tools--register-cancellation-function))))))
 
 (defun ende-tools--prepare-project-context (arguments root)
@@ -1371,7 +1402,8 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
 
 (defun ende-tools--search-project (arguments root)
   "Search allowed project files on disk with an Emacs regexp."
-  (let* ((regexp (ende-tools--search-regexp arguments))
+  (let* ((limit (ende-tools--browse-byte-limit "search_project"))
+         (regexp (ende-tools--search-regexp arguments))
          (ende-tools--project-context
           (or ende-tools--project-context
               (ende-tools--prepare-project-context arguments root)))
@@ -1387,8 +1419,8 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
                    arguments "max_results" (min 30 ende-tools-max-search-results)
                    ende-tools-max-search-results))
          ;; A giant hit must leave space for other matching lines.
-         (per-hit (max 128 (/ ende-tools-max-browse-output-bytes 4)))
-         (remaining (- ende-tools-max-browse-output-bytes
+         (per-hit (max 128 (/ limit 4)))
+         (remaining (- limit
                        (ende-tools--browse-response-bytes
                         'search_project (list :files [] :files_inspected 0 :truncated nil))))
          (min-hit (ende-tools--browse-json-bytes '(:line 1 :char_offset 0 :match "")))
