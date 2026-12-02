@@ -867,8 +867,8 @@ MORE means there is text after this page."
 
 (defun ende-tools--escaped-prefix-bytes (text)
   "Return cumulative JSON string payload sizes at character boundaries in TEXT.
-Use the wire encoder for each distinct character (including raw Emacs byte
-characters), not a serialization of each successively larger substring."
+Use the wire encoder for each distinct character, not a serialization of
+each successively larger substring."
   (let ((widths (make-hash-table :test #'eql)) (bytes (make-vector (1+ (length text)) 0)))
     (dotimes (i (length text))
       (let* ((ch (aref text i))
@@ -920,7 +920,8 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
          (bound (min eof (+ beg chars)))
          (limit (or (save-excursion (search-forward "\n" bound t lines)) bound)))
     (or (ende-tools--fit-excerpt tool metadata line offset
-                                 (buffer-substring-no-properties beg limit) (= limit eof))
+                                 (ende-browse-unicode-text (buffer-substring-no-properties beg limit))
+                                 (= limit eof))
         (error "Browse byte limit too small for a source excerpt"))))
 
 (defun ende-tools--read-source (source arguments)
@@ -2942,7 +2943,7 @@ process-group cancellation function with the active Ende job."
 (defconst ende-tools--read-properties
   `((:start_line . ((:type . "integer") (:minimum . 1) (:description . "Start line (default 1).")))
     (:char_offset . ((:type . "integer") (:minimum . 0)
-                     (:description . "Zero-based decoded character offset within start_line; a tab counts as one. Defaults to 0.")))
+                     (:description . "Zero-based decoded character offset within start_line; a tab counts as one. Non-Unicode characters appear as one U+FFFD each. Defaults to 0.")))
     (:line_count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-tools-max-read-lines)
                     (:description . "Maximum source lines, including a partial first or last line.")))
     (:char_count . ((:type . "integer") (:minimum . 1)

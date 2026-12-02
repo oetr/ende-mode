@@ -16,6 +16,16 @@
 (defconst ende-browse--chunk-bytes 32768
   "Raw bytes per disk read.  A few trailing bytes can carry into the next read.")
 
+(defconst ende-browse--non-scalar "[^\0-\uD7FF\uE000-\U0010FFFF]"
+  "Match an Emacs raw byte, surrogate or other non-Unicode character.")
+
+(defun ende-browse-unicode-text (text)
+  "Return TEXT with one replacement scalar per non-Unicode character.
+This preserves character positions while giving JSON a valid text value."
+  (if (string-match-p ende-browse--non-scalar text)
+      (replace-regexp-in-string ende-browse--non-scalar "�" text t t)
+    text))
+
 (defun ende-browse--utf8-end (bytes)
   "Return the end of BYTES before any incomplete trailing UTF-8 character."
   (let* ((end (length bytes)) (i (1- end)))
@@ -234,7 +244,7 @@ When LINES is given, stop after that many lines plus one character."
   "Insert the complete browsing text of PATH of SIZE bytes for regexp search.
 Whole-file Emacs autodetection can revise a coding or EOL decision based
 on later bytes.  Positions must use the same decoding as an early window."
-  (ende-browse--map-text path size (lambda (text) (insert text) t)))
+  (ende-browse--map-text path size (lambda (text) (insert (ende-browse-unicode-text text)) t)))
 
 (defun ende-browse-count-lines (path size)
   "Count content lines in PATH of byte SIZE using the browsing decoder.
