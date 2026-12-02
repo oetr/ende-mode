@@ -2144,6 +2144,32 @@
       (let ((coding-system-for-read 'windows-1252))
         (ende-test--check-versioned-hit root "alias.txt" "€" 1 0)))))
 
+(ert-deftest ende-test/browse-workers-restore-host-defined-codings-or-decline ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (write-region (unibyte-string #xc3 #xa9 ?X ?\r ?Y ?\n ?Z) nil (expand-file-name "custom" root) nil 'silent))
+    (define-coding-system 'ende-test-defined-latin "Test charset decoder."
+      :coding-type 'charset :mnemonic ?E :charset-list '(iso-8859-1))
+    (dolist (explicit '(nil t))
+      (let ((coding-system-for-read (and explicit 'ende-test-defined-latin-mac))
+            (file-coding-system-alist '(("/custom\\'" . ende-test-defined-latin-mac))))
+        (ende-test--check-versioned-hit root "custom" "X" 1 2)
+        (should (= (plist-get (ende-test--tool-result 'file_info '(:path "custom" :include_content_metadata t) root)
+                              :line_count) 3))))
+    (with-coding-priority '(ende-test-defined-latin)
+      (ende-test--check-versioned-hit root "custom" "X" 1 2))
+    ;; Do not send Lisp conversion hooks.  Only a selected unusable hint
+    ;; fails; it must not fall through to the next rule or to autodetection.
+    (define-coding-system 'ende-test-nonportable "Test host conversion."
+      :coding-type 'charset :mnemonic ?E :charset-list '(iso-8859-1) :post-read-conversion #'identity)
+    (let ((file-coding-system-alist '(("/custom\\'" . ende-test-nonportable) ("" . utf-8))))
+      (write-region "X" nil (expand-file-name "other" root) nil 'silent)
+      (ende-test--check-versioned-hit root "other" "X" 1 0)
+      (dolist (call '((search_project :query "X" :glob "custom") (file_info :path "custom" :include_content_metadata t)))
+        (let ((reply (ende-test--tool-call (car call) (cdr call) root)))
+          (should-not (plist-get reply :ok))
+          (should (string-match-p "Unsupported host coding system.*ende-test-nonportable" (plist-get reply :error))))))))
+
 (ert-deftest ende-test/content-metadata-is-cancellable-worker-only-and-counts-browsing-lines ()
   (ende-test--with-project (root)
     (let ((path (expand-file-name "mixed.txt" root)) (args '(:path "mixed.txt" :include_content_metadata t)))
