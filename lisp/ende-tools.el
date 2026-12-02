@@ -829,15 +829,12 @@ exists.  Visiting-buffer state is retained only as separate metadata."
                        (ende-tools--file-identity (file-attributes path)))
           (error "source changed while reading: %s" path))))))
 
-(defun ende-tools--with-disk-source (source function &optional browsing-text)
-  "Call FUNCTION with file attributes in a complete decoded disk buffer.
-BROWSING-TEXT uses the excerpt decoder rather than full-file autodetection."
+(defun ende-tools--with-disk-source (source function)
+  "Call FUNCTION with file attributes in a complete browsing-text buffer."
   (ende-tools--with-disk-file
    source (lambda (path attributes)
             (with-temp-buffer
-              (if browsing-text
-                  (ende-browse-insert-file path (file-attribute-size attributes))
-                (let ((coding-system-for-read 'undecided)) (insert-file-contents path)))
+              (ende-browse-insert-file path (file-attribute-size attributes))
               (funcall function attributes)))))
 
 (defun ende-tools--source-digest ()
@@ -1047,8 +1044,8 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
     (ende-project-cache-merge
      ende-tools--project-cache
      (ende-tools--expand-project-memo ende-tools--project-context (plist-get request :memo)))
-    (let ((result (funcall function (plist-get request :arguments)
-                           (plist-get ende-tools--project-context :root))))
+    (let ((result (ende-browse-call-with-coding-priority
+                   function (plist-get request :arguments) (plist-get ende-tools--project-context :root))))
       (list :result result :context-key key
             :cache-delta ende-tools--project-cache-delta))))
 
@@ -1254,14 +1251,15 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
 
 (defun ende-tools--file-content-metadata (path identity)
   "In a worker, describe the authorized PATH if it still has IDENTITY.
-The public digest deliberately retains the original full decoded-buffer
-hash semantics used by delete_file; only line counting is streamed."
-  (ende-tools--with-disk-source
+The public digest uses exactly the same decoded snapshot as delete_file;
+line counting uses the bounded browsing decoder."
+  (ende-browse-call-with-coding-priority
+   #'ende-tools--with-disk-file
    (list :path path :expected-identity identity)
-   (lambda (attributes)
-     (let ((digest (ende-tools--source-digest)))
-       (erase-buffer)
-       (list :digest digest :line_count (ende-browse-count-lines path (file-attribute-size attributes)))))))
+   (lambda (checked attributes)
+     (list :digest (ende-tools--snapshot-public-digest
+                    (ende-tools--decode-file-bytes (ende-tools--literal-file-bytes checked)))
+           :line_count (ende-browse-count-lines checked (file-attribute-size attributes))))))
 
 (defun ende-tools--file-info (arguments root callback)
   "Return authorized disk stats via CALLBACK, reading only on explicit opt-in."
@@ -1322,7 +1320,7 @@ match bounds.  A nil return stops scanning; return non-nil if exhausted."
                   (setq previous bol more (funcall visit attributes line bol eol start end))
                   ;; Never rewind a multiline match or revisit its starting line.
                   (unless done (goto-char (max (1+ eol) end)))))
-              (or done more))) t))
+              (or done more)))))
 
 (defun ende-tools--search-record (line bol eol start end before after bytes)
   "Describe the first match START..END on LINE within BYTES.

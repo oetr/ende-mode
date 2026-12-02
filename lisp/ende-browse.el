@@ -91,7 +91,17 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 (defun ende-browse-worker-bindings ()
   "Return the caller's trusted coding settings as serializable worker data."
   (list (cons 'file-coding-system-alist (ende-browse-file-codings))
+        (cons 'ende-browse--worker-priorities (coding-system-priority-list))
         (cons 'coding-system-for-read coding-system-for-read)))
+
+(defvar ende-browse--worker-priorities nil
+  "Host coding priorities captured for this single-use browsing worker.")
+
+(defun ende-browse-call-with-coding-priority (function &rest arguments)
+  "Call FUNCTION with ARGUMENTS under the caller's coding priorities."
+  (if ende-browse--worker-priorities
+      (with-coding-priority ende-browse--worker-priorities (apply function arguments))
+    (apply function arguments)))
 
 (defun ende-browse--sample-coding (bytes final hint)
   "Choose a character coding from HINT, a BOM or the first block BYTES.

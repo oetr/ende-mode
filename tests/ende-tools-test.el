@@ -1899,15 +1899,45 @@
       (with-temp-file path (insert "before\n"))
       (cl-letf (((symbol-function 'ende-worker-run)
                  (lambda (lib fn args bindings cb register)
-                   ;; Change the file in the real worker, immediately after
-                   ;; reading the digest buffer and before its final stat.
-                   (funcall run lib fn args
-                            (cons `(after-insert-file-functions .
-                                    ((lambda (n) (write-region "changed contents\n" nil ,path nil 'silent) n)))
-                                  bindings) cb register))))
+                   ;; Change the file in the real worker, between the digest
+                   ;; and the final identity check.
+                   (funcall run lib `(lambda (&rest args)
+                                       (advice-add 'ende-tools--snapshot-public-digest :after
+                                                   (lambda (&rest _) (write-region "changed contents\n"
+                                                                                   nil ,path nil 'silent)))
+                                       (apply #',fn args))
+                            args bindings cb register))))
         (let ((result (ende-test--tool-call 'file_info '(:path "source.txt" :include_content_metadata t) root)))
           (should-not (plist-get result :ok))
           (should (string-match-p "changed while reading" (plist-get result :error))))))))
+
+(ert-deftest ende-test/browse-workers-share-host-coding-priority-and-delete-digest ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "ambiguous.txt" root)) (ende-project-root-directory root)
+          (coding-system-for-write 'utf-8-unix) (priorities (coding-system-priority-list)))
+      (let ((coding-system-for-write 'binary))
+        (write-region (unibyte-string #xc3 #xa9 ?X ?\n) nil path nil 'silent))
+      (cl-labels ((result (name args)
+                    (let ((reply (json-parse-string
+                                  (ende-test--tool-response
+                                   (list :id "coding" :name name :arguments (json-encode args)) nil)
+                                  :object-type 'plist)))
+                      (should (eq (plist-get reply :ok) t))
+                      (plist-get reply :result))))
+        (with-coding-priority '(iso-latin-1)
+          (let* ((file (aref (plist-get (result "search_project" '(:query "X")) :files) 0))
+                 (hit (aref (plist-get file :matches) 0))
+                 (page (result "read_file" (list :path "ambiguous.txt" :start_line (plist-get hit :line)
+                                                 :char_offset (plist-get hit :char_offset) :char_count 1
+                                                 :expected_version (plist-get file :source_version))))
+                 (info (result "file_info" '(:path "ambiguous.txt" :include_content_metadata t))))
+            (should (= (plist-get hit :char_offset) 2))
+            (should (equal (plist-get page :content) "X"))
+            (should (equal (plist-get (result "delete_file" (list :path "ambiguous.txt"
+                                                                 :expected_digest (plist-get info :digest)))
+                                      :status) "applied"))
+            (should-not (file-exists-p path))))
+        (should (equal priorities (coding-system-priority-list)))))))
 
 (ert-deftest ende-test/content-metadata-is-cancellable-worker-only-and-counts-browsing-lines ()
   (ende-test--with-project (root)
