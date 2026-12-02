@@ -117,9 +117,6 @@ Allow room for the tool and source metadata and at least one item or character."
 (defvar ende-tools--project-context nil
   "Prepared read policy for the current project operation.")
 
-(defvar-local ende-tools--content-metadata nil
-  "Disposable content summary and its buffer modification/interpretation key.")
-
 (defvar ende-tools--disk-attributes nil
   "Attributes belonging to the current operation's captured disk contents.")
 
@@ -748,10 +745,6 @@ exists.  Visiting-buffer state is retained only as separate metadata."
           (car (ende-tools--visiting-buffers-for-path path)))))
 
 
-(defun ende-tools--source-kind-name (source)
-  "Return the public source-kind name for SOURCE."
-  (if (eq (plist-get source :kind) 'buffer) "buffer" "file"))
-
 (defun ende-tools--source-visiting-buffer (source)
   "Return the buffer associated with SOURCE, if any."
   (if (eq (plist-get source :kind) 'buffer)
@@ -806,86 +799,95 @@ FUNCTION receives no arguments and may return any value."
         (unless (buffer-live-p buffer)
           (error "project buffer is no longer available"))
         (with-current-buffer buffer
-          (save-restriction
-            (widen)
-            (funcall function))))
+          (save-excursion
+            (save-restriction
+              (widen)
+              (funcall function)))))
     (ende-tools--with-disk-source source
 				  (lambda (_coding-system)
 				    (funcall function)))))
 
-(defun ende-tools--source-content-metadata ()
-  "Return a cached summary of the complete current source buffer's contents."
-  (save-restriction
-    (widen)
-    (let ((key (list (buffer-chars-modified-tick) buffer-file-coding-system
-                     coding-system-for-write enable-multibyte-characters
-                     selective-display
-                     (unless (or coding-system-for-write buffer-file-coding-system)
-                       (list buffer-file-name (copy-tree file-coding-system-alist)
-                             (default-value 'buffer-file-coding-system))))))
-      (unless (equal key (car ende-tools--content-metadata))
-        (setq ende-tools--content-metadata
-              (cons key
-                    (list :line_count (count-lines (point-min) (point-max))
-                          :byte_count (- (position-bytes (point-max))
-                                         (position-bytes (point-min)))
-                          :digest (secure-hash 'sha256 (current-buffer)
-                                               (point-min) (point-max))))))
-      (cdr ende-tools--content-metadata))))
-
 (defun ende-tools--source-digest ()
   "Return a SHA-256 digest of the complete current source buffer."
-  (plist-get (ende-tools--source-content-metadata) :digest))
+  (secure-hash 'sha256 (current-buffer) (point-min) (point-max)))
 
-(defun ende-tools--source-line-count ()
-  "Return the number of lines in the complete current source buffer."
-  (plist-get (ende-tools--source-content-metadata) :line_count))
+(defun ende-tools--read-position (line offset)
+  "Move to zero-based character OFFSET inside one-based LINE."
+  (goto-char (point-min))
+  (forward-line (1- line))
+  (when (and (> line 1) (eobp))
+    (error "start_line %d is beyond the end of the source" line))
+  (let ((target (+ (point) offset)))
+    (when (or (> target (point-max)) (search-forward "\n" target t))
+      (error "char_offset %d is beyond the end of line %d" offset line))
+    (goto-char target)))
 
-(defun ende-tools--source-metadata (source)
-  "Return metadata for SOURCE using its current contents."
-  (let* ((disk-source (eq (plist-get source :kind) 'file))
-         (buffer-metadata (ende-tools--source-buffer-metadata source)))
+(defun ende-tools--read-at-point (tool metadata line offset lines chars)
+  "Page the source at point, identified by LINE and OFFSET, for TOOL.
+METADATA includes its version.  LINES and CHARS bound the requested window."
+  (let* ((beg (point)) (eof (point-max))
+         (limit (save-restriction
+                  (narrow-to-region beg (min eof (+ beg chars)))
+                  (forward-line lines)
+                  (point))))
+    (cl-labels
+        ((page (end)
+           (save-restriction
+             (narrow-to-region beg end)
+             (goto-char end)
+             (let* ((bol (line-beginning-position))
+                    (next-line (+ line (1- (line-number-at-pos))))
+                    (next-offset (+ (- end bol) (if (= bol beg) offset 0)))
+                    (more (< end eof)))
+               (append metadata
+                       (list :start_line line :char_offset offset
+                             :end_line (if (or (= end beg) (zerop next-offset))
+                                           (1- next-line) next-line)
+                             :content (buffer-substring-no-properties beg end)
+                             :truncated more)
+                       (when (> offset 0) (list :partial_start t))
+                       (when (and more (> next-offset 0)) (list :partial_end t))
+                       (when more
+                         (list :next_position
+                               (list :start_line next-line :char_offset next-offset
+                                     :expected_version (plist-get metadata :source_version))))))))
+         (fits (result) (<= (ende-tools--browse-response-bytes tool result)
+                            ende-tools-max-browse-output-bytes)))
+      (let ((full (page limit)))
+        (if (fits full) full
+          (let ((low (1+ beg)) (high (1- limit)) best)
+            (while (<= low high)
+              (let* ((mid (/ (+ low high) 2)) (candidate (page mid)))
+                (if (fits candidate)
+                    (setq best candidate low (1+ mid))
+                  (setq high (1- mid)))))
+            (or best (error "Browse byte limit too small for a source excerpt"))))))))
+
+(defun ende-tools--read-source (source arguments)
+  "Return a bounded disk or buffer excerpt from SOURCE for ARGUMENTS."
+  (let* ((disk (eq (plist-get source :kind) 'file))
+         (tool (if disk 'read_file 'read_buffer))
+         (line (ende-tools--bounded-integer arguments "start_line" 1 most-positive-fixnum))
+         (offset (ende-tools--bounded-integer arguments "char_offset" 0 most-positive-fixnum 0))
+         (lines (ende-tools--bounded-integer arguments "line_count" ende-tools-max-read-lines
+                                             ende-tools-max-read-lines))
+         (chars (min ende-tools-max-browse-output-bytes
+                     (ende-tools--bounded-integer arguments "char_count" most-positive-fixnum
+                                                  most-positive-fixnum)))
+         (expected (ende-tools--argument arguments "expected_version")))
     (ende-tools--with-source
      source
      (lambda ()
-       (let ((attributes (and disk-source ende-tools--disk-attributes)))
-         (append
-          (list :path (or (plist-get source :public-path)
-                          (plist-get source :relative))
-                :source_kind (ende-tools--source-kind-name source)
-                :line_count (ende-tools--source-line-count)
-                :byte_count (if disk-source
-                                (file-attribute-size attributes)
-                              (plist-get (ende-tools--source-content-metadata)
-                                         :byte_count))
-                :digest (ende-tools--source-digest)
-                :disk_mtime
-                (and attributes
-                     (format-time-string
-                      "%Y-%m-%dT%H:%M:%S%z"
-                      (file-attribute-modification-time attributes))))
-          buffer-metadata))))))
-
-(defun ende-tools--line-slice (start-line line-count)
-  "Return a bounded line slice from the current source buffer."
-  (let ((total (ende-tools--source-line-count)))
-    (when (and (> total 0) (> start-line total))
-      (error "start_line %d is beyond the end of the source" start-line))
-    (goto-char (point-min))
-    (forward-line (1- start-line))
-    (let* ((beg (point))
-           (actual-start (line-number-at-pos beg)))
-      (forward-line line-count)
-      (let* ((end (point))
-             (actual-end
-              (if (= beg end)
-                  (1- actual-start)
-                (line-number-at-pos (max beg (1- end))))))
-        (list :start_line actual-start
-              :end_line actual-end
-              :total_lines total
-              :content (buffer-substring-no-properties beg end)
-              :truncated (< actual-end total))))))
+       (let ((version (if disk (ende-tools--disk-version ende-tools--disk-attributes)
+                        (number-to-string (buffer-chars-modified-tick)))))
+         (when (and expected (not (equal version expected)))
+           (error "Source changed since the requested version"))
+         (ende-tools--read-position line offset)
+         (ende-tools--read-at-point
+          tool (append (list :path (or (plist-get source :public-path) (plist-get source :relative))
+                             :source_kind (if disk "file" "buffer") :source_version version)
+                       (ende-tools--source-buffer-metadata source))
+          line offset lines chars))))))
 
 ;;;; Read tools
 
@@ -1176,27 +1178,13 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
         (ende-tools--with-disk-source
          source (lambda (_coding)
                   (append (ende-tools--file-record source ende-tools--disk-attributes t)
-                          (list :line_count (ende-tools--source-line-count)
+                          (list :line_count (count-lines (point-min) (point-max))
                                 :digest (ende-tools--source-digest)))))
       (ende-tools--file-record source (file-attributes (plist-get source :path)) t))))
 
 (defun ende-tools--read-file (arguments root)
   "Read a bounded range from disk, regardless of visiting-buffer contents."
-  (let* ((source (ende-tools--resolve-disk-source arguments root))
-         (start-line (ende-tools--bounded-integer
-                      arguments "start_line" 1 most-positive-fixnum))
-         (line-count (ende-tools--bounded-integer
-                      arguments "line_count" ende-tools-max-read-lines
-                      ende-tools-max-read-lines)))
-    (ende-tools--with-source
-     source
-     (lambda ()
-       (append (list :path (or (plist-get source :public-path)
-                               (plist-get source :relative))
-                     :source_kind "file"
-                     :digest (ende-tools--source-digest))
-               (ende-tools--source-buffer-metadata source)
-               (ende-tools--line-slice start-line line-count))))))
+  (ende-tools--read-source (ende-tools--resolve-disk-source arguments root) arguments))
 
 (defun ende-tools--list-project-buffers (arguments root)
   "List a page of allowed live visiting buffers below ROOT."
@@ -1219,21 +1207,8 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
 
 (defun ende-tools--read-buffer (arguments root)
   "Read a bounded range from one allowed visiting buffer."
-  (let* ((buffer-id (ende-tools--required-string arguments "buffer_id"))
-         (source (ende-tools--resolve-buffer-source buffer-id root))
-         (start-line (ende-tools--bounded-integer
-                      arguments "start_line" 1 most-positive-fixnum))
-         (line-count (ende-tools--bounded-integer
-                      arguments "line_count" ende-tools-max-read-lines
-                      ende-tools-max-read-lines)))
-    (ende-tools--with-source
-     source
-     (lambda ()
-       (append (list :path (plist-get source :relative)
-                     :source_kind "buffer"
-                     :buffer_id buffer-id
-                     :digest (ende-tools--source-digest))
-               (ende-tools--line-slice start-line line-count))))))
+  (ende-tools--read-source (ende-tools--resolve-buffer-source
+                            (ende-tools--required-string arguments "buffer_id") root) arguments))
 
 (defun ende-tools--search-source
     (source regexp context-before context-after maximum accept-match)
@@ -2918,6 +2893,17 @@ process-group cancellation function with the active Ende job."
         (cons :properties (make-hash-table))
         (cons :additionalProperties :json-false)))
 
+(defconst ende-tools--read-properties
+  `((:start_line . ((:type . "integer") (:minimum . 1) (:description . "Start line (default 1).")))
+    (:char_offset . ((:type . "integer") (:minimum . 0)
+                     (:description . "Zero-based decoded character offset within start_line; a tab counts as one. Defaults to 0.")))
+    (:line_count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-tools-max-read-lines)
+                    (:description . "Maximum source lines, including a partial first or last line.")))
+    (:char_count . ((:type . "integer") (:minimum . 1)
+                    (:description . "Optional smaller character window, including newlines.")))
+    (:expected_version . ((:type . "string")
+                          (:description . "Optional source change guard. Pass next_position's fields to continue.")))))
+
 (defconst ende-tools--listing-properties
   `((:start_index . ((:type . "integer") (:minimum . 0)
                      (:description . "Zero-based record index. Use next_index to resume an unchanged listing.")))
@@ -3202,15 +3188,12 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'read_file
- "Read a bounded, 1-based line range from an authorized file on disk."
+ "Read text from disk by line and character offset. Partial lines are marked; merge next_position into the next call to resume."
  `((:type . "object")
    (:properties
     . ((:path . ((:type . "string") (:minLength . 1)
                  (:description . "Project-relative path or authorized absolute path")))
-       (:start_line . ((:type . "integer") (:minimum . 1)))
-       (:line_count . ((:type . "integer") (:minimum . 1)
-                       (:maximum . ,ende-tools-max-read-lines)
-                       (:description . "Defaults to the configured maximum.")))))
+       ,@ende-tools--read-properties))
    (:required . ("path"))
    (:additionalProperties . :json-false))
  #'ende-tools--read-file)
@@ -3224,14 +3207,11 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'read_buffer
- "Read a bounded, 1-based line range from a visiting buffer, including unsaved contents."
+ "Read live visiting-buffer text, including unsaved changes, by line and character offset. Merge next_position into the next call to resume."
  `((:type . "object")
    (:properties
     . ((:buffer_id . ((:type . "string") (:minLength . 1)))
-       (:start_line . ((:type . "integer") (:minimum . 1)))
-       (:line_count . ((:type . "integer") (:minimum . 1)
-                       (:maximum . ,ende-tools-max-read-lines)
-                       (:description . "Defaults to the configured maximum.")))))
+       ,@ende-tools--read-properties))
    (:required . ("buffer_id"))
    (:additionalProperties . :json-false))
  #'ende-tools--read-buffer)
