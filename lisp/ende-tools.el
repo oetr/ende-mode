@@ -997,14 +997,17 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
                                   (hash-table-count (ende-project-cache-allowed cache))))))
       (ende-worker-run-prewarmed
        'ende-tools #'ende-tools--project-worker (list function request)
-       (mapcar (lambda (variable) (cons variable (symbol-value variable)))
+       (append (when (eq tool 'search_project)
+                 (list (cons 'file-coding-system-alist (ende-browse-file-codings))
+                       (cons 'coding-system-for-read coding-system-for-read)))
+               (mapcar (lambda (variable) (cons variable (symbol-value variable)))
                (pcase tool
                  ('search_project
                   '(ende-tools-max-search-files
                     ende-tools-max-search-results ende-tools-max-browse-output-bytes
                     ende-tools-max-search-context-lines))
                  ('list_project_files
-                  '(ende-tools-max-listed-files ende-tools-max-browse-output-bytes))))
+                  '(ende-tools-max-listed-files ende-tools-max-browse-output-bytes)))))
        (lambda (value error)
          (if error
              (funcall callback nil error)
@@ -3150,7 +3153,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'read_file
- "Read text from disk by line and character offset. Partial lines are marked; merge next_position into the next call to resume."
+ "Read decoded disk text by line and character offset. Coding and line endings are selected from a filename coding hint, BOM or bounded initial sample (ambiguous ASCII defaults to UTF-8). Partial lines are marked; merge next_position into the next call to resume."
  `((:type . "object")
    (:properties
     . ((:path . ((:type . "string") (:minLength . 1)

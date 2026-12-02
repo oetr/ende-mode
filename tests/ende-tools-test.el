@@ -1730,6 +1730,51 @@
                                  'read_file '(:path "scan.txt.gz" :start_line 2) root)
                                 :content) "logical end")))))
 
+(ert-deftest ende-test/disk-search-and-window-freeze-the-same-coding-and-newlines ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "mixed.log" root)) (coding-system-for-write 'binary))
+      (dolist (tail '("" "\e[31mred\e[0m"))
+        (dolist (mixed '(nil t))
+          (write-region (concat (if mixed "a\rb\nc" "a\rb\rc") (make-string 40000 ?x)
+                                "\n" tail) nil path nil 'silent)
+          (let* ((result (ende-test--tool-result 'search_project '(:query "c") root))
+                 (hit (aref (plist-get (aref (plist-get result :files) 0) :matches) 0))
+                 (line (plist-get hit :line)) (offset (plist-get hit :char_offset)))
+            (should (= line (if mixed 2 3))) (should (= offset 0))
+            (should (equal (plist-get (ende-test--tool-result
+                                       'read_file (list :path "mixed.log" :start_line line
+                                                        :char_offset offset :char_count 1) root)
+                                      :content) "c")))))
+      ;; The first block is pure ASCII.  Later UTF-8/ANSI is text, not a
+      ;; request to reinterpret earlier blocks.  A trusted filename hint can
+      ;; explicitly select a legacy encoding, including in the search worker.
+      (dolist (hint '(nil iso-latin-1-unix))
+        (let* ((file-coding-system-alist (if hint (cons (cons "mixed\\.log\\'" hint)
+                                                       file-coding-system-alist) file-coding-system-alist))
+               (word (if hint "é" "😀")) (suffix (concat "\e[31m" word)))
+          (write-region (concat (make-string 40000 ?x) "\n"
+                                (encode-coding-string suffix (or hint 'utf-8))) nil path nil 'silent)
+          (should (equal (plist-get (ende-test--tool-result
+                                     'read_file '(:path "mixed.log" :start_line 2) root) :content) suffix))
+          (let* ((result (ende-test--tool-result 'search_project (list :query word) root))
+                 (hit (aref (plist-get (aref (plist-get result :files) 0) :matches) 0)))
+            (should (= (plist-get hit :line) 2))
+            (should (= (plist-get hit :char_offset) 5))))))))
+
+(ert-deftest ende-test/disk-windows-carry-a-split-surrogate-and-crlf ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "split.txt" root)))
+      (dolist (coding '(utf-8-dos utf-16le-with-signature-dos utf-16be-with-signature-dos))
+        (dolist (split '(character newline))
+          (let* ((utf8 (eq coding 'utf-8-dos))
+                 (n (if utf8 (if (eq split 'newline) 32763 32766)
+                      (if (eq split 'newline) 16380 16382)))
+                 (coding-system-for-write coding))
+            (write-region (concat (make-string n ?a) "😀\nnext") nil path nil 'silent)
+            (should (equal (plist-get (ende-test--tool-result
+                                       'read_file (list :path "split.txt" :char_offset n) root)
+                                      :content) "😀\nnext"))))))))
+
 (ert-deftest ende-test/disk-metadata-rejects-a-changing-capture ()
   (ende-test--with-project (root)
     (let* ((path (expand-file-name "source.txt" root))

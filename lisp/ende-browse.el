@@ -26,16 +26,13 @@
                         ((<= #xf0 lead #xf4) 4) (t 1))))
       (if (< (- end i) width) i end))))
 
-(defun ende-browse--chunk-end (bytes endian)
-  "Return a safe nonfinal cut in BYTES, respecting ENDIAN for UTF-16."
-  (if endian
-      (let* ((end (* 2 (/ (length bytes) 2)))
-             (a (if (< end 2) 0 (aref bytes (- end 2))))
-             (b (if (< end 2) 0 (aref bytes (1- end))))
+(defun ende-browse--utf16-end (bytes endian)
+  "Return the end of complete UTF-16 characters in nonfinal BYTES of ENDIAN."
+  (let ((end (* 2 (/ (length bytes) 2))))
+    (if (zerop end) 0
+      (let* ((a (aref bytes (- end 2))) (b (aref bytes (1- end)))
              (unit (if (eq endian 'little) (+ a (ash b 8)) (+ (ash a 8) b))))
-        (if (or (= unit ?\r) (<= #xd800 unit #xdbff)) (- end 2) end))
-    (let ((end (ende-browse--utf8-end bytes)))
-      (if (and (> end 0) (= (aref bytes (1- end)) ?\r)) (1- end) end))))
+        (if (<= #xd800 unit #xdbff) (- end 2) end)))))
 
 (defun ende-browse--block-reader (path size)
   "Return a reader of successive (BYTES . FINAL) blocks of PATH.
@@ -83,11 +80,21 @@ relay only echoes bytes; it never opens the file or collects its contents."
               (setq block (and more (not (cdr block)) (funcall next))))
           (delete-process process))))))
 
-(defun ende-browse--sample-coding (bytes final)
-  "Detect the coding of a first block BYTES, which may be FINAL."
+(defun ende-browse-file-codings ()
+  "Return data-only filename coding hints suitable for a browsing worker.
+Do not invoke detectors that may themselves open or inspect an entire file."
+  (cl-loop for (regexp . value) in file-coding-system-alist
+           for coding = (if (consp value) (car value) value)
+           when (and (stringp regexp) coding (coding-system-p coding))
+           collect (cons regexp coding)))
+
+(defun ende-browse--sample-coding (bytes final hint)
+  "Choose a character coding from HINT, a BOM or the first block BYTES.
+FINAL means BYTES ends at EOF.  Ambiguous ASCII defaults to UTF-8."
   (cond ((string-prefix-p (unibyte-string #xff #xfe) bytes) 'utf-16le-with-signature)
         ((string-prefix-p (unibyte-string #xfe #xff) bytes) 'utf-16be-with-signature)
         ((string-prefix-p (unibyte-string #xef #xbb #xbf) bytes) 'utf-8-with-signature)
+        ((and hint (not (eq (coding-system-get hint :coding-type) 'undecided))) hint)
         (t (let ((sample (if (or final (zerop (length bytes))) bytes
                            (substring bytes 0 (ende-browse--utf8-end bytes)))))
              ;; ESC in e.g. an ANSI CSI is ordinary text, not an ISO-2022
@@ -95,32 +102,68 @@ relay only echoes bytes; it never opens the file or collects its contents."
              (when (and (string-search "\e" sample)
                         (not (string-match-p "\e[()$*+,-./]" sample)))
                (setq sample (string-replace "\e" " " sample)))
-             (detect-coding-string sample t)))))
+             (let ((detected (detect-coding-string sample t)))
+               (if (eq (coding-system-get detected :coding-type) 'undecided)
+                   'utf-8 detected))))))
 
-(defun ende-browse--map-text (path size visit)
-  "Pass decoded chunks of PATH (of SIZE bytes) to VISIT until it returns nil."
-  (let* ((next (ende-browse--block-reader path size)) (block (funcall next))
-         (coding (ende-browse--sample-coding (car block) (cdr block)))
-         (type (coding-system-get coding :coding-type))
-         (endian (coding-system-get coding :endian)) carry)
-    (if (not (or (memq type '(undecided raw-text utf-8 utf-16 no-conversion))
+(defun ende-browse--sample-eol (text final)
+  "Choose an EOL rule once from decoded TEXT; FINAL means it ends at EOF.
+A mixed sample follows Unix rules.  Without any complete terminator, use
+universal newlines rather than allowing a later block to change the rule."
+  (when (and (not final) (string-suffix-p "\r" text)) (setq text (substring text 0 -1)))
+  (cond ((string-search "\r\n" text)
+         (if (string-match-p "[\r\n]" (string-replace "\r\n" "" text)) 0 1))
+        ((string-search "\n" text) 0)
+        ((string-search "\r" text) 2)
+        (t 'universal)))
+
+(defun ende-browse--map-blocks (coding block next visit)
+  "Decode BLOCK and blocks from NEXT with fixed CODING, passing text to VISIT."
+  (let ((type (coding-system-get coding :coding-type))
+        (endian (coding-system-get coding :endian)) carry)
+    (if (not (or (memq type '(raw-text utf-8 utf-16))
                  (and (eq type 'charset)
                       (cl-every (lambda (set) (= (charset-dimension set) 1))
                                 (coding-system-get coding :charset-list)))))
         (ende-browse--map-stateful coding block next visit)
       (while block
         (let* ((bytes (if carry (concat carry (car block)) (car block)))
-               (cut (if (cdr block) (length bytes) (ende-browse--chunk-end bytes endian)))
-               (text (decode-coding-string (substring bytes 0 cut) coding))
-               (used last-coding-system-used) (eol (coding-system-eol-type used)))
+               (cut (cond ((cdr block) (length bytes))
+                          (endian (ende-browse--utf16-end bytes endian))
+                          ((eq type 'utf-8) (ende-browse--utf8-end bytes))
+                          (t (length bytes))))
+               (text (decode-coding-string (substring bytes 0 cut) coding)))
           (setq carry (and (< cut (length bytes)) (substring bytes cut))
                 ;; Consume a signature only at byte zero.
-                coding (coding-system-change-eol-conversion
-                        (cond ((eq type 'utf-8) 'utf-8)
-                              (endian (if (eq endian 'little) 'utf-16le 'utf-16be))
-                              (t (coding-system-base used)))
-                        (and (integerp eol) eol))
+                coding (cond (endian (if (eq endian 'little) 'utf-16le-unix 'utf-16be-unix))
+                             ((eq (coding-system-base coding) 'utf-8-with-signature) 'utf-8-unix)
+                             (t coding))
                 block (and (funcall visit text) (not (cdr block)) (funcall next))))))))
+
+(defun ende-browse--map-text (path size visit)
+  "Pass decoded chunks of PATH (of SIZE bytes) to VISIT until it returns nil."
+  (let* ((next (ende-browse--block-reader path size)) (block (funcall next))
+         (name (if (eq (find-file-name-handler path 'insert-file-contents) 'jka-compr-handler)
+                   (file-name-sans-extension path) path))
+         (hint (or coding-system-for-read
+                   (assoc-default name (ende-browse-file-codings) #'string-match-p)))
+         (coding (coding-system-change-eol-conversion
+                  (ende-browse--sample-coding (car block) (cdr block) hint) 0))
+         (hint-eol (and hint (coding-system-eol-type hint)))
+         (eol (if (integerp hint-eol) hint-eol
+                (ende-browse--sample-eol (decode-coding-string (car block) coding) (cdr block))))
+         pending (more t))
+    (ende-browse--map-blocks
+     coding block next
+     (lambda (text)
+       (when (memq eol '(1 universal))
+         (when pending (setq text (concat "\r" text)))
+         (setq pending (string-suffix-p "\r" text))
+         (when pending (setq text (substring text 0 -1)))
+         (setq text (string-replace "\r\n" "\n" text)))
+       (when (memq eol '(2 universal)) (setq text (string-replace "\r" "\n" text)))
+       (setq more (funcall visit text))))
+    (when (and more pending) (funcall visit (if (eq eol 'universal) "\n" "\r")))))
 
 (defun ende-browse-insert-window (path size line offset chars &optional lines)
   "Insert up to CHARS plus one lookahead character from PATH of byte SIZE.
@@ -161,9 +204,7 @@ When LINES is given, stop after that many lines plus one character."
   "Insert the complete browsing text of PATH of SIZE bytes for regexp search.
 Whole-file Emacs autodetection can revise a coding or EOL decision based
 on later bytes.  Positions must use the same decoding as an early window."
-  (if (and (<= size ende-browse--chunk-bytes) (not (find-file-name-handler path 'insert-file-contents)))
-      (let ((coding-system-for-read 'undecided)) (insert-file-contents path nil 0 size))
-    (ende-browse-insert-window path size 1 0 most-positive-fixnum)))
+  (ende-browse--map-text path size (lambda (text) (insert text) t)))
 
 (provide 'ende-browse)
 
