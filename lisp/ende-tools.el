@@ -793,12 +793,15 @@ exists.  Visiting-buffer state is retained only as separate metadata."
                        (ende-tools--file-identity (file-attributes path)))
           (error "source changed while reading: %s" path))))))
 
-(defun ende-tools--with-disk-source (source function)
-  "Call FUNCTION with file attributes in a complete decoded disk buffer."
+(defun ende-tools--with-disk-source (source function &optional browsing-text)
+  "Call FUNCTION with file attributes in a complete decoded disk buffer.
+BROWSING-TEXT uses the excerpt decoder rather than full-file autodetection."
   (ende-tools--with-disk-file
    source (lambda (path attributes)
             (with-temp-buffer
-              (let ((coding-system-for-read 'undecided)) (insert-file-contents path))
+              (if browsing-text
+                  (ende-browse-insert-file path (file-attribute-size attributes))
+                (let ((coding-system-for-read 'undecided)) (insert-file-contents path)))
               (funcall function attributes)))))
 
 (defun ende-tools--source-digest ()
@@ -1222,7 +1225,7 @@ stops scanning; return non-nil if there was no uninspected remainder."
                     (setq previous bol more (funcall visit line bol eol start end)))
                   ;; Never rewind a multiline match or revisit its starting line.
                   (unless done (goto-char (max (1+ eol) end)))))
-              (or done more)))))
+              (or done more))) t))
 
 (defun ende-tools--search-record (line bol eol start end before after bytes)
   "Describe the first match START..END on LINE within BYTES.

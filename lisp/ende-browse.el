@@ -130,6 +130,14 @@ Start at one-based LINE and zero-based decoded character OFFSET within it."
       (unless (zerop remaining-offset) (error "char_offset %d is beyond the end of line %d" offset line))
       (goto-char (point-min)))))
 
+(defun ende-browse-insert-file (path size)
+  "Insert the complete browsing text of PATH of SIZE bytes for regexp search.
+Whole-file Emacs autodetection can revise a coding or EOL decision based
+on later bytes.  Positions must use the same decoding as an early window."
+  (if (and (<= size ende-browse--chunk-bytes) (not (find-file-name-handler path 'insert-file-contents)))
+      (let ((coding-system-for-read 'undecided)) (insert-file-contents path nil 0 size))
+    (ende-browse-insert-window path size 1 0 most-positive-fixnum)))
+
 (provide 'ende-browse)
 
 ;;; ende-browse.el ends here

@@ -2019,6 +2019,17 @@
         (should (<= (ende-tools--browse-json-bytes result)
                     ende-tools-max-browse-output-bytes))))))
 
+(ert-deftest ende-test/search-and-read-share-browsing-newlines ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (with-temp-file (expand-file-name "mixed.txt" root)
+        (insert (apply #'concat (make-list 40000 "a\r")) "b\rc\nend")))
+    (let* ((result (ende-tools--search-project '(:query "c") root))
+           (hit (aref (plist-get (aref (plist-get result :files) 0) :matches) 0))
+           (args (list :path "mixed.txt" :start_line (plist-get hit :line)
+                       :char_offset (plist-get hit :char_offset) :char_count 1)))
+      (should (equal (plist-get (ende-test--tool-result 'read_file args root) :content) "c")))))
+
 (ert-deftest ende-test/giant-worker-search-hits-land-on-exact-disk-characters ()
   (ende-test--with-project (root)
     (let* ((path (expand-file-name "large.txt" root))
