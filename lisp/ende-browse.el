@@ -12,6 +12,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'ende-worker)
 
 (defconst ende-browse--chunk-bytes 32768
   "Raw bytes per disk read.  A few trailing bytes can carry into the next read.")
@@ -66,19 +67,35 @@ relay only echoes bytes; it never opens the file or collects its contents."
     (with-temp-buffer
       (let* ((default-directory exec-directory)
              (process-adaptive-read-buffering nil)
+             (cat (executable-find "cat"))
+             (wait (if cat 0.05 ende-worker--startup-timeout))
+             ;; Without cat, the executing Emacs can echo each bounded
+             ;; string using the existing worker printer and Lisp reader.
+             (command (if cat (list cat)
+                        (list (expand-file-name invocation-name invocation-directory)
+                              "-Q" "--batch" "--eval"
+                              (prin1-to-string
+                               '(progn
+                                  (set-binary-mode 'stdout t)
+                                  (condition-case nil
+                                      (while t (send-string-to-terminal
+                                                (read (read-from-minibuffer "" nil nil nil t))))
+                                    (end-of-file nil)))))))
              (process (make-process :name "ende-browse-decoder" :buffer (current-buffer)
-                                    :command '("cat") :connection-type 'pipe :noquery t
+                                    :command command :connection-type 'pipe :noquery t
                                     :coding (cons coding 'binary) :sentinel #'ignore)))
         (unwind-protect
             (while (and block more)
-              (process-send-string process (car block))
+              (process-send-string process (if cat (car block) (ende-worker--print (car block))))
               (if (cdr block)
                   (progn (process-send-eof process)
                          (while (accept-process-output process nil nil t))
                          (unless (zerop (process-exit-status process))
                            (error "Browse decoder relay failed")))
-                ;; A block containing just control bytes may emit no text.
-                (accept-process-output process 0.05 nil t)
+                ;; Allow the fallback Emacs to start before fetching another
+                ;; block.  A block of control bytes may emit no text.
+                (when (zerop (buffer-size)) (accept-process-output process wait nil t))
+                (setq wait 0.05)
                 (while (accept-process-output process 0 nil t)))
               (let ((text (buffer-string)))
                 (erase-buffer)
