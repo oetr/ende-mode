@@ -880,7 +880,7 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
            source (lambda (path attributes)
                     (let ((info (metadata (ende-tools--disk-version attributes))))
                       (with-temp-buffer
-                        (ende-browse-insert-window path (file-attribute-size attributes) line offset chars)
+                        (ende-browse-insert-window path (file-attribute-size attributes) line offset chars lines)
                         (ende-tools--read-at-point tool info line offset lines chars)))))
         (with-current-buffer (plist-get source :buffer)
           (save-excursion
