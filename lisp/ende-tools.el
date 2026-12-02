@@ -1346,25 +1346,24 @@ match bounds.  A nil return stops scanning; return non-nil if exhausted."
   "Describe the first match START..END on LINE within BYTES.
 BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
   (when (> bytes 0)
-    (let* ((width (- eol bol)) (context (or (> before 0) (> after 0)))
-           (record
-            (ende-tools--fit-window
-             1 (min width bytes)
-             (lambda (n)
-               (let* ((hit-width (min n (- (min eol end) start)))
-                      (beg (max bol (min (- eol n) (- start (/ (- n hit-width) 2))))))
-                 (append (list :line line :char_offset (- start bol)
-                               :match (buffer-substring-no-properties beg (+ beg n)))
-                         (when (< n width) (list :partial_line t :snippet_offset (- beg bol)))
-                         (when context (list :context_truncated t)))))
-             (lambda (candidate) (<= (ende-tools--browse-json-bytes candidate) bytes)))))
-      (if (not (and record context)) record
-        (let* ((beg (save-excursion (goto-char bol) (forward-line (- before)) (point)))
-               (stop (save-excursion (goto-char bol) (forward-line after) (line-end-position)))
-               (full (and (<= (- stop beg) bytes)
-                          (append (butlast record 2)
-                                  (list :context (buffer-substring-no-properties beg stop))))))
-          (if (and full (<= (ende-tools--browse-json-bytes full) bytes)) full record))))))
+    (let* ((width (- eol bol)) (requested (or (> before 0) (> after 0)))
+           (context (when (and requested (<= width bytes))
+                      (let ((beg (save-excursion (goto-char bol) (forward-line (- before)) (point)))
+                            (stop (save-excursion (goto-char bol) (forward-line after) (line-end-position))))
+                        (when (<= (- stop beg) bytes)
+                          (list :context (buffer-substring-no-properties beg stop)))))))
+      (cl-labels ((fits (candidate) (<= (ende-tools--browse-json-bytes candidate) bytes))
+                  (build (n)
+                    (let* ((hit-width (min n (- (min eol end) start)))
+                           (beg (max bol (min (- eol n) (- start (/ (- n hit-width) 2)))))
+                           (record (append (list :line line :char_offset (- start bol)
+                                                 :match (buffer-substring-no-properties beg (+ beg n)))
+                                           (when (< n width) (list :partial_line t :snippet_offset (- beg bol)))))
+                           (full (and context (append record context))))
+                      (cond ((and full (fits full)) full)
+                            (requested (append record '(:context_truncated t)))
+                            (t record)))))
+        (ende-tools--fit-window 1 (min width bytes) #'build #'fits)))))
 
 (defun ende-tools--search-regexp (arguments)
   "Normalize one search form from ARGUMENTS into an Emacs regexp."
@@ -1418,6 +1417,27 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
   (append (list :path (plist-get source :project-relative) :source_kind "file" :source_version version)
           (ende-tools--source-buffer-metadata source) (list :matches [])))
 
+(defun ende-tools--search-hit-floor (arguments regexp before after)
+  "Return a lower wire bound per line for REGEXP from search ARGUMENTS.
+Account for both snippet forms and both representations of BEFORE/AFTER."
+  (let* ((literals (or (ende-tools--argument arguments "patterns")
+                       (list (or (ende-tools--argument arguments "query")
+                                 (and (equal (regexp-quote regexp) regexp) regexp) ""))))
+         ;; A literal prefix must occur on the starting line.  Do not assume
+         ;; spaces match literally, or infer a width for a general regexp.
+         (width (seq-min (mapcar (lambda (s) (or (string-match-p "[ \n]" s) (length s))) literals)))
+         (context (or (> before 0) (> after 0))))
+    (cl-flet ((floor-with (suffix)
+                (min (+ width (ende-tools--browse-json-bytes (append '(:line 1 :char_offset 0 :match "") suffix)))
+                     (ende-tools--browse-json-bytes
+                      (append '(:line 1 :char_offset 0 :match "x" :partial_line t :snippet_offset 0) suffix)))))
+      (let* ((actual (+ (if context width 0) (floor-with (and context '(:context "")))))
+             (fallback (if context (floor-with '(:context_truncated t)) actual)))
+        (lambda (line)
+          ;; Later lines need at least as many digits and preceding JSON \n's.
+          (+ (1- (length (number-to-string line)))
+             (min fallback (+ actual (* 2 (min before (1- line)))))))))))
+
 (defun ende-tools--search-project (arguments root)
   "Search allowed project files on disk with an Emacs regexp."
   (let* ((limit (ende-tools--browse-byte-limit "search_project"))
@@ -1441,9 +1461,8 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
          (remaining (- limit
                        (ende-tools--browse-response-bytes
                         'search_project (list :files [] :files_inspected 0 :truncated t))))
-         (min-hit (ende-tools--browse-json-bytes
-                   (append '(:line 1 :char_offset 0 :match "")
-                           (when (or (> context-before 0) (> context-after 0)) '(:context "")))))
+         (hit-floor (ende-tools--search-hit-floor arguments regexp context-before context-after))
+         (min-hit (funcall hit-floor 1))
          ;; A one-character path is the shortest possible.  Never publish
          ;; the sizing token: only the attributes of the checked read count.
          (sizing-version (secure-hash ende-tools--disk-version-hash ""))
@@ -1453,36 +1472,41 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
     (cl-labels
-        ((scan (source file overhead digit)
-           (cl-incf inspected)
-           (cl-decf remaining digit)
-           (when (> digit 0) (setq next-digit (* next-digit 10)))
+        ((scan (source file match-room)
+           ;; MATCH-ROOM already excludes this group's shell and file separator.
+           ;; Commit that space only if the file actually contributes a match.
            (let (matches)
-             (prog1
+             (unless
                  (ende-tools--map-matching-lines
                   source regexp
                   (lambda (attributes line bol eol start end)
-                    (let ((record (ende-tools--search-record line bol eol start end context-before context-after
-                                                             (min per-hit (- remaining overhead)))))
+                    (let* ((room (- match-room (if matches 1 0)))
+                           (record (and (>= room (funcall hit-floor line))
+                                        (ende-tools--search-record line bol eol start end context-before context-after
+                                                                   (min per-hit room)))))
                       (if (null record) (setq omitted t)
                         (unless matches (plist-put file :source_version (ende-tools--disk-version attributes)))
-                        (push record matches)
-                        (cl-incf count)
-                        (cl-decf remaining (+ overhead (ende-tools--browse-json-bytes record)))
-                        (setq overhead 1)) ; Comma before another match in this group.
-                      (and (< count maximum) (>= remaining (+ overhead min-hit))))))
-               (when matches
-                 (plist-put file :matches (vconcat (nreverse matches)))
-                 (push file files)))))
+                        (push record matches) (cl-incf count)
+                        (setq match-room (- room (ende-tools--browse-json-bytes record))))
+                      (and (< count maximum)
+                           (>= (- match-room (if matches 1 0)) (funcall hit-floor (1+ line)))))))
+               (setq omitted t))
+             (when matches
+               (setq remaining match-room)
+               (plist-put file :matches (vconcat (nreverse matches)))
+               (push file files))
+             t)) ; A shorter path or a smaller line number can still fit.
          (visit (source)
            (let* ((digit (if (= (1+ inspected) next-digit) 1 0)) (comma (if files 1 0))
                   (room (- remaining digit comma)))
              (cond ((or (< room min-group) (>= inspected ende-tools-max-search-files) (>= count maximum)) nil)
                    ((ende-browse-handled-file-p (plist-get source :path)) t)
                    (t (let* ((file (ende-tools--search-group source sizing-version))
-                             (size (ende-tools--browse-json-bytes file)))
-                        (if (< room (+ size min-hit)) (setq omitted t) ; A shorter path may still fit.
-                          (scan source file (+ size comma) digit))))))))
+                             (match-room (- room (ende-tools--browse-json-bytes file))))
+                        (if (< match-room min-hit) (setq omitted t) ; A shorter path may still fit.
+                          (cl-incf inspected) (cl-decf remaining digit)
+                          (when (> digit 0) (setq next-digit (* next-digit 10)))
+                          (scan source file match-room))))))))
       (let ((complete (and (>= remaining min-group)
                            (ende-tools--map-project-sources ende-tools--project-context #'visit))))
         (list :files (vconcat (nreverse files)) :files_inspected inspected
