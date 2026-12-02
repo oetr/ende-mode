@@ -1951,18 +1951,14 @@
 
 (ert-deftest ende-test/browse-preserves-ansi-ascii-resets-and-search-offsets ()
   (ende-test--with-project (root)
-    (let ((text "\e[31mcolored\e(B\e[mX\n"))
-      (write-region text nil (expand-file-name "color.log" root) nil 'silent)
-      (should (equal (plist-get (ende-test--tool-result 'read_file '(:path "color.log") root) :content) text))
-      (let* ((result (ende-test--tool-result 'search_project '(:query "X") root))
-             (group (aref (plist-get result :files) 0))
-             (hit (aref (plist-get group :matches) 0)))
-        (should (= (plist-get hit :char_offset) 18))
-        (should (equal (plist-get (ende-test--tool-result
-                                   'read_file (list :path "color.log" :start_line (plist-get hit :line)
-                                                    :char_offset 18 :char_count 1
-                                                    :expected_version (plist-get group :source_version)) root)
-                                  :content) "X"))))))
+    (let ((first "\e[31mcolored\e(B\e[mX\n"))
+      ;; In the long fixture ESC ( ends the 32768-byte coding sample; B
+      ;; starts the second block.  Neither reset designates non-ASCII text.
+      (dolist (tail (list "" (concat (make-string (- 32766 (length first)) ?.) "\e(Bend")))
+        (write-region (concat first tail) nil (expand-file-name "color.log" root) nil 'silent)
+        (should (equal (plist-get (ende-test--tool-result 'read_file '(:path "color.log" :line_count 1) root)
+                                  :content) first))
+        (ende-test--check-versioned-hit root "color.log" "X" 1 18)))))
 
 (ert-deftest ende-test/disk-content-rejects-handlers-before-reading-or-inflating ()
   (ende-test--with-project (root)

@@ -178,10 +178,11 @@ FINAL means BYTES ends at EOF.  Ambiguous ASCII defaults to UTF-8."
         ((and hint (not (eq (coding-system-get hint :coding-type) 'undecided))) hint)
         (t (let ((sample (if (or final (zerop (length bytes))) bytes
                            (substring bytes 0 (ende-browse--utf8-end bytes)))))
-             ;; Terminals also emit ESC ( B to reset to ASCII.  Without
-             ;; another designation, keep these escapes (and CSI) as text.
+             ;; Terminals also emit ESC ( B to reset to ASCII.  Only count
+             ;; another designation if its final byte is in the sample.
              (when (and (string-search "\e" sample)
-                        (not (string-match-p "\e[()$*+,-./]" (string-replace "\e(B" "" sample))))
+                        (not (string-match-p "\e[()$*+,-./][ -/]*[0-~]"
+                                             (string-replace "\e(B" "\n" sample))))
                (setq sample (string-replace "\e" " " sample)))
              (let ((detected (detect-coding-string sample t)))
                (if (eq (coding-system-get detected :coding-type) 'undecided)
