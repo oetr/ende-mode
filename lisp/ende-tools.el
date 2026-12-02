@@ -1257,6 +1257,7 @@ line counting uses the bounded browsing decoder."
    #'ende-tools--with-disk-file
    (list :path path :expected-identity identity)
    (lambda (checked attributes)
+     (ende-browse-assert-plain-file checked)
      (list :digest (ende-tools--snapshot-public-digest
                     (ende-tools--decode-file-bytes (ende-tools--literal-file-bytes checked)))
            :line_count (ende-browse-count-lines checked (file-attribute-size attributes))))))
@@ -1269,6 +1270,7 @@ line counting uses the bounded browsing decoder."
         (funcall callback record nil)
       ;; Pass only the already authorized canonical name and capture identity.
       ;; `ende-tools--with-disk-file' fails closed on a retargeted path.
+      (ende-browse-assert-plain-file path)
       (ende-worker-run
        'ende-tools #'ende-tools--file-content-metadata (list path (ende-tools--file-identity attributes))
        (cons (cons 'coding-system-for-write coding-system-for-write) (ende-browse-worker-bindings))
@@ -1431,32 +1433,33 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
            (ende-tools--map-project-sources
             ende-tools--project-context
             (lambda (source)
-              (when (and (< inspected ende-tools-max-search-files) (< count maximum)
-                         (>= remaining min-group))
-                (cl-incf inspected)
-                (when (= inspected next-digit)
-                  (cl-decf remaining)
-                  (setq next-digit (* next-digit 10)))
-                (let (file overhead matches)
-                  (prog1
-                      (ende-tools--map-matching-lines
-                       source regexp
-                       (lambda (attributes line bol eol start end)
-                         (unless file
-                           (setq file (ende-tools--search-group source (ende-tools--disk-version attributes))
-                                 overhead (+ (if files 1 0) (ende-tools--browse-json-bytes file))))
-                         (let ((record (ende-tools--search-record
-                                        line bol eol start end context-before context-after
-                                        (min per-hit (- remaining overhead)))))
-                           (if (null record) (setq omitted t)
-                             (push record matches)
-                             (cl-incf count)
-                             (cl-decf remaining (+ overhead (ende-tools--browse-json-bytes record)))
-                             (setq overhead 1))
-                           (and (< count maximum) (>= remaining min-hit)))))
-                    (when matches
-                      (plist-put file :matches (vconcat (nreverse matches)))
-                      (push file files)))))))))
+              (if (ende-browse-handled-file-p (plist-get source :path)) t
+                (when (and (< inspected ende-tools-max-search-files) (< count maximum)
+                           (>= remaining min-group))
+                  (cl-incf inspected)
+                  (when (= inspected next-digit)
+                    (cl-decf remaining)
+                    (setq next-digit (* next-digit 10)))
+                  (let (file overhead matches)
+                    (prog1
+                        (ende-tools--map-matching-lines
+                         source regexp
+                         (lambda (attributes line bol eol start end)
+                           (unless file
+                             (setq file (ende-tools--search-group source (ende-tools--disk-version attributes))
+                                   overhead (+ (if files 1 0) (ende-tools--browse-json-bytes file))))
+                           (let ((record (ende-tools--search-record
+                                          line bol eol start end context-before context-after
+                                          (min per-hit (- remaining overhead)))))
+                             (if (null record) (setq omitted t)
+                               (push record matches)
+                               (cl-incf count)
+                               (cl-decf remaining (+ overhead (ende-tools--browse-json-bytes record)))
+                               (setq overhead 1))
+                             (and (< count maximum) (>= remaining min-hit)))))
+                      (when matches
+                        (plist-put file :matches (vconcat (nreverse matches)))
+                        (push file files))))))))))
       (list :files (vconcat (nreverse files)) :files_inspected inspected
             :truncated (or omitted (not complete))))))
 
@@ -2961,7 +2964,7 @@ process-group cancellation function with the active Ende job."
                   (:description . "Project-relative path or authorized absolute path")))
         (:include_content_metadata
          . ((:type . "boolean")
-            (:description . "Read the entire file to add its decoded SHA-256 digest (for delete_file) and line count. Defaults to false.")))))
+            (:description . "Read the entire plain file to add its decoded SHA-256 digest (for delete_file) and line count. Unsupported for compressed or other handler-managed content. Defaults to false.")))))
     (:required . ("path"))
     (:additionalProperties . :json-false)))
 
@@ -3231,7 +3234,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'read_file
- "Read decoded disk text by line and character offset. Coding and line endings are selected from a filename coding hint, BOM or bounded initial sample (ambiguous ASCII defaults to UTF-8). Partial lines are marked; merge next_position into the next call to resume."
+ "Read decoded disk text by line and character offset. Compressed or other handler-managed content is unsupported. Coding and line endings are selected from a filename coding hint, BOM or bounded initial sample (ambiguous ASCII defaults to UTF-8). Partial lines are marked; merge next_position into the next call to resume."
  `((:type . "object")
    (:properties
     . ((:path . ((:type . "string") (:minLength . 1)
@@ -3261,7 +3264,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'search_project
- "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE). Each matching start line appears once. Pass line as read_file's start_line, char_offset, and the file's source_version as expected_version. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
+ "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE), skipping compressed or other handler-managed content. Each matching start line appears once. Pass line as read_file's start_line, char_offset, and the file's source_version as expected_version. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
  #'ende-tools--search-project-parameters
  #'ende-tools--search-project-async
  '(:async t))

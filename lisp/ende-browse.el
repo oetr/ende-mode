@@ -35,22 +35,18 @@
         (if (<= #xd800 unit #xdbff) (- end 2) end)))))
 
 (defun ende-browse--block-reader (path size)
-  "Return a reader of successive (BYTES . FINAL) blocks of PATH.
-SIZE is the checked disk size, not necessarily a handler's logical size."
-  (let ((pos 0) (handler (find-file-name-handler path 'insert-file-contents)))
+  "Return a reader of successive (BYTES . FINAL) blocks of plain PATH of SIZE."
+  (ende-browse-assert-plain-file path)
+  (let ((pos 0))
     (lambda ()
-      (let* ((end (if handler (+ pos ende-browse--chunk-bytes)
-                    (min size (+ pos ende-browse--chunk-bytes))))
+      (let* ((end (min size (+ pos ende-browse--chunk-bytes)))
              (bytes (with-temp-buffer
                       (set-buffer-multibyte nil)
-                      (if handler
-                          (let ((coding-system-for-read 'binary) (format-alist nil))
-                            (insert-file-contents path nil pos end))
-                        (insert-file-contents-literally path nil pos end))
+                      (insert-file-contents-literally path nil pos end)
                       (buffer-string))))
         (cl-incf pos (length bytes))
-        (unless (or handler (= pos end)) (error "Source changed while reading"))
-        (cons bytes (if handler (< pos end) (= pos size)))))))
+        (unless (= pos end) (error "Source changed while reading"))
+        (cons bytes (= pos size))))))
 
 (defun ende-browse--map-stateful (coding block next visit)
   "Decode BLOCK and subsequent blocks from NEXT continuously with CODING.
@@ -91,8 +87,30 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 (defun ende-browse-worker-bindings ()
   "Return the caller's trusted coding settings as serializable worker data."
   (list (cons 'file-coding-system-alist (ende-browse-file-codings))
+        ;; A worker may not have the host's handlers installed.  Transfer
+        ;; only their filename rules for detecting unsupported content.
+        (cons 'ende-browse--host-handlers
+              (cl-loop for (re . handler) in file-name-handler-alist
+                       for ops = (and (symbolp handler) (get handler 'operations))
+                       when (and (stringp re) handler (or (null ops) (memq 'insert-file-contents ops)))
+                       collect (cons re t)))
         (cons 'ende-browse--worker-priorities (coding-system-priority-list))
         (cons 'coding-system-for-read coding-system-for-read)))
+
+(defvar ende-browse--host-handlers nil
+  "Data-only filename rules for the host's content handlers in a worker.")
+
+(defun ende-browse-handled-file-p (path)
+  "Return non-nil if browsing PATH could invoke a content handler."
+  (or (find-file-name-handler path 'insert-file-contents)
+      (and ende-browse--host-handlers
+           (let ((file-name-handler-alist ende-browse--host-handlers))
+             (find-file-name-handler path 'insert-file-contents)))))
+
+(defun ende-browse-assert-plain-file (path)
+  "Reject PATH if a handler could transform unbounded content before slicing."
+  (when (ende-browse-handled-file-p path)
+    (error "Unsupported file content handler for %s" path)))
 
 (defvar ende-browse--worker-priorities nil
   "Host coding priorities captured for this single-use browsing worker.")
@@ -158,10 +176,8 @@ universal newlines rather than allowing a later block to change the rule."
 (defun ende-browse--map-text (path size visit)
   "Pass decoded chunks of PATH (of SIZE bytes) to VISIT until it returns nil."
   (let* ((next (ende-browse--block-reader path size)) (block (funcall next))
-         (name (if (eq (find-file-name-handler path 'insert-file-contents) 'jka-compr-handler)
-                   (file-name-sans-extension path) path))
          (hint (or coding-system-for-read
-                   (assoc-default name (ende-browse-file-codings) #'string-match-p)))
+                   (assoc-default path (ende-browse-file-codings) #'string-match-p)))
          (coding (coding-system-change-eol-conversion
                   (ende-browse--sample-coding (car block) (cdr block) hint) 0))
          (hint-eol (and hint (coding-system-eol-type hint)))
