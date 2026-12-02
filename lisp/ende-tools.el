@@ -804,17 +804,23 @@ exists.  Visiting-buffer state is retained only as separate metadata."
       (plist-get source :buffer)
     (plist-get source :visiting-buffer)))
 
+(defun ende-tools--visit-state (buffer)
+  "Describe BUFFER for disk presentation, without reading its contents."
+  (and buffer (if (buffer-modified-p buffer) 'modified 'clean)))
+
+(defun ende-tools--visit-fields (state &optional record)
+  "Return the visiting fields for STATE, updating RECORD when supplied."
+  (plist-put (plist-put record :visiting_buffer (and state t))
+             :visiting_buffer_modified (eq state 'modified)))
+
 (defun ende-tools--source-buffer-metadata (source)
   "Return visiting-buffer status for SOURCE without using its contents."
   (let* ((buffer (ende-tools--source-visiting-buffer source))
-         (modified (and buffer
-                        (with-current-buffer buffer
-                          (buffer-modified-p)))))
+         (state (ende-tools--visit-state buffer)))
     (if (eq (plist-get source :kind) 'buffer)
         (list :buffer_id (and buffer (ende-project-buffer-id buffer))
-              :buffer_modified modified)
-      (list :visiting_buffer (and buffer t)
-            :visiting_buffer_modified modified))))
+              :buffer_modified (eq state 'modified))
+      (ende-tools--visit-fields state))))
 
 (defun ende-tools--with-disk-file (source function)
   "Call FUNCTION with SOURCE's checked path and attributes for one disk read."
@@ -968,41 +974,52 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
 
 ;;;; Read tools
 
-(defun ende-tools--project-result (tool result root excluded-path-patterns)
-  "Add local live-buffer presentation metadata to TOOL's disk RESULT."
+(defun ende-tools--map-project-visits (root ignore-case visit)
+  "Call VISIT with each local visiting buffer's relative name and buffer.
+ROOT is canonical; IGNORE-CASE describes its filesystem."
+  (dolist (buffer (buffer-list))
+    (when-let* ((filename (buffer-file-name buffer))
+                (_ (not (file-remote-p filename)))
+                (path (or (buffer-local-value 'buffer-file-truename buffer)
+                          (condition-case nil (file-truename filename) (error nil))))
+                (_ (ende-project--contains-p path root ignore-case)))
+      (funcall visit (ende-project--relative-name path root) buffer))))
+
+(defun ende-tools--visit-key (relative ignore-case)
+  "Key a canonical RELATIVE filename for a filesystem with IGNORE-CASE."
+  (if ignore-case (with-case-table (standard-case-table) (downcase relative)) relative))
+
+(defun ende-tools--project-visits (root ignore-case)
+  "Snapshot only project-relative visiting names and flags under ROOT.
+IGNORE-CASE describes its filesystem.  This map grants no file access."
+  (let ((visits (make-hash-table :test #'equal)))
+    (ende-tools--map-project-visits
+     root ignore-case (lambda (relative buffer)
+                        (let ((key (ende-tools--visit-key relative ignore-case)))
+                          (unless (gethash key visits) (puthash key (ende-tools--visit-state buffer) visits)))))
+    visits))
+
+(defun ende-tools--project-result (tool result root excluded-path-patterns &optional visits)
+  "Add host visiting metadata to TOOL's disk RESULT.
+For search, use the same VISITS snapshot as the worker's byte budget."
   (let ((info (eq tool 'project_info))
         (files (plist-get result :files)))
     (if (and (not info) (zerop (length files)))
         result
       (let ((ende-project-excluded-path-patterns excluded-path-patterns)
             (ignore-case (file-name-case-insensitive-p root))
-            (requested (make-hash-table :test #'equal))
-            (visiting (make-hash-table :test #'equal))
             (count 0))
-        (seq-doseq (record files)
-          (let ((path (expand-file-name (plist-get record :path) root)))
-            (puthash (if ignore-case (downcase path) path) t requested)))
-        (dolist (buffer (buffer-list))
-          (when-let* ((filename (buffer-file-name buffer))
-                      (_ (not (file-remote-p filename)))
-                      (path (or (buffer-local-value 'buffer-file-truename buffer)
-                                (condition-case nil (file-truename filename) (error nil)))))
-            (if info
-                (when (and (ende-project--contains-p path root ignore-case)
-                           (not (ende-project--excluded-p (ende-project--relative-name path root))))
-                  (cl-incf count))
-              (let ((key (if ignore-case (downcase path) path)))
-                (when (and (gethash key requested) (not (gethash key visiting)))
-                  (puthash key buffer visiting))))))
         (if info
-            (plist-put result :buffer_count count)
+            (progn
+              (ende-tools--map-project-visits
+               root ignore-case (lambda (relative _buffer)
+                                  (unless (ende-project--excluded-p relative) (cl-incf count))))
+              (plist-put result :buffer_count count))
+          (unless visits (setq visits (ende-tools--project-visits root ignore-case)))
           (seq-doseq (record files)
             (when (plist-member record :visiting_buffer)
-              (let* ((path (expand-file-name (plist-get record :path) root))
-                     (buffer (gethash (if ignore-case (downcase path) path) visiting)))
-                (plist-put record :visiting_buffer (and buffer t))
-                (plist-put record :visiting_buffer_modified
-                           (and buffer (buffer-modified-p buffer))))))
+              (let ((key (ende-tools--visit-key (plist-get record :path) ignore-case)))
+                (ende-tools--visit-fields (gethash key visits) record))))
           result)))))
 
 (defun ende-tools--project-cache-snapshot (cache context)
@@ -1084,7 +1101,7 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
                                        (ende-tools--expand-project-memo context (plist-get value :cache-delta))))
                             (let ((case-fold-search (plist-get context :case-fold)))
                               (list :value (ende-tools--project-result tool (plist-get value :result)
-                                                                       root excluded-path-patterns))))
+                                                                       root excluded-path-patterns (plist-get context :visits)))))
                         ((error quit) (list :error (error-message-string caught))))))
                  (funcall callback (plist-get reply :value) (plist-get reply :error))))))
         (if (and (eq tool 'list_project_files) (plist-get context :literal))
@@ -1130,7 +1147,9 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
          (prefix (and glob (file-name-directory
                             (substring glob 0 (or (string-match "[][?*\\\\]" glob)
                                                   (length glob)))))))
-    (append context (list :key key :glob-regexp regexp :literal literal :prefix prefix))))
+    (append context (list :key key :glob-regexp regexp :literal literal :prefix prefix)
+            (when (eq tool 'search_project)
+              (list :visits (ende-tools--project-visits root (plist-get context :ignore-case)))))))
 
 (defun ende-tools--project-source (context path relative attributes)
   "Authorize resolved PATH, reusing only successful decisions for this context."
@@ -1411,10 +1430,10 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
   (ende-tools--run-project-tool
    #'ende-tools--search-project (ende-tools--search-arguments arguments) root callback))
 
-(defun ende-tools--search-group (source version)
-  "Return the empty wire record for matches in SOURCE at checked VERSION."
-  (append (list :path (plist-get source :project-relative) :source_kind "file" :source_version version)
-          (ende-tools--source-buffer-metadata source) (list :matches [])))
+(defun ende-tools--search-group (relative version state)
+  "Return the empty wire record for RELATIVE at VERSION with visiting STATE."
+  (append (list :path relative :source_kind "file" :source_version version)
+          (ende-tools--visit-fields state) (list :matches [])))
 
 (defun ende-tools--search-literal-bytes (literals)
   "Bound wire bytes needed for the start of any one of LITERALS."
@@ -1434,8 +1453,9 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
                            ;; A newline ends the starting line; interactive
                            ;; space matching need not consume a literal space.
                            (let ((n 0))
-                             (dotimes (i (or (string-match-p "[ \n]" s) (length s)) n)
-                               (cl-incf n (width (aref s i))))))
+                             (dotimes (i (or (string-match-p "[ \n]" s) (length s)))
+                               (cl-incf n (width (aref s i))))
+                             n))
                          literals))))))
 
 (defun ende-tools--search-hit-floor (arguments regexp before after)
@@ -1485,8 +1505,12 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
          ;; A one-character path is the shortest possible.  Never publish
          ;; the sizing token: only the attributes of the checked read count.
          (sizing-version (secure-hash ende-tools--disk-version-hash ""))
+         (visits (plist-get ende-tools--project-context :visits))
+         (ignore-case (plist-get ende-tools--project-context :ignore-case))
+         ;; true/true is one byte shorter than false/null or true/false.
+         (min-state (cl-loop for state being the hash-values of visits thereis (and (eq state 'modified) state)))
          (min-group (+ min-hit (ende-tools--browse-json-bytes
-                                (ende-tools--search-group '(:project-relative "a") sizing-version))))
+                                (ende-tools--search-group "a" sizing-version min-state))))
          (count 0) (inspected 0) (next-digit 10) files omitted)
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
@@ -1522,7 +1546,9 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
                   (room (- remaining digit comma)))
              (cond ((or (< room min-group) (>= inspected ende-tools-max-search-files)) nil)
                    ((ende-browse-handled-file-p (plist-get source :path)) t)
-                   (t (let* ((file (ende-tools--search-group source sizing-version))
+                   (t (let* ((relative (plist-get source :project-relative))
+                             (state (gethash (ende-tools--visit-key relative ignore-case) visits))
+                             (file (ende-tools--search-group relative sizing-version state))
                              (match-room (- room (ende-tools--browse-json-bytes file))))
                         (if (< match-room min-hit) (setq omitted t) ; A shorter path may still fit.
                           (cl-incf inspected) (cl-decf remaining digit)

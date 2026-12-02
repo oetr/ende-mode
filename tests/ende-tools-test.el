@@ -2637,6 +2637,28 @@
         (should (equal (plist-get (aref (plist-get result :files) 0) :matches)
                        [(:line 1 :char_offset 0 :match "" :context "")]))))))
 
+(ert-deftest ende-test/search-budgets-the-dispatched-host-visiting-flags ()
+  (ende-test--with-project (root)
+    (let ((ende-project-root-directory root) (annotate (symbol-function 'ende-tools--project-result)))
+      (dolist (name '("aa" "z")) ; Exercise both the per-file and the one-character global group floor.
+        (let ((path (expand-file-name name root)) (cap (if (equal name "aa") 308 307)))
+          (write-region "x" nil path nil 'silent)
+          (let ((buffer (find-file-noselect path)))
+            (with-current-buffer buffer (erase-buffer) (insert "unsaved only"))
+            (cl-letf (((symbol-function 'ende-tools--project-result)
+                       (lambda (&rest args)
+                         ;; A later host change must not enlarge the budgeted response.
+                         (with-current-buffer buffer (set-buffer-modified-p nil))
+                         (apply annotate args))))
+              (let* ((ende-tools-max-browse-output-bytes cap)
+                     (wire (ende-test--tool-response (list :id "flags" :name "search_project"
+                                                           :arguments (json-encode (list :query "x" :glob name :context_before 1))) nil))
+                     (reply (json-parse-string wire :object-type 'plist))
+                     (file (aref (plist-get (plist-get reply :result) :files) 0)))
+                (should (eq (plist-get reply :ok) t)) (should (= (string-bytes wire) cap))
+                (should (eq (plist-get file :visiting_buffer) t)) (should (eq (plist-get file :visiting_buffer_modified) t))
+                (should (equal (plist-get file :matches) [(:line 1 :char_offset 0 :match "x" :context "x")]))))))))))
+
 (ert-deftest ende-test/search-floors-count-multibyte-literals-and-shorter-case-equivalents ()
   (ende-test--with-project (root)
     (let ((content (apply #'concat (make-list 10000 "😀😀\n")))
