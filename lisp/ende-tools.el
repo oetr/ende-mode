@@ -67,11 +67,15 @@
   :type 'integer
   :group 'ende)
 
+(defun ende-tools--valid-browse-limit-p (value)
+  "Return non-nil if VALUE leaves room for the smallest JSON failure."
+  (and (integerp value) (>= value 12)))
+
 (defcustom ende-tools-max-browse-output-bytes 16384
   "Maximum serialized bytes per project browsing response, including its envelope.
 Allow room for the tool and source metadata and at least one item or character.
-The smallest representable failure response needs 12 bytes."
-  :type '(restricted-sexp :match-alternatives ((lambda (n) (and (integerp n) (>= n 12)))))
+An invalid setting allows only the smallest failure response (12 bytes)."
+  :type '(restricted-sexp :match-alternatives (ende-tools--valid-browse-limit-p))
   :group 'ende)
 
 ;; On an in-place reload, the old defcustom may still be bound solely by
@@ -86,20 +90,25 @@ The smallest representable failure response needs 12 bytes."
 (defcustom ende-tools-max-search-output-bytes nil
   "Legacy search-only ceiling, or nil to use `ende-tools-max-browse-output-bytes'.
 An explicit value can further limit search, but cannot enlarge the shared
-ceiling or affect reads or listings.  Prefer the shared option in new setups."
-  :type '(choice (const :tag "Use the shared browse limit" nil) (integer :tag "Legacy search limit"))
+ceiling or affect reads or listings.  Use an integer of at least 12; an
+invalid non-nil setting allows only the 12-byte failure response.  Prefer
+the shared option in new setups."
+  :type '(choice (const :tag "Use the shared browse limit" nil)
+                 (restricted-sexp :tag "Legacy search limit" :match-alternatives (ende-tools--valid-browse-limit-p)))
   :group 'ende)
 
 (defvar ende-tools--legacy-search-limit-warned nil)
 
 (defun ende-tools--browse-byte-limit (tool)
   "Return the effective complete response byte limit for TOOL's name."
-  (if (not (and (equal tool "search_project") ende-tools-max-search-output-bytes))
-      ende-tools-max-browse-output-bytes
-    (unless ende-tools--legacy-search-limit-warned
-      (setq ende-tools--legacy-search-limit-warned t)
-      (display-warning 'ende "Legacy ende-tools-max-search-output-bytes limits search only; prefer ende-tools-max-browse-output-bytes for all browsing."))
-    (min ende-tools-max-browse-output-bytes ende-tools-max-search-output-bytes)))
+  (let ((shared (if (ende-tools--valid-browse-limit-p ende-tools-max-browse-output-bytes)
+                    ende-tools-max-browse-output-bytes 12)))
+    (if (not (and (equal tool "search_project") ende-tools-max-search-output-bytes)) shared
+      (unless ende-tools--legacy-search-limit-warned
+        (setq ende-tools--legacy-search-limit-warned t)
+        (display-warning 'ende "Legacy ende-tools-max-search-output-bytes limits search only; prefer ende-tools-max-browse-output-bytes for all browsing."))
+      (if (ende-tools--valid-browse-limit-p ende-tools-max-search-output-bytes)
+          (min shared ende-tools-max-search-output-bytes) 12))))
 
 (defcustom ende-tools-max-search-context-lines 20
   "Maximum context lines returned around one search match."
@@ -460,13 +469,13 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                    (json-parse-string arguments :object-type 'hash-table)
                  (error
                   (list :invalid-arguments (error-message-string caught))))))
-          (if (hash-table-p parsed)
-              (ende-tool-call-async
-               name parsed (plist-get configuration :root) configuration #'deliver)
-            (deliver
-             (list :ok nil :tool name
-                   :error (format "tool arguments are not a JSON object: %s"
-                                  (plist-get parsed :invalid-arguments))))))))))
+          (cond ((eql limit 12) ; No success can fit.  Do not dispatch work.
+                 (deliver (list :ok nil :tool name :error "Browse byte limit allows only a failure")))
+                ((hash-table-p parsed)
+                 (ende-tool-call-async name parsed (plist-get configuration :root) configuration #'deliver))
+                (t (deliver (list :ok nil :tool name
+                                  :error (format "tool arguments are not a JSON object: %s"
+                                                 (plist-get parsed :invalid-arguments)))))))))))
 
 (defun ende-tool--failure-result (tool caught)
   (if (eq (car-safe caught) 'ende-tool-mutation-failure)
