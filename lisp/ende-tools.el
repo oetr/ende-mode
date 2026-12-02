@@ -842,7 +842,7 @@ exists.  Visiting-buffer state is retained only as separate metadata."
   "Call FUNCTION with file attributes in a complete browsing-text buffer."
   (ende-tools--with-disk-file
    source (lambda (path attributes)
-            (with-temp-buffer
+            (ende-browse-with-file-buffer path
               (ende-browse-insert-file path (file-attribute-size attributes))
               (funcall function attributes)))))
 
@@ -955,7 +955,7 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
           (ende-tools--with-disk-file
            source (lambda (path attributes)
                     (let ((info (metadata (ende-tools--disk-version attributes))))
-                      (with-temp-buffer
+                      (ende-browse-with-file-buffer path
                         (ende-browse-insert-window path (file-attribute-size attributes) line offset chars lines)
                         (ende-tools--read-at-point tool info line offset lines chars)))))
         (with-current-buffer (plist-get source :buffer)

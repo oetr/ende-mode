@@ -47,7 +47,6 @@ This preserves character positions while giving JSON a valid text value."
 
 (defun ende-browse--block-reader (path size)
   "Return a reader of successive (BYTES . FINAL) blocks of plain PATH of SIZE."
-  (ende-browse-assert-plain-file path)
   (let ((pos 0))
     (lambda ()
       (let* ((end (min size (+ pos ende-browse--chunk-bytes)))
@@ -139,6 +138,21 @@ Do not invoke detectors that may themselves open or inspect an entire file."
   (when (ende-browse-handled-file-p path)
     (error "Unsupported file content handler for %s" path)))
 
+(defun ende-browse--plain-file-coding (path)
+  "Check that PATH is plain and resolve its coding hint, or `undecided'."
+  (ende-browse-assert-plain-file path)
+  (or coding-system-for-read
+      (assoc-default path (ende-browse-file-codings) #'string-match-p)
+      'undecided))
+
+(defmacro ende-browse-with-file-buffer (path &rest body)
+  "Run BODY in a temporary buffer under the caller's browsing rules for PATH."
+  (declare (indent 1) (debug (form body)))
+  (let ((coding (make-symbol "coding")))
+    `(let ((,coding (ende-browse--plain-file-coding ,path)))
+       (with-temp-buffer
+         (let ((coding-system-for-read ,coding)) ,@body)))))
+
 (defvar ende-browse--worker-priorities nil
   "Host coding priorities captured for this single-use browsing worker.")
 
@@ -202,9 +216,8 @@ universal newlines rather than allowing a later block to change the rule."
 
 (defun ende-browse--map-text (path size visit)
   "Pass decoded chunks of PATH (of SIZE bytes) to VISIT until it returns nil."
-  (let* ((next (ende-browse--block-reader path size)) (block (funcall next))
-         (hint (or coding-system-for-read
-                   (assoc-default path (ende-browse-file-codings) #'string-match-p)))
+  (let* ((hint (ende-browse--plain-file-coding path))
+         (next (ende-browse--block-reader path size)) (block (funcall next))
          (coding (coding-system-change-eol-conversion
                   (ende-browse--sample-coding (car block) (cdr block) hint) 0))
          (hint-eol (and hint (coding-system-eol-type hint)))
