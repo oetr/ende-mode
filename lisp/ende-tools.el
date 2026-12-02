@@ -1416,15 +1416,35 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
   (append (list :path (plist-get source :project-relative) :source_kind "file" :source_version version)
           (ende-tools--source-buffer-metadata source) (list :matches [])))
 
+(defun ende-tools--search-literal-bytes (literals)
+  "Bound wire bytes needed for the start of any one of LITERALS."
+  ;; Match the case tables of the temporary source text buffer, not those
+  ;; of the caller.  Case folding can match a shorter encoding (e.g. Å/Å).
+  (with-temp-buffer
+    (let ((equivalents (and case-fold-search (char-table-extra-slot (current-case-table) 2)))
+          (widths (make-hash-table :test #'eql)))
+      (cl-labels ((payload (ch) (- (ende-tools--browse-json-bytes (char-to-string ch)) 2))
+                  (width (ch)
+                    (or (gethash ch widths)
+                        (let ((n (payload ch)) (other ch))
+                          (while (and equivalents (> n 1) (setq other (aref equivalents other)) (/= other ch))
+                            (setq n (min n (payload other))))
+                          (puthash ch n widths)))))
+        (seq-min (mapcar (lambda (s)
+                           ;; A newline ends the starting line; interactive
+                           ;; space matching need not consume a literal space.
+                           (let ((n 0))
+                             (dotimes (i (or (string-match-p "[ \n]" s) (length s)) n)
+                               (cl-incf n (width (aref s i))))))
+                         literals))))))
+
 (defun ende-tools--search-hit-floor (arguments regexp before after)
   "Return a lower wire bound per line for REGEXP from search ARGUMENTS.
 Account for both snippet forms and both representations of BEFORE/AFTER."
   (let* ((literals (or (ende-tools--argument arguments "patterns")
                        (list (or (ende-tools--argument arguments "query")
                                  (and (equal (regexp-quote regexp) regexp) regexp) ""))))
-         ;; A literal prefix must occur on the starting line.  Do not assume
-         ;; spaces match literally, or infer a width for a general regexp.
-         (width (seq-min (mapcar (lambda (s) (or (string-match-p "[ \n]" s) (length s))) literals)))
+         (width (ende-tools--search-literal-bytes literals))
          (context (or (> before 0) (> after 0))))
     (cl-flet ((floor-with (suffix)
                 (min (+ width (ende-tools--browse-json-bytes (append '(:line 1 :char_offset 0 :match "") suffix)))
