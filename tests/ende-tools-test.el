@@ -1691,6 +1691,53 @@
                                     (list :start_line (1+ line))))
                 (should-not (plist-get (ende-tool-call tool (append id beyond) root) :ok))))))))))
 
+(ert-deftest ende-test/browse-fits-a-complete-line-when-no-partial-line-fits ()
+  (ende-test--with-project (root)
+    (let ((ende-tools-max-browse-output-bytes 384) (ende-project-root-directory root))
+      (write-region (concat "x\n" (make-string 500 ?y)) nil (expand-file-name "a" root) nil 'silent)
+      (let* ((wire (ende-test--tool-response '(:id "p" :name "read_file" :arguments "{\"path\":\"a\"}") nil))
+             (reply (json-parse-string wire :object-type 'plist)) (result (plist-get reply :result)))
+        (should (eq (plist-get reply :ok) t)) (should (= (string-bytes wire) 377))
+        (should (equal (plist-get result :content) "x\n"))
+        (should (= (plist-get (plist-get result :next_position) :start_line) 2))))))
+
+(ert-deftest ende-test/browse-fitter-agrees-with-exhaustive-legal-prefix-oracle ()
+  (let ((metadata '(:path "a" :source_kind "file" :source_version "v")) (seed 17)
+        (fixtures '("" "\n" "ab\nxxx" "\"\\😀\n\n\t")) (alphabet "x\"\\😀\n\n\t\1"))
+    (dotimes (i 12)
+      (let ((s ""))
+        (dotimes (_ (+ 2 i))
+          (setq seed (% (+ (* seed 1103515245) 12345) 2147483648)
+                s (concat s (string (aref alphabet (% (/ seed 257) (length alphabet)))))))
+        (push s fixtures)))
+    (dolist (text fixtures)
+      (dolist (at-eof (if (string-empty-p text) '(t) '(nil t)))
+        (let ((line 9) (offset 8) oracle caps)
+          ;; Enumerate the legal public responses without using the fitter,
+          ;; its page builder, escaped-width calculations, or a size formula.
+          (cl-loop for n from (if (zerop (length text)) 0 1) to (length text) do
+                   (let* ((content (substring text 0 n)) (parts (split-string content "\n" nil))
+                          (next-line (+ line (cl-count ?\n content)))
+                          (next-offset (+ (if (= line next-line) offset 0) (length (car (last parts)))))
+                          (more (not (and at-eof (= n (length text)))))
+                          (result (append metadata
+                                          (list :start_line line :char_offset offset
+                                                :end_line (if (or (zerop n) (zerop next-offset))
+                                                              (1- next-line) next-line)
+                                                :content content :truncated more :partial_start t)
+                                          (and more (> next-offset 0) '(:partial_end t))
+                                          (and more (list :next_position
+                                                          (list :start_line next-line :char_offset next-offset
+                                                                :expected_version "v")))))
+                          (bytes (ende-tools--browse-response-bytes 'read_file result)))
+                     (push (cons bytes result) oracle) (push bytes caps) (push (1- bytes) caps)))
+          ;; These boundaries cover every distinct set of fitting prefixes.
+          (dolist (ende-tools-max-browse-output-bytes (delete-dups caps))
+            (let ((want (cdr (cl-find-if (lambda (item) (<= (car item) ende-tools-max-browse-output-bytes))
+                                         oracle))))
+              (should (equal (ende-tools--fit-excerpt 'read_file metadata line offset text at-eof)
+                             want)))))))))
+
 (ert-deftest ende-test/early-excerpt-of-a-gigabyte-file-reads-only-a-bounded-prefix ()
   (ende-test--with-project (root)
     (let* ((path (expand-file-name "sparse.txt" root))

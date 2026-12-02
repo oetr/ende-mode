@@ -359,8 +359,8 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
   (ende-tools--browse-json-bytes (ende-tool--success-result tool result)))
 
 (defun ende-tools--fit-window (low high build fits)
-  "Build the full window at HIGH, or shrink towards LOW until FITS.
-Return nil if even a minimal window cannot be represented."
+  "Try HIGH separately, then find the longest fitting window down to LOW.
+FITS on BUILD's results below HIGH must be monotone."
   (let ((full (funcall build high)) best)
     (if (funcall fits full) full
       (cl-decf high)
@@ -822,13 +822,13 @@ BROWSING-TEXT uses the excerpt decoder rather than full-file autodetection."
       (error "char_offset %d is beyond the end of line %d" offset line))
     (goto-char target)))
 
-(defun ende-tools--excerpt-page (metadata line offset content next-line next-offset more)
+(defun ende-tools--excerpt-page (metadata line offset end-line content next-line next-offset more)
   "Describe CONTENT from LINE and OFFSET, continuing at NEXT-LINE/NEXT-OFFSET.
-METADATA identifies the source.  MORE means there is text after this page."
+END-LINE is the last included line.  METADATA identifies the source.
+MORE means there is text after this page."
   (append metadata
           (list :start_line line :char_offset offset
-                :end_line (if (or (string-empty-p content) (zerop next-offset))
-                              (1- next-line) next-line)
+                :end_line end-line
                 :content content :truncated more)
           (when (> offset 0) (list :partial_start t))
           (when (and more (> next-offset 0)) (list :partial_end t))
@@ -836,24 +836,62 @@ METADATA identifies the source.  MORE means there is text after this page."
             (list :next_position (list :start_line next-line :char_offset next-offset
                                        :expected_version (plist-get metadata :source_version))))))
 
+(defun ende-tools--escaped-prefix-bytes (text)
+  "Return cumulative JSON string payload sizes at character boundaries in TEXT.
+Use the wire encoder for each distinct character (including raw Emacs byte
+characters), not a serialization of each successively larger substring."
+  (let ((widths (make-hash-table :test #'eql)) (bytes (make-vector (1+ (length text)) 0)))
+    (dotimes (i (length text) bytes)
+      (let* ((ch (aref text i))
+             (width (or (gethash ch widths)
+                        (puthash ch (- (ende-tools--browse-json-bytes (substring text i (1+ i))) 2)
+                                 widths))))
+        (aset bytes (1+ i) (+ (aref bytes i) width))))))
+
+(defun ende-tools--fit-excerpt (tool metadata line offset text at-eof)
+  "Return the longest legal page of TEXT for TOOL, or nil if none fits.
+METADATA, LINE and OFFSET describe the start.  AT-EOF applies only to the
+full candidate.  A newline or EOF can *remove* continuation metadata."
+  (let ((length (length text)) (starts '(0)) (next-line line) (pos 0) nl)
+    (while (setq nl (string-search "\n" text pos))
+      (push (setq pos (1+ nl)) starts) (cl-incf next-line))
+    (cl-labels
+        ((page (n &optional metadata-only)
+           (let* ((bol (car starts)) (next-offset (+ (- n bol) (if (= bol 0) offset 0))))
+             (ende-tools--excerpt-page
+              metadata line offset (if (or (zerop n) (zerop next-offset)) (1- next-line) next-line)
+              (if metadata-only "" (substring text 0 n)) next-line next-offset
+              (not (and at-eof (= n length))))))
+         (size (result) (ende-tools--browse-response-bytes tool result)))
+      (let ((full (page length)))
+        (if (and (or at-eof (> length 0)) (<= (size full) ende-tools-max-browse-output-bytes)) full
+          (let ((bytes (ende-tools--escaped-prefix-bytes text)) (high (1- length)))
+            (catch 'found
+              ;; Walk lines backwards.  Within each span the offset grows,
+              ;; partial_end can only be added, and payload bytes increase.
+              (while starts
+                (let* ((bol (car starts)) (low (max 1 bol)))
+                  (when (and (<= low high) (<= (aref bytes low) ende-tools-max-browse-output-bytes))
+                    (when-let* ((n (ende-tools--fit-window
+                                    low high #'identity
+                                    (lambda (k) (<= (+ (size (page k t)) (aref bytes k))
+                                                    ende-tools-max-browse-output-bytes))))
+                                (candidate (page n))
+                                (_ (<= (size candidate) ende-tools-max-browse-output-bytes)))
+                      (throw 'found candidate)))
+                  (setq high (1- bol)))
+                (pop starts) (cl-decf next-line))
+              nil)))))))
+
 (defun ende-tools--read-at-point (tool metadata line offset lines chars)
   "Page the source at point, identified by LINE and OFFSET, for TOOL.
 METADATA includes its version.  LINES and CHARS bound the requested window."
   (let* ((beg (point)) (eof (point-max))
          (bound (min eof (+ beg chars)))
          (limit (or (save-excursion (search-forward "\n" bound t lines)) bound)))
-    (cl-labels
-        ((page (end)
-           (let ((text (buffer-substring-no-properties beg end)) (next-line line) (bol 0) nl)
-             (while (setq nl (string-search "\n" text bol))
-               (cl-incf next-line) (setq bol (1+ nl)))
-             (ende-tools--excerpt-page metadata line offset text next-line
-                                       (+ (- (length text) bol) (if (zerop bol) offset 0))
-                                       (< end eof))))
-         (fits (result) (<= (ende-tools--browse-response-bytes tool result)
-                            ende-tools-max-browse-output-bytes)))
-      (or (ende-tools--fit-window (1+ beg) limit #'page #'fits)
-          (error "Browse byte limit too small for a source excerpt")))))
+    (or (ende-tools--fit-excerpt tool metadata line offset
+                                 (buffer-substring-no-properties beg limit) (= limit eof))
+        (error "Browse byte limit too small for a source excerpt"))))
 
 (defun ende-tools--read-source (source arguments)
   "Return a bounded disk or buffer excerpt from SOURCE for ARGUMENTS."
