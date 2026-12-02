@@ -1514,11 +1514,13 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
                (setq remaining match-room)
                (plist-put file :matches (vconcat (nreverse matches)))
                (push file files))
-             t)) ; A shorter path or a smaller line number can still fit.
+             ;; Below the limit a shorter path or smaller line number may
+             ;; still fit.  A literal selector has no remaining traversal.
+             (or (< count maximum) (plist-get ende-tools--project-context :literal))))
          (visit (source)
            (let* ((digit (if (= (1+ inspected) next-digit) 1 0)) (comma (if files 1 0))
                   (room (- remaining digit comma)))
-             (cond ((or (< room min-group) (>= inspected ende-tools-max-search-files) (>= count maximum)) nil)
+             (cond ((or (< room min-group) (>= inspected ende-tools-max-search-files)) nil)
                    ((ende-browse-handled-file-p (plist-get source :path)) t)
                    (t (let* ((file (ende-tools--search-group source sizing-version))
                              (match-room (- room (ende-tools--browse-json-bytes file))))
