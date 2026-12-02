@@ -1215,6 +1215,13 @@
       (when (file-directory-p root)
         (delete-directory root t)))))
 
+(ert-deftest ende-test/browse-byte-limit-includes-error-metadata ()
+  (dolist (ende-tools-max-browse-output-bytes '(512 64 12))
+    (let ((wire (ende-tools--json-encode-tool-result
+                 (list :ok nil :tool "read_file" :error (make-string 3000 ?\")))))
+      (should (<= (string-bytes wire) ende-tools-max-browse-output-bytes))
+      (should (eq (plist-get (json-parse-string wire :object-type 'plist) :ok) :false)))))
+
 (ert-deftest ende-test/browse-listings-page-the-final-annotated-json ()
   (ende-test--with-project (root)
     (let ((ende-project-root-directory root)

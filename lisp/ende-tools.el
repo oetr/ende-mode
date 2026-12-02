@@ -69,8 +69,9 @@
 
 (defcustom ende-tools-max-browse-output-bytes 16384
   "Maximum serialized bytes per project browsing response, including its envelope.
-Allow room for the tool and source metadata and at least one item or character."
-  :type 'integer
+Allow room for the tool and source metadata and at least one item or character.
+The smallest representable failure response needs 12 bytes."
+  :type '(restricted-sexp :match-alternatives ((lambda (n) (and (integerp n) (>= n 12)))))
   :group 'ende)
 
 (defcustom ende-tools-max-search-context-lines 20
@@ -372,13 +373,16 @@ Return nil if even a minimal window cannot be represented."
 
 (defun ende-tools--json-encode-tool-result (result)
   "Serialize tool RESULT with boolean fields encoded as JSON booleans."
-  (if (not (member (plist-get result :tool) ende-tools--browse-names))
+  (if (not (and (listp result) (member (plist-get result :tool) ende-tools--browse-names)))
       (json-encode (ende-tools--json-tool-result result))
     (let ((encoded (ende-tools--browse-json result)))
       (if (<= (string-bytes encoded) ende-tools-max-browse-output-bytes) encoded
         ;; Fixed metadata (including a path in an error) may itself not fit.
-        (ende-tools--browse-json (list :ok nil :tool (plist-get result :tool)
-                                       :error "Browse metadata exceeds byte limit"))))))
+        (let ((failure (ende-tools--browse-json (list :ok nil :tool (plist-get result :tool)
+                                                      :error "Browse metadata exceeds byte limit"))))
+          (cond ((<= (string-bytes failure) ende-tools-max-browse-output-bytes) failure)
+                ((>= ende-tools-max-browse-output-bytes 12) "{\"ok\":false}")
+                (t (error "Browse byte limit must be at least 12"))))))))
 
 (defun ende-tools-call-value (call key)
   "Return KEY from normalized tool CALL."
