@@ -102,12 +102,18 @@ relay only echoes bytes; it never opens the file or collects its contents."
               (setq block (and more (not (cdr block)) (funcall next))))
           (delete-process process))))))
 
+(defun ende-browse-canonical-coding (coding)
+  "Return CODING without host-specific aliases, retaining its EOL convention."
+  (when (and coding (coding-system-p coding))
+    (let ((base (coding-system-base coding)) (eol (coding-system-eol-type coding)))
+      (if (integerp eol) (coding-system-change-eol-conversion base eol) base))))
+
 (defun ende-browse-file-codings ()
   "Return data-only filename coding hints suitable for a browsing worker.
 Do not invoke detectors that may themselves open or inspect an entire file."
   (cl-loop for (regexp . value) in file-coding-system-alist
-           for coding = (if (consp value) (car value) value)
-           when (and (stringp regexp) coding (coding-system-p coding))
+           for coding = (ende-browse-canonical-coding (if (consp value) (car value) value))
+           when (and (stringp regexp) coding)
            collect (cons regexp coding)))
 
 (defun ende-browse-worker-bindings ()
@@ -120,8 +126,9 @@ Do not invoke detectors that may themselves open or inspect an entire file."
                        for ops = (and (symbolp handler) (get handler 'operations))
                        when (and (stringp re) handler (or (null ops) (memq 'insert-file-contents ops)))
                        collect (cons re t)))
-        (cons 'ende-browse--worker-priorities (coding-system-priority-list))
-        (cons 'coding-system-for-read coding-system-for-read)))
+        (cons 'ende-browse--worker-priorities
+              (mapcar #'ende-browse-canonical-coding (coding-system-priority-list)))
+        (cons 'coding-system-for-read (ende-browse-canonical-coding coding-system-for-read))))
 
 (defvar ende-browse--host-handlers nil
   "Data-only filename rules for the host's content handlers in a worker.")
@@ -141,7 +148,7 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 (defun ende-browse--plain-file-coding (path)
   "Check that PATH is plain and resolve its coding hint, or `undecided'."
   (ende-browse-assert-plain-file path)
-  (or coding-system-for-read
+  (or (ende-browse-canonical-coding coding-system-for-read)
       (assoc-default path (ende-browse-file-codings) #'string-match-p)
       'undecided))
 

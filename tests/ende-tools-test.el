@@ -2100,6 +2100,24 @@
             (should-not (file-exists-p path))))
         (should (equal priorities (coding-system-priority-list)))))))
 
+(ert-deftest ende-test/browse-workers-preserve-host-coding-aliases-and-eol ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "alias.txt" root)) (coding-system-for-write 'binary))
+      (write-region (unibyte-string #xc3 #xa9 ?X ?\r ?Y ?\n ?Z) nil path nil 'silent)
+      (define-coding-system-alias 'ende-test-latin-mac 'iso-latin-1-mac)
+      (dolist (explicit '(nil t))
+        (let ((coding-system-for-read (and explicit 'ende-test-latin-mac))
+              (file-coding-system-alist
+               (list (cons "alias\\.txt\\'" (if explicit 'utf-8 '(ende-test-latin-mac . utf-8))))))
+          (ende-test--check-versioned-hit root "alias.txt" "X" 1 2)
+          (should (= (plist-get (ende-test--tool-result
+                                 'file_info '(:path "alias.txt" :include_content_metadata t) root)
+                                :line_count) 3))))
+      ;; Another single-byte coding is not interchangeable with Latin-1.
+      (write-region (unibyte-string #x80) nil path nil 'silent)
+      (let ((coding-system-for-read 'windows-1252))
+        (ende-test--check-versioned-hit root "alias.txt" "€" 1 0)))))
+
 (ert-deftest ende-test/content-metadata-is-cancellable-worker-only-and-counts-browsing-lines ()
   (ende-test--with-project (root)
     (let ((path (expand-file-name "mixed.txt" root)) (args '(:path "mixed.txt" :include_content_metadata t)))

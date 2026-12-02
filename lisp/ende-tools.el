@@ -1290,7 +1290,8 @@ line counting uses the bounded browsing decoder."
       (ende-browse-assert-plain-file path)
       (ende-worker-run
        'ende-tools #'ende-tools--file-content-metadata (list path (ende-tools--file-identity attributes))
-       (cons (cons 'coding-system-for-write coding-system-for-write) (ende-browse-worker-bindings))
+       (cons (cons 'coding-system-for-write (ende-browse-canonical-coding coding-system-for-write))
+             (ende-browse-worker-bindings))
        (lambda (value error) (funcall callback (unless error (append record value)) error))
        ende-tools--register-cancellation-function))))
 
