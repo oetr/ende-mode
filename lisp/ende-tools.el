@@ -1120,7 +1120,7 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
 
 (defun ende-tools--disk-version (attributes)
   "Return an opaque change token for file ATTRIBUTES, not a content digest."
-  (secure-hash 'sha1 (prin1-to-string (ende-tools--file-identity attributes))))
+  (secure-hash 'sha1 (ende-worker--print (ende-tools--file-identity attributes))))
 
 (defun ende-tools--file-record (source attributes details)
   "Describe authorized SOURCE from ATTRIBUTES, with optional stat DETAILS."
