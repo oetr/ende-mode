@@ -1189,9 +1189,12 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
           :name (file-name-nondirectory (directory-file-name root))
           :file_count count :buffer_count 0)))
 
+(defconst ende-tools--disk-version-hash 'sha1
+  "Hash used for fixed-width disk change tokens.")
+
 (defun ende-tools--disk-version (attributes)
   "Return an opaque change token for file ATTRIBUTES, not a content digest."
-  (secure-hash 'sha1 (ende-worker--print (ende-tools--file-identity attributes))))
+  (secure-hash ende-tools--disk-version-hash (ende-worker--print (ende-tools--file-identity attributes))))
 
 (defun ende-tools--file-record (source attributes details)
   "Describe authorized SOURCE from ATTRIBUTES, with optional stat DETAILS."
@@ -1427,46 +1430,54 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
          (per-hit (max 128 (/ limit 4)))
          (remaining (- limit
                        (ende-tools--browse-response-bytes
-                        'search_project (list :files [] :files_inspected 0 :truncated nil))))
-         (min-hit (ende-tools--browse-json-bytes '(:line 1 :char_offset 0 :match "")))
+                        'search_project (list :files [] :files_inspected 0 :truncated t))))
+         (min-hit (ende-tools--browse-json-bytes
+                   (append '(:line 1 :char_offset 0 :match "")
+                           (when (or (> context-before 0) (> context-after 0)) '(:context "")))))
+         ;; A one-character path is the shortest possible.  Never publish
+         ;; the sizing token: only the attributes of the checked read count.
+         (sizing-version (secure-hash ende-tools--disk-version-hash ""))
          (min-group (+ min-hit (ende-tools--browse-json-bytes
-                                (ende-tools--search-group '(:project-relative "") ""))))
+                                (ende-tools--search-group '(:project-relative "a") sizing-version))))
          (count 0) (inspected 0) (next-digit 10) files omitted)
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
-    (let ((complete
-           (ende-tools--map-project-sources
-            ende-tools--project-context
-            (lambda (source)
-              (if (ende-browse-handled-file-p (plist-get source :path)) t
-                (when (and (< inspected ende-tools-max-search-files) (< count maximum)
-                           (>= remaining min-group))
-                  (cl-incf inspected)
-                  (when (= inspected next-digit)
-                    (cl-decf remaining)
-                    (setq next-digit (* next-digit 10)))
-                  (let (file overhead matches)
-                    (prog1
-                        (ende-tools--map-matching-lines
-                         source regexp
-                         (lambda (attributes line bol eol start end)
-                           (unless file
-                             (setq file (ende-tools--search-group source (ende-tools--disk-version attributes))
-                                   overhead (+ (if files 1 0) (ende-tools--browse-json-bytes file))))
-                           (let ((record (ende-tools--search-record
-                                          line bol eol start end context-before context-after
-                                          (min per-hit (- remaining overhead)))))
-                             (if (null record) (setq omitted t)
-                               (push record matches)
-                               (cl-incf count)
-                               (cl-decf remaining (+ overhead (ende-tools--browse-json-bytes record)))
-                               (setq overhead 1))
-                             (and (< count maximum) (>= remaining min-hit)))))
-                      (when matches
-                        (plist-put file :matches (vconcat (nreverse matches)))
-                        (push file files))))))))))
-      (list :files (vconcat (nreverse files)) :files_inspected inspected
-            :truncated (or omitted (not complete))))))
+    (cl-labels
+        ((scan (source file overhead digit)
+           (cl-incf inspected)
+           (cl-decf remaining digit)
+           (when (> digit 0) (setq next-digit (* next-digit 10)))
+           (let (matches)
+             (prog1
+                 (ende-tools--map-matching-lines
+                  source regexp
+                  (lambda (attributes line bol eol start end)
+                    (let ((record (ende-tools--search-record line bol eol start end context-before context-after
+                                                             (min per-hit (- remaining overhead)))))
+                      (if (null record) (setq omitted t)
+                        (unless matches (plist-put file :source_version (ende-tools--disk-version attributes)))
+                        (push record matches)
+                        (cl-incf count)
+                        (cl-decf remaining (+ overhead (ende-tools--browse-json-bytes record)))
+                        (setq overhead 1)) ; Comma before another match in this group.
+                      (and (< count maximum) (>= remaining (+ overhead min-hit))))))
+               (when matches
+                 (plist-put file :matches (vconcat (nreverse matches)))
+                 (push file files)))))
+         (visit (source)
+           (let* ((digit (if (= (1+ inspected) next-digit) 1 0)) (comma (if files 1 0))
+                  (room (- remaining digit comma)))
+             (cond ((or (< room min-group) (>= inspected ende-tools-max-search-files) (>= count maximum)) nil)
+                   ((ende-browse-handled-file-p (plist-get source :path)) t)
+                   (t (let* ((file (ende-tools--search-group source sizing-version))
+                             (size (ende-tools--browse-json-bytes file)))
+                        (if (< room (+ size min-hit)) (setq omitted t) ; A shorter path may still fit.
+                          (scan source file (+ size comma) digit))))))))
+      (let ((complete (and (>= remaining min-group)
+                           (ende-tools--map-project-sources ende-tools--project-context #'visit))))
+        (list :files (vconcat (nreverse files)) :files_inspected inspected
+              ;; At the exact byte boundary only "true" fits, not "false".
+              :truncated (or omitted (not complete) (< remaining 1)))))))
 
 ;;;; Change sets and writes
 
