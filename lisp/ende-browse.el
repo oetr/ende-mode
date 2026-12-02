@@ -45,15 +45,21 @@ This preserves character positions while giving JSON a valid text value."
              (unit (if (eq endian 'little) (+ a (ash b 8)) (+ (ash a 8) b))))
         (if (<= #xd800 unit #xdbff) (- end 2) end)))))
 
+(defun ende-browse-plain-bytes (path &optional beg end)
+  "Read literal bytes BEG..END of an already checked, plain local PATH."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    ;; Do not re-enable a global content handler disabled in the caller.
+    (let ((file-name-handler-alist nil))
+      (insert-file-contents-literally path nil beg end))
+    (buffer-string)))
+
 (defun ende-browse--block-reader (path size)
   "Return a reader of successive (BYTES . FINAL) blocks of plain PATH of SIZE."
   (let ((pos 0))
     (lambda ()
       (let* ((end (min size (+ pos ende-browse--chunk-bytes)))
-             (bytes (with-temp-buffer
-                      (set-buffer-multibyte nil)
-                      (insert-file-contents-literally path nil pos end)
-                      (buffer-string))))
+             (bytes (ende-browse-plain-bytes path pos end)))
         (cl-incf pos (length bytes))
         (unless (= pos end) (error "Source changed while reading"))
         (cons bytes (= pos size))))))
@@ -152,13 +158,11 @@ Do not invoke detectors that may themselves open or inspect an entire file."
       (assoc-default path (ende-browse-file-codings) #'string-match-p)
       'undecided))
 
-(defmacro ende-browse-with-file-buffer (path &rest body)
-  "Run BODY in a temporary buffer under the caller's browsing rules for PATH."
-  (declare (indent 1) (debug (form body)))
-  (let ((coding (make-symbol "coding")))
-    `(let ((,coding (ende-browse--plain-file-coding ,path)))
-       (with-temp-buffer
-         (let ((coding-system-for-read ,coding)) ,@body)))))
+(cl-defmacro ende-browse-with-file-buffer ((coding path) &body body)
+  "Check plain PATH and bind CODING before running BODY in a temporary buffer."
+  (declare (indent 1) (debug ((symbolp form) body)))
+  `(let ((,coding (ende-browse--plain-file-coding ,path)))
+     (with-temp-buffer ,@body)))
 
 (defvar ende-browse--worker-priorities nil
   "Host coding priorities captured for this single-use browsing worker.")
@@ -222,10 +226,9 @@ universal newlines rather than allowing a later block to change the rule."
                              (t coding))
                 block (and (funcall visit text) (not (cdr block)) (funcall next))))))))
 
-(defun ende-browse--map-text (path size visit)
-  "Pass decoded chunks of PATH (of SIZE bytes) to VISIT until it returns nil."
-  (let* ((hint (ende-browse--plain-file-coding path))
-         (next (ende-browse--block-reader path size)) (block (funcall next))
+(defun ende-browse--map-text (path size hint visit)
+  "Decode checked PATH (SIZE bytes) with HINT, passing chunks to VISIT until nil."
+  (let* ((next (ende-browse--block-reader path size)) (block (funcall next))
          (coding (coding-system-change-eol-conversion
                   (ende-browse--sample-coding (car block) (cdr block) hint) 0))
          (hint-eol (and hint (coding-system-eol-type hint)))
@@ -244,8 +247,8 @@ universal newlines rather than allowing a later block to change the rule."
        (setq more (funcall visit text))))
     (when (and more pending) (funcall visit (if (eq eol 'universal) "\n" "\r")))))
 
-(defun ende-browse-insert-window (path size line offset chars &optional lines)
-  "Insert up to CHARS plus one lookahead character from PATH of byte SIZE.
+(defun ende-browse-insert-window (path size coding line offset chars &optional lines)
+  "Insert up to CHARS plus one lookahead from checked PATH of byte SIZE with CODING.
 Start at one-based LINE and zero-based decoded character OFFSET within it.
 When LINES is given, stop after that many lines plus one character."
   (let ((remaining-lines (1- line)) (remaining-offset offset) (room (1+ chars)))
@@ -273,27 +276,28 @@ When LINES is given, stop after that many lines plus one character."
                  (insert (substring-no-properties text i (+ i take)))
                  (cl-decf room take)))
              (> room 0))))
-      (ende-browse--map-text path size #'accept)
+      (ende-browse--map-text path size coding #'accept)
       (unless (zerop remaining-lines) (error "start_line %d is beyond the end of the source" line))
       (unless (zerop remaining-offset) (error "char_offset %d is beyond the end of line %d" offset line))
       (goto-char (point-min)))))
 
-(defun ende-browse-insert-file (path size)
-  "Insert the complete browsing text of PATH of SIZE bytes for regexp search.
+(defun ende-browse-insert-file (path size coding)
+  "Insert the complete browsing text of checked PATH of SIZE bytes with CODING.
 Whole-file Emacs autodetection can revise a coding or EOL decision based
 on later bytes.  Positions must use the same decoding as an early window."
-  (ende-browse--map-text path size (lambda (text) (insert (ende-browse-unicode-text text)) t)))
+  (ende-browse--map-text path size coding (lambda (text) (insert (ende-browse-unicode-text text)) t)))
 
 (defun ende-browse-count-lines (path size)
   "Count content lines in PATH of byte SIZE using the browsing decoder.
 A final LF makes the following position addressable, not a content line."
   (let ((lines 0) last)
     (ende-browse--map-text
-     path size (lambda (text)
-                 (unless (string-empty-p text)
-                   (cl-incf lines (cl-count ?\n text))
-                   (setq last (aref text (1- (length text)))))
-                 t))
+     path size (ende-browse--plain-file-coding path)
+     (lambda (text)
+       (unless (string-empty-p text)
+         (cl-incf lines (cl-count ?\n text))
+         (setq last (aref text (1- (length text)))))
+       t))
     (+ lines (if (or (null last) (= last ?\n)) 0 1))))
 
 (provide 'ende-browse)

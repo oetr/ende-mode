@@ -842,8 +842,8 @@ exists.  Visiting-buffer state is retained only as separate metadata."
   "Call FUNCTION with file attributes in a complete browsing-text buffer."
   (ende-tools--with-disk-file
    source (lambda (path attributes)
-            (ende-browse-with-file-buffer path
-              (ende-browse-insert-file path (file-attribute-size attributes))
+            (ende-browse-with-file-buffer (coding path)
+              (ende-browse-insert-file path (file-attribute-size attributes) coding)
               (funcall function attributes)))))
 
 (defun ende-tools--source-digest ()
@@ -955,8 +955,8 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
           (ende-tools--with-disk-file
            source (lambda (path attributes)
                     (let ((info (metadata (ende-tools--disk-version attributes))))
-                      (ende-browse-with-file-buffer path
-                        (ende-browse-insert-window path (file-attribute-size attributes) line offset chars lines)
+                      (ende-browse-with-file-buffer (coding path)
+                        (ende-browse-insert-window path (file-attribute-size attributes) coding line offset chars lines)
                         (ende-tools--read-at-point tool info line offset lines chars)))))
         (with-current-buffer (plist-get source :buffer)
           (save-excursion
@@ -1276,7 +1276,7 @@ line counting uses the bounded browsing decoder."
    (lambda (checked attributes)
      (ende-browse-assert-plain-file checked)
      (list :digest (ende-tools--snapshot-public-digest
-                    (ende-tools--decode-file-bytes (ende-tools--literal-file-bytes checked)))
+                    (ende-tools--decode-file-bytes (ende-browse-plain-bytes checked)))
            :line_count (ende-browse-count-lines checked (file-attribute-size attributes))))))
 
 (defun ende-tools--file-info (arguments root callback)

@@ -1991,6 +1991,19 @@
             (should (= (plist-get result :files_inspected) 1))
             (should (equal (mapcar (lambda (f) (plist-get f :path)) (plist-get result :files)) '("plain.txt")))))))))
 
+(ert-deftest ende-test/disk-windows-keep-locally-disabled-handlers-disabled ()
+  (ende-test--with-project (root)
+    (write-region "éX" nil (expand-file-name "plain.txt" root) nil 'silent)
+    (let* ((rule '("plain\\.txt\\'" . ende-test--content-handler))
+           (file-name-handler-alist (cons rule file-name-handler-alist)))
+      (cl-letf (((get 'ende-test--content-handler 'operations) '(insert-file-contents))
+                ((symbol-function 'ende-test--content-handler)
+                 (lambda (&rest _) (ert-fail "Invoked disabled content handler"))))
+        (with-temp-buffer
+          (should (eq (find-file-name-handler "plain.txt" 'insert-file-contents) 'ende-test--content-handler))
+          (setq-local file-name-handler-alist (remq rule file-name-handler-alist))
+          (ende-test--check-versioned-hit root "plain.txt" "X" 1 1))))))
+
 (ert-deftest ende-test/disk-text-uses-caller-local-coding-rules ()
   (ende-test--with-project (root)
     (let ((coding-system-for-write 'binary))
@@ -2524,7 +2537,7 @@
       (dolist (ende-tools-max-browse-output-bytes '(257 292 293 294 295))
         (let ((fits (>= ende-tools-max-browse-output-bytes 293)) (args '(:regexp "x\\|\\'")) opened)
           (cl-letf (((symbol-function 'ende-browse-insert-file)
-                     (lambda (path size) (push (file-name-nondirectory path) opened) (funcall read path size))))
+                     (lambda (path &rest args) (push (file-name-nondirectory path) opened) (apply read path args))))
             (ende-tools--search-project args root))
           (should (equal opened (when fits '("z"))))
           (let* ((wire (ende-test--tool-response (list :id "floor" :name "search_project" :arguments (json-encode args)) nil))
