@@ -169,7 +169,7 @@ universal newlines rather than allowing a later block to change the rule."
   "Insert up to CHARS plus one lookahead character from PATH of byte SIZE.
 Start at one-based LINE and zero-based decoded character OFFSET within it.
 When LINES is given, stop after that many lines plus one character."
-  (let ((remaining-lines (1- line)) (remaining-offset offset) (room (1+ chars)) found)
+  (let ((remaining-lines (1- line)) (remaining-offset offset) (room (1+ chars)))
     (cl-labels
         ((accept (text)
            (let ((i 0) (len (length text)))
@@ -178,7 +178,6 @@ When LINES is given, stop after that many lines plus one character."
                    (setq i (1+ nl) remaining-lines (1- remaining-lines))
                  (setq i len)))
              (when (< i len)
-               (setq found t)
                (when (> remaining-offset 0)
                  (let ((skip (min remaining-offset (- len i))) (nl (string-search "\n" text i)))
                    (when (and nl (< nl (+ i skip)))
@@ -196,7 +195,7 @@ When LINES is given, stop after that many lines plus one character."
                  (cl-decf room take)))
              (> room 0))))
       (ende-browse--map-text path size #'accept)
-      (unless (or found (= line 1)) (error "start_line %d is beyond the end of the source" line))
+      (unless (zerop remaining-lines) (error "start_line %d is beyond the end of the source" line))
       (unless (zerop remaining-offset) (error "char_offset %d is beyond the end of line %d" offset line))
       (goto-char (point-min)))))
 

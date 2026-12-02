@@ -815,43 +815,41 @@ BROWSING-TEXT uses the excerpt decoder rather than full-file autodetection."
 (defun ende-tools--read-position (line offset)
   "Move to zero-based character OFFSET inside one-based LINE."
   (goto-char (point-min))
-  (forward-line (1- line))
-  (when (and (> line 1) (eobp))
+  (when (and (> line 1) (not (search-forward "\n" nil t (1- line))))
     (error "start_line %d is beyond the end of the source" line))
   (let ((target (+ (point) offset)))
     (when (or (> target (point-max)) (search-forward "\n" target t))
       (error "char_offset %d is beyond the end of line %d" offset line))
     (goto-char target)))
 
+(defun ende-tools--excerpt-page (metadata line offset content next-line next-offset more)
+  "Describe CONTENT from LINE and OFFSET, continuing at NEXT-LINE/NEXT-OFFSET.
+METADATA identifies the source.  MORE means there is text after this page."
+  (append metadata
+          (list :start_line line :char_offset offset
+                :end_line (if (or (string-empty-p content) (zerop next-offset))
+                              (1- next-line) next-line)
+                :content content :truncated more)
+          (when (> offset 0) (list :partial_start t))
+          (when (and more (> next-offset 0)) (list :partial_end t))
+          (when more
+            (list :next_position (list :start_line next-line :char_offset next-offset
+                                       :expected_version (plist-get metadata :source_version))))))
+
 (defun ende-tools--read-at-point (tool metadata line offset lines chars)
   "Page the source at point, identified by LINE and OFFSET, for TOOL.
 METADATA includes its version.  LINES and CHARS bound the requested window."
   (let* ((beg (point)) (eof (point-max))
-         (limit (save-restriction
-                  (narrow-to-region beg (min eof (+ beg chars)))
-                  (forward-line lines)
-                  (point))))
+         (bound (min eof (+ beg chars)))
+         (limit (or (save-excursion (search-forward "\n" bound t lines)) bound)))
     (cl-labels
         ((page (end)
-           (save-restriction
-             (narrow-to-region beg end)
-             (goto-char end)
-             (let* ((bol (line-beginning-position))
-                    (next-line (+ line (1- (line-number-at-pos))))
-                    (next-offset (+ (- end bol) (if (= bol beg) offset 0)))
-                    (more (< end eof)))
-               (append metadata
-                       (list :start_line line :char_offset offset
-                             :end_line (if (or (= end beg) (zerop next-offset))
-                                           (1- next-line) next-line)
-                             :content (buffer-substring-no-properties beg end)
-                             :truncated more)
-                       (when (> offset 0) (list :partial_start t))
-                       (when (and more (> next-offset 0)) (list :partial_end t))
-                       (when more
-                         (list :next_position
-                               (list :start_line next-line :char_offset next-offset
-                                     :expected_version (plist-get metadata :source_version))))))))
+           (let ((text (buffer-substring-no-properties beg end)) (next-line line) (bol 0) nl)
+             (while (setq nl (string-search "\n" text bol))
+               (cl-incf next-line) (setq bol (1+ nl)))
+             (ende-tools--excerpt-page metadata line offset text next-line
+                                       (+ (- (length text) bol) (if (zerop bol) offset 0))
+                                       (< end eof))))
          (fits (result) (<= (ende-tools--browse-response-bytes tool result)
                             ende-tools-max-browse-output-bytes)))
       (or (ende-tools--fit-window (1+ beg) limit #'page #'fits)
