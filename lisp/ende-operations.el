@@ -276,11 +276,17 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
     (ende--handle-llm-event job '(:type :status :status "Thinking"))
     (setq profile (plist-put profile :request-phase
                              (or (ende-job-request-phase job) 'work)))
-    (when check (funcall check))
-    (funcall ende-llm-function
-             messages
-             (ende--llm-callbacks job on-done on-error nil check)
-             profile)))
+    (ende--invoke-model job ende-llm-function messages (ende--llm-callbacks job on-done on-error nil check) profile)))
+
+(defun ende--invoke-model (job function messages callbacks profile)
+  "Invoke FUNCTION with recorded MESSAGES, CALLBACKS and PROFILE for JOB."
+  (let* ((callbacks (ende-recorder-callbacks messages callbacks profile (ende-job-ensure-recording job)))
+         (turn (plist-get callbacks :recording)))
+    (setf (ende-job-recording-turn job) turn)
+    (condition-case err
+        (progn (when-let* ((check (plist-get callbacks :check-input))) (funcall check))
+               (funcall function messages callbacks profile))
+      ((error quit) (ende-recorder-settle turn nil err) (signal (car err) (cdr err))))))
 
 (defun ende--dispatch-llm
     (job messages &optional on-done on-error no-begin messages-prepared)

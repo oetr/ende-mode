@@ -12,6 +12,7 @@
 (require 'ende-recorder)
 (require 'ende-lock-test-helpers)
 (require 'ende-test-wait)
+(require 'ende-chat-test-helpers)
 
 (defmacro ende-recorder-test--with-archive (&rest body)
   (declare (indent 0) (debug t))
@@ -86,6 +87,46 @@
             (should (equal (ende-recorder-test--rows "PRAGMA integrity_check") '(("ok"))))
             (should-not (ende-recorder-test--rows "PRAGMA foreign_key_check")))
         (ende-lock-test--stop child)))))
+
+(ert-deftest ende-recorder/one-archive-across-projects-and-org-stores ()
+  (ende-test--reset)
+  (ende-recorder-test--with-archive
+    (let ((ende-llm-function (ende-test--fake-llm '("first" "second" "loose"))))
+      (dolist (name '("first" "second" "loose"))
+        (let ((root (expand-file-name name dir)))
+          (make-directory root)
+          (unless (equal name "loose") (should (zerop (call-process "git" nil nil nil "init" "-q" root))))
+          (with-temp-buffer
+            (setq default-directory (file-name-as-directory root) buffer-file-name (expand-file-name "chat.org" root))
+            (insert "#+ENDE_TOOL_STORE_FILE: " name "-tools.sqlite\n* Chat\n** Question\n" name "?\n")
+            (org-mode)
+            (ende-test--chat-goto "** Question")
+            (should (equal (ende-tool-store-document-file) (expand-file-name (concat name "-tools.sqlite") root)))
+            (should (eq (ende-job-state (ende-ask)) 'completed)))))
+      (should (equal (ende-recorder-test--rows
+                      "SELECT runs.source,runs.status,CAST(bytes AS TEXT) FROM runs JOIN requests ON run=runs.id
+                       JOIN messages ON messages.request=requests.id JOIN blobs ON hash=content
+                       WHERE direction='output' ORDER BY runs.rowid")
+                     (mapcar (lambda (s) (list (expand-file-name (concat s "/chat.org") dir) "completed" s))
+                             '("first" "second" "loose")))))))
+
+(ert-deftest ende-recorder/permanent-error-leaves-capture-open-not-chat ()
+  (ende-test--reset)
+  (ende-recorder-test--with-archive
+    (let ((write (symbol-function 'ende-recorder--message)) warnings
+          (ende-llm-function (ende-test--fake-llm '("accepted"))))
+      (cl-letf (((symbol-function 'ende-recorder--message)
+                 (lambda (db id direction &rest rest)
+                   (if (equal direction "output") (error "injected record failure")
+                     (apply write db id direction rest))))
+                ((symbol-function 'display-warning) (lambda (_ text &rest _) (push text warnings))))
+        (with-temp-buffer
+          (org-mode) (insert "* Question\nAsk.\n") (goto-char (point-min))
+          (should (eq (ende-job-state (ende-ask)) 'completed))
+          (should (search-forward "accepted" nil t))))
+      (should (cl-some (lambda (text) (string-match-p "Activity recording incomplete.*injected record failure" text)) warnings))
+      (should (equal (ende-recorder-test--rows "SELECT finished,status FROM attempts") '((nil nil))))
+      (should (equal (ende-recorder-test--rows "SELECT finished,status FROM runs") '((nil nil)))))))
 
 (provide 'ende-recorder-test)
 ;;; ende-recorder-test.el ends here

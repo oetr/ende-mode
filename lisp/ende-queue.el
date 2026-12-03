@@ -32,6 +32,7 @@
 (require 'cl-lib)
 (require 'org)
 (require 'ende-core)
+(require 'ende-recorder)
 (require 'ende-operation)
 (require 'ende-provider)
 (require 'ende-codex)
@@ -61,7 +62,17 @@
   pending-guidance family parent children schedule-path next-child-index
   resume-function execution-generation access-policy active-spawn-batch
   scheduling-overrides owned-buffer owned-buffer-hook delegated-settlement
-  title work-buffer request-phase title-attempts title-generated-p transcript)
+  title work-buffer request-phase title-attempts title-generated-p transcript recording recording-turn)
+
+(defun ende-job-ensure-recording (job &optional parent-call)
+  "Return JOB's private archive identity, optionally spawned by PARENT-CALL."
+  (or (ende-job-recording job)
+      (let ((origin (or (and (ende-job-family job) (ende-job-family-origin (ende-job-family job)))
+                        (and (ende-job-target job) (ende-target-buffer (ende-job-target job))))))
+        (setf (ende-job-recording job)
+              (with-current-buffer (if (buffer-live-p origin) origin (current-buffer))
+                (ende-recorder-start-run (ende-job-id job) (ende-job-type job)
+                                         buffer-file-name default-directory parent-call))))))
 
 (cl-defstruct (ende-queue-fence (:constructor ende--make-fence))
   "An ordered queue barrier with an explicit set of unfinished predecessors."
@@ -106,6 +117,7 @@
 
 (defun ende--retain-published-job (job)
   "Register successfully published JOB in its family's display history."
+  (ende-job-ensure-recording job)
   (let ((family (ende-job-family job)))
     (setf (ende-job-family-members family)
           (nconc (ende-job-family-members family) (list job)))
@@ -1052,6 +1064,10 @@ scheduler callbacks are permitted to observe the child."
 
 (defun ende--job-terminal-event (job state result error)
   "Emit lifecycle events for JOB's terminal STATE."
+  (when-let* ((run (ende-job-recording job)))
+    (when-let* ((turn (ende-job-recording-turn job)))
+      (unless (ende-recorder-turn-settled turn) (ende-recorder-settle turn nil (or error state))))
+    (ende-recorder-finish-run run (symbol-name state)))
   (when (ende-job-transcript job)
     (ende-transcript-finish (ende-job-transcript job) state error))
   (pcase state

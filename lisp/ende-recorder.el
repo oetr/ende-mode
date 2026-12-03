@@ -12,6 +12,7 @@
 (require 'sqlite)
 (require 'ende-core)
 (require 'ende-file)
+(require 'ende-worker)
 
 (defcustom ende-dev-database-file (expand-file-name "ende/activity.sqlite3" user-emacs-directory)
   "Private local SQLite archive of live Ende activity, including payloads.
@@ -29,7 +30,7 @@ paths are resolved against `user-emacs-directory', never the current project."
                             phase TEXT, settings TEXT REFERENCES blobs, started REAL NOT NULL, finished REAL,
                             UNIQUE(run,ordinal))"
     "CREATE TABLE messages (request TEXT NOT NULL REFERENCES requests, direction TEXT NOT NULL,
-                            ordinal INTEGER NOT NULL, role TEXT, payload TEXT NOT NULL REFERENCES blobs,
+                            ordinal INTEGER NOT NULL, role TEXT, payload TEXT NOT NULL REFERENCES blobs, content TEXT REFERENCES blobs,
                             PRIMARY KEY(request,direction,ordinal)) WITHOUT ROWID"
     "CREATE TABLE submissions (id TEXT PRIMARY KEY, started REAL NOT NULL)"
     "CREATE TABLE attempts (id TEXT PRIMARY KEY, request TEXT NOT NULL REFERENCES requests, ordinal INTEGER NOT NULL,
@@ -53,6 +54,9 @@ paths are resolved against `user-emacs-directory', never the current project."
 (cl-defstruct (ende-recorder-run (:constructor ende-recorder--run))
   (id (ende-recorder--id)) (file (expand-file-name ende-dev-database-file user-emacs-directory))
   (requests 0) failed)
+
+(cl-defstruct (ende-recorder-turn (:constructor ende-recorder--turn))
+  run (id (ende-recorder--id)) (attempt (ende-recorder--id)) (number 1) direct settled)
 
 (defun ende-recorder--initialize (file)
   "Create a complete archive in private staging FILE before publication."
@@ -147,6 +151,97 @@ paths are resolved against `user-emacs-directory', never the current project."
       (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
       (setq ende-recorder--tail cell))
     (unless (or ende-recorder--timer ende-recorder--draining) (ende-recorder--drain))))
+
+(defun ende-recorder-start-run (job kind source directory &optional parent-call)
+  "Start an independent run for JOB of KIND in SOURCE and DIRECTORY."
+  (let ((run (ende-recorder--run)) (now (float-time)))
+    (ende-recorder--write
+     run (lambda (db)
+           (sqlite-execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
+                           (vector (ende-recorder-run-id run) job (symbol-name kind) source directory parent-call now))))
+    run))
+
+(defun ende-recorder-finish-run (run status)
+  "Close RUN with scheduler STATUS, unless recording is incomplete."
+  (let ((now (float-time)))
+    (ende-recorder--write
+     run (lambda (db) (sqlite-execute db "UPDATE runs SET status=?,finished=? WHERE id=?"
+                                      (vector status now (ende-recorder-run-id run)))))))
+
+(defun ende-recorder--text (text) (encode-coding-string text 'utf-8-unix))
+
+(defun ende-recorder--snapshot (object)
+  "Freeze complete Lisp OBJECT, including native items and dotted tool keys."
+  (ende-recorder--text (ende-worker--print object)))
+
+(defun ende-recorder--settings (profile)
+  ;; Select model controls, not transport configuration: the latter may hold
+  ;; arbitrary headers, authenticator objects and credential selectors.
+  (cl-loop for key in '(:name :service :api :image-api :transport :model :controls :temperature :thinking
+                        :reasoning-effort :parameters :chat-system-layout :context-window :max-output-tokens
+                        :output-tokens :tool-definitions :image-input :request-timeout)
+           when (plist-member profile key) append (list key (plist-get profile key))))
+
+(defun ende-recorder--message (db request direction ordinal role snapshot content)
+  (sqlite-execute db "INSERT INTO messages VALUES (?,?,?,?,?,?)"
+                  (vector request direction ordinal role (ende-recorder--blob db snapshot)
+                          (and content (ende-recorder--blob db content)))))
+
+(defun ende-recorder--begin (run messages profile direct)
+  (let* ((turn (ende-recorder--turn :run run :direct direct))
+         (id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn))
+         (order (cl-incf (ende-recorder-run-requests run))) (now (float-time)))
+    (condition-case err
+        (let ((phase (symbol-name (or (plist-get profile :request-phase) 'work)))
+              (settings (ende-recorder--snapshot (ende-recorder--settings profile)))
+              (rows (cl-loop for message in messages for i from 0
+                             for simple = (stringp (car-safe message))
+                             for content = (if simple (cdr message) (plist-get message :content))
+                             collect (list i (if simple (car message) (plist-get message :role))
+                                           (ende-recorder--snapshot message)
+                                           (and (stringp content) (ende-recorder--text content))))))
+          (ende-recorder--write
+           run (lambda (db)
+                 (sqlite-execute db "INSERT INTO requests(id,run,ordinal,phase,settings,started) VALUES(?,?,?,?,?,?)"
+                                 (vector id (ende-recorder-run-id run) order phase (ende-recorder--blob db settings) now))
+                 (dolist (row rows) (apply #'ende-recorder--message db id "input" row))
+                 (sqlite-execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,1,?)"
+                                 (vector attempt id now)))))
+      (error (ende-recorder--failed run err)))
+    turn))
+
+(defun ende-recorder-settle (turn success value)
+  "Settle TURN once; only a SUCCESS adds the accepted assistant VALUE."
+  (unless (ende-recorder-turn-settled turn)
+    (setf (ende-recorder-turn-settled turn) t)
+    (let ((run (ende-recorder-turn-run turn)) (now (float-time))
+          (id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn))
+          (status (if success "succeeded" "failed")))
+      (condition-case err
+          (let* ((snapshot (ende-recorder--snapshot value))
+                 (content (and success (if (stringp value) value (plist-get value :content))))
+                 (text (and (stringp content) (ende-recorder--text content))))
+            (ende-recorder--write
+             run (lambda (db)
+                   (let ((payload (ende-recorder--blob db snapshot)))
+                     (sqlite-execute db "UPDATE attempts SET finished=?,status=?,result=?,error=? WHERE id=?"
+                                     (vector now status (and success payload) (unless success payload) attempt)))
+                   (when success (ende-recorder--message db id "output" 0 "assistant" snapshot text))
+                   (sqlite-execute db "UPDATE requests SET finished=? WHERE id=?" (vector now id))))
+            (when (ende-recorder-turn-direct turn) (ende-recorder-finish-run run status)))
+        (error (ende-recorder--failed run err))))))
+
+(defun ende-recorder-callbacks (messages callbacks profile &optional run)
+  "Attach one capture to CALLBACKS for MESSAGES and PROFILE, under RUN."
+  (if (plist-get callbacks :recording) callbacks
+    (let* ((turn (ende-recorder--begin (or run (ende-recorder-start-run (plist-get profile :job-id) 'inference
+                                                                        buffer-file-name default-directory))
+                                      messages profile (not run)))
+           (done (plist-get callbacks :on-done)) (fail (plist-get callbacks :on-error)))
+      (append (list :recording turn
+                    :on-done (lambda (value) (ende-recorder-settle turn t value) (when done (funcall done value)))
+                    :on-error (lambda (value) (ende-recorder-settle turn nil value) (when fail (funcall fail value))))
+              callbacks))))
 
 (provide 'ende-recorder)
 ;;; ende-recorder.el ends here

@@ -718,7 +718,8 @@ The :callbacks argument initializes the composed transport lifecycle."
 
 (defun ende-llm-default (messages callbacks &optional options)
   "Send MESSAGES asynchronously using a callback-safe curl transport."
-  (let* ((profile (ende-provider-config-copy options))
+  (let* ((callbacks (ende-recorder-callbacks messages callbacks options))
+         (profile (ende-provider-config-copy options))
          (validation-error
           (condition-case caught
               (progn

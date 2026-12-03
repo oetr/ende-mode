@@ -30,6 +30,7 @@
 
 (require 'cl-lib)
 (require 'ende-core)
+(require 'ende-recorder)
 (require 'ende-protocol)
 (require 'ende-diagnostics)
 

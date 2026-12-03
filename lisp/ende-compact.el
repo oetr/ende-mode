@@ -493,7 +493,7 @@ generation silently discards continuations, including late provider callbacks."
                        (status event)) check))
                    (ende-tools--request-phase 'compact))
                (condition-case caught
-                   (progn (when check (funcall check)) (funcall llm-function request callbacks profile))
+                   (ende--invoke-model job llm-function request callbacks profile)
                  ((error quit) (funcall (plist-get callbacks :on-error) caught))))))
          (chunk-pass (source)
            (when (>= passes ende-compact--max-passes)
