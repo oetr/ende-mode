@@ -131,12 +131,13 @@ paths are resolved against `user-emacs-directory', never the current project."
   (setq ende-recorder--timer nil)
   (let ((ende-recorder--draining t) (until (+ (float-time) 0.02)) delay)
     (while (and ende-recorder--pending (not delay))
-      (pcase-let ((`(,run ,function ,queued) (car ende-recorder--pending)))
-        (unless (ende-recorder-run-failed run)
+      (pcase-let ((`(,runs ,function ,queued) (car ende-recorder--pending)))
+        (when-let* ((run (cl-find-if-not #'ende-recorder-run-failed runs)))
           (condition-case err (ende-recorder--transaction (ende-recorder-run-file run) function)
             (sqlite-locked-error
-             (if (< (- (float-time) queued) 30) (setq delay 0.05) (ende-recorder--failed run err)))
-            (error (ende-recorder--failed run err))))
+             (if (< (- (float-time) queued) 30) (setq delay 0.05)
+               (dolist (owner runs) (ende-recorder--failed owner err))))
+            (error (dolist (owner runs) (ende-recorder--failed owner err)))))
         (unless delay
           (pop ende-recorder--pending)
           (when (> (float-time) until) (setq delay 0)))))
@@ -144,10 +145,10 @@ paths are resolved against `user-emacs-directory', never the current project."
         (setq ende-recorder--timer (run-at-time delay nil #'ende-recorder--drain))
       (setq ende-recorder--tail nil))))
 
-(defun ende-recorder--write (run function)
-  "Queue atomic FUNCTION for RUN; never turn storage failure into chat failure."
-  (unless (ende-recorder-run-failed run)
-    (let ((cell (list (list run function (float-time)))))
+(defun ende-recorder--write (owners function)
+  "Queue atomic FUNCTION for OWNERS, a run or co-submitted runs in one file."
+  (let ((runs (if (ende-recorder-run-p owners) (list owners) owners)))
+    (let ((cell (list (list runs function (float-time)))))
       (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
       (setq ende-recorder--tail cell))
     (unless (or ende-recorder--timer ende-recorder--draining) (ende-recorder--drain))))
@@ -170,6 +171,11 @@ paths are resolved against `user-emacs-directory', never the current project."
 
 (defun ende-recorder--text (text) (encode-coding-string text 'utf-8-unix))
 
+(defun ende-recorder--attachments (db request attachments)
+  (pcase-dolist (`(,index ,part ,path ,media ,bytes) attachments)
+    (sqlite-execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
+                    (vector request index part path media (ende-recorder--blob db bytes)))))
+
 (defun ende-recorder-prepared (turn wire logical attachments)
   "Record immutable WIRE and LOGICAL bytes and original ATTACHMENTS for TURN."
   (let ((id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn)))
@@ -179,9 +185,38 @@ paths are resolved against `user-emacs-directory', never the current project."
        (let ((prepared (ende-recorder--blob db wire)))
          (sqlite-execute db "UPDATE attempts SET prepared=?,logical=? WHERE id=?"
                          (vector prepared (if logical (ende-recorder--blob db logical) prepared) attempt)))
-       (pcase-dolist (`(,index ,part ,path ,media ,bytes) attachments)
-         (sqlite-execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
-                         (vector id index part path media (ende-recorder--blob db bytes))))))))
+       (ende-recorder--attachments db id attachments)))))
+
+(cl-defstruct ende-recorder-submission id owners)
+
+(defun ende-recorder-submit (wire members)
+  "Link MEMBERS (TURN ROUTING-ID ATTACHMENTS) to one physical WIRE submission."
+  (let ((id (ende-recorder--id)) (now (float-time)) writers)
+    ;; Normally one path.  Changing the preference with jobs in flight must
+    ;; neither change provider grouping nor link rows across SQLite files.
+    (dolist (group (seq-group-by (lambda (m) (ende-recorder-run-file (ende-recorder-turn-run (car m)))) members))
+      (let* ((batch (cdr group)) (runs (mapcar (lambda (m) (ende-recorder-turn-run (car m))) batch)))
+        (push runs writers)
+        (ende-recorder--write
+         runs (lambda (db)
+                (sqlite-execute db "INSERT INTO submissions VALUES(?,?)" (vector id now))
+                (sqlite-execute db "INSERT INTO events(submission,kind,time,payload) VALUES(?,'send',?,?)"
+                                (vector id now (ende-recorder--blob db wire)))
+                (pcase-dolist (`(,turn ,route ,attachments) batch)
+                  (unless (ende-recorder-run-failed (ende-recorder-turn-run turn))
+                    (sqlite-execute db "UPDATE attempts SET submission=?,routing_id=? WHERE id=?"
+                                    (vector id route (ende-recorder-turn-attempt turn)))
+                    (ende-recorder--attachments db (ende-recorder-turn-id turn) attachments)))))))
+    (make-ende-recorder-submission :id id :owners writers)))
+
+(defun ende-recorder-submission-received (submission text)
+  "Record one application response chunk for SUBMISSION, not one per member."
+  (when submission
+    (let ((bytes (ende-recorder--text text)) (now (float-time)) (id (ende-recorder-submission-id submission)))
+      (dolist (runs (ende-recorder-submission-owners submission))
+        (ende-recorder--write
+         runs (lambda (db) (sqlite-execute db "INSERT INTO events(submission,kind,time,payload) VALUES(?,'receive',?,?)"
+                                          (vector id now (ende-recorder--blob db bytes)))))))))
 
 (defun ende-recorder-delivered (turn)
   "Record local transport acceptance of TURN's prepared application bytes."

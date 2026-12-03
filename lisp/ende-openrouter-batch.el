@@ -97,7 +97,7 @@
 (cl-defstruct (ende-openrouter-batch--group
                (:constructor ende-openrouter-batch--make-group))
   "A group of compatible logical requests submitted as one remote batch."
-  key profile requests timer preparation stage body delivery batch-id status poll-attempt
+  key profile requests timer preparation stage body capture submission delivery batch-id status poll-attempt
   not-found-attempt batch-visible-p poll-timer submitted-at deadline terminal)
 
 (defvar ende-openrouter-batch--groups (make-hash-table :test #'equal)
@@ -357,6 +357,7 @@
   "Stop preparation and release its payload file for GROUP."
   (let ((lifecycle (ende-openrouter-batch--group-preparation group)))
     (setf (ende-openrouter-batch--group-preparation group) nil
+          (ende-openrouter-batch--group-capture group) nil
           (ende-openrouter-batch--group-body group) nil)
     (when lifecycle
       (setf (ende-transport-session-terminal lifecycle) t
@@ -546,6 +547,10 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
               headers-file config-file method "application/json"
               send-body url input-file))
            :filter #'ende-openrouter-batch--append-response
+           :observe-body (when (or (ende-openrouter-batch--group-capture group)
+                                   (ende-openrouter-batch--group-submission group))
+                           (lambda (text) (ende-recorder-submission-received
+                                           (ende-openrouter-batch--group-submission group) text)))
            :sentinel
            (lambda (process event)
              (ende-openrouter-batch--stage-sentinel
@@ -563,7 +568,10 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
           (dolist (member (ende-openrouter-batch--active-requests group))
             (setf (ende-openrouter-batch--request-started-at member) start
                   (ende-openrouter-batch--request-messages member) nil))))
-      (ende-request-send (plist-get request :process) body))
+      (ende-request-send (plist-get request :process) body)
+      (when-let* ((capture (and send-body (ende-openrouter-batch--group-capture group))))
+        (setf (ende-openrouter-batch--group-submission group) (apply #'ende-recorder-submit capture)
+              (ende-openrouter-batch--group-capture group) nil)))
     (setq body nil)
     request))
 
@@ -805,8 +813,22 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
     (ende-openrouter-batch--check-inputs group)
     (unless (ende-openrouter-batch--group-terminal group)
       (let* ((profile (ende-openrouter-batch--group-profile group))
+             (recorded (cl-loop for member in (ende-openrouter-batch--active-requests group)
+                                for turn = (plist-get (ende-openrouter-batch--request-callbacks member) :recording)
+                                when turn collect (cons turn member)))
              (lifecycle (ende-transport-session-create
-                         nil (apply-partially #'ende-openrouter-batch--group-fail group))))
+                         (when recorded
+                           (list :capture-prepared
+                                 (lambda (wire _logical entries)
+                                   (setf (ende-openrouter-batch--group-capture group)
+                                         (list wire (cl-loop for (turn . member) in recorded
+                                                             collect (list turn (ende-openrouter-batch--request-custom-id member)
+                                                                           (ende-request-captured-attachments
+                                                                            (ende-openrouter-batch--request-messages member) entries))))))
+                                 :capture-failed
+                                 (lambda (err) (dolist (pair recorded)
+                                                 (ende-recorder--failed (ende-recorder-turn-run (car pair)) err)))))
+                         (apply-partially #'ende-openrouter-batch--group-fail group))))
         (setf (ende-openrouter-batch--group-profile group)
               (plist-put profile :batch-max-request-bytes
                          (ende-openrouter-batch--profile-value
@@ -1124,6 +1146,7 @@ Return a structured error when the request cannot be transferred."
             (plist-put batch-profile :transport 'openrouter-batch))
       (condition-case caught
           (progn
+            (ende-recorder-retry (plist-get callbacks :recording) 'batch-required)
             (ende-openrouter-batch-default
              messages callbacks batch-profile)
             nil)
@@ -1136,7 +1159,8 @@ Return a structured error when the request cannot be transferred."
 CALLBACKS uses the standard ende transport callback contract.  OPTIONS is a
 provider profile snapshot.  Compatible calls are collected and submitted in
 one remote batch."
-  (let* ((profile (copy-tree options))
+  (let* ((callbacks (ende-recorder-callbacks messages callbacks options))
+         (profile (copy-tree options))
          (key nil)
          (request nil)
          (group nil))

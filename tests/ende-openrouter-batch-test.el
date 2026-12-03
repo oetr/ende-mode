@@ -31,6 +31,8 @@
 (require 'ert)
 (require 'ende)
 (require 'ende-test-helpers)
+(require 'ende-test-http)
+(require 'ende-test-storage)
 (require 'cl-lib)
 (require 'json)
 
@@ -803,6 +805,71 @@
             (delete-file file)))))))
 
 
+
+(ert-deftest ende-test/openrouter-batch-records-one-physical-submission ()
+  :tags '(integration)
+  (ende-recorder-test--with-archive
+    (let* ((profile (ende-plist-merge (ende-provider-profile 'router-batch)
+                                     '(:batch-window 60 :batch-poll-initial-delay 60)))
+           (ende-openrouter-batch--groups (make-hash-table :test #'equal))
+           (ende-openrouter-batch--known-groups nil)
+           (post "/api/v1/batches") (poll (list (concat post "/archived")))
+           (ack "{\"id\":\"archived\",\"status\":\"validating\"}")
+           (http (lambda (status body) (concat "HTTP/1.1 " status "\r\nContent-Type: application/json\r\n"
+                                              (format "Content-Length: %d\r\n\r\n" (string-bytes body)) body)))
+           (server (ende-test--web-http-server (list (cons post (funcall http "202 Accepted" ack)) poll) nil nil t))
+           (command (symbol-function 'ende-curl-json-command))
+           (path (expand-file-name "original.txt" dir)) ids results failure)
+      (unwind-protect
+          (cl-letf (((symbol-function 'ende-credentials-secret) (lambda (_) "batch-test-only"))
+                    ((symbol-function 'ende-curl-json-command)
+                     (lambda (_profile headers config method accept send url file)
+                       (let ((local (format "http://127.0.0.1:%s%s" (plist-get server :port)
+                                            (url-filename (url-generic-parse-url url)))))
+                         (funcall command (list :url local) headers config method accept send local file)))))
+            (with-temp-file path (insert "member one attachment"))
+            (dolist (input (list (list (list :role "user" :content (list (ende-artifact-file-part path 0))))
+                                 '(("user" . "second member"))))
+              (let ((label (if ids 'second 'first)))
+                (push (ende-openrouter-batch--request-custom-id
+                       (ende-llm-default input (list :on-done (lambda (value) (push (cons label (plist-get value :content)) results))
+                                                     :on-error (lambda (err) (setq failure err))) profile)) ids)))
+            (let* ((group (car ende-openrouter-batch--known-groups))
+                   (_ (ende-openrouter-batch--flush group))
+                   (_ (ende-test--wait-for (lambda () (or failure (ende-openrouter-batch--group-batch-id group)))))
+                   (raw (cdar (funcall (plist-get server :requests))))
+                   (wire (substring raw (+ 4 (string-search "\r\n\r\n" raw))))
+                   (sent (mapcar (lambda (m) (gethash "custom_id" m))
+                                 (gethash "requests" (ende-protocol-json-read-string wire))))
+                   (reply (lambda (id)
+                            (format (concat "{\"custom_id\":%s,\"response\":{\"status_code\":200,"
+                                            "\"body\":{\"choices\":[{\"message\":{\"content\":%s}}]}}}")
+                                    (json-encode-string id) (json-encode-string (if (equal id (car ids)) "second answer" "first answer")))))
+                   (body (format "{\"status\":\"completed\",\"results\":[%s]}" (mapconcat reply (reverse sent) ","))))
+              (setcdr poll (funcall http "200 OK" body))
+              (should-not failure)
+              (should (equal (sort (copy-sequence sent) #'string<) (sort (copy-sequence ids) #'string<)))
+              (ende-openrouter-batch--poll group)
+              (ende-test--wait-for (lambda () (or failure (= 2 (length results)))))
+              (should-not failure)
+              (should (equal (alist-get 'first results) "first answer"))
+              (should (equal (alist-get 'second results) "second answer"))
+              (let* ((requests (funcall (plist-get server :requests)))
+                     (events (ende-recorder-test--rows
+                              "SELECT kind,bytes FROM events JOIN blobs ON hash=payload WHERE submission IS NOT NULL ORDER BY seq")))
+                (should (equal (mapcar #'car requests) (list post (car poll))))
+                (should (equal (car events) (list "send" wire)))
+                (should (equal (mapconcat #'cadr (cdr events) "") (concat ack body)))
+                (should (equal (ende-recorder-test--rows "SELECT count(*) FROM submissions") '((1))))
+                (should (equal (ende-recorder-test--rows "SELECT count(*) FROM events WHERE kind='send'") '((1))))
+                (should (equal (ende-recorder-test--rows
+                                "SELECT routing_id,CAST(bytes AS TEXT) FROM attempts a JOIN submissions s ON s.id=a.submission
+                                 JOIN messages m ON m.request=a.request JOIN blobs ON hash=content WHERE direction='output' ORDER BY a.rowid")
+                               (list (list (cadr ids) "first answer") (list (car ids) "second answer"))))
+                (should (equal (ende-recorder-test--rows
+                                "SELECT routing_id,bytes FROM attempts a JOIN attachments x ON a.request=x.request JOIN blobs ON hash=x.payload")
+                               (list (list (cadr ids) "member one attachment")))))))
+        (ende-openrouter-batch-abort) (funcall (plist-get server :stop))))))
 
 (ert-deftest ende-test/openrouter-auto-handoff-transfers-stream-ownership ()
   (dolist (action '(cancel complete))
