@@ -2548,11 +2548,11 @@
               (let* ((record '(:path "source.el" :visiting_buffer nil
                                      :visiting_buffer_modified nil))
                      (result (list :files (vector record))))
-                (ende-tools--project-result 'search_project result root nil)
+                (ende-tools--project-result (list :tool 'list_project_files :root root) result)
                 (should (plist-get record :visiting_buffer))
                 (should (plist-get record :visiting_buffer_modified)))
               (should (= 1 (plist-get (ende-tools--project-result
-                                       'project_info '(:buffer_count 0) root nil)
+                                       (list :tool 'project_info :root root) '(:buffer_count 0))
                                       :buffer_count))))
             (with-temp-file path (insert "source\n"))
             (let ((truename (symbol-function 'file-truename)))
@@ -2569,7 +2569,7 @@
                        (lambda (&rest _) (ert-fail "empty result inspected buffers"))))
               (should (equal '(:files [])
                              (ende-tools--project-result
-                              'search_project '(:files []) root nil)))))
+                              (list :tool 'list_project_files :root root) '(:files []))))))
         (dolist (buffer (list local remote))
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
@@ -2778,25 +2778,43 @@
 
 (ert-deftest ende-test/search-budgets-the-dispatched-host-visiting-flags ()
   (ende-test--with-project (root)
-    (let ((ende-project-root-directory root) (annotate (symbol-function 'ende-tools--project-result)))
-      (dolist (name '("aa" "z")) ; Exercise both the per-file and the one-character global group floor.
-        (let ((path (expand-file-name name root)) (cap (if (equal name "aa") 308 307)))
-          (write-region "x" nil path nil 'silent)
-          (let ((buffer (find-file-noselect path)))
-            (with-current-buffer buffer (erase-buffer) (insert "unsaved only"))
-            (cl-letf (((symbol-function 'ende-tools--project-result)
-                       (lambda (&rest args)
-                         ;; A later host change must not enlarge the budgeted response.
-                         (with-current-buffer buffer (set-buffer-modified-p nil))
-                         (apply annotate args))))
-              (let* ((ende-tools-max-browse-output-bytes cap)
-                     (wire (ende-test--tool-response (list :id "flags" :name "search_project"
-                                                           :arguments (json-encode (list :query "x" :glob name :context_before 1))) nil))
-                     (reply (json-parse-string wire :object-type 'plist))
-                     (file (aref (plist-get (plist-get reply :result) :files) 0)))
-                (should (eq (plist-get reply :ok) t)) (should (= (string-bytes wire) cap))
-                (should (eq (plist-get file :visiting_buffer) t)) (should (eq (plist-get file :visiting_buffer_modified) t))
-                (should (equal (plist-get file :matches) [(:line 1 :char_offset 0 :match "x" :context "x")]))))))))))
+    (let* ((ende-project-root-directory root) (directory (ende-project-normalize-root root))
+           (ignore-case (not (file-name-case-insensitive-p directory))))
+      (with-temp-buffer
+        ;; Only the dispatcher keys names this way; the completion runs in another buffer.
+        (setq-local file-name-handler-alist
+                    (cons (cons (concat (regexp-quote directory) "\\'") 'ende-test--root-case-handler)
+                          file-name-handler-alist))
+        (cl-letf (((get 'ende-test--root-case-handler 'operations) '(file-name-case-insensitive-p))
+                  ((symbol-function 'ende-test--root-case-handler) (lambda (_operation _path) ignore-case)))
+          ;; Check both the per-file and one-character floors, and a roomier response.
+          (pcase-dolist (`(,name ,cap) '(("AA" 308) ("Z" 307) ("BB" 420)))
+            (let ((path (expand-file-name name root)) (ende-tools-max-browse-output-bytes cap) wire)
+              (write-region "x" nil path nil 'silent)
+              (let ((buffer (find-file-noselect path)))
+                (with-current-buffer buffer (erase-buffer) (insert "unsaved only"))
+                (ende-tools-call-async
+                 (list :id "flags" :name "search_project"
+                       :arguments (json-encode (list :query "x" :glob name :context_before 1)))
+                 nil (lambda (value) (setq wire value)))
+                (with-current-buffer buffer (set-buffer-modified-p nil)))
+              (with-temp-buffer (ende-test--wait-for (lambda () wire)))
+              (let ((reply (json-parse-string wire :object-type 'plist)))
+                (should (eq (plist-get reply :ok) t))
+                (when (< cap 420) (should (= (string-bytes wire) cap)))
+                (let ((file (aref (plist-get (plist-get reply :result) :files) 0)))
+                  (should (eq (plist-get file :visiting_buffer) t)) (should (eq (plist-get file :visiting_buffer_modified) t))
+                  (should (equal (plist-get file :matches) [(:line 1 :char_offset 0 :match "x" :context "x")])))))))))))
+
+(ert-deftest ende-test/search-group-floor-is-independent-of-excluded-visits ()
+  (ende-test--with-project (root)
+    (let ((ende-tools-max-browse-output-bytes 307) (ende-project-excluded-path-patterns '("^hidden$"))
+          (path (expand-file-name "hidden" root)))
+      (write-region "x" nil path nil 'silent)
+      (dolist (dirty '(nil t))
+        (with-current-buffer (find-file-noselect path) (set-buffer-modified-p dirty))
+        (should (equal (ende-test--tool-result 'search_project '(:query "x" :context_before 1) root)
+                       '(:files [] :files_inspected 0 :truncated nil)))))))
 
 (ert-deftest ende-test/search-floors-count-multibyte-literals-and-shorter-case-equivalents ()
   (ende-test--with-project (root)

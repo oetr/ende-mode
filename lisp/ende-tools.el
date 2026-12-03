@@ -999,28 +999,28 @@ IGNORE-CASE describes its filesystem.  This map grants no file access."
                           (unless (gethash key visits) (puthash key (ende-tools--visit-state buffer) visits)))))
     visits))
 
-(defun ende-tools--project-result (tool result root excluded-path-patterns &optional visits)
-  "Add host visiting metadata to TOOL's disk RESULT.
-For search, use the same VISITS snapshot as the worker's byte budget."
-  (let ((info (eq tool 'project_info))
-        (files (plist-get result :files)))
-    (if (and (not info) (zerop (length files)))
-        result
-      (let ((ende-project-excluded-path-patterns excluded-path-patterns)
-            (ignore-case (file-name-case-insensitive-p root))
-            (count 0))
-        (if info
-            (progn
-              (ende-tools--map-project-visits
-               root ignore-case (lambda (relative _buffer)
-                                  (unless (ende-project--excluded-p relative) (cl-incf count))))
-              (plist-put result :buffer_count count))
-          (unless visits (setq visits (ende-tools--project-visits root ignore-case)))
-          (seq-doseq (record files)
-            (when (plist-member record :visiting_buffer)
-              (let ((key (ende-tools--visit-key (plist-get record :path) ignore-case)))
-                (ende-tools--visit-fields (gethash key visits) record))))
-          result)))))
+(defun ende-tools--project-result (context result)
+  "Add live visiting metadata to a listing or project summary RESULT for CONTEXT.
+Search groups already carry the visiting flags used for the worker's byte budget."
+  (let ((root (plist-get context :root)) (ignore-case (plist-get context :ignore-case))
+        (case-fold-search (plist-get context :case-fold)))
+    (pcase (plist-get context :tool)
+      ('project_info
+       (let ((count 0) (ende-project-excluded-path-patterns (plist-get context :excluded)))
+         (ende-tools--map-project-visits
+          root ignore-case (lambda (relative _buffer)
+                             (unless (ende-project--excluded-p relative) (cl-incf count))))
+         (plist-put result :buffer_count count)))
+      ('list_project_files
+       (let ((files (plist-get result :files)))
+         (unless (zerop (length files))
+           (let ((visits (ende-tools--project-visits root ignore-case)))
+             (seq-doseq (record files)
+               (when (plist-member record :visiting_buffer)
+                 (let ((key (ende-tools--visit-key (plist-get record :path) ignore-case)))
+                   (ende-tools--visit-fields (gethash key visits) record)))))))
+       result)
+      (_ result))))
 
 (defun ende-tools--project-cache-snapshot (cache context)
   "Return bounded CACHE decisions relevant to CONTEXT's tool and selector."
@@ -1081,7 +1081,6 @@ For search, use the same VISITS snapshot as the worker's byte budget."
   "Run disk FUNCTION with prepared policy, returning live metadata via CALLBACK.
 Only an exact single-file listing is local; traversal uses a cancellable worker."
   (let* ((tool ende-tools--access-tool)
-         (excluded-path-patterns ende-project-excluded-path-patterns)
          (context (ende-tools--prepare-project-context arguments root))
          (cache (or ende-tools--project-cache (ende-project-cache-create)))
          (commit ende-tools--commit-project-cache))
@@ -1100,9 +1099,7 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
                             (when commit
                               (funcall commit (plist-get value :context-key)
                                        (ende-tools--expand-project-memo context (plist-get value :cache-delta))))
-                            (let ((case-fold-search (plist-get context :case-fold)))
-                              (list :value (ende-tools--project-result tool (plist-get value :result)
-                                                                       root excluded-path-patterns (plist-get context :visits)))))
+                            (list :value (ende-tools--project-result context (plist-get value :result))))
                         ((error quit) (list :error (error-message-string caught))))))
                  (funcall callback (plist-get reply :value) (plist-get reply :error))))))
         (if (and (eq tool 'list_project_files) (plist-get context :literal))
@@ -1521,10 +1518,10 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
          ;; A host that has not reloaded yet sends no visiting snapshot.
          (visits (or (plist-get ende-tools--project-context :visits) (make-hash-table :test #'equal)))
          (ignore-case (plist-get ende-tools--project-context :ignore-case))
-         ;; true/true is one byte shorter than false/null or true/false.
-         (min-state (cl-loop for state being the hash-values of visits thereis (and (eq state 'modified) state)))
+         ;; true/true is the shortest possible shell.  An excluded visit
+         ;; must not affect the decision to start traversal.
          (min-group (+ min-hit (ende-tools--browse-json-bytes
-                                (ende-tools--search-group "a" sizing-version min-state))))
+                                (ende-tools--search-group "a" sizing-version 'modified))))
          (count 0) (inspected 0) (next-digit 10) files omitted)
     ;; Validate the regexp before opening project files.
     (string-match-p regexp "")
