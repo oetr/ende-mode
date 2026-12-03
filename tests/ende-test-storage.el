@@ -1,0 +1,16 @@
+;;; ende-test-storage.el --- Private archive for ERT -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Commentary:
+;; Install before loading tests, including fixtures that start worker Emacsen.
+;;; Code:
+
+(defvar ende-dev-database-file)
+(defvar ende-test-storage-directory (make-temp-file "ende-test-storage-" t))
+(setq ende-dev-database-file (expand-file-name "archive.sqlite" ende-test-storage-directory))
+(add-hook 'kill-emacs-hook (lambda () (delete-directory ende-test-storage-directory t)))
+
+(provide 'ende-test-storage)
+;;; ende-test-storage.el ends here

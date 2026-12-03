@@ -31,6 +31,7 @@
 (require 'ert)
 (require 'ende-worker)
 (require 'ende-test-wait)
+(require 'ende-test-storage)
 
 (ert-deftest ende-worker/round-trip-keeps-the-event-loop-free ()
   :tags '(integration)
@@ -47,7 +48,7 @@
                 (ende-worker-run
                  'cl-lib 'eval
                  '((progn (sleep-for 0.05)
-                          (list (emacs-pid) case-fold-search "λ\nquoted \"text\""
+                          (list (emacs-pid) ende-dev-database-file case-fold-search "λ\nquoted \"text\""
                                 (member "/tmp/ende-parent-only-load-path" load-path))))
                  '((case-fold-search . nil))
                  (lambda (result error)
@@ -58,7 +59,8 @@
           (should tick)
           (should-not failure)
           (should-not (= (car value) (emacs-pid)))
-          (should (equal (cdr value) '(nil "λ\nquoted \"text\"" nil))))
+          (should (file-in-directory-p (nth 1 value) ende-test-storage-directory))
+          (should (equal (cdr value) (list ende-dev-database-file nil "λ\nquoted \"text\"" nil))))
       (when cancel (funcall cancel))
       (cancel-timer timer))))
 

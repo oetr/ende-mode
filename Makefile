@@ -146,6 +146,7 @@ test-run:
 	@log=$$(mktemp); \
 	status=0; \
 	ENDE_TEST_LOG="$$log" $(EMACS_BATCH) \
+		-l ./tests/ende-test-storage.el \
 		--eval '(setq auth-sources nil)' \
 		--eval '(setq ende-test-runner--load-start (current-time))' \
 		$(foreach file,$(TEST_FILES),-l $(file)) \

@@ -37,6 +37,7 @@
       (ende-selector-connection-apply))))
 
 (require 'ert)
+(require 'ende-test-storage)
 (require 'cl-lib)
 (require 'ende-test-wait)
 (require 'json)
