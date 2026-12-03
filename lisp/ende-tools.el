@@ -1000,8 +1000,8 @@ IGNORE-CASE describes its filesystem.  This map grants no file access."
     visits))
 
 (defun ende-tools--project-result (context result)
-  "Add live visiting metadata to a listing or project summary RESULT for CONTEXT.
-Search groups already carry the visiting flags used for the worker's byte budget."
+  "Add visiting metadata to CONTEXT's listing or project summary RESULT.
+Search groups already carry the flags used for their byte budget."
   (let ((root (plist-get context :root)) (ignore-case (plist-get context :ignore-case))
         (case-fold-search (plist-get context :case-fold)))
     (pcase (plist-get context :tool)
