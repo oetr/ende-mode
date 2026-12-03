@@ -952,7 +952,7 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
                                                   most-positive-fixnum)))
          (expected (ende-tools--argument arguments "expected_version")))
     (cl-labels ((metadata (version)
-                  (when (and expected (not (equal version expected)))
+                  (unless (or (null expected) (equal expected "") (equal expected version))
                     (error "Source changed since the requested version"))
                   (append (list :path (or (plist-get source :public-path) (plist-get source :relative))
                                 :source_kind (if disk "file" "buffer") :source_version version)
@@ -3069,7 +3069,7 @@ process-group cancellation function with the active Ende job."
     (:char_count . ((:type . "integer") (:minimum . 1)
                     (:description . "Optional smaller character window, including newlines.")))
     (:expected_version . ((:type . "string")
-                          (:description . "Optional source change guard. Pass next_position's fields to continue.")))))
+                          (:description . "Omit or pass \"\" to read the current source. Use a returned source_version to guard against changes, or pass next_position's fields to continue.")))))
 
 (defconst ende-tools--listing-properties
   `((:start_index . ((:type . "integer") (:minimum . 0)
