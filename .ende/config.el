@@ -20,9 +20,6 @@
 (tools read-only write-only)
 (set-tool-resources read-only write-only :resources project)
 
-(resource org (include "*.org"))
-(add-tool-resources read-only :resources org)
-
 (tools run_host_command)
 (restrict-host-commands 
  "git"
@@ -64,18 +61,7 @@
 	      (set-tool-resources web_fetch :resources internet)
 	      )
 
-
-
-
-(agent-config org-reader
-	      (models ("gpt-6.2-astra" :reasoning-effort "max"
-		                       :purpose "Read org-files")
-		                       :provider openai-codex)
-	      (root ".")
-	      (tools read-only)
-	      (set-tool-resources read-only :resources org))
-
-(spawn-agent-config worker org-reader)
+(spawn-agent-config worker)
 
 (tools generate_image)
 
