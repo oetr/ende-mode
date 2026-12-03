@@ -197,6 +197,32 @@
               (should (eq (ende-worker--worker-phase worker) 'starting)))
           (when cancel (funcall cancel)))))))
 
+(ert-deftest ende-worker/filename-questions-are-single-use-and-cancellable ()
+  :tags '(integration)
+  (dolist (warm '(nil t))
+    (dolist (stop '(nil t))
+      (ende-worker-test--with-standby
+        (let* ((standby (when warm (ende-worker-test--ready)))
+               (pid (and standby (process-id (ende-worker--worker-process standby))))
+               (calls 0) questions cancel reply)
+          (ende-worker-run-prewarmed
+           'ende-tools 'eval '((let ((decide (ende-worker-filename-decider)))
+                                 (list (emacs-pid) (funcall decide "/one\n\"漢")
+                                       (funcall decide "/one\n\"漢") (funcall decide "/two")))) nil
+           (lambda (value error) (cl-incf calls) (setq reply (list value error)))
+           (lambda (function) (setq cancel function))
+           (lambda (path) (push path questions)
+             (when stop (funcall cancel))
+             (if (equal path "/two") :handled 'utf-8)))
+          (ende-test--wait-for (lambda () reply) :description "worker filename queries")
+          (should (= calls 1)) (should-not cancel)
+          (if stop
+              (progn (should (equal questions '("/one\n\"漢"))) (should (equal reply '(nil "worker cancelled"))))
+            (should-not (cadr reply))
+            (should (equal (nreverse questions) '("/one\n\"漢" "/two")))
+            (should (equal (cdar reply) '(utf-8 utf-8 :handled)))
+            (when warm (should (= pid (caar reply))))))))))
+
 (ert-deftest ende-worker/immediate-registration-cancels-before-dispatch-once ()
   :tags '(integration)
   (dolist (warm '(nil t))

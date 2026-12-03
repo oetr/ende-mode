@@ -42,7 +42,7 @@
 
 (cl-defstruct (ende-worker--worker (:constructor ende-worker--create))
   process output errors timer phase signature dependencies
-  callback register-cancellation registered)
+  callback register-cancellation registered filename-decider)
 
 (defvar ende-worker--standby nil
   "The sole starting or ready project worker, never an assigned worker.")
@@ -75,6 +75,26 @@
                          (apply function arguments)))))
            ((error quit) (list :error (error-message-string caught))))))
     (princ (ende-worker--print result))))
+
+(defvar ende-worker--filename-channel nil
+  "Non-nil in a batch worker whose host accepts filename questions.")
+
+(defun ende-worker-filename-decider ()
+  "Return a worker-side function asking the host about a canonical filename.
+Keep only the last answer: discovery and the guarded read usually check the
+same path, but a newly resolved target must receive its own decision."
+  (unless ende-worker--filename-channel
+    (error "Reload Ende to supply caller filename decisions to the search worker"))
+  (let (previous decision)
+    (lambda (path)
+      (unless (equal previous path)
+        ;; A question is ? followed by one quoted string, never a host form.
+        ;; Escape non-ASCII too, independently of the batch Emacs's locale.
+        (let ((print-escape-multibyte t) (print-escape-nonascii t))
+          (princ (concat "?" (ende-worker--print (substring-no-properties path)))))
+        (setq decision (read (read-string "")) previous path)
+        (unless (and decision (symbolp decision)) (error "Invalid host filename decision")))
+      decision)))
 
 (defun ende-worker--file-signature (files)
   "Snapshot FILES and symlink targets, ignoring access times changed by loading."
@@ -126,6 +146,7 @@
           (errors (ende-worker--worker-errors worker)))
       (setf (ende-worker--worker-phase worker) 'finished
             (ende-worker--worker-callback worker) nil
+            (ende-worker--worker-filename-decider worker) nil
             (ende-worker--worker-register-cancellation worker) nil
             (ende-worker--worker-registered worker) nil)
       (when (eq worker ende-worker--standby)
@@ -166,6 +187,27 @@
                           (string-trim (buffer-string)))))
              (error (list :error (error-message-string caught))))))
       (ende-worker--finish worker (plist-get reply :value) (plist-get reply :error)))))
+
+(defun ende-worker--filename-filter (worker process text)
+  "Append TEXT for the sentinel, answering filename questions from WORKER.
+The worker waits for each answer on PROCESS before emitting its next frame."
+  (when (eq (ende-worker--worker-phase worker) 'running)
+    (condition-case caught
+        (with-current-buffer (ende-worker--worker-output worker)
+          (goto-char (point-max))
+          (insert text)
+          ;; The final (:value ...) or (:error ...) stays in the output buffer.
+          (when (and (eq (char-after (point-min)) ??) (eq (char-before) ?\n))
+            (goto-char (1+ (point-min)))
+            (unless (eq (char-after) ?\") (error "Invalid worker filename question"))
+            (let ((path (read (current-buffer))))
+              (unless (= (point) (1- (point-max))) (error "Invalid worker filename question"))
+              (erase-buffer)
+              (let ((decision (funcall (ende-worker--worker-filename-decider worker) path)))
+                (unless (and decision (symbolp decision)) (error "Invalid host filename decision"))
+                (when (eq (ende-worker--worker-phase worker) 'running)
+                  (process-send-string process (ende-worker--print decision)))))))
+      ((error quit) (ende-worker--finish worker nil (error-message-string caught))))))
 
 (defun ende-worker--ready-filter (worker process text)
   "Accept only a complete readiness handshake from WORKER's PROCESS in TEXT."
@@ -261,12 +303,13 @@ Startup failure or expiry never schedules a replacement."
       worker))))
 
 (defun ende-worker--run
-    (library function arguments bindings callback register-cancellation &optional worker)
+    (library function arguments bindings callback register-cancellation &optional worker filename-decider)
   "Dispatch one request to WORKER, or a new cold worker, using shared cleanup."
   (let* ((worker (or worker (ende-worker--create)))
          (cancel (lambda () (ende-worker--finish worker nil "worker cancelled"))))
     (setf (ende-worker--worker-phase worker) 'running
           (ende-worker--worker-callback worker) callback
+          (ende-worker--worker-filename-decider worker) filename-decider
           (ende-worker--worker-register-cancellation worker) register-cancellation)
     (condition-case caught
         (progn
@@ -277,27 +320,31 @@ Startup failure or expiry never schedules a replacement."
             (funcall register-cancellation cancel))
           (unless (eq (ende-worker--worker-phase worker) 'finished)
             (let ((process (ende-worker--worker-process worker)))
+              (when filename-decider
+                (push '(ende-worker--filename-channel . t) bindings)
+                (set-process-filter process (lambda (proc text) (ende-worker--filename-filter worker proc text))))
               (process-send-string
                process (ende-worker--print (list library function arguments bindings)))
-              (process-send-eof process))))
+              (unless filename-decider (process-send-eof process)))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))
     cancel))
 
 (defun ende-worker-run
-    (library function arguments bindings callback &optional register-cancellation)
+    (library function arguments bindings callback &optional register-cancellation filename-decider)
   "Call FUNCTION with ARGUMENTS and BINDINGS in a clean Emacs loading LIBRARY.
 Always start a cold, single-use process.  CALLBACK receives a value and an
 error.  REGISTER-CANCELLATION receives the cancellation function on startup
-and nil when the worker finishes."
-  (ende-worker--run library function arguments bindings callback register-cancellation))
+and nil when the worker finishes.  Optional FILENAME-DECIDER maps a filename
+to a coding symbol or :handled in the host.  It is never sent to the worker."
+  (ende-worker--run library function arguments bindings callback register-cancellation nil filename-decider))
 
 (defun ende-worker-run-prewarmed
-    (library function arguments bindings callback &optional register-cancellation)
+    (library function arguments bindings callback &optional register-cancellation filename-decider)
   "Like `ende-worker-run', using a ready single-use project standby if possible.
 Only LIBRARY `ende-tools' is eligible; all other libraries stay cold.
 An unready or incompatible standby never delays request dispatch."
   (if (not (eq library 'ende-tools))
-      (ende-worker-run library function arguments bindings callback register-cancellation)
+      (ende-worker-run library function arguments bindings callback register-cancellation filename-decider)
     (let* ((generation ende-worker--generation)
            (worker (ende-worker--checkout))
            (cancel
@@ -307,7 +354,7 @@ An unready or incompatible standby never delays request dispatch."
                (when (and (not worker) (= generation ende-worker--generation))
                  (ende-worker-prewarm))
                (funcall callback value error))
-             register-cancellation worker)))
+             register-cancellation worker filename-decider)))
       (when (and worker (= generation ende-worker--generation))
         (ende-worker-prewarm))
       cancel)))

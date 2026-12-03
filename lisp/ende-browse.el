@@ -115,7 +115,7 @@ relay only echoes bytes; it never opens the file or collects its contents."
       (if (integerp eol) (coding-system-change-eol-conversion base eol) base))))
 
 (defun ende-browse-file-codings ()
-  "Return data-only filename coding hints suitable for a browsing worker.
+  "Return the caller's filename rules with data-only coding hints.
 Do not invoke detectors that may themselves open or inspect an entire file."
   (cl-loop for (regexp . value) in file-coding-system-alist
            for coding = (ende-browse-canonical-coding (if (consp value) (car value) value))
@@ -136,107 +136,83 @@ Do not invoke detectors that may themselves open or inspect an entire file."
                                        when value append (list key value)))))))
 
 (defun ende-browse-worker-bindings (&optional write-coding)
-  "Capture browsing settings as worker data, including WRITE-CODING if needed."
+  "Capture decoder settings for a worker, including WRITE-CODING if needed.
+Filename matching is host-only; no regexps, tables or handlers travel."
   (let* ((codings (ende-browse-file-codings))
          (read (ende-browse-canonical-coding coding-system-for-read))
          (write (ende-browse-canonical-coding write-coding))
          (priorities (mapcar #'ende-browse-canonical-coding (coding-system-priority-list)))
          (names (delq nil (delete-dups (append (list read write) (mapcar #'cdr codings) priorities nil)))))
-    (list (cons 'ende-browse--worker-rules
-                (list :codings codings :read read :write write :priorities priorities
-                      :definitions (delq nil (mapcar #'ende-browse--coding-definition names))
-                      :syntax (unless (eq (syntax-table) (standard-syntax-table)) (syntax-table))
-                      :case (unless (eq (current-case-table) (standard-case-table)) (current-case-table))
-                      :category (unless (eq (category-table) (standard-category-table)) (category-table))
-                      :fold case-fold-search :spaces search-spaces-regexp
-                      ;; Send the active content rules, never the handler functions.
-                      :handlers (cl-loop for (re . handler) in file-name-handler-alist
-                                         for ops = (and (symbolp handler) (get handler 'operations))
-                                         when (and (stringp re) handler (or (null ops) (memq 'insert-file-contents ops))
-                                                   (not (and (eq inhibit-file-name-operation 'insert-file-contents)
-                                                             (memq handler inhibit-file-name-handlers))))
-                                         collect (cons re t)))))))
+    (list (cons 'ende-browse--worker-settings
+                (list :write write :priorities priorities
+                      :definitions (delq nil (mapcar #'ende-browse--coding-definition names)))))))
 
-(defvar ende-browse--worker-rules nil
-  "Host filename rules and their matching environment for a browsing worker.")
+(defvar ende-browse--worker-settings nil
+  "Decoder settings sent by the host for one browsing request.")
 
-;; On-disk workers can be newer than the running Emacs that starts them.
-(defvar ende-browse--worker-priorities nil)
-(defvar ende-browse--host-handlers nil)
+(defvar ende-browse--filename-decider nil
+  "When non-nil, ask this function instead of matching filenames locally.")
 
-(defun ende-browse--legacy-worker-rules ()
-  "Recover file rules from a pre-snapshot request, or request a host reload."
-  (when ende-browse--worker-priorities
-    ;; Such a host sent the regexps but not the tables that these constructs
-    ;; need.  It also did not send definitions for its own coding systems;
-    ;; `ende-browse--require-coding' will reject those if actually selected.
-    (when (cl-some (lambda (rule)
-                     (string-match-p (rx (or (seq "\\" (any "wWsSbBcC<>_"))
-                                             "[:word:]" "[:space:]" " ")) (car rule)))
-                   (append file-coding-system-alist ende-browse--host-handlers))
-      (error "Reload Ende to send caller-local browsing filename rules to the worker"))
-    (list :codings file-coding-system-alist :read coding-system-for-read :write coding-system-for-write
-          :priorities ende-browse--worker-priorities :handlers ende-browse--host-handlers :fold case-fold-search)))
-
-(defvar ende-browse--rule-buffer nil
-  "Worker buffer used only for matching the host's browsing filename rules.")
-
-(defun ende-browse--require-coding (coding)
+(defun ende-browse-require-coding (coding)
   "Return CODING, restoring its host definition in the worker if necessary."
   (unless (coding-system-p coding)
-    (when-let* ((definition (assq coding (plist-get ende-browse--worker-rules :definitions))))
+    (when-let* ((definition (assq coding (plist-get ende-browse--worker-settings :definitions))))
       ;; A referenced charset may itself exist only in the host.  Never
       ;; silently turn this hint into automatic detection or a different EOL.
       (ignore-errors (apply #'define-coding-system (cadr definition) "Host browsing coding." (cddr definition))))
     (unless (coding-system-p coding) (error "Unsupported host coding system in browsing worker: %s" coding)))
   coding)
 
+(defun ende-browse--match-filename (path read-coding codings)
+  "Classify PATH by the caller's content handlers, READ-CODING and CODINGS.
+Only match the name; never invoke a handler or a coding detector."
+  (if (find-file-name-handler path 'insert-file-contents) :handled
+    (or read-coding (assoc-default path codings #'string-match-p) 'undecided)))
+
+(defun ende-browse-host-filename-decider ()
+  "Capture the caller's matching context for asynchronous filename questions."
+  (let* ((caller (current-buffer))
+         (syntax (syntax-table)) (case-map (current-case-table)) (categories (category-table))
+         (variables '(case-fold-search search-spaces-regexp char-script-table
+                      word-combining-categories word-separating-categories
+                      file-name-handler-alist inhibit-file-name-operation inhibit-file-name-handlers))
+         (values (mapcar #'symbol-value variables))
+         (read-coding (ende-browse-canonical-coding coding-system-for-read))
+         (codings (ende-browse-file-codings)))
+    (lambda (path)
+      (with-current-buffer caller
+        ;; Dynamic bindings at dispatch may already have unwound.  Keep the
+        ;; actual host tables, including changes to the standard tables.
+        (with-syntax-table syntax
+          (with-case-table case-map
+            (with-category-table categories
+              (cl-progv variables values (ende-browse--match-filename path read-coding codings)))))))))
+
 (defun ende-browse-handled-file-p (path)
   "Return non-nil if browsing PATH could invoke a content handler."
-  (if (not ende-browse--rule-buffer) (find-file-name-handler path 'insert-file-contents)
-    (with-current-buffer ende-browse--rule-buffer
-      (let ((file-name-handler-alist (plist-get ende-browse--worker-rules :handlers)))
-        (find-file-name-handler path 'insert-file-contents)))))
+  (if ende-browse--filename-decider (eq (funcall ende-browse--filename-decider path) :handled)
+    (find-file-name-handler path 'insert-file-contents)))
 
-(defun ende-browse-assert-plain-file (path)
-  "Reject PATH if a handler could transform unbounded content before slicing."
-  (when (ende-browse-handled-file-p path)
-    (error "Unsupported file content handler for %s" path)))
-
-(defun ende-browse--plain-file-coding (path)
-  "Check that PATH is plain and resolve its coding hint, or `undecided'."
-  (ende-browse-assert-plain-file path)
-  (with-current-buffer (or ende-browse--rule-buffer (current-buffer))
-    (ende-browse--require-coding
-     (or (if ende-browse--rule-buffer (plist-get ende-browse--worker-rules :read)
-           (ende-browse-canonical-coding coding-system-for-read))
-         (assoc-default path (if ende-browse--rule-buffer (plist-get ende-browse--worker-rules :codings)
-                               (ende-browse-file-codings)) #'string-match-p)
-         'undecided))))
+(defun ende-browse-plain-file-coding (path)
+  "Reject a handled PATH, otherwise return its usable coding hint."
+  (let ((decision (if ende-browse--filename-decider (funcall ende-browse--filename-decider path)
+                    (ende-browse--match-filename path (ende-browse-canonical-coding coding-system-for-read)
+                                                 (ende-browse-file-codings)))))
+    (when (eq decision :handled) (error "Unsupported file content handler for %s" path))
+    (ende-browse-require-coding decision)))
 
 (cl-defmacro ende-browse-with-file-buffer ((coding path) &body body)
   "Check plain PATH and bind CODING before running BODY in a temporary buffer."
   (declare (indent 1) (debug ((symbolp form) body)))
-  `(let ((,coding (ende-browse--plain-file-coding ,path)))
+  `(let ((,coding (ende-browse-plain-file-coding ,path)))
      (with-temp-buffer ,@body)))
 
 (defun ende-browse-call-with-worker-settings (function &rest arguments)
   "Call FUNCTION with ARGUMENTS under the captured browsing settings."
-  (let ((ende-browse--worker-rules (or ende-browse--worker-rules (ende-browse--legacy-worker-rules)))
-        (caller (current-buffer)))
-    (if (not ende-browse--worker-rules) (apply function arguments)
-      (with-temp-buffer
-        (when-let* ((table (plist-get ende-browse--worker-rules :syntax))) (set-syntax-table table))
-        (when-let* ((table (plist-get ende-browse--worker-rules :case))) (set-case-table table))
-        (when-let* ((table (plist-get ende-browse--worker-rules :category))) (set-category-table table))
-        (setq-local case-fold-search (plist-get ende-browse--worker-rules :fold)
-                    search-spaces-regexp (plist-get ende-browse--worker-rules :spaces))
-        (let ((ende-browse--rule-buffer (current-buffer)))
-          ;; Do not change the tables used for path authorization or text search.
-          (with-current-buffer caller
-            (let ((coding-system-for-write (ende-browse--require-coding (plist-get ende-browse--worker-rules :write)))
-                  (priorities (mapcar #'ende-browse--require-coding (plist-get ende-browse--worker-rules :priorities))))
-              (with-coding-priority priorities (apply function arguments)))))))))
+  (if (not ende-browse--worker-settings) (apply function arguments)
+    (let ((coding-system-for-write (ende-browse-require-coding (plist-get ende-browse--worker-settings :write)))
+          (priorities (mapcar #'ende-browse-require-coding (plist-get ende-browse--worker-settings :priorities))))
+      (with-coding-priority priorities (apply function arguments)))))
 
 (defun ende-browse--sample-coding (bytes final hint)
   "Choose a character coding from HINT, a BOM or the first block BYTES.
@@ -354,12 +330,12 @@ Whole-file Emacs autodetection can revise a coding or EOL decision based
 on later bytes.  Positions must use the same decoding as an early window."
   (ende-browse--map-text path size coding (lambda (text) (insert (ende-browse-unicode-text text)) t)))
 
-(defun ende-browse-count-lines (path size)
-  "Count content lines in PATH of byte SIZE using the browsing decoder.
+(defun ende-browse-count-lines (path size coding)
+  "Count content lines in plain PATH of byte SIZE using browsing hint CODING.
 A final LF makes the following position addressable, not a content line."
   (let ((lines 0) last)
     (ende-browse--map-text
-     path size (ende-browse--plain-file-coding path)
+     path size coding
      (lambda (text)
        (unless (string-empty-p text)
          (cl-incf lines (cl-count ?\n text))

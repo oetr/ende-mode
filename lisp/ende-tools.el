@@ -1060,6 +1060,8 @@ For search, use the same VISITS snapshot as the worker's byte budget."
 (defun ende-tools--project-worker (function request)
   "Run project FUNCTION with a prepared policy and bounded positive memo."
   (let* ((ende-tools--project-context (plist-get request :context))
+         (ende-browse--filename-decider (when (eq function #'ende-tools--search-project)
+                                          (ende-worker-filename-decider)))
          (key (plist-get ende-tools--project-context :key))
          (ende-tools--project-cache (ende-project-cache-create :context-key key))
          (ende-tools--project-cache-delta nil)
@@ -1118,7 +1120,8 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
                       (mapcar (lambda (variable) (cons variable (symbol-value variable)))
                               '(ende-tools-max-search-files ende-tools-max-search-results
                                 ende-tools-max-search-context-lines)))))
-           #'finish ende-tools--register-cancellation-function))))))
+           #'finish ende-tools--register-cancellation-function
+           (when (eq tool 'search_project) (ende-browse-host-filename-decider))))))))
 
 (defun ende-tools--prepare-project-context (arguments root)
   "Prepare the current project read operation's policy and selector."
@@ -1285,18 +1288,21 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
        (ende-project-assert-readable-file (plist-get source :path))
        (ende-tools--file-record source (plist-get source :attributes) details)))))
 
-(defun ende-tools--file-content-metadata (path identity)
-  "In a worker, describe the authorized PATH if it still has IDENTITY.
+(defun ende-tools--file-content-metadata (path identity &optional coding)
+  "In a worker, describe authorized plain PATH if it still has IDENTITY.
 The public digest uses exactly the same decoded snapshot as delete_file;
-line counting uses the bounded browsing decoder."
+line counting uses the bounded browsing decoder with the host's CODING."
+  ;; Pre-reload hosts did not resolve the coding for this path.  Their
+  ;; regexps alone cannot tell us what the caller would have matched.
+  (unless coding (error "Reload Ende to send the caller's filename decision with file_info"))
   (ende-browse-call-with-worker-settings
    #'ende-tools--with-disk-file
    (list :path path :expected-identity identity)
    (lambda (checked attributes)
-     (ende-browse-assert-plain-file checked)
-     (list :digest (ende-tools--snapshot-public-digest
-                    (ende-tools--decode-file-bytes (ende-browse-plain-bytes checked)))
-           :line_count (ende-browse-count-lines checked (file-attribute-size attributes))))))
+     (let ((hint (ende-browse-require-coding coding)))
+       (list :digest (ende-tools--snapshot-public-digest
+                      (ende-tools--decode-file-bytes (ende-browse-plain-bytes checked)))
+             :line_count (ende-browse-count-lines checked (file-attribute-size attributes) hint))))))
 
 (defun ende-tools--file-info (arguments root callback)
   "Return authorized disk stats via CALLBACK, reading only on explicit opt-in."
@@ -1304,11 +1310,11 @@ line counting uses the bounded browsing decoder."
          (attributes (file-attributes path)) (record (ende-tools--file-record source attributes t)))
     (if (not (eq (ende-tools--argument arguments "include_content_metadata") t))
         (funcall callback record nil)
-      ;; Pass only the already authorized canonical name and capture identity.
+      ;; Match the authorized canonical name here, before dispatch.
       ;; `ende-tools--with-disk-file' fails closed on a retargeted path.
-      (ende-browse-assert-plain-file path)
       (ende-worker-run
-       'ende-tools #'ende-tools--file-content-metadata (list path (ende-tools--file-identity attributes))
+       'ende-tools #'ende-tools--file-content-metadata
+       (list path (ende-tools--file-identity attributes) (ende-browse-plain-file-coding path))
        (ende-browse-worker-bindings coding-system-for-write)
        (lambda (value error) (funcall callback (unless error (append record value)) error))
        ende-tools--register-cancellation-function))))

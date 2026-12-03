@@ -2022,40 +2022,86 @@
     (let ((coding-system-for-write 'binary))
       (dolist (name '("plain@.txt" "handled@.txt"))
         (write-region (unibyte-string #xc3 #xa9 ?X) nil (expand-file-name name root) nil 'silent)))
-    (with-temp-buffer
-      (set-syntax-table (copy-syntax-table))
-      (modify-syntax-entry ?@ "w")
-      (setq-local file-coding-system-alist '(("/plain\\sw\\.txt\\'" . iso-latin-1))
-                  file-name-handler-alist (cons '("/handled\\sw\\.txt\\'" . jka-compr-handler) file-name-handler-alist))
-      (ende-test--check-versioned-hit root "plain@.txt" "X" 1 2)
-      (should (string-match-p "Unsupported file content handler"
-                              (plist-get (ende-test--tool-call 'read_file '(:path "handled@.txt") root) :error)))
-      (let ((result (ende-test--tool-result 'search_project '(:query "X") root)))
-        (should (= (plist-get result :files_inspected) 1))
-        (should (equal (mapcar (lambda (f) (plist-get f :path)) (plist-get result :files)) '("plain@.txt")))))))
+    (dolist (table (list (copy-syntax-table) (standard-syntax-table)))
+      (let ((saved (aref table ?@)))
+        (unwind-protect
+            (with-temp-buffer
+              (set-syntax-table table)
+              (modify-syntax-entry ?@ "w")
+              (setq-local file-coding-system-alist '(("/plain\\sw\\.txt\\'" . iso-latin-1))
+                          file-name-handler-alist (cons '("/handled\\sw\\.txt\\'" . jka-compr-handler)
+                                                        file-name-handler-alist))
+              (ende-test--check-versioned-hit root "plain@.txt" "X" 1 2)
+              (should (string-match-p "Unsupported file content handler"
+                                      (plist-get (ende-test--tool-call 'read_file '(:path "handled@.txt") root) :error)))
+              (let ((result (ende-test--tool-result 'search_project '(:query "X") root)))
+                (should (= (plist-get result :files_inspected) 1))
+                (should (equal (mapcar (lambda (f) (plist-get f :path)) (plist-get result :files)) '("plain@.txt")))))
+          (aset table ?@ saved))))))
 
-(ert-deftest ende-test/search-workers-honor-pre-reload-requests-or-ask-for-new-rules ()
+(ert-deftest ende-test/browse-workers-ask-in-caller-word-boundary-context ()
   (ende-test--with-project (root)
-    (let ((coding-system-for-write 'binary) (args '(:query "X")))
-      (dolist (name '("plain" "handled"))
-        (write-region (unibyte-string #xc3 #xa9 ?X) nil (expand-file-name name root) nil 'silent))
-      (let* ((context (ende-tools--prepare-project-context args root))
-             (old (cl-loop for (key value) on context by #'cddr unless (eq key :visits) append (list key value)))
-             (request (list :context old :arguments args :room 0)))
-        (dolist (syntax '(nil t))
-          (let (reply)
-            (ende-worker-run 'ende-tools #'ende-tools--project-worker (list #'ende-tools--search-project request)
-                             (list (cons 'file-coding-system-alist
-                                         (list (cons (if syntax "/plai\\sw\\'" "/plain\\'") 'iso-latin-1)))
-                                   '(ende-browse--host-handlers ("/handled\\'" . t))
-                                   (cons 'ende-browse--worker-priorities (coding-system-priority-list)))
-                             (lambda (value error) (setq reply (list value error))) nil)
-            (ende-test--wait-for (lambda () reply))
-            (if syntax (should (string-match-p "Reload Ende" (cadr reply)))
-              (should-not (cadr reply))
-              (let* ((result (plist-get (car reply) :result)) (file (aref (plist-get result :files) 0)))
-                (should (= (plist-get result :files_inspected) 1)) (should (equal (plist-get file :path) "plain"))
-                (should (= (plist-get (aref (plist-get file :matches) 0) :char_offset) 2))))))))))
+    (let ((coding-system-for-write 'binary))
+      (dolist (name '("plain漢あ" "handled漢あ"))
+        (write-region (unibyte-string #xc3 #xa9 ?X ?\r ?Y ?\n ?Z) nil (expand-file-name name root) nil 'silent)))
+    (with-temp-buffer
+      (setq-local word-combining-categories nil)
+      (let ((codings '(("/plain漢\\bあ\\'" . iso-latin-1-mac)))
+            (handlers (cons '("/handled漢\\bあ\\'" . ende-test--content-handler) file-name-handler-alist))
+            reply)
+        (cl-letf (((get 'ende-test--content-handler 'operations) '(insert-file-contents))
+                  ((symbol-function 'ende-test--content-handler) (lambda (&rest _) (ert-fail "Invoked content handler"))))
+          ;; The filter runs after the rules unwind, with a different current buffer.
+          (let ((file-coding-system-alist codings) (file-name-handler-alist handlers))
+            (ende-tool-call-async 'search_project '(:query "X") root nil (lambda (value) (setq reply value))))
+          (with-temp-buffer (ende-test--wait-for (lambda () reply)))
+          (should (plist-get reply :ok))
+          (let* ((file-coding-system-alist codings) (file-name-handler-alist handlers)
+                 (result (plist-get reply :result)) (file (aref (plist-get result :files) 0))
+                 (hit (aref (plist-get file :matches) 0)) (version (plist-get file :source_version)))
+            (should (= (plist-get result :files_inspected) 1)) (should (= (length (plist-get result :files)) 1))
+            (should (equal (plist-get file :path) "plain漢あ")) (should (stringp version))
+            (should (= (plist-get hit :line) 1)) (should (= (plist-get hit :char_offset) 2))
+            (should (equal (plist-get (ende-test--tool-result
+                                       'read_file (list :path "plain漢あ" :expected_version version
+                                                        :start_line 1 :char_offset (plist-get hit :char_offset)
+                                                        :char_count 1) root) :content) "X"))
+            (should (= (plist-get (ende-test--tool-result
+                                   'file_info '(:path "plain漢あ" :include_content_metadata t) root) :line_count) 3))
+            (should (string-match-p "Unsupported file content handler"
+                                    (plist-get (ende-test--tool-call
+                                                'file_info '(:path "handled漢あ" :include_content_metadata t) root)
+                                               :error)))))))))
+
+(ert-deftest ende-test/browse-workers-require-pre-reload-hosts-to-send-decisions-only-for-content ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "plain" root)) (args '(:query "X"))
+          ;; Even an ordinary literal regexp depends on the caller's case table.
+          (rules '(("/PLAIN\\'" . iso-latin-1))) (priorities (coding-system-priority-list)))
+      (write-region "X" nil path nil 'silent)
+      (cl-labels ((run (function arguments bindings)
+                    (let (reply)
+                      (ende-worker-run 'ende-tools function arguments bindings
+                                       (lambda (value error) (setq reply (list value error))))
+                      (ende-test--wait-for (lambda () reply)) reply))
+                  (request (tool arguments)
+                    (let* ((ende-tools--access-tool tool) (context (ende-tools--prepare-project-context arguments root)))
+                      (list :context (cl-loop for (key value) on context by #'cddr unless (eq key :visits)
+                                              append (list key value)) :arguments arguments :room 0))))
+        (dolist (bindings (list ;; 536703b host: no table snapshot or decision channel.
+                           (list (cons 'file-coding-system-alist rules) '(ende-browse--host-handlers)
+                                 (cons 'ende-browse--worker-priorities priorities) '(coding-system-for-read))
+                           ;; Older snapshot protocol: matching was still done in the worker.
+                           (list (cons 'ende-browse--worker-rules (list :codings rules :priorities priorities :fold t)))))
+          (dolist (reply (list (run #'ende-tools--project-worker
+                                    (list #'ende-tools--search-project (request 'search_project args)) bindings)
+                               (run #'ende-tools--file-content-metadata
+                                    (list path (ende-tools--file-identity (file-attributes path))) bindings)))
+            (should-not (car reply)) (should (string-match-p "Reload Ende" (cadr reply)))))
+        (pcase-let ((`(,value ,failure) (run #'ende-tools--project-worker
+                                             (list #'ende-tools--list-project-files (request 'list_project_files nil)) nil)))
+          (should-not failure)
+          (should (equal (plist-get (aref (plist-get (plist-get value :result) :files) 0) :path) "plain")))))))
 
 (ert-deftest ende-test/disk-search-and-window-freeze-the-same-coding-and-newlines ()
   (ende-test--with-project (root)
@@ -2389,10 +2435,10 @@
               (should (= ende-project-cache-limit (hash-table-count allowed)))
               (let ((run (symbol-function 'ende-worker-run-prewarmed)))
                 (cl-letf (((symbol-function 'ende-worker-run-prewarmed)
-                           (lambda (library function arguments bindings callback &optional register)
+                           (lambda (library function arguments bindings callback &optional register decider)
                              (should (= 1 (length (plist-get (cadr arguments) :memo))))
                              (should (= 0 (plist-get (cadr arguments) :room)))
-                             (funcall run library function arguments bindings callback register))))
+                             (funcall run library function arguments bindings callback register decider))))
                   (should (= 1 (length (plist-get
                                         (search-files job configuration "first.el") :files))))))
               (should (= 3 (length (plist-get (search-files job configuration) :files))))
@@ -2407,7 +2453,7 @@
              (ende-agent--project-caches (make-hash-table :test #'eq :weakness 'key))
              pending cache key)
         (cl-letf (((symbol-function 'ende-worker-run-prewarmed)
-                   (lambda (_library _function _arguments _bindings callback &optional _register)
+                   (lambda (_library _function _arguments _bindings callback &optional _register _decider)
                      (setq pending callback))))
           (ende-agent--execute-tool
            job (list :id "stale" :name "search_project"
