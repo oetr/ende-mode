@@ -13,6 +13,8 @@
 (require 'ende-lock-test-helpers)
 (require 'ende-test-wait)
 (require 'ende-chat-test-helpers)
+(require 'ende-test-http)
+(require 'ende-artifact-test)
 
 (defmacro ende-recorder-test--with-archive (&rest body)
   (declare (indent 0) (debug t))
@@ -129,6 +131,84 @@
       (should (cl-some (lambda (text) (string-match-p "Activity recording incomplete.*injected record failure" text)) warnings))
       (should (equal (ende-recorder-test--rows "SELECT finished,status FROM attempts") '((nil nil))))
       (should (equal (ende-recorder-test--rows "SELECT finished,status FROM runs") '((nil nil)))))))
+
+(defun ende-recorder-test--call (messages profile)
+  "Run the actual provider and return (RESULT . ERROR)."
+  (let ((ende-provider-discovery-enabled nil) outcome)
+    (ende-llm-default messages
+                      (list :on-done (lambda (value) (setq outcome (cons value nil)))
+                            :on-error (lambda (value) (setq outcome (cons nil value))))
+                      profile)
+    (ende-test--wait-for (lambda () outcome))))
+
+(ert-deftest ende-recorder/loopback-http-application-bytes ()
+  :tags '(integration)
+  (ende-recorder-test--with-archive
+    (let* ((body (encode-coding-string
+                  (concat "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"native λ\"}}]}\r\n\r\n"
+                          "data: {\"choices\":[{\"delta\":{\"content\":\"<think>display</think>résultat\"}}]}\r\n\r\n"
+                          "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\r\n\r\ndata: [DONE]\r\n\r\n")
+                  'utf-8-unix))
+           (server (ende-test--web-http-server
+                    (list (cons "/chat" (concat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                                "Set-Cookie: session=not-archived-cookie\r\n"
+                                                (format "Content-Length: %d\r\n\r\n" (length body)) body)))
+                    nil nil t))
+           (profile (list :name 'fixture :api 'openai-chat-completions :auth-method 'none
+                          :model "vision" :image-input t :temperature 0.2
+                          :url (format "http://127.0.0.1:%s/chat" (plist-get server :port))
+                          :controls '((:temperature :path ("temperature")))
+                          :request-headers '("X-Test: not-archived-header")))
+           (path (expand-file-name "original.png" dir))
+           (coding-system-for-write 'no-conversion)
+           (_ (write-region ende-artifact-test-png nil path nil 'silent))
+           (source (ende-artifact-file-part path 1))
+           (messages '(("system" . "Unicode λ") ("user" . "Cookie: application payload")))
+           (image-messages (append messages (list (list :role "user" :content (list source))))))
+      (unwind-protect
+          (progn
+            (dolist (input (list messages image-messages))
+              (let* ((outcome (ende-recorder-test--call input profile))
+                     (result (car outcome)))
+                (should-not (cdr outcome))
+                (should (equal (plist-get result :content) "résultat"))
+                (should (equal (plist-get result :reasoning-content) "native λ"))
+                (should (string-search "display" (plist-get result :thinking)))
+                (should (= (plist-get result :tokens) 7))
+                (let* ((request (cdr (car (last (funcall (plist-get server :requests))))))
+                       (split (string-search "\r\n\r\n" request)) (wire (substring request (+ split 4)))
+                       (attempt (caar (ende-recorder-test--rows "SELECT id FROM attempts ORDER BY rowid DESC LIMIT 1")))
+                       (values (vector attempt))
+                       (chunks (ende-recorder-test--rows
+                                "SELECT kind,bytes FROM events JOIN blobs ON hash=payload WHERE attempt=? ORDER BY seq" values))
+                       (settings (read (caar (ende-recorder-test--rows
+                                              "SELECT bytes FROM attempts a JOIN requests r ON r.id=a.request
+                                               JOIN blobs ON hash=settings WHERE a.id=?" values)))))
+                  (should (string-search "not-archived-header" (substring request 0 split)))
+                  (should (string-search "Cookie: application payload" wire))
+                  (should (equal (car chunks) (list "send" wire)))
+                  (should (equal (mapconcat #'cadr (cdr chunks) "") body))
+                  (should (equal (plist-get settings :model) "vision"))
+                  (should (equal (plist-get settings :temperature) 0.2))
+                  (should (ende-protocol-json-equal-p
+                           (mapcar (lambda (row) (read (decode-coding-string (car row) 'utf-8-unix)))
+                                         (ende-recorder-test--rows
+                                          "SELECT bytes FROM attempts a JOIN messages m ON m.request=a.request
+                                           JOIN blobs ON hash=m.payload WHERE a.id=? ORDER BY m.direction,m.ordinal" values))
+                                 (append input (list result)))))))
+            (delete-file path)
+            (should (cdr (ende-recorder-test--call image-messages profile)))
+            (should (= (length (funcall (plist-get server :requests))) 2))
+            (should (equal (ende-recorder-test--rows
+                            "SELECT status,prepared IS NULL,finished>=started,
+                              (SELECT count(*) FROM events WHERE attempt=a.id AND kind='send') FROM attempts a ORDER BY rowid")
+                           '(("succeeded" 0 1 1) ("succeeded" 0 1 1) ("failed" 1 1 0))))
+            (should (equal (ende-recorder-test--rows
+                            "SELECT message,part,media,bytes FROM attachments JOIN blobs ON hash=payload")
+                           (list (list 2 0 "image/png" ende-artifact-test-png))))
+            (should-not (ende-recorder-test--rows
+                         "SELECT hash FROM blobs WHERE instr(bytes, 'not-archived-cookie') OR instr(bytes,'not-archived-header')")))
+        (funcall (plist-get server :stop))))))
 
 (provide 'ende-recorder-test)
 ;;; ende-recorder-test.el ends here
