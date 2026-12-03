@@ -243,7 +243,8 @@ CALLBACK receives the child's final answer and no transcript."
                  :title (substring-no-properties title)
                  :access-policy (ende-provider-config-copy policy)
                  :instruction (list :role (car entry) :task (substring-no-properties task))
-                 :delegated-settlement settlement :prepare #'ende-agent-private-target))
+                 :delegated-settlement settlement :parent-call ende-tools--recording-execution
+                 :prepare #'ende-agent-private-target))
      (ende-job-next-child-path parent))))
 
 (defun ende-agent--terminal-answer (event)
@@ -574,6 +575,7 @@ ordered result slots only through the parent's saved scheduler continuation."
   "Execute CALL, retaining its duration before invoking CALLBACK."
   (let* ((transcript (ende-job-transcript job))
          (entry (and transcript (ende-transcript-tool-call-entry transcript call)))
+         (ende-tools--recording-turn (ende-job-recording-turn job))
          (started (float-time))
          (settled nil)
          (generation (or (ende-job-execution-generation job) 0))
@@ -901,10 +903,13 @@ by the following host capability snapshot."
                           name phase)
                          (ende-agent--execute-tool
                           job call configuration (plist-get callbacks :execute-tool) complete)
-                       (funcall complete
-                                (ende-tools--json-encode-tool-result
-                                 (list :ok nil :tool name
-                                       :error (ende-agent--tool-phase-error name phase))))))
+                       (let* ((failure (ende-agent--tool-phase-error name phase))
+                              (content (ende-tools--json-encode-tool-result (list :ok nil :tool name :error failure)))
+                              (execution (ende-recorder-start-tool (ende-job-recording-turn job)
+                                                                   (ende-tools-call-value call :id) name
+                                                                   (or (ende-tools-call-value call :arguments) ""))))
+                         (ende-recorder-finish-tool execution content failure)
+                         (funcall complete content))))
                    (setq synchronous nil)
                    (when completed
                      (next))))))))

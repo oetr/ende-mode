@@ -131,6 +131,68 @@
                       profile)
     (ende-test--wait-for (lambda () outcome))))
 
+(ert-deftest ende-recorder/tool-executions-belong-to-their-originating-attempt ()
+  (ende-test--reset)
+  (ende-recorder-test--with-archive
+    (let ((ende-llm-function (ende-test--fake-llm nil t))
+          (ende-custom-providers (ende-test--custom-profile 'local :max-concurrency 2 :parallel t))
+          (args "{ \"title\": \"Inspecting λ\", \"status\": \"Private child detail\" }")
+          (spawn (lambda (id) (list :id id :name "spawn_agent" :arguments
+                                    (json-encode `((title . ,id) (task . ,(concat "Task " id))))))))
+      (with-temp-buffer
+        (org-mode)
+        (insert (ende-test--chat-config-block '((tools spawn_agent) (agent-config worker) (spawn-agent-config worker)))
+                "* Question\nDelegate twice.\n")
+        (ende-test--chat-goto "* Question")
+        (let ((job (ende-ask)))
+          (cl-labels ((request (owner n)
+                        (ende-test--wait-for
+                         (lambda () (nth n (cl-remove-if-not
+                                            (lambda (c) (eql (plist-get (plist-get c :options) :job-id) (ende-job-id owner)))
+                                            ende-test--calls)))))
+                      (answer (owner n value) (ende-test--callback (request owner n) :on-done value)))
+            (answer job 0 (list :tool-calls (mapcar spawn '("A" "B"))))
+            (pcase-let ((`(,a ,b) (ende-job-children job)))
+              (should (equal (mapcar #'ende-job-title (list a b)) '("A" "B")))
+              (answer b 0 (list :tool-calls
+                                (list (list :id "x" :name "about_thinking" :arguments args)
+                                      (list :id "y" :name "about_thinking" :arguments args)
+                                      '(:id "z" :name "unavailable" :arguments "{}"))))
+              (let* ((follow (request b 1))
+                     (contents (cl-loop for m in (plist-get follow :messages) when (equal (plist-get m :role) "tool")
+                                        collect (plist-get m :content))))
+                (should (equal (length contents) 3))
+                (should (equal (car contents) (cadr contents)))
+                (ende-test--callback follow :on-done '(:content "B answer"))
+                (answer a 0 '(:content "A answer"))
+                (let* ((follow (request job 1))
+                       (parent-input (plist-get follow :messages)))
+                  (should-not (string-search "Private child detail" (prin1-to-string parent-input)))
+                  (should (equal (cl-loop for m in parent-input when (equal (plist-get m :role) "tool") collect (plist-get m :tool-call-id))
+                                 '("A" "B")))
+                  (ende-test--callback follow :on-done '(:content "Parent answer")))
+                (should (eq (ende-job-state job) 'completed))
+                (should (equal (ende-recorder-test--rows
+                                "SELECT provider_id,r.job FROM runs r JOIN tools t ON r.parent_call=t.id ORDER BY t.finished")
+                               (list (list "B" (ende-job-id b)) (list "A" (ende-job-id a)))))
+                (should (equal (ende-recorder-test--rows
+                                "SELECT r.job,q.ordinal,t.provider_id,t.status,t.finished>=t.started,CAST(o.bytes AS TEXT)
+                                 FROM tools t JOIN attempts a ON t.attempt=a.id JOIN requests q ON q.id=a.request
+                                 JOIN runs r ON r.id=q.run JOIN blobs o ON o.hash=t.result WHERE r.job=? ORDER BY t.rowid"
+                                (vector (ende-job-id b)))
+                               (cl-mapcar (lambda (id status text) (list (ende-job-id b) 1 id status 1 text))
+                                          '("x" "y" "z") '("succeeded" "succeeded" "failed") contents)))
+                (should (equal (ende-recorder-test--rows
+                                "SELECT count(DISTINCT id),count(DISTINCT result),b.bytes,length(b.bytes) FROM tools
+                                 JOIN blobs b ON hash=arguments WHERE name='about_thinking' GROUP BY arguments")
+                               (list (list 2 1 (encode-coding-string args 'utf-8-unix) (string-bytes args)))))
+                (should (equal (caar (ende-recorder-test--rows "SELECT CAST(bytes AS TEXT) FROM tools JOIN blobs ON hash=error"))
+                               (gethash "error" (json-parse-string (nth 2 contents)))))
+                (should (equal (mapcar (lambda (row) (read (car row)))
+                                       (ende-recorder-test--rows
+                                        "SELECT CAST(bytes AS TEXT) FROM events JOIN blobs ON hash=payload WHERE kind='progress' ORDER BY seq"))
+                               (make-list 2 '("Inspecting λ" "Private child detail"))))))))))))
+
 (ert-deftest ende-recorder/loopback-http-application-bytes ()
   :tags '(integration)
   (ende-recorder-test--with-archive

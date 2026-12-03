@@ -115,9 +115,9 @@
   "Return the published retained job with ID."
   (gethash id ende--retained-jobs))
 
-(defun ende--retain-published-job (job)
+(defun ende--retain-published-job (job &optional parent-call)
   "Register successfully published JOB in its family's display history."
-  (ende-job-ensure-recording job)
+  (ende-job-ensure-recording job parent-call)
   (let ((family (ende-job-family job)))
     (setf (ende-job-family-members family)
           (nconc (ende-job-family-members family) (list job)))
@@ -1029,7 +1029,7 @@ scheduler callbacks are permitted to observe the child."
                 (ende-job-children parent)
                 (append (ende-job-children parent) (list job)))
           (ende--queue-insert-family-member job)
-          (ende--retain-published-job job)
+          (ende--retain-published-job job (plist-get (cdr request) :parent-call))
           (ende-job-emit-event
            job (list :type :queued
                      :client (ende-provider-client-name (ende-job-profile job))

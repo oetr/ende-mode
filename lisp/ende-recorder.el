@@ -155,11 +155,12 @@ paths are resolved against `user-emacs-directory', never the current project."
 
 (defun ende-recorder-start-run (job kind source directory &optional parent-call)
   "Start an independent run for JOB of KIND in SOURCE and DIRECTORY."
-  (let ((run (ende-recorder--run)) (now (float-time)))
+  (let ((run (if parent-call (ende-recorder--run :file (ende-recorder-run-file (car parent-call)))
+               (ende-recorder--run))) (now (float-time)))
     (ende-recorder--write
      run (lambda (db)
            (sqlite-execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
-                           (vector (ende-recorder-run-id run) job (symbol-name kind) source directory parent-call now))))
+                           (vector (ende-recorder-run-id run) job (symbol-name kind) source directory (cdr parent-call) now))))
     run))
 
 (defun ende-recorder-finish-run (run status)
@@ -239,6 +240,38 @@ paths are resolved against `user-emacs-directory', never the current project."
 (defun ende-recorder--snapshot (object)
   "Freeze complete Lisp OBJECT, including native items and dotted tool keys."
   (ende-recorder--text (ende-worker--print object)))
+
+(defun ende-recorder-start-tool (turn provider-id name arguments)
+  "Return a distinct execution for TURN, preserving exact provider ARGUMENTS."
+  (when turn
+    (let ((run (ende-recorder-turn-run turn)) (attempt (ende-recorder-turn-attempt turn))
+          (id (ende-recorder--id)) (now (float-time)) (bytes (ende-recorder--text arguments)))
+      (ende-recorder--write
+       run (lambda (db)
+             (sqlite-execute db "INSERT INTO tools(id,attempt,provider_id,name,arguments,started) VALUES(?,?,?,?,?,?)"
+                             (vector id attempt provider-id name (ende-recorder--blob db bytes) now))))
+      (cons run id))))
+
+(defun ende-recorder-tool-progress (execution title status)
+  "Record public activity TITLE and STATUS from EXECUTION."
+  (when execution
+    (let ((now (float-time)))
+      (ende-recorder--write
+       (car execution) (lambda (db)
+                         (sqlite-execute db "INSERT INTO events(tool,kind,time,payload) VALUES(?,'progress',?,?)"
+                                         (vector (cdr execution) now
+                                                 (ende-recorder--blob db (ende-recorder--snapshot (list title status))))))))))
+
+(defun ende-recorder-finish-tool (execution content failure)
+  "Record the exact returned CONTENT and optional FAILURE for EXECUTION."
+  (when execution
+    (let ((now (float-time)) (bytes (ende-recorder--text content))
+          (error-bytes (and failure (ende-recorder--text failure))))
+      (ende-recorder--write
+       (car execution)
+       (lambda (db) (sqlite-execute db "UPDATE tools SET finished=?,status=?,result=?,error=? WHERE id=? AND finished IS NULL"
+                                    (vector now (if failure "failed" "succeeded") (ende-recorder--blob db bytes)
+                                            (and error-bytes (ende-recorder--blob db error-bytes)) (cdr execution))))))))
 
 (defun ende-recorder-retry (turn reason)
   "Retire TURN's failed attempt and open its next one for REASON."

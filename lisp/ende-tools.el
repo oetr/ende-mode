@@ -37,6 +37,7 @@
 (require 'seq)
 (require 'ende-core)
 (require 'ende-diagnostics)
+(require 'ende-recorder)
 (require 'ende-edit)
 (require 'ende-file)
 (require 'ende-project)
@@ -160,6 +161,9 @@ the shared option in new setups."
 
 (defvar ende-tools--execution-owner nil
   "Ende job ID currently dispatching a tool call.")
+
+(defvar ende-tools--recording-turn nil "Provider turn dispatching the current tools.")
+(defvar ende-tools--recording-execution nil "Distinct tool execution publishing a child.")
 
 (defvar ende-tools--diagnostics-context nil
   "Frozen diagnostic context of the job dispatching a tool call.")
@@ -437,7 +441,15 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                  (stringp name) (not (string-empty-p name))
                  (stringp arguments))
       (error "Malformed provider tool call: %S" call))
-    (let* ((context ende-tools--diagnostics-context)
+    (let* ((execution (ende-recorder-start-tool ende-tools--recording-turn id name arguments))
+           (ende-tools--recording-execution execution)
+           (report ende-tools--report-activity-function)
+           (ende-tools--report-activity-function
+            (if (and report execution)
+                (lambda (title status)
+                  (when (funcall report title status) (ende-recorder-tool-progress execution title status) t))
+              report))
+           (context ende-tools--diagnostics-context)
            (limit (and (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
            (call-id (and context (ende-ignore-errors #'ende-diagnostics-next-call)))
            (started (and call-id (float-time)))
@@ -452,7 +464,9 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                                      :elapsed (and started (- (float-time) started))))))
            (deliver (result)
              (record (if (plist-get result :ok) 'tool-done 'tool-failed))
-             (funcall callback (ende-tools--json-encode-tool-result result limit))))
+             (let ((content (ende-tools--json-encode-tool-result result limit)))
+               (ende-recorder-finish-tool execution content (plist-get result :error))
+               (funcall callback content))))
         (ende-ignore-errors #'ende-diagnostics-record 'tool-started context
                             :tool name :call call-id)
         (let ((ende-tools--register-cancellation-function
