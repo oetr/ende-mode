@@ -2574,6 +2574,22 @@
                            [(:line 1 :char_offset 0 :match "hit")]))
             (should (eq (plist-get result :truncated) (not (equal glob "a.txt"))))))))))
 
+(ert-deftest ende-test/search-fits-smaller-snippets-without-reencoding-unusable-context ()
+  (with-temp-buffer
+    (insert-char ?\t 1000) (insert "X") (insert-char ?\t 1000)
+    (let ((encode (symbol-function 'ende-tools--browse-json-bytes)) (encodings 0) hit)
+      (cl-letf (((symbol-function 'ende-tools--browse-json-bytes)
+                 (lambda (value)
+                   (when (plist-member value :context) (cl-incf encodings))
+                   (funcall encode value))))
+        ;; The context's 2001 characters pass the initial screen, but its
+        ;; escaped tabs need more than the entire 3000-byte record budget.
+        (setq hit (ende-tools--search-record 1 1 (point-max) 1001 1002 1 0 3000)))
+      (should (= encodings 1)) (should (plist-get hit :context_truncated)) (should (plist-get hit :partial_line))
+      (should (< 1000 (length (plist-get hit :match)) 2001))
+      (should (= 1000 (+ (plist-get hit :snippet_offset) (string-search "X" (plist-get hit :match)))))
+      (should (<= 2999 (ende-tools--browse-json-bytes hit) 3000)))))
+
 (ert-deftest ende-test/search-and-read-share-browsing-newlines ()
   (ende-test--with-project (root)
     (let ((coding-system-for-write 'binary))

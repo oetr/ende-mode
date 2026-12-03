@@ -1370,18 +1370,21 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
                             (stop (save-excursion (goto-char bol) (forward-line after) (line-end-position))))
                         (when (<= (- stop beg) bytes)
                           (list :context (buffer-substring-no-properties beg stop)))))))
-      (cl-labels ((fits (candidate) (<= (ende-tools--browse-json-bytes candidate) bytes))
-                  (build (n)
+      ;; Appending a one-field JSON object costs its bytes minus the two
+      ;; braces, plus a comma.  The context does not change between probes.
+      (let* ((context-cost (and context (1- (ende-tools--browse-json-bytes context))))
+             (fallback (and requested '(:context_truncated t)))
+             (fallback-cost (if fallback (1- (ende-tools--browse-json-bytes fallback)) 0)))
+        (cl-flet ((build (n)
                     (let* ((hit-width (min n (- (min eol end) start)))
                            (beg (max bol (min (- eol n) (- start (/ (- n hit-width) 2)))))
                            (record (append (list :line line :char_offset (- start bol)
                                                  :match (buffer-substring-no-properties beg (+ beg n)))
                                            (when (< n width) (list :partial_line t :snippet_offset (- beg bol)))))
-                           (full (and context (append record context))))
-                      (cond ((and full (fits full)) full)
-                            (requested (append record '(:context_truncated t)))
-                            (t record)))))
-        (ende-tools--fit-window 1 (min width bytes) #'build #'fits)))))
+                           (room (- bytes (ende-tools--browse-json-bytes record))))
+                      (cond ((and context-cost (<= context-cost room)) (append record context))
+                            ((<= fallback-cost room) (if fallback (append record fallback) record))))))
+          (ende-tools--fit-window 1 (min width bytes) #'build #'identity))))))
 
 (defun ende-tools--search-regexp (arguments)
   "Normalize one search form from ARGUMENTS into an Emacs regexp."
