@@ -113,7 +113,9 @@
 (ert-deftest ende-recorder/one-archive-across-projects-and-org-stores ()
   (ende-test--reset)
   (ende-recorder-test--with-archive
-    (let ((ende-llm-function (ende-test--fake-llm '("first" "second" "loose"))))
+    (let ((ende-llm-function
+           (ende-test--fake-llm (cl-loop for name in '("first" "second" "loose") append
+                                         (list '(:content "" :tool-calls ((:id "lookup" :name "unknown" :arguments "{}"))) name)))))
       (dolist (name '("first" "second" "loose"))
         (let ((root (expand-file-name name dir)))
           (make-directory root)
@@ -122,17 +124,47 @@
             (setq default-directory (file-name-as-directory root) buffer-file-name (expand-file-name "chat.org" root))
             (insert "#+ENDE_TOOL_STORE_FILE: " name "-tools.sqlite\n* Chat\n** Question\n" name "?\n")
             (org-mode)
+            (ende-mode 1)
             (ende-test--chat-goto "** Question")
-            (should (equal (ende-tool-store-document-file) (expand-file-name (concat name "-tools.sqlite") root)))
+            (should (equal (ende-tool-store--filename) (expand-file-name (concat name "-tools.sqlite") root)))
             (let ((job (ende-ask)))
               (ende-test--wait-for (lambda () (eq (ende-job-state job) 'completed))
-                                   :description (format "chat in %s" name))))))
+                                   :description (format "chat in %s" name)))
+            (should (file-regular-p (ende-tool-store--filename))))))
       (should (equal (ende-recorder-test--rows
                       "SELECT runs.source,runs.status,CAST(bytes AS TEXT) FROM runs JOIN requests ON run=runs.id
                        JOIN messages ON messages.request=requests.id JOIN blobs ON hash=content
-                       WHERE direction='output' ORDER BY runs.rowid")
+                       WHERE direction='output' AND length(bytes)>0 ORDER BY runs.rowid")
                      (mapcar (lambda (s) (list (expand-file-name (concat s "/chat.org") dir) "completed" s))
                              '("first" "second" "loose")))))))
+
+(ert-deftest ende-recorder/internal-phases-and-non-chat-work-remain-distinct ()
+  (ende-test--reset)
+  (ende-recorder-test--with-archive
+    (let ((ende-test--title-prelude t)
+          (ende-llm-function
+           (ende-test--fake-llm '((:content "Title-only prose" :tool-calls
+                                   ((:id "title" :name "generate_title" :arguments "{\"title\":\"A title\"}")))
+                                  "Chat answer" "Summary" "Insertion"))))
+      (cl-flet ((complete (job)
+                  (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+                  (should (eq (ende-job-state job) 'completed))))
+        (with-temp-buffer
+          (org-mode) (insert "* Conversation\nEarlier information.\n** Question\nWhat happened?\n** Compact\nKeep decisions.\n")
+          (ende-test--chat-goto "** Question") (complete (ende-ask))
+          (ende-test--chat-goto "** Compact") (complete (ende-compact)))
+        (with-temp-buffer
+          (insert "Plain document.\n")
+          (complete (ende-enqueue (ende-test--dashboard-request (ende-provider-profile 'local))))
+          (should (string-search "Insertion" (buffer-string)))))
+      (should (equal (ende-recorder-test--rows
+                      "SELECT kind,phase,CAST(bytes AS TEXT) FROM runs JOIN requests r ON run=runs.id
+                       JOIN messages ON request=r.id JOIN blobs ON hash=content WHERE direction='output' ORDER BY r.rowid")
+                     '(("chat" "title" "Title-only prose") ("chat" "work" "Chat answer")
+                       ("chat-compact" "compact" "Summary") ("insert" "work" "Insertion"))))
+      (should-not (ende-recorder-test--rows
+                   "SELECT request FROM messages JOIN requests r ON request=r.id JOIN blobs ON hash=payload
+                    WHERE direction='input' AND r.phase='work' AND instr(bytes,'Title-only prose')")))))
 
 (ert-deftest ende-recorder/permanent-error-leaves-capture-open-not-chat ()
   (ende-test--reset)
