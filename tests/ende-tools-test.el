@@ -2239,6 +2239,60 @@
           (should-not (plist-get reply :ok))
           (should (string-match-p "Unsupported host coding system.*ende-test-nonportable" (plist-get reply :error))))))))
 
+(ert-deftest ende-test/browse-workers-distinguish-independent-eol-names ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (write-region (unibyte-string #xc3 #xa9 ?X) nil (expand-file-name "collision" root) nil 'silent))
+    (define-coding-system 'ende-test-family "First host base." :coding-type 'utf-8 :mnemonic ?U)
+    ;; This is a second base, not the DOS variant made by defining the first.
+    (define-coding-system 'ende-test-family-dos "Second host base."
+      :coding-type 'charset :mnemonic ?L :charset-list '(iso-8859-1))
+    (with-coding-priority '(ende-test-family)
+      (let ((coding-system-for-read 'ende-test-family-dos))
+        (ende-test--check-versioned-hit root "collision" "X" 1 2)
+        ;; The digest really does require the ambiguous priority family.
+        (let ((reply (ende-test--tool-call 'file_info '(:path "collision" :include_content_metadata t) root)))
+          (should-not (plist-get reply :ok))
+          (should (string-match-p "Unsupported host coding system.*ende-test-family" (plist-get reply :error))))))))
+
+(ert-deftest ende-test/browse-workers-verify-even-resident-coding-properties ()
+  (let ((coding-system-for-read 'windows-1252))
+    ;; Redefine a real builtin in the single-use worker, not the test Emacs.
+    ;; The name, base, EOL family and coding type remain identical.
+    (dolist (change '((define-coding-system 'windows-1252 "Other map." :coding-type 'charset :mnemonic ?*
+                        :charset-list '(iso-8859-1))
+                      (define-coding-system 'windows-1252 "Other conversion." :coding-type 'charset :mnemonic ?*
+                        :charset-list '(windows-1252) :post-read-conversion #'identity)
+                      (define-charset 'windows-1252 "Shadowed charset." :code-space [0 255] :code-offset 4096)))
+      (let (reply)
+        (ende-worker-run 'ende-browse `(lambda () ,change (ende-browse-require-coding 'windows-1252)) nil
+                         (ende-browse-worker-bindings) (lambda (value error) (setq reply (list value error))))
+        (ende-test--wait-for (lambda () reply))
+        (should-not (car reply)) (should (string-match-p "Unsupported host coding system.*windows-1252" (cadr reply)))))))
+
+(ert-deftest ende-test/browse-workers-skip-unused-conversion-priority-for-hint-and-bom ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary) (bytes (unibyte-string #xc3 #xa9 ?X)))
+      (write-region bytes nil (expand-file-name "plain" root) nil 'silent)
+      (write-region (concat (unibyte-string #xef #xbb #xbf) bytes) nil (expand-file-name "sig" root) nil 'silent))
+    (define-coding-system 'ende-test-hook-priority "Host conversion." :coding-type 'charset :mnemonic ?L
+      :charset-list '(iso-8859-1) :post-read-conversion #'identity)
+    (with-coding-priority '(ende-test-hook-priority)
+      (let ((coding-system-for-read 'utf-8))
+        (ende-test--check-versioned-hit root "plain" "X" 1 1)
+        (should (= (plist-get (ende-test--tool-result 'file_info '(:path "plain") root) :byte_count) 3))
+        (let ((reply (ende-test--tool-call 'file_info '(:path "plain" :include_content_metadata t) root)))
+          (should-not (plist-get reply :ok))
+          (should (string-match-p "Unsupported host coding system.*ende-test-hook-priority" (plist-get reply :error)))))
+      (ende-test--check-versioned-hit root "sig" "X" 1 1))))
+
+(ert-deftest ende-test/browse-keeps-a-coding-with-an-undecomposable-eol ()
+  (define-coding-system 'ende-test-fixed-base "Auto EOL." :coding-type 'utf-8 :mnemonic ?F)
+  (define-coding-system-alias 'ende-test-old-dos 'ende-test-fixed-base-dos)
+  (define-coding-system 'ende-test-fixed-base "Fixed EOL." :coding-type 'utf-8 :mnemonic ?F :eol-type 'unix)
+  (let ((file-coding-system-alist '(("" . ende-test-old-dos) ("" . iso-latin-1))))
+    (should (coding-system-equal (cdar (ende-browse-file-codings)) 'ende-test-old-dos))))
+
 (ert-deftest ende-test/content-metadata-is-cancellable-worker-only-and-counts-browsing-lines ()
   (ende-test--with-project (root)
     (let ((path (expand-file-name "mixed.txt" root)) (args '(:path "mixed.txt" :include_content_metadata t)))

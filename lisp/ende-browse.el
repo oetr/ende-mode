@@ -111,8 +111,9 @@ relay only echoes bytes; it never opens the file or collects its contents."
 (defun ende-browse-canonical-coding (coding)
   "Return CODING without host-specific aliases, retaining its EOL convention."
   (when (and coding (coding-system-p coding))
-    (let ((base (coding-system-base coding)) (eol (coding-system-eol-type coding)))
-      (if (integerp eol) (coding-system-change-eol-conversion base eol) base))))
+    (let ((name (car (coding-system-aliases coding))))
+      ;; Redefining a base or subsidiary can leave a live, independent alias.
+      (if (and name (coding-system-equal coding name)) name coding))))
 
 (defun ende-browse-file-codings ()
   "Return the caller's filename rules with data-only coding hints.
@@ -122,18 +123,30 @@ Do not invoke detectors that may themselves open or inspect an entire file."
            when (and (stringp regexp) coding)
            collect (cons regexp coding)))
 
+(defun ende-browse--conversion (coding)
+  "Describe external conversions of CODING without sending any hook or table."
+  (let ((post (coding-system-get coding :post-read-conversion)) (pre (coding-system-get coding :pre-write-conversion)))
+    (cond ((or (eq (coding-system-get coding :coding-type) 'ccl)
+               (coding-system-get coding :decode-translation-table) (coding-system-get coding :encode-translation-table))
+           :unsupported)
+          ((or post pre) (secure-hash 'sha256 (ende-worker--print (list post pre)))))))
+
 (defun ende-browse--coding-definition (coding)
-  "Describe CODING if a worker can define it using only declarative properties."
-  (let ((base (coding-system-base coding)))
-    (when (and (memq (coding-system-get base :coding-type) '(charset utf-8 utf-16 raw-text))
-               (not (cl-some (lambda (key) (coding-system-get base key))
-                             '(:decode-translation-table :encode-translation-table
-                               :post-read-conversion :pre-write-conversion)))
-               (not (consp (coding-system-get base :bom))))
-      (cons coding (cons base (cl-loop for key in '(:coding-type :mnemonic :charset-list :ascii-compatible-p
-                                                    :for-unibyte :default-char :bom :endian :eol-type)
-                                       for value = (coding-system-get base key)
-                                       when value append (list key value)))))))
+  "Describe CODING as data, or return nil for an ambiguous EOL family."
+  (let* ((base (coding-system-base coding)) (family (coding-system-eol-type base))
+         (eol (coding-system-eol-type coding)))
+    (when (and (or (not (vectorp family))
+                   (cl-loop for member across family for i from 0
+                            always (and (eq (coding-system-base member) base) (eq (coding-system-eol-type member) i))))
+               (coding-system-equal coding (if (and (integerp eol) (vectorp family)) (aref family eol) base)))
+      (list coding base family (and (integerp eol) eol) (ende-browse--conversion coding)
+            ;; Reusing a resident charset name is not proof of the same map.
+            (when (eq (coding-system-get coding :coding-type) 'charset)
+              (secure-hash 'sha256 (ende-worker--print (mapcar #'charset-plist (coding-system-get coding :charset-list)))))
+            (cl-loop for key in '(:coding-type :mnemonic :charset-list :ascii-compatible-p :for-unibyte
+                                  :default-char :bom :endian :eol-type :flags :designation :prefer-utf-8
+                                  :inhibit-null-byte-detection :inhibit-iso-escape-detection)
+                     for value = (coding-system-get coding key) when value append (list key value))))))
 
 (defun ende-browse-worker-bindings (&optional write-coding)
   "Capture decoder settings for a worker, including WRITE-CODING if needed.
@@ -142,10 +155,14 @@ Filename matching is host-only; no regexps, tables or handlers travel."
          (read (ende-browse-canonical-coding coding-system-for-read))
          (write (ende-browse-canonical-coding write-coding))
          (priorities (mapcar #'ende-browse-canonical-coding (coding-system-priority-list)))
-         (names (delq nil (delete-dups (append (list read write) (mapcar #'cdr codings) priorities nil)))))
+         ;; The sampler and block decoder can select these without a filename
+         ;; hint, even when the host replaced their category in the priorities.
+         (names (delq nil (delete-dups (append '(undecided no-conversion utf-8 utf-8-unix utf-8-with-signature
+                                                 utf-16be-with-signature utf-16le-with-signature utf-16be-unix utf-16le-unix)
+                                               (list read write) (mapcar #'cdr codings) priorities nil)))))
     (list (cons 'ende-browse--worker-settings
                 (list :write write :priorities priorities
-                      :definitions (delq nil (mapcar #'ende-browse--coding-definition names)))))))
+                      :decoders (delq nil (mapcar #'ende-browse--coding-definition names)))))))
 
 (defvar ende-browse--worker-settings nil
   "Decoder settings sent by the host for one browsing request.")
@@ -153,14 +170,33 @@ Filename matching is host-only; no regexps, tables or handlers travel."
 (defvar ende-browse--filename-decider nil
   "When non-nil, ask this function instead of matching filenames locally.")
 
-(defun ende-browse-require-coding (coding)
-  "Return CODING, restoring its host definition in the worker if necessary."
-  (unless (coding-system-p coding)
-    (when-let* ((definition (assq coding (plist-get ende-browse--worker-settings :definitions))))
-      ;; A referenced charset may itself exist only in the host.  Never
-      ;; silently turn this hint into automatic detection or a different EOL.
-      (ignore-errors (apply #'define-coding-system (cadr definition) "Host browsing coding." (cddr definition))))
-    (unless (coding-system-p coding) (error "Unsupported host coding system in browsing worker: %s" coding)))
+(defun ende-browse-require-coding (coding &optional priority)
+  "Verify worker CODING against the host, restoring a missing plain decoder.
+For PRIORITY, an existing conversion-backed candidate may participate in
+detection; it must not be used to return decoded content."
+  (when (and coding (or ende-browse--worker-settings ende-browse--filename-decider))
+    (unless (plist-member ende-browse--worker-settings :decoders)
+      (error "Reload Ende to send host decoder descriptions to the browsing worker"))
+    (cl-flet ((unsupported () (error "Unsupported host coding system in browsing worker: %s" coding)))
+      (pcase (assq coding (plist-get ende-browse--worker-settings :decoders))
+        ((and definition `(,_ ,base ,family ,_ ,conversion ,_ ,props))
+         (when (and conversion (not (and priority (stringp conversion)))) (unsupported))
+         (unless (memq coding (plist-get ende-browse--worker-settings :verified))
+           ;; Defining a base also defines its EOL subsidiaries.  Never replace
+           ;; an already checked decoder, even as a side effect of restoration.
+           (when (and (not conversion) (not (coding-system-p coding)) (not (coding-system-p base))
+                      (not (and (vectorp family) (cl-some #'coding-system-p family)))
+                      (memq (plist-get props :coding-type) '(charset utf-8 utf-16 raw-text))
+                      (not (consp (plist-get props :bom))))
+             (ignore-errors (apply #'define-coding-system base "Host browsing coding." props)))
+           (unless (and (coding-system-p coding) (equal definition (ende-browse--coding-definition coding))) (unsupported))
+           (push coding (plist-get ende-browse--worker-settings :verified)))
+         ;; A BOM-switching coding delegates to two named primitive codings.
+         (when-let* ((bom (plist-get props :bom)) (_ (consp bom)))
+           (dolist (target (list (car bom) (cdr bom)))
+             (unless (and (coding-system-p target) (not (consp (coding-system-get target :bom)))) (unsupported))
+             (ende-browse-require-coding target priority))))
+        (_ (unsupported)))))
   coding)
 
 (defun ende-browse--match-filename (path read-coding codings)
@@ -208,18 +244,26 @@ Only match the name; never invoke a handler or a coding detector."
      (with-temp-buffer ,@body)))
 
 (defun ende-browse-call-with-worker-settings (function &rest arguments)
-  "Call FUNCTION with ARGUMENTS under the captured browsing settings."
+  "Call detecting FUNCTION with ARGUMENTS under the host's coding priorities."
   (if (not ende-browse--worker-settings) (apply function arguments)
     (let ((coding-system-for-write (ende-browse-require-coding (plist-get ende-browse--worker-settings :write)))
-          (priorities (mapcar #'ende-browse-require-coding (plist-get ende-browse--worker-settings :priorities))))
+          (priorities (plist-get ende-browse--worker-settings :priorities)))
+      (unless (plist-get ende-browse--worker-settings :verified-priorities)
+        (dolist (c priorities) (ende-browse-require-coding c t))
+        (setf (plist-get ende-browse--worker-settings :verified-priorities) t))
       (with-coding-priority priorities (apply function arguments)))))
+
+(defun ende-browse-check-detected-coding (coding)
+  "Verify the decoder family actually selected by detection for CODING."
+  (when ende-browse--worker-settings (ende-browse-require-coding (coding-system-base coding)))
+  coding)
 
 (defun ende-browse--sample-coding (bytes final hint)
   "Choose a character coding from HINT, a BOM or the first block BYTES.
 FINAL means BYTES ends at EOF.  Ambiguous ASCII defaults to UTF-8."
-  (cond ((string-prefix-p (unibyte-string #xff #xfe) bytes) 'utf-16le-with-signature)
-        ((string-prefix-p (unibyte-string #xfe #xff) bytes) 'utf-16be-with-signature)
-        ((string-prefix-p (unibyte-string #xef #xbb #xbf) bytes) 'utf-8-with-signature)
+  (cond ((string-prefix-p (unibyte-string #xff #xfe) bytes) (ende-browse-require-coding 'utf-16le-with-signature))
+        ((string-prefix-p (unibyte-string #xfe #xff) bytes) (ende-browse-require-coding 'utf-16be-with-signature))
+        ((string-prefix-p (unibyte-string #xef #xbb #xbf) bytes) (ende-browse-require-coding 'utf-8-with-signature))
         ((and hint (not (eq (coding-system-get hint :coding-type) 'undecided))) hint)
         (t (let ((sample (if (or final (zerop (length bytes))) bytes
                            (substring bytes 0 (ende-browse--utf8-end bytes)))))
@@ -229,9 +273,10 @@ FINAL means BYTES ends at EOF.  Ambiguous ASCII defaults to UTF-8."
                         (not (string-match-p "\e[()$*+,-./][ -/]*[0-~]"
                                              (string-replace "\e(B" "\n" sample))))
                (setq sample (string-replace "\e" " " sample)))
-             (let ((detected (detect-coding-string sample t)))
+             (let ((detected (ende-browse-check-detected-coding
+                              (ende-browse-call-with-worker-settings #'detect-coding-string sample t))))
                (if (eq (coding-system-get detected :coding-type) 'undecided)
-                   'utf-8 detected))))))
+                   (ende-browse-require-coding 'utf-8) detected))))))
 
 (defun ende-browse--sample-eol (text final)
   "Choose an EOL rule once from decoded TEXT; FINAL means it ends at EOF.
@@ -246,8 +291,13 @@ universal newlines rather than allowing a later block to change the rule."
 
 (defun ende-browse--map-blocks (coding block next visit)
   "Decode BLOCK and blocks from NEXT with fixed CODING, passing text to VISIT."
-  (let ((type (coding-system-get coding :coding-type))
-        (endian (coding-system-get coding :endian)) carry)
+  (let* ((type (coding-system-get coding :coding-type)) (endian (coding-system-get coding :endian))
+         ;; A signature is consumed only at byte zero.
+         (rest-coding (cond ((cdr block) coding)
+                            (endian (ende-browse-require-coding (if (eq endian 'little) 'utf-16le-unix 'utf-16be-unix)))
+                            ((eq (coding-system-base coding) 'utf-8-with-signature) (ende-browse-require-coding 'utf-8-unix))
+                            (t coding)))
+         carry)
     (if (not (or (memq type '(raw-text utf-8 utf-16))
                  (and (eq type 'charset)
                       (cl-every (lambda (set) (= (charset-dimension set) 1))
@@ -261,10 +311,7 @@ universal newlines rather than allowing a later block to change the rule."
                           (t (length bytes))))
                (text (decode-coding-string (substring bytes 0 cut) coding)))
           (setq carry (and (< cut (length bytes)) (substring bytes cut))
-                ;; Consume a signature only at byte zero.
-                coding (cond (endian (if (eq endian 'little) 'utf-16le-unix 'utf-16be-unix))
-                             ((eq (coding-system-base coding) 'utf-8-with-signature) 'utf-8-unix)
-                             (t coding))
+                coding rest-coding
                 block (and (funcall visit text) (not (cdr block)) (funcall next))))))))
 
 (defun ende-browse--map-text (path size hint visit)

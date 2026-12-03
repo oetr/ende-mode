@@ -1073,8 +1073,7 @@ For search, use the same VISITS snapshot as the worker's byte budget."
     (ende-project-cache-merge
      ende-tools--project-cache
      (ende-tools--expand-project-memo ende-tools--project-context (plist-get request :memo)))
-    (let ((result (ende-browse-call-with-worker-settings
-                   function (plist-get request :arguments) (plist-get ende-tools--project-context :root))))
+    (let ((result (funcall function (plist-get request :arguments) (plist-get ende-tools--project-context :root))))
       (list :result result :context-key key
             :cache-delta ende-tools--project-cache-delta))))
 
@@ -1294,14 +1293,19 @@ The public digest uses exactly the same decoded snapshot as delete_file;
 line counting uses the bounded browsing decoder with the host's CODING."
   ;; Pre-reload hosts did not resolve the coding for this path.  Their
   ;; regexps alone cannot tell us what the caller would have matched.
-  (unless coding (error "Reload Ende to send the caller's filename decision with file_info"))
-  (ende-browse-call-with-worker-settings
-   #'ende-tools--with-disk-file
+  (unless (and coding ende-browse--worker-settings) (error "Reload Ende to send the caller's decoding settings with file_info"))
+  (ende-tools--with-disk-file
    (list :path path :expected-identity identity)
    (lambda (checked attributes)
      (let ((hint (ende-browse-require-coding coding)))
-       (list :digest (ende-tools--snapshot-public-digest
-                      (ende-tools--decode-file-bytes (ende-browse-plain-bytes checked)))
+       ;; Unlike the browsing line count, delete_file's snapshot always
+       ;; decodes with `undecided', even for an explicit filename hint.
+       (list :digest (ende-browse-call-with-worker-settings
+                      (lambda ()
+                        (ende-browse-require-coding 'undecided)
+                        (let ((snapshot (ende-tools--decode-file-bytes (ende-browse-plain-bytes checked))))
+                          (ende-browse-check-detected-coding (plist-get snapshot :coding-system))
+                          (ende-tools--snapshot-public-digest snapshot))))
              :line_count (ende-browse-count-lines checked (file-attribute-size attributes) hint))))))
 
 (defun ende-tools--file-info (arguments root callback)
