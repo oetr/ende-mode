@@ -16,16 +16,6 @@
 (require 'ende-test-http)
 (require 'ende-artifact-test)
 
-(defmacro ende-recorder-test--with-archive (&rest body)
-  (declare (indent 0) (debug t))
-  `(let* ((dir (make-temp-file "ende-archive-" t))
-          (ende-dev-database-file (expand-file-name "capture.sqlite" dir)))
-     (unwind-protect (progn ,@body) (delete-directory dir t))))
-
-(defun ende-recorder-test--rows (sql &optional values)
-  (let ((db (sqlite-open ende-dev-database-file t)))
-    (unwind-protect (sqlite-select db sql values) (sqlite-close db))))
-
 (ert-deftest ende-recorder/private-content-addressed-archive ()
   (ende-recorder-test--with-archive
     (let ((bytes (unibyte-string 0 128 255 65)))

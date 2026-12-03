@@ -49,8 +49,9 @@ Freeze numeric correlation from optional PROFILE, without retaining it."
    :callback-error-handler callback-error-handler
    :diagnostics (ende-diagnostics-context-create (plist-get profile :job-id) t)))
 
-(defun ende-transport-session-next-attempt (session)
-  "Advance SESSION's diagnostic attempt without changing logical identity."
+(defun ende-transport-session-next-attempt (session reason)
+  "Advance SESSION's physical attempt for REASON without changing logical identity."
+  (ende-recorder-retry (ende-transport-recording session) reason)
   (when-let* ((context (ende-transport-session-diagnostics session)))
     (setq context (copy-ende-diagnostics-context context))
     (cl-incf (ende-diagnostics-context-attempt context))

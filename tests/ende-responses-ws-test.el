@@ -12,6 +12,7 @@
 (require 'ende)
 (require 'ende-test-wait)
 (require 'ende-test-helpers)
+(require 'ende-test-storage)
 
 (defmacro ende-responses-ws-test--with-server (&rest body)
   "Run BODY with real local sockets and deterministic authentication."
@@ -19,7 +20,7 @@
   `(let ((ende-responses-ws--connections (make-hash-table :test #'equal))
          (ende-provider-discovery-enabled nil)
          (ende-debugging-enabled nil)
-         (sockets nil) (wires nil) (headers nil) (clients nil)
+         (sockets nil) (wires nil) (wire-text nil) (headers nil) (clients nil)
          (token "fixture-api-key")
          (connect (symbol-function 'ende-websocket-connect)) listener)
      (setq listener
@@ -31,6 +32,7 @@
             :on-open (lambda (socket) (push socket sockets))
             :on-message (lambda (socket type text)
                           (should (eq type 'text))
+                          (push text wire-text)
                           (push (cons socket (ende-protocol-json-read-string text)) wires))))
      (cl-letf (((symbol-function 'ende-responses-ws--retry-delay) (lambda (_) 0))
                ((symbol-function 'ende-credentials-secret) (lambda (_) token))
@@ -459,25 +461,34 @@
         (should (eq (plist-get (car failures) :delivery) 'accepted))
         (should (> (plist-get (car failures) :bytes) 0))
         (should (= (plist-get (car failures) :messages) 2)))))
-  (ende-responses-ws-test--with-server
+  (ende-recorder-test--with-archive
+   (ende-responses-ws-test--with-server
     (let ((messages '(("user" . "Summarize the findings")
                       (:role "assistant" :tool-calls
                              ((:id "read" :name "read_file" :arguments "{}")))
                       (:role "tool" :tool-call-id "read" :content "Recorded findings")))
-          results errors)
+          timeline seed results errors)
+      (ende-llm-default (list (car messages)) (list :on-done (lambda (_) (setq seed t)))
+                        (ende-responses-ws-test--profile 1))
+      (ende-test--wait-for (lambda () wires))
+      (ende-responses-ws-test--complete (car sockets) "baseline")
+      (ende-test--wait-for (lambda () seed))
+      (setq wires nil)
       (ende-llm-default messages
                         (list :on-done (lambda (result) (push result results))
                               :on-error (lambda (error) (push error errors)))
                         (ende-responses-ws-test--profile 1))
       (ende-test--wait-for (lambda () wires))
-      (let ((input (cdar wires))
-            (request (ende-responses-ws-connection-active (gethash 1 ende-responses-ws--connections))))
+      (let ((request (ende-responses-ws-connection-active (gethash 1 ende-responses-ws--connections))))
+        (should (equal (gethash "previous_response_id" (cdar wires)) "baseline"))
+        (push (list 1 "send" (car wire-text)) timeline)
         (dolist (event
                  '("{\"type\":\"response.created\",\"response\":{\"id\":\"interrupted\"}}"
                    "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"text\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}"
                    "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"text\",\"delta\":\"Unfinished\"}"
                    "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"call\",\"type\":\"function_call\",\"call_id\":\"pending\",\"name\":\"read_file\",\"arguments\":\"\"}}"
                    "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"call\",\"delta\":\"{\"}"))
+          (push (list 1 "receive" event) timeline)
           (ende-responses-ws-test--event (car sockets) event))
         (ende-test--wait-for (lambda () (or errors (= (ende-responses-ws-request-messages request) 5))))
         (should-not errors)
@@ -485,18 +496,34 @@
         (ende-websocket-close (car sockets) 1012 "Service Restart")
         (ende-test--wait-for (lambda () (or errors (= (length wires) 2))))
         (should-not errors)
-        (should (ende-protocol-json-equal-p input (cdar wires)))
+        (should-not (gethash "previous_response_id" (cdar wires)))
+        (should (string-search (cdar messages) (car wire-text)))
+        (push (list 2 "send" (car wire-text)) timeline)
         (dolist (event
                  '("{\"type\":\"response.created\",\"response\":{\"id\":\"replacement\"}}"
                    "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"answer\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}"
                    "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"answer\",\"delta\":\"Finished\"}"
                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"replacement\",\"output\":[{\"id\":\"answer\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Finished\"}]}]}}"))
+          (push (list 2 "receive" event) timeline)
           (ende-responses-ws-test--event (car sockets) event))
         (ende-test--wait-for (lambda () (or errors results)))
         (should-not errors)
         (should (= (length results) 1))
         (should (equal (plist-get (car results) :content) "Finished"))
-        (should-not (plist-get (car results) :tool-calls)))))
+        (should-not (plist-get (car results) :tool-calls))
+        (let ((id (vector (caar (ende-recorder-test--rows "SELECT id FROM requests ORDER BY rowid DESC LIMIT 1")))))
+          (should (equal (ende-recorder-test--rows
+                          "SELECT ordinal,kind,CAST(bytes AS TEXT) FROM events JOIN attempts a ON a.id=attempt
+                           JOIN blobs ON hash=payload WHERE request=? ORDER BY seq" id) (nreverse timeline)))
+          (should (equal (ende-recorder-test--rows
+                          "SELECT status,error IS NOT NULL,finished>=started FROM attempts WHERE request=? ORDER BY ordinal" id)
+                         '(("failed" 1 1) ("succeeded" 0 1))))
+          (should (equal (ende-recorder-test--rows
+                          "SELECT count(DISTINCT logical),count(DISTINCT prepared) FROM attempts WHERE request=?" id)
+                         '((1 2))))
+          (should (equal (ende-recorder-test--rows
+                          "SELECT CAST(bytes AS TEXT) FROM messages JOIN blobs ON hash=content WHERE request=? AND direction='output'" id)
+                         '(("Finished")))))))))
   (ende-responses-ws-test--with-server
     (let ((send (symbol-function 'ende-websocket-send-text-bytes)) blocked errors)
       (cl-letf (((symbol-function 'ende-websocket-send-text-bytes)

@@ -487,6 +487,7 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
                 (when (ende-responses-ws--attempt-live-p request attempt socket)
                   (setf (ende-responses-ws-request-payload request) nil
                         (ende-responses-ws-request-delivery request) 'accepted)
+                  (ende-recorder-delivered (ende-transport-recording (ende-responses-ws-request-lifecycle request)))
                   (ende-responses-ws--record 'request-accepted request :scope 'local-queue)
                   (ende-responses-ws--idle request)))))
         (ende-websocket-backpressure
@@ -589,7 +590,8 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
               (ende-responses-ws-request-item-indices request) nil
               (ende-responses-ws-request-prepared-generation request) nil)
         (ende-responses-ws--drop-socket connection)
-        (ende-transport-session-next-attempt (ende-responses-ws-request-lifecycle request))
+        (ende-transport-session-next-attempt (ende-responses-ws-request-lifecycle request)
+                                             (or rejection reason))
         (setf (ende-responses-ws-request-retry-reason request) reason)
         (setf (ende-responses-ws-connection-phase connection) 'authenticating)
         (let ((attempt (ende-responses-ws-request-attempt request)))
@@ -753,6 +755,7 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
           (condition-case nil
               (progn
                 (unless (eq message-type 'text) (error "Expected text event"))
+                (ende-recorder-received (ende-transport-recording (ende-responses-ws-request-lifecycle request)) text)
                 ;; Transport framing/UTF-8 and partial-message bounds belong to
                 ;; ende-websocket.  These counters describe application input.
                 (cl-incf (ende-responses-ws-request-received-bytes request) bytes)

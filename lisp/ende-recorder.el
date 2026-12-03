@@ -205,6 +205,20 @@ paths are resolved against `user-emacs-directory', never the current project."
   "Freeze complete Lisp OBJECT, including native items and dotted tool keys."
   (ende-recorder--text (ende-worker--print object)))
 
+(defun ende-recorder-retry (turn reason)
+  "Retire TURN's failed attempt and open its next one for REASON."
+  (when (and turn (not (ende-recorder-turn-settled turn)))
+    (let* ((run (ende-recorder-turn-run turn)) (request (ende-recorder-turn-id turn))
+           (old (ende-recorder-turn-attempt turn)) (new (ende-recorder--id))
+           (number (cl-incf (ende-recorder-turn-number turn))) (now (float-time)))
+      (setf (ende-recorder-turn-attempt turn) new)
+      (ende-recorder--write
+       run (lambda (db)
+             (sqlite-execute db "UPDATE attempts SET finished=?,status='failed',error=? WHERE id=?"
+                             (vector now (ende-recorder--blob db (ende-recorder--snapshot reason)) old))
+             (sqlite-execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,?,?)"
+                             (vector new request number now)))))))
+
 (defun ende-recorder--settings (profile)
   ;; Select model controls, not transport configuration: the latter may hold
   ;; arbitrary headers, authenticator objects and credential selectors.
