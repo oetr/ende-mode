@@ -213,14 +213,14 @@
            (lambda (function) (setq cancel function))
            (lambda (path) (push path questions)
              (when stop (funcall cancel))
-             (if (equal path "/two") :handled 'utf-8)))
+             (if (equal path "/two") :handled '(utf-8 . modified))))
           (ende-test--wait-for (lambda () reply) :description "worker filename queries")
           (should (= calls 1)) (should-not cancel)
           (if stop
               (progn (should (equal questions '("/one\n\"漢"))) (should (equal reply '(nil "worker cancelled"))))
             (should-not (cadr reply))
             (should (equal (nreverse questions) '("/one\n\"漢" "/two")))
-            (should (equal (cdar reply) '(utf-8 utf-8 :handled)))
+            (should (equal (cdar reply) '((utf-8 . modified) (utf-8 . modified) :handled)))
             (when warm (should (= pid (caar reply))))))))))
 
 (ert-deftest ende-worker/immediate-registration-cancels-before-dispatch-once ()

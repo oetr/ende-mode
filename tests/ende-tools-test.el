@@ -2077,9 +2077,11 @@
             reply)
         (cl-letf (((get 'ende-test--content-handler 'operations) '(insert-file-contents))
                   ((symbol-function 'ende-test--content-handler) (lambda (&rest _) (ert-fail "Invoked content handler"))))
-          ;; The filter runs after the rules unwind, with a different current buffer.
-          (let ((file-coding-system-alist codings) (file-name-handler-alist handlers))
-            (ende-tool-call-async 'search_project '(:query "X") root nil (lambda (value) (setq reply value))))
+          ;; The filter runs after the rules unwind and the dispatch buffer is killed.
+          (with-temp-buffer
+            (setq-local word-combining-categories nil)
+            (let ((file-coding-system-alist codings) (file-name-handler-alist handlers))
+              (ende-tool-call-async 'search_project '(:query "X") root nil (lambda (value) (setq reply value)))))
           (with-temp-buffer (ende-test--wait-for (lambda () reply)))
           (should (plist-get reply :ok))
           (let* ((file-coding-system-alist codings) (file-name-handler-alist handlers)
@@ -2111,9 +2113,8 @@
                                        (lambda (value error) (setq reply (list value error))))
                       (ende-test--wait-for (lambda () reply)) reply))
                   (request (tool arguments)
-                    (let* ((ende-tools--access-tool tool) (context (ende-tools--prepare-project-context arguments root)))
-                      (list :context (cl-loop for (key value) on context by #'cddr unless (eq key :visits)
-                                              append (list key value)) :arguments arguments :room 0))))
+                    (let ((ende-tools--access-tool tool))
+                      (list :context (ende-tools--prepare-project-context arguments root) :arguments arguments :room 0))))
         (dolist (bindings (list ;; 536703b host: no table snapshot or decision channel.
                            (list (cons 'file-coding-system-alist rules) '(ende-browse--host-handlers)
                                  (cons 'ende-browse--worker-priorities priorities) '(coding-system-for-read))
@@ -2193,6 +2194,17 @@
           (should-not (plist-get result :ok))
           (should (string-match-p "changed while reading" (plist-get result :error))))))))
 
+(ert-deftest ende-test/browse-workers-share-host-detection-flags ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (write-region (unibyte-string 0 #xc3 #xa9 ?X) nil (expand-file-name "nul" root) nil 'silent)
+      (write-region "\e$B$\"\e(BX" nil (expand-file-name "iso" root) nil 'silent))
+    (with-temp-buffer
+      (pcase-dolist (`(,nul ,iso) '((nil t) (t nil)))
+        (setq-local inhibit-null-byte-detection nul inhibit-iso-escape-detection iso)
+        (ende-test--check-versioned-hit root "nul" "X" 1 (if nul 2 3))
+        (ende-test--check-versioned-hit root "iso" "X" 1 (if iso 8 1))))))
+
 (ert-deftest ende-test/browse-workers-share-host-coding-priority-and-delete-digest ()
   (ende-test--with-project (root)
     (let ((path (expand-file-name "ambiguous.txt" root)) (ende-project-root-directory root)
@@ -2220,6 +2232,38 @@
                                       :status) "applied"))
             (should-not (file-exists-p path))))
         (should (equal priorities (coding-system-priority-list)))))))
+
+(ert-deftest ende-test/browse-workers-preserve-eol-specific-priority-digests ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "mixed" root)) (bytes (unibyte-string #x80 ?\r ?\n ?x ?\n ?z))
+          (coding-system-for-write 'utf-8-unix))
+      ;; The EOL-specific member need not belong to the first priority category.
+      (with-coding-priority '(utf-8 windows-1252-dos)
+        (dolist (inhibit-eol-conversion '(nil t))
+          (let ((coding-system-for-write 'binary)) (write-region bytes nil path nil 'silent))
+          (with-temp-buffer
+            ;; Neither a local category shadow nor the caller's write coding
+            ;; is the setting used by the deletion guard.
+            (setq-local coding-category-charset 'windows-1252-mac coding-system-for-write 'utf-16le)
+            (let* ((info (ende-test--tool-result 'file_info '(:path "mixed" :include_content_metadata t) root))
+                   (args (list :path "mixed" :expected_digest (plist-get info :digest))))
+              (should (equal (plist-get (ende-test--tool-result 'delete_file args root) :status) "applied"))
+              (should-not (file-exists-p path)))))))))
+
+(ert-deftest ende-test/browse-workers-decline-only-digests-using-an-unverified-eol ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (write-region (unibyte-string #x80 ?\r ?\n ?X ?\n) nil (expand-file-name "mixed" root) nil 'silent))
+    (with-coding-priority '(windows-1252-dos)
+      ;; Simulate a category absent from the dispatch probes.  The real worker
+      ;; still selects it on these file bytes.  Browsing sets EOL separately.
+      (let ((priorities (ende-browse--coding-priorities)))
+        (setcdr (assq 'windows-1252 priorities) nil)
+        (cl-letf (((symbol-function 'ende-browse--coding-priorities) (lambda () priorities)))
+          (ende-test--check-versioned-hit root "mixed" "X" 2 0)
+          (let ((reply (ende-test--tool-call 'file_info '(:path "mixed" :include_content_metadata t) root)))
+            (should-not (plist-get reply :ok))
+            (should (string-match-p "Cannot verify host EOL priority for windows-1252" (plist-get reply :error)))))))))
 
 (ert-deftest ende-test/browse-workers-preserve-host-coding-aliases-and-eol ()
   (ende-test--with-project (root)
@@ -2281,6 +2325,13 @@
           (should-not (plist-get reply :ok))
           (should (string-match-p "Unsupported host coding system.*ende-test-family" (plist-get reply :error))))))))
 
+(ert-deftest ende-test/browse-decoder-and-version-are-independent-of-printer-settings ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary))
+      (write-region (unibyte-string #xe9 ?X) nil (expand-file-name "latin" root) nil 'silent))
+    (let ((print-circle t) (print-integers-as-characters t) (coding-system-for-read 'iso-latin-1))
+      (ende-test--check-versioned-hit root "latin" "X" 1 1))))
+
 (ert-deftest ende-test/browse-workers-verify-even-resident-coding-properties ()
   (let ((coding-system-for-read 'windows-1252))
     ;; Redefine a real builtin in the single-use worker, not the test Emacs.
@@ -2295,6 +2346,71 @@
                          (ende-browse-worker-bindings) (lambda (value error) (setq reply (list value error))))
         (ende-test--wait-for (lambda () reply))
         (should-not (car reply)) (should (string-match-p "Unsupported host coding system.*windows-1252" (cadr reply)))))))
+
+(ert-deftest ende-test/browse-workers-check-the-effective-map-of-a-composite-charset ()
+  (define-coding-system 'ende-test-cp932 "Host-only composite decoder."
+    :coding-type 'charset :mnemonic ?E :charset-list '(cp932))
+  (let ((coding-system-for-read 'ende-test-cp932))
+    (dolist (changed '(nil t))
+      (let (reply)
+        (ende-worker-run
+         'ende-browse `(lambda ()
+                         ;; Change only the component, leaving cp932's plist untouched.
+                         ,(when changed '(define-charset 'cp932-2-byte "Other map."
+                                           :code-space [64 252 129 252] :map [#x8140 10]))
+                         (decode-coding-string (unibyte-string #x81 #x40 ?X)
+                                               (ende-browse-require-coding 'ende-test-cp932)))
+         nil (ende-browse-worker-bindings) (lambda (value error) (setq reply (list value error))))
+        (ende-test--wait-for (lambda () reply))
+        (if changed
+            (progn (should-not (car reply)) (should (string-match-p "Unsupported host coding system.*ende-test-cp932" (cadr reply))))
+          (should (equal reply '("　X" nil))))))))
+
+(ert-deftest ende-test/content-metadata-checks-only-reachable-filename-codings ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'binary)) (write-region "a\rb\nc" nil (expand-file-name "info" root) nil 'silent))
+    (let ((file-coding-system-alist '(("/other\\'" . japanese-cp932) ("/info\\'" . iso-latin-1-mac)))
+          (describe (symbol-function 'ende-browse--coding-definition)))
+      (cl-letf (((symbol-function 'ende-browse--coding-definition)
+                 (lambda (coding cache) (should-not (eq coding 'japanese-cp932)) (funcall describe coding cache))))
+        (should (= (plist-get (ende-test--tool-result 'file_info '(:path "info" :include_content_metadata t) root)
+                              :line_count) 3))))))
+
+(ert-deftest ende-test/browse-workers-accept-a-stock-aliased-charset ()
+  (ende-test--with-project (root)
+    (let ((coding-system-for-write 'koi8-r)) (write-region "ЖX" nil (expand-file-name "legacy" root) nil 'silent))
+    ;; The coding names charset `koi8', whose canonical name is `koi8-r'.
+    (with-coding-priority '(koi8-r)
+      (ende-test--check-versioned-hit root "legacy" "Ж" 1 0))))
+
+(ert-deftest ende-test/browse-workers-check-the-map-retained-by-a-coding ()
+  (define-coding-system 'ende-test-retained "Plain charset decoder."
+    :coding-type 'charset :mnemonic ?E :charset-list '(iso-8859-1))
+  (let ((coding-system-for-read 'ende-test-retained) reply)
+    (ende-worker-run
+     'ende-browse
+     '(lambda ()
+        ;; Only the disposable worker temporarily rebinds the standard charset.
+        (define-charset 'ende-test-linefeed "Alternate map." :code-space [0 255] :ascii-compatible-p t :map [233 10])
+        (define-charset-alias 'ende-test-stock 'iso-8859-1)
+        (define-charset-alias 'iso-8859-1 'ende-test-linefeed)
+        (define-coding-system 'ende-test-retained "Plain charset decoder."
+          :coding-type 'charset :mnemonic ?E :charset-list '(iso-8859-1))
+        (define-charset-alias 'iso-8859-1 'ende-test-stock)
+        (let ((text (decode-coding-string (unibyte-string #xe9 ?X) 'ende-test-retained))
+              (failure (condition-case err (ende-browse-require-coding 'ende-test-retained)
+                         (error (error-message-string err)))))
+          ;; An equal-plist redefinition must not absorb a still-live alias.
+          (define-coding-system-alias 'ende-test-saved 'ende-test-retained)
+          (define-coding-system 'ende-test-retained "Plain charset decoder."
+            :coding-type 'charset :mnemonic ?E :charset-list '(iso-8859-1))
+          (list text failure (ende-browse-canonical-coding 'ende-test-saved))))
+     nil (ende-browse-worker-bindings) (lambda (value error) (setq reply (list value error))))
+    (ende-test--wait-for (lambda () reply))
+    (pcase-let ((`((,text ,failure ,alias) ,error) reply))
+      (should-not error) (should (equal text "\nX"))
+      (should (string-match-p "Unsupported host coding system.*ende-test-retained" failure))
+      (should (eq alias 'ende-test-saved)))))
 
 (ert-deftest ende-test/browse-workers-skip-unused-conversion-priority-for-hint-and-bom ()
   (ende-test--with-project (root)
@@ -2818,32 +2934,48 @@
 (ert-deftest ende-test/search-budgets-the-dispatched-host-visiting-flags ()
   (ende-test--with-project (root)
     (let* ((ende-project-root-directory root) (directory (ende-project-normalize-root root))
-           (ignore-case (not (file-name-case-insensitive-p directory))))
+           (standard (standard-case-table)) (host-table (copy-case-table standard)) (parent (copy-case-table standard)))
+      (aset host-table ?A nil)
+      (set-char-table-parent host-table parent)
+      (aset host-table ?B ?j)
       (with-temp-buffer
         ;; Only the dispatcher keys names this way; the completion runs in another buffer.
         (setq-local file-name-handler-alist
                     (cons (cons (concat (regexp-quote directory) "\\'") 'ende-test--root-case-handler)
                           file-name-handler-alist))
         (cl-letf (((get 'ende-test--root-case-handler 'operations) '(file-name-case-insensitive-p))
-                  ((symbol-function 'ende-test--root-case-handler) (lambda (_operation _path) ignore-case)))
+                  ((symbol-function 'ende-test--root-case-handler) (lambda (_operation _path) t)))
           ;; Check both the per-file and one-character floors, and a roomier response.
-          (pcase-dolist (`(,name ,cap) '(("AA" 308) ("Z" 307) ("BB" 420)))
+          (pcase-dolist (`(,name ,cap ,fits) '(("AA" 308 t) ("AC" 307 nil) ("Z" 307 t) ("BB" 420 t)))
             (let ((path (expand-file-name name root)) (ende-tools-max-browse-output-bytes cap) wire)
               (write-region "x" nil path nil 'silent)
               (let ((buffer (find-file-noselect path)))
-                (with-current-buffer buffer (erase-buffer) (insert "unsaved only"))
-                (ende-tools-call-async
-                 (list :id "flags" :name "search_project"
-                       :arguments (json-encode (list :query "x" :glob name :context_before 1)))
-                 nil (lambda (value) (setq wire value)))
+                (with-current-buffer buffer
+                  (erase-buffer) (insert "unsaved only")
+                  ;; A different spelling equivalent only under the host's fold.
+                  (when (equal name "BB") (setq-local buffer-file-truename (expand-file-name "jj" root))))
+                (unwind-protect
+                    (progn
+                      (aset parent ?A ?A)
+                      (set-standard-case-table host-table)
+                      (ende-tools-call-async
+                       (list :id "flags" :name "search_project"
+                             :arguments (json-encode (list :query "x" :glob name :context_before 1)))
+                       nil (lambda (value) (setq wire value))))
+                  (set-standard-case-table standard)
+                  (aset parent ?A ?a))
                 (with-current-buffer buffer (set-buffer-modified-p nil)))
               (with-temp-buffer (ende-test--wait-for (lambda () wire)))
-              (let ((reply (json-parse-string wire :object-type 'plist)))
+              (let* ((reply (json-parse-string wire :object-type 'plist)) (result (plist-get reply :result))
+                     (files (plist-get result :files)))
                 (should (eq (plist-get reply :ok) t))
-                (when (< cap 420) (should (= (string-bytes wire) cap)))
-                (let ((file (aref (plist-get (plist-get reply :result) :files) 0)))
-                  (should (eq (plist-get file :visiting_buffer) t)) (should (eq (plist-get file :visiting_buffer_modified) t))
-                  (should (equal (plist-get file :matches) [(:line 1 :char_offset 0 :match "x" :context "x")])))))))))))
+                (should (= (plist-get result :files_inspected) (if fits 1 0)))
+                (should (= (length files) (if fits 1 0)))
+                (when fits
+                  (when (< cap 420) (should (= (string-bytes wire) cap)))
+                  (let ((file (aref files 0)))
+                    (should (eq (plist-get file :visiting_buffer) t)) (should (eq (plist-get file :visiting_buffer_modified) t))
+                    (should (equal (plist-get file :matches) [(:line 1 :char_offset 0 :match "x" :context "x")]))))))))))))
 
 (ert-deftest ende-test/search-group-floor-is-independent-of-excluded-visits ()
   (ende-test--with-project (root)

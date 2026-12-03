@@ -3,3 +3,8 @@
 {"path":"lisp/ende-chat.el","digest":"c416b921de6bddb93aad0ad97d21a87d95510d1fe0b2eff943a00edba79d1f50","outcome":"findings"}
 {"path":"lisp/ende-content.el","digest":"4922006066e7589e76069a5f9c8c7d97248f3dfe6d5e92c30f108bd131aec6eb","outcome":"findings"}
 {"path":"tests/ende-chat-actions-test.el","digest":"827d854aa485249b512140c42bf8eb011299028fe45b543c3083c0dc5b919b11","outcome":"findings"}
+{"path":"lisp/ende-tools.el","digest":"e185435d966a516bfb5b534e77f5934c7eb96e6557b9a8786aa498c84224c380","outcome":"findings"}
+{"path":"lisp/ende-chat.el","digest":"48712ad86c5fb1935fe82737454e5491a5161c781063f66db9463e9fda855cc1","outcome":"findings"}
+{"path":"lisp/ende-tools.el","digest":"db1ced82f36fd2d81d0c4002eb36b0dad6e7792dd3e28618a53314fe820b8e8c","outcome":"findings"}
+{"path":"lisp/ende-tools.el","digest":"db1ced82f36fd2d81d0c4002eb36b0dad6e7792dd3e28618a53314fe820b8e8c","outcome":"findings"}
+{"path":"lisp/ende-chat-config.el","digest":"4d567d4b839dbc532c8b1998ebec99bfc21a77cc0912699290b9e8c1f6dbd1c5","outcome":"findings"}

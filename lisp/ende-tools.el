@@ -985,19 +985,33 @@ ROOT is canonical; IGNORE-CASE describes its filesystem."
                 (_ (ende-project--contains-p path root ignore-case)))
       (funcall visit (ende-project--relative-name path root) buffer))))
 
-(defun ende-tools--visit-key (relative ignore-case)
-  "Key a canonical RELATIVE filename for a filesystem with IGNORE-CASE."
-  (if ignore-case (with-case-table (standard-case-table) (downcase relative)) relative))
+(defun ende-tools--visit-case-table ()
+  "Snapshot the standard downcase map used to key visiting filenames."
+  (let* ((table (copy-case-table (standard-case-table))) (child table))
+    ;; `copy-case-table' leaves inherited downcase mappings live.
+    (while-let ((parent (char-table-parent child)))
+      (setq parent (copy-sequence parent))
+      (set-char-table-parent child parent)
+      (setq child parent))
+    table))
 
 (defun ende-tools--project-visits (root ignore-case)
-  "Snapshot only project-relative visiting names and flags under ROOT.
-IGNORE-CASE describes its filesystem.  This map grants no file access."
-  (let ((visits (make-hash-table :test #'equal)))
-    (ende-tools--map-project-visits
-     root ignore-case (lambda (relative buffer)
-                        (let ((key (ende-tools--visit-key relative ignore-case)))
-                          (unless (gethash key visits) (puthash key (ende-tools--visit-state buffer) visits)))))
-    visits))
+  "Return a lookup of visiting state by project-relative name under ROOT.
+Freeze both flags and filename folding at dispatch.  IGNORE-CASE describes
+the filesystem; the snapshot stays in the host and grants no file access."
+  (let ((visits (make-hash-table :test #'equal)) (table (and ignore-case (ende-tools--visit-case-table))))
+    (cl-flet ((key (name) (if table (with-case-table table (downcase name)) name)))
+      (ende-tools--map-project-visits
+       root ignore-case (lambda (relative buffer)
+                          (let ((key (key relative)))
+                            (unless (gethash key visits) (puthash key (ende-tools--visit-state buffer) visits)))))
+      (lambda (relative) (gethash (key relative) visits)))))
+
+(defun ende-tools--search-filename-decider (context)
+  "Capture host coding and visiting decisions for a search in CONTEXT."
+  (let* ((root (plist-get context :root)) (visits (ende-tools--project-visits root (plist-get context :ignore-case)))
+         (coding (ende-browse-host-filename-decider)))
+    (lambda (path) (cons (funcall coding path) (funcall visits (ende-project--relative-name path root))))))
 
 (defun ende-tools--project-result (context result)
   "Add visiting metadata to CONTEXT's listing or project summary RESULT.
@@ -1017,8 +1031,7 @@ Search groups already carry the flags used for their byte budget."
            (let ((visits (ende-tools--project-visits root ignore-case)))
              (seq-doseq (record files)
                (when (plist-member record :visiting_buffer)
-                 (let ((key (ende-tools--visit-key (plist-get record :path) ignore-case)))
-                   (ende-tools--visit-fields (gethash key visits) record)))))))
+                 (ende-tools--visit-fields (funcall visits (plist-get record :path)) record))))))
        result)
       (_ result))))
 
@@ -1061,7 +1074,7 @@ Search groups already carry the flags used for their byte budget."
   "Run project FUNCTION with a prepared policy and bounded positive memo."
   (let* ((ende-tools--project-context (plist-get request :context))
          (ende-browse--filename-decider (when (eq function #'ende-tools--search-project)
-                                          (ende-worker-filename-decider)))
+                                          (ende-worker-filename-decider t)))
          (key (plist-get ende-tools--project-context :key))
          (ende-tools--project-cache (ende-project-cache-create :context-key key))
          (ende-tools--project-cache-delta nil)
@@ -1117,7 +1130,7 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
                               '(ende-tools-max-search-files ende-tools-max-search-results
                                 ende-tools-max-search-context-lines)))))
            #'finish ende-tools--register-cancellation-function
-           (when (eq tool 'search_project) (ende-browse-host-filename-decider))))))))
+           (when (eq tool 'search_project) (ende-tools--search-filename-decider context))))))))
 
 (defun ende-tools--prepare-project-context (arguments root)
   "Prepare the current project read operation's policy and selector."
@@ -1146,9 +1159,7 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
          (prefix (and glob (file-name-directory
                             (substring glob 0 (or (string-match "[][?*\\\\]" glob)
                                                   (length glob)))))))
-    (append context (list :key key :glob-regexp regexp :literal literal :prefix prefix)
-            (when (eq tool 'search_project)
-              (list :visits (ende-tools--project-visits root (plist-get context :ignore-case)))))))
+    (append context (list :key key :glob-regexp regexp :literal literal :prefix prefix))))
 
 (defun ende-tools--project-source (context path relative attributes)
   "Authorize resolved PATH, reusing only successful decisions for this context."
@@ -1302,7 +1313,7 @@ line counting uses the bounded browsing decoder with the host's CODING."
                       (lambda ()
                         (ende-browse-require-coding 'undecided)
                         (let ((snapshot (ende-tools--decode-file-bytes (ende-browse-plain-bytes checked))))
-                          (ende-browse-check-detected-coding (plist-get snapshot :coding-system))
+                          (ende-browse-check-detected-coding (plist-get snapshot :coding-system) t)
                           (ende-tools--snapshot-public-digest snapshot))))
              :line_count (ende-browse-count-lines checked (file-attribute-size attributes) hint))))))
 
@@ -1314,12 +1325,14 @@ line counting uses the bounded browsing decoder with the host's CODING."
         (funcall callback record nil)
       ;; Match the authorized canonical name here, before dispatch.
       ;; `ende-tools--with-disk-file' fails closed on a retargeted path.
-      (ende-worker-run
-       'ende-tools #'ende-tools--file-content-metadata
-       (list path (ende-tools--file-identity attributes) (ende-browse-plain-file-coding path))
-       (ende-browse-worker-bindings coding-system-for-write)
-       (lambda (value error) (funcall callback (unless error (append record value)) error))
-       ende-tools--register-cancellation-function))))
+      (let ((hint (ende-browse-plain-file-coding path)))
+        (ende-worker-run
+         'ende-tools #'ende-tools--file-content-metadata
+         (list path (ende-tools--file-identity attributes) hint)
+         ;; The deletion guard hashes in a fresh buffer, not the caller's buffer.
+         (ende-browse-worker-bindings (default-value 'coding-system-for-write) hint)
+         (lambda (value error) (funcall callback (unless error (append record value)) error))
+         ende-tools--register-cancellation-function)))))
 
 (defun ende-tools--read-file (arguments root)
   "Read a bounded range from disk, regardless of visiting-buffer contents."
@@ -1516,9 +1529,7 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
          ;; A one-character path is the shortest possible.  Never publish
          ;; the sizing token: only the attributes of the checked read count.
          (sizing-version (secure-hash ende-tools--disk-version-hash ""))
-         ;; A host that has not reloaded yet sends no visiting snapshot.
-         (visits (or (plist-get ende-tools--project-context :visits) (make-hash-table :test #'equal)))
-         (ignore-case (plist-get ende-tools--project-context :ignore-case))
+         (decide (or ende-browse--filename-decider (ende-tools--search-filename-decider ende-tools--project-context)))
          ;; true/true is the shortest possible shell.  An excluded visit
          ;; must not affect the decision to start traversal.
          (min-group (+ min-hit (ende-tools--browse-json-bytes
@@ -1553,12 +1564,11 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
              t))
          (visit (source)
            (let* ((digit (if (= (1+ inspected) next-digit) 1 0)) (comma (if files 1 0))
-                  (room (- remaining digit comma)))
+                  (room (- remaining digit comma)) decision)
              (cond ((or (< room min-group) (>= inspected ende-tools-max-search-files)) nil)
-                   ((ende-browse-handled-file-p (plist-get source :path)) t)
+                   ((eq (car (setq decision (funcall decide (plist-get source :path)))) :handled) t)
                    (t (let* ((relative (plist-get source :project-relative))
-                             (state (gethash (ende-tools--visit-key relative ignore-case) visits))
-                             (file (ende-tools--search-group relative sizing-version state))
+                             (file (ende-tools--search-group relative sizing-version (cdr decision)))
                              (match-room (- room (ende-tools--browse-json-bytes file))))
                         (if (< match-room min-hit) (setq omitted t) ; A shorter path may still fit.
                           (cl-incf inspected) (cl-decf remaining digit)

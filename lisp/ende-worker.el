@@ -50,13 +50,12 @@
 (defvar ende-worker--generation 0
   "Shutdown generation preventing old requests from replenishing a standby.")
 
-(defun ende-worker--print (value)
-  "Serialize VALUE as one complete line of Lisp data."
-  (let ((print-length nil)
-        (print-level nil)
-        (print-escape-newlines t)
-        (print-escape-control-characters t))
-    (concat (prin1-to-string value) "\n")))
+(defun ende-worker--print (value &optional ascii-only)
+  "Serialize VALUE as one complete line, independent of caller printer settings.
+With ASCII-ONLY, escape non-ASCII filename characters for the batch terminal."
+  (concat (prin1-to-string value nil `(t (escape-newlines . t) (escape-control-characters . t)
+                                         (escape-multibyte . ,ascii-only) (escape-nonascii . ,ascii-only)))
+          "\n"))
 
 (defun ende-worker--main (&optional preload)
   "Execute one request from standard input after optionally loading PRELOAD."
@@ -79,8 +78,16 @@
 (defvar ende-worker--filename-channel nil
   "Non-nil in a batch worker whose host accepts filename questions.")
 
-(defun ende-worker-filename-decider ()
+(defun ende-worker--check-filename-decision (decision)
+  "Validate and return a coding DECISION, optionally paired with visit state."
+  (let ((coding (if (consp decision) (car decision) decision)))
+    (unless (and coding (symbolp coding) (or (not (consp decision)) (memq (cdr decision) '(nil clean modified))))
+      (error "Invalid host filename decision")))
+  decision)
+
+(defun ende-worker-filename-decider (&optional require-visits)
   "Return a worker-side function asking the host about a canonical filename.
+With REQUIRE-VISITS, require a (CODING . VISIT-STATE) answer from the host.
 Keep only the last answer: discovery and the guarded read usually check the
 same path, but a newly resolved target must receive its own decision."
   (unless ende-worker--filename-channel
@@ -90,10 +97,11 @@ same path, but a newly resolved target must receive its own decision."
       (unless (equal previous path)
         ;; A question is ? followed by one quoted string, never a host form.
         ;; Escape non-ASCII too, independently of the batch Emacs's locale.
-        (let ((print-escape-multibyte t) (print-escape-nonascii t))
-          (princ (concat "?" (ende-worker--print (substring-no-properties path)))))
-        (setq decision (read (read-string "")) previous path)
-        (unless (and decision (symbolp decision)) (error "Invalid host filename decision")))
+        (princ (concat "?" (ende-worker--print (substring-no-properties path) t)))
+        (setq decision (ende-worker--check-filename-decision (read (read-string ""))))
+        (when (and require-visits (not (consp decision)))
+          (error "Reload Ende to supply visiting state with caller filename decisions"))
+        (setq previous path))
       decision)))
 
 (defun ende-worker--file-signature (files)
@@ -203,8 +211,7 @@ The worker waits for each answer on PROCESS before emitting its next frame."
             (let ((path (read (current-buffer))))
               (unless (= (point) (1- (point-max))) (error "Invalid worker filename question"))
               (erase-buffer)
-              (let ((decision (funcall (ende-worker--worker-filename-decider worker) path)))
-                (unless (and decision (symbolp decision)) (error "Invalid host filename decision"))
+              (let ((decision (ende-worker--check-filename-decision (funcall (ende-worker--worker-filename-decider worker) path))))
                 (when (eq (ende-worker--worker-phase worker) 'running)
                   (process-send-string process (ende-worker--print decision)))))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))))
@@ -335,7 +342,8 @@ Startup failure or expiry never schedules a replacement."
 Always start a cold, single-use process.  CALLBACK receives a value and an
 error.  REGISTER-CANCELLATION receives the cancellation function on startup
 and nil when the worker finishes.  Optional FILENAME-DECIDER maps a filename
-to a coding symbol or :handled in the host.  It is never sent to the worker."
+to a coding symbol or :handled, optionally paired with visiting state (nil,
+clean or modified).  The function itself is never sent to the worker."
   (ende-worker--run library function arguments bindings callback register-cancellation nil filename-decider))
 
 (defun ende-worker-run-prewarmed
