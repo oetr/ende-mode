@@ -160,6 +160,24 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 (defvar ende-browse--worker-rules nil
   "Host filename rules and their matching environment for a browsing worker.")
 
+;; On-disk workers can be newer than the running Emacs that starts them.
+(defvar ende-browse--worker-priorities nil)
+(defvar ende-browse--host-handlers nil)
+
+(defun ende-browse--legacy-worker-rules ()
+  "Recover file rules from a pre-snapshot request, or request a host reload."
+  (when ende-browse--worker-priorities
+    ;; Such a host sent the regexps but not the tables that these constructs
+    ;; need.  It also did not send definitions for its own coding systems;
+    ;; `ende-browse--require-coding' will reject those if actually selected.
+    (when (cl-some (lambda (rule)
+                     (string-match-p (rx (or (seq "\\" (any "wWsSbBcC<>_"))
+                                             "[:word:]" "[:space:]" " ")) (car rule)))
+                   (append file-coding-system-alist ende-browse--host-handlers))
+      (error "Reload Ende to send caller-local browsing filename rules to the worker"))
+    (list :codings file-coding-system-alist :read coding-system-for-read :write coding-system-for-write
+          :priorities ende-browse--worker-priorities :handlers ende-browse--host-handlers :fold case-fold-search)))
+
 (defvar ende-browse--rule-buffer nil
   "Worker buffer used only for matching the host's browsing filename rules.")
 
@@ -204,8 +222,9 @@ Do not invoke detectors that may themselves open or inspect an entire file."
 
 (defun ende-browse-call-with-worker-settings (function &rest arguments)
   "Call FUNCTION with ARGUMENTS under the captured browsing settings."
-  (if (not ende-browse--worker-rules) (apply function arguments)
-    (let ((caller (current-buffer)))
+  (let ((ende-browse--worker-rules (or ende-browse--worker-rules (ende-browse--legacy-worker-rules)))
+        (caller (current-buffer)))
+    (if (not ende-browse--worker-rules) (apply function arguments)
       (with-temp-buffer
         (when-let* ((table (plist-get ende-browse--worker-rules :syntax))) (set-syntax-table table))
         (when-let* ((table (plist-get ende-browse--worker-rules :case))) (set-case-table table))

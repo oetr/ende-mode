@@ -1508,7 +1508,8 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
          ;; A one-character path is the shortest possible.  Never publish
          ;; the sizing token: only the attributes of the checked read count.
          (sizing-version (secure-hash ende-tools--disk-version-hash ""))
-         (visits (plist-get ende-tools--project-context :visits))
+         ;; A host that has not reloaded yet sends no visiting snapshot.
+         (visits (or (plist-get ende-tools--project-context :visits) (make-hash-table :test #'equal)))
          (ignore-case (plist-get ende-tools--project-context :ignore-case))
          ;; true/true is one byte shorter than false/null or true/false.
          (min-state (cl-loop for state being the hash-values of visits thereis (and (eq state 'modified) state)))
