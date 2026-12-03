@@ -29,9 +29,7 @@
            (ende-tool-store-file (expand-file-name "fallback.sqlite" repo))
            (args "{ \"title\": \"Inspecting λ\", \"status\": \"Checking original pixels\" }")
            (send (symbol-function 'ende-responses-ws-test--event)) frames inputs tool-result
-           (ende-llm-function (lambda (messages callbacks &optional options)
-                                (push (mapcar #'ende-recorder-release--object-digest messages) inputs)
-                                (ende-llm-default messages callbacks options))))
+           (model (symbol-function 'ende-llm-default)) (ende-llm-function #'ende-llm-default))
       (let ((coding-system-for-write 'no-conversion))
         (write-region ende-artifact-test-png nil image nil 'silent))
       (with-temp-file chat
@@ -41,7 +39,11 @@
         (ende-mode 1)
         (should (equal (ende-tool-store--filename) (expand-file-name "tools.sqlite" repo)))
         (setq-local ende-chat-context-policy 'root-prefix)
-        (cl-letf (((symbol-function 'ende-responses-ws-test--event)
+        (cl-letf (((symbol-function 'ende-llm-default)
+                   (lambda (messages callbacks &optional options)
+                     (push (mapcar #'ende-recorder-release--object-digest messages) inputs)
+                     (funcall model messages callbacks options)))
+                  ((symbol-function 'ende-responses-ws-test--event)
                    (lambda (socket text) (push (ende-recorder-release--digest text) frames) (funcall send socket text))))
           (cl-labels
               ((ask (heading)
@@ -142,6 +144,7 @@
                      (list (plist-get oracle :image))))
       (should (equal (ende-recorder-test--rows "SELECT ordinal,status,error IS NOT NULL FROM attempts ORDER BY rowid")
                      '((1 "succeeded" 0) (1 "failed" 1) (2 "succeeded" 0) (1 "succeeded" 0))))
+      (should-not (ende-recorder-test--rows "SELECT hash FROM blobs WHERE instr(bytes,'fixture-api-key')"))
       (should (equal (ende-recorder-test--rows
                       "SELECT CAST(bytes AS TEXT) FROM messages m JOIN requests r ON m.request=r.id JOIN blobs ON hash=content
                        WHERE direction='output' AND length(bytes)>0 ORDER BY r.rowid")

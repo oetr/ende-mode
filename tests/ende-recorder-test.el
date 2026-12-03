@@ -261,6 +261,8 @@
     (let* ((body (encode-coding-string
                   (concat "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"native λ\"}}]}\r\n\r\n"
                           "data: {\"choices\":[{\"delta\":{\"content\":\"<think>display</think>résultat\"}}]}\r\n\r\n"
+                          "data: {\"choices\":[{\"delta\":{\"images\":[{\"image_url\":{\"url\":\"data:image/png;base64,"
+                          (base64-encode-string ende-artifact-test-png t) "\"}}]}}]}\r\n\r\n"
                           "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\r\n\r\ndata: [DONE]\r\n\r\n")
                   'utf-8-unix))
            (server (ende-test--web-http-server
@@ -289,6 +291,7 @@
                 (should (equal (plist-get result :reasoning-content) "native λ"))
                 (should (string-search "display" (plist-get result :thinking)))
                 (should (= (plist-get result :tokens) 7))
+                (should (equal (plist-get (car (last (plist-get result :output-parts))) :bytes) ende-artifact-test-png))
                 (let* ((request (cdr (car (last (funcall (plist-get server :requests))))))
                        (split (string-search "\r\n\r\n" request)) (wire (substring request (+ split 4)))
                        (attempt (caar (ende-recorder-test--rows "SELECT id FROM attempts ORDER BY rowid DESC LIMIT 1")))
