@@ -14,6 +14,7 @@
 (require 'ende-test-wait)
 (require 'ende-chat-test-helpers)
 (require 'ende-test-http)
+(require 'ende-responses-ws-test-helpers)
 (require 'ende-artifact-test)
 
 (ert-deftest ende-recorder/private-content-addressed-archive ()
@@ -55,7 +56,7 @@
 (ert-deftest ende-recorder/writers-recover-after-kill ()
   :tags '(integration)
   (ende-recorder-test--with-archive
-    (let ((run (ende-recorder--run)) child)
+    (let (child)
       (unwind-protect
           (progn
             (setq child
@@ -64,18 +65,47 @@
                       (add-to-list 'load-path ,(file-name-directory (locate-library "ende-recorder")))
                       (setq ende-dev-database-file ,ende-dev-database-file)
                       (require 'ende-recorder)
-                      (ende-recorder--transaction ende-dev-database-file (lambda (db) (ende-recorder--blob db "child")))
-                      (ende-recorder--transaction
-                       ende-dev-database-file (lambda (db) (ende-recorder--blob db "uncommitted")
-                                                (message "transaction open") (sleep-for 60))))))
+                      (let* ((run (ende-recorder-start-run nil 'writer nil nil))
+                             (turn (ende-recorder--begin run nil nil nil)))
+                        (ende-recorder-prepared turn "offered" nil nil)
+                        (ende-recorder-delivered turn)
+                        (ende-recorder-received turn "committed child event")
+                        (ende-recorder--transaction
+                         ende-dev-database-file
+                         (lambda (db)
+                           (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload) VALUES(?,'receive',?,?)"
+                                           (vector (ende-recorder-turn-attempt turn) (float-time)
+                                                   (ende-recorder--blob db "uncommitted")))
+                           (message "transaction open") (sleep-for 60)))))))
             (ende-lock-test--await child "transaction open")
-            (ende-recorder--write run (lambda (db) (ende-recorder--blob db "parent")))
-            (should ende-recorder--timer)
-            (should-not (ende-recorder-run-failed run))
+            (ende-responses-ws-test--with-server
+              (let (progress reply failure)
+                (ende-llm-default '(("user" . "Stream through contention"))
+                                  (list :on-event (lambda (event) (when (equal (plist-get event :text) "streaming") (setq progress t)))
+                                        :on-done (lambda (value) (setq reply value)) :on-error (lambda (err) (setq failure err)))
+                                  (ende-responses-ws-test--profile 1))
+                (ende-test--wait-for (lambda () (or wires failure)))
+                (should-not failure)
+                (dolist (frame '("{\"type\":\"response.created\",\"response\":{\"id\":\"locked\"}}"
+                                 "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}"
+                                 "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m\",\"delta\":\"streaming\"}"))
+                  (ende-responses-ws-test--event (car sockets) frame))
+                (ende-test--wait-for (lambda () (or progress failure)))
+                (should-not failure)
+                (should (and (process-live-p child) ende-recorder--timer))
+                (ende-responses-ws-test--event
+                 (car sockets) "{\"type\":\"response.completed\",\"response\":{\"id\":\"locked\",\"output\":[{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streaming\"}]}]}}")
+                (ende-test--wait-for (lambda () (or reply failure)))
+                (should (equal (plist-get reply :content) "streaming"))))
+            (should (equal (ende-recorder-test--rows "SELECT count(*) FROM events") '((2))))
             (signal-process child 'SIGKILL)
             (ende-test--wait-for (lambda () (not ende-recorder--pending)))
-            (should (equal (ende-recorder-test--rows "SELECT CAST(bytes AS TEXT) FROM blobs ORDER BY bytes")
-                           '(("child") ("parent"))))
+            (should (equal (ende-recorder-test--rows
+                            "SELECT r.kind,r.status,e.kind,count(*) FROM events e JOIN attempts a ON a.id=e.attempt
+                             JOIN requests q ON a.request=q.id JOIN runs r ON r.id=q.run GROUP BY r.kind,e.kind ORDER BY r.kind,e.kind")
+                           '(("inference" "succeeded" "receive" 4) ("inference" "succeeded" "send" 1)
+                             ("writer" nil "receive" 1) ("writer" nil "send" 1))))
+            (should-not (ende-recorder-test--rows "SELECT hash FROM blobs WHERE CAST(bytes AS TEXT)='uncommitted'"))
             (should (equal (ende-recorder-test--rows "PRAGMA integrity_check") '(("ok"))))
             (should-not (ende-recorder-test--rows "PRAGMA foreign_key_check")))
         (ende-lock-test--stop child)))))
