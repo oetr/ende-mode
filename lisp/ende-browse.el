@@ -205,24 +205,29 @@ Only match the name; never invoke a handler or a coding detector."
   (if (find-file-name-handler path 'insert-file-contents) :handled
     (or read-coding (assoc-default path codings #'string-match-p) 'undecided)))
 
-(defun ende-browse-host-filename-decider ()
-  "Capture the caller's matching context for asynchronous filename questions."
-  (let* ((caller (current-buffer))
-         (syntax (syntax-table)) (case-map (current-case-table)) (categories (category-table))
+(defun ende-browse-capture-filename-context (function)
+  "Wrap FUNCTION of one path with the current filename-matching settings.
+The wrapped function runs in the buffer where it is invoked."
+  (let* ((syntax (syntax-table)) (case-map (current-case-table)) (categories (category-table))
          (variables '(case-fold-search search-spaces-regexp char-script-table
                       word-combining-categories word-separating-categories
                       file-name-handler-alist inhibit-file-name-operation inhibit-file-name-handlers))
-         (values (mapcar #'symbol-value variables))
-         (read-coding (ende-browse-canonical-coding coding-system-for-read))
-         (codings (ende-browse-file-codings)))
+         (values (mapcar #'symbol-value variables)))
     (lambda (path)
-      (with-current-buffer caller
-        ;; Dynamic bindings at dispatch may already have unwound.  Keep the
-        ;; actual host tables, including changes to the standard tables.
-        (with-syntax-table syntax
-          (with-case-table case-map
-            (with-category-table categories
-              (cl-progv variables values (ende-browse--match-filename path read-coding codings)))))))))
+      ;; Dynamic bindings at dispatch may already have unwound.  Keep the
+      ;; actual host tables, including changes to the standard tables.
+      (with-syntax-table syntax
+        (with-case-table case-map
+          (with-category-table categories
+            (cl-progv variables values (funcall function path))))))))
+
+(defun ende-browse-host-filename-decider ()
+  "Capture the caller's matching context for asynchronous filename questions."
+  (let* ((caller (current-buffer)) (read-coding (ende-browse-canonical-coding coding-system-for-read))
+         (codings (ende-browse-file-codings))
+         (decide (ende-browse-capture-filename-context
+                  (lambda (path) (ende-browse--match-filename path read-coding codings)))))
+    (lambda (path) (with-current-buffer caller (funcall decide path)))))
 
 (defun ende-browse-handled-file-p (path)
   "Return non-nil if browsing PATH could invoke a content handler."

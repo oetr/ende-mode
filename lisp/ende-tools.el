@@ -1616,11 +1616,12 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
         (file-attribute-modes attributes)))
 
 (defun ende-tools--literal-file-bytes (path)
-  "Return PATH contents as uninterpreted unibyte data."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (insert-file-contents-literally path)
-    (buffer-string)))
+  "Return PATH contents as unibyte data under the caller's filename handlers."
+  (let ((read (ende-browse-capture-filename-context #'insert-file-contents-literally)))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (funcall read path)
+      (buffer-string))))
 
 (defun ende-tools--decode-file-bytes (bytes)
   "Return decoded file BYTES and their detected coding system."
