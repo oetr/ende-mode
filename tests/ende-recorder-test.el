@@ -102,7 +102,9 @@
             (org-mode)
             (ende-test--chat-goto "** Question")
             (should (equal (ende-tool-store-document-file) (expand-file-name (concat name "-tools.sqlite") root)))
-            (should (eq (ende-job-state (ende-ask)) 'completed)))))
+            (let ((job (ende-ask)))
+              (ende-test--wait-for (lambda () (eq (ende-job-state job) 'completed))
+                                   :description (format "chat in %s" name))))))
       (should (equal (ende-recorder-test--rows
                       "SELECT runs.source,runs.status,CAST(bytes AS TEXT) FROM runs JOIN requests ON run=runs.id
                        JOIN messages ON messages.request=requests.id JOIN blobs ON hash=content
