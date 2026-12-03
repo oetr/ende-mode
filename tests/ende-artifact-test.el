@@ -197,6 +197,22 @@
         (with-temp-file image (insert "changed after resolution"))
         (should-error (ende-content-image-data source))))))
 
+(ert-deftest ende-artifact-worker-accepts-requests-without-a-capture-file ()
+  :tags '(integration)
+  (ende-artifact-test-with-files
+    (let ((file (expand-file-name "request.json" directory)) reply)
+      ;; An Emacs session started before capture support sends ten arguments.
+      (ende-worker-run
+       'ende-request #'ende-request--write
+       (list 'ende-codex #'ende-responses--request-body '(("user" . "Continue"))
+             '(:model "fixture") file nil nil nil nil nil)
+       nil (lambda (value failure) (setq reply (cons value failure))))
+      (ende-test--wait-for (lambda () reply))
+      (should-not (cdr reply))
+      (let ((bytes (ende-artifact--read-bytes file)))
+        (should (= (length bytes) (plist-get (car reply) :bytes)))
+        (should (string-search "Continue" bytes))))))
+
 (ert-deftest ende-artifact-worker-requests-preserve-wire-content ()
   :tags '(integration)
   (ende-artifact-test-with-files

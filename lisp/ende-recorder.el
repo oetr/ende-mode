@@ -34,7 +34,7 @@ paths are resolved against `user-emacs-directory', never the current project."
                             PRIMARY KEY(request,direction,ordinal)) WITHOUT ROWID"
     "CREATE TABLE submissions (id TEXT PRIMARY KEY, started REAL NOT NULL)"
     "CREATE TABLE attempts (id TEXT PRIMARY KEY, request TEXT NOT NULL REFERENCES requests, ordinal INTEGER NOT NULL,
-                            logical TEXT REFERENCES blobs, submission TEXT REFERENCES submissions, routing_id TEXT,
+                            logical TEXT REFERENCES blobs, prepared TEXT REFERENCES blobs, submission TEXT REFERENCES submissions, routing_id TEXT,
                             started REAL NOT NULL, finished REAL, status TEXT, result TEXT REFERENCES blobs,
                             error TEXT REFERENCES blobs, UNIQUE(request,ordinal), UNIQUE(submission,routing_id))"
     "CREATE TABLE tools (id TEXT PRIMARY KEY, attempt TEXT NOT NULL REFERENCES attempts, provider_id TEXT,
@@ -169,6 +169,37 @@ paths are resolved against `user-emacs-directory', never the current project."
                                       (vector status now (ende-recorder-run-id run)))))))
 
 (defun ende-recorder--text (text) (encode-coding-string text 'utf-8-unix))
+
+(defun ende-recorder-prepared (turn wire logical attachments)
+  "Record immutable WIRE and LOGICAL bytes and original ATTACHMENTS for TURN."
+  (let ((id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn)))
+    (ende-recorder--write
+     (ende-recorder-turn-run turn)
+     (lambda (db)
+       (let ((prepared (ende-recorder--blob db wire)))
+         (sqlite-execute db "UPDATE attempts SET prepared=?,logical=? WHERE id=?"
+                         (vector prepared (if logical (ende-recorder--blob db logical) prepared) attempt)))
+       (pcase-dolist (`(,index ,part ,path ,media ,bytes) attachments)
+         (sqlite-execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
+                         (vector id index part path media (ende-recorder--blob db bytes))))))))
+
+(defun ende-recorder-delivered (turn)
+  "Record local transport acceptance of TURN's prepared application bytes."
+  (when turn
+    (let ((id (ende-recorder-turn-attempt turn)) (now (float-time)))
+      (ende-recorder--write
+       (ende-recorder-turn-run turn)
+       (lambda (db) (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload)
+                                  SELECT id,'send',?,prepared FROM attempts WHERE id=?" (vector now id)))))))
+
+(defun ende-recorder-received (turn text)
+  "Retain one ordered UTF-8 application chunk or frame from TURN."
+  (when turn
+    (let ((id (ende-recorder-turn-attempt turn)) (now (float-time)) (bytes (ende-recorder--text text)))
+      (ende-recorder--write
+       (ende-recorder-turn-run turn)
+       (lambda (db) (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload) VALUES(?,'receive',?,?)"
+                                    (vector id now (ende-recorder--blob db bytes))))))))
 
 (defun ende-recorder--snapshot (object)
   "Freeze complete Lisp OBJECT, including native items and dotted tool keys."

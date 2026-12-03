@@ -335,13 +335,14 @@ Wrap its filter and sentinel, preserving their transport-specific behavior."
 
 (cl-defun ende-curl-start-request
     (&key profile url name command filter sentinel
-          internal-headers output-file current-p
+          internal-headers output-file current-p observe-body
           (buffer-name " *ende-curl*")
           (stderr-name " *ende-curl-stderr*"))
   "Start a curl request and return its owned process resources.
 COMMAND receives the generated headers and config file paths.  FILTER and
 SENTINEL are wrapped to track response inactivity and release its timer.
 OUTPUT-FILE, when non-nil, receives the response body and remains caller-owned.
+OBSERVE-BODY receives losslessly decoded UTF-8 body chunks, never headers.
 Its growth counts as response activity.
 If CURRENT-P returns nil after credential and command resolution, clean up
 and return nil without starting curl (which could already read a body file).
@@ -384,7 +385,9 @@ being re-signaled to the caller."
                  :connection-type 'pipe
                  :noquery t
                  :command command
-                 :filter filter
+                 :coding (and observe-body 'utf-8-unix)
+                 :filter (if (not observe-body) filter
+                           (lambda (proc chunk) (funcall observe-body chunk) (funcall filter proc chunk)))
                  :sentinel sentinel))
           (process-put process :ende-output-file output-file)
           (process-put process :ende-response-buffer response-buffer)

@@ -405,14 +405,19 @@ Check containment even when intermediate directories are symlinks."
   "Load PATH through the shared cache, optionally requiring EXPECTED media type."
   (copy-sequence (plist-get (ende-artifact--image-entry path expected) :info)))
 
+(defvar ende-artifact--observe-original nil
+  "Optional preparation observer of validated attachment paths and original bytes.")
+
 (defun ende-artifact--image-data (path &optional expected)
   "Return validated raster bytes for PATH and EXPECTED at the provider boundary."
   (let* ((entry (ende-artifact--image-entry path expected))
          (info (plist-get entry :info))
          (path (plist-get info :path))
-         (media (plist-get info :media-type)))
+         (media (plist-get info :media-type))
+         (original (or (plist-get entry :data) (and ende-artifact--observe-original (ende-artifact--read-bytes path)))))
+    (when ende-artifact--observe-original (funcall ende-artifact--observe-original path original))
     (if (not (equal media "image/svg+xml"))
-        (cons media (or (plist-get entry :data) (ende-artifact--read-bytes path)))
+        (cons media (or original (ende-artifact--read-bytes path)))
       (let* ((program (or (executable-find "rsvg-convert") (executable-find "convert")))
              (_available
               (unless program
@@ -426,7 +431,7 @@ Check containment even when intermediate directories are symlinks."
                   (let ((data
                          (with-temp-buffer
                            (set-buffer-multibyte nil)
-                           (insert (or (plist-get entry :data) (ende-artifact--read-bytes path)))
+                           (insert (or original (ende-artifact--read-bytes path)))
                            (let* ((coding-system-for-read 'no-conversion)
                                   (coding-system-for-write 'no-conversion)
                                   (status (apply #'call-process-region
@@ -697,6 +702,7 @@ Ordinary file links are prose.  No files are read or written."
       (when (or (image-type-from-data bytes) (string-match-p (string 0) bytes))
         (error "Unsupported file attachment format; use PNG, JPEG, SVG or text: %s" target))
       (ende-artifact--check-signature path signature)
+      (when ende-artifact--observe-original (funcall ende-artifact--observe-original path bytes))
       (list :type :text :text
             (concat "\nAttached file contents:\n"
                     (decode-coding-string bytes 'utf-8) "\n")))))

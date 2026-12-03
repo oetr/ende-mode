@@ -118,20 +118,66 @@ Return the outgoing bytes, encoded body, and optional capture record."
     (list (if finalization (list :data data :full-body full-body :debug-preparation (cdr prepared)) data)
           body record)))
 
-(defun ende-request--write (library builder messages profile file full-file debug preparation finalization replay)
-  "Build and write a request to FILE; return payload-free diagnostics."
+(cl-defstruct ende-request-capture file entries (end 0) error)
+
+(defun ende-request--capture-bytes (capture key bytes)
+  "Save BYTES under KEY without letting capture errors affect preparation."
+  (unless (or (ende-request-capture-error capture) (assoc key (ende-request-capture-entries capture)))
+    (condition-case err
+        (let ((file (ende-request-capture-file capture)) (start (ende-request-capture-end capture)))
+          (push (cons key (if (not file) bytes
+                            (let ((coding-system-for-write 'no-conversion))
+                              (write-region bytes nil file t 'silent))
+                            (cons start (cl-incf (ende-request-capture-end capture) (length bytes)))))
+                (ende-request-capture-entries capture)))
+      (error (setf (ende-request-capture-error capture) (error-message-string err))))))
+
+(defun ende-request--capture-prepared (turn messages data capture replay)
+  "Freeze prepared DATA and CAPTURE for TURN before any files can be released."
+  (when (and turn (not (ende-recorder-run-failed (ende-recorder-turn-run turn))))
+    (condition-case err
+        (progn
+          (when-let* ((failure (ende-request-capture-error capture))) (error "%s" failure))
+          (let* ((file (ende-request-capture-file capture))
+                 (spool (and file (ende-request-capture-entries capture) (ende-artifact--read-bytes file)))
+                 (entries (mapcar (lambda (entry)
+                                    (cons (car entry) (if spool (substring spool (cadr entry) (cddr entry)) (cdr entry))))
+                                  (ende-request-capture-entries capture)))
+                 (logical (or (alist-get :logical entries)
+                              (and (listp data) (plist-get data :full-body)
+                                   (encode-coding-string (json-encode (plist-get data :full-body)) 'utf-8-unix))))
+                 (wire (cond ((stringp data) data) ((plist-get data :data))
+                             (t (ende-artifact--read-bytes (plist-get data :file)))))
+                 attachments)
+            (unless replay
+              (cl-loop for message in messages for i from 0 for content = (ende-content-body message)
+                       when (listp content) do
+                       (cl-loop for part in content for j from 0 for path = (plist-get part :path)
+                                for bytes = (cdr (assoc path entries)) when bytes do
+                                (push (list i j path (or (plist-get part :media-type) "text/plain") bytes) attachments))))
+            (ende-recorder-prepared turn wire logical attachments)))
+      (error (ende-recorder--failed (ende-recorder-turn-run turn) err)))))
+
+(defun ende-request--write (library builder messages profile file full-file debug preparation finalization replay
+                                    &optional capture-file)
+  "Write the request to FILE and return payload-free diagnostics.
+If supplied, CAPTURE-FILE receives the original bytes for recording."
   (require library)
   (condition-case nil
-      (pcase-let* ((`(,data ,body ,record) (ende-request--encode builder messages profile debug preparation finalization replay))
+      (pcase-let* ((capture (and capture-file (make-ende-request-capture :file capture-file)))
+                   (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
+                   (`(,data ,body ,record) (ende-request--encode builder messages profile debug preparation finalization replay))
                    (origin (and finalization (plist-get data :debug-preparation)))
                    (coding-system-for-write 'no-conversion))
         (when (and finalization full-file)
           (write-region (encode-coding-string (ende-worker--print (plist-get data :full-body)) 'utf-8)
                         nil full-file nil 'silent))
+        (when (and finalization capture)
+          (ende-request--capture-bytes capture :logical (encode-coding-string (json-encode (plist-get data :full-body)) 'utf-8-unix)))
         (when finalization (setq data (plist-get data :data)))
         (write-region data nil file nil 'silent)
         (list :bytes (length data) :body (list (assq :tools body))
-              :debug-preparation origin :debug-record record))
+              :capture capture :debug-preparation origin :debug-record record))
     (ende-request-history-unavailable '(:history-unavailable t))))
 
 (defconst ende-request--worker-threshold (* 64 1024))
@@ -179,6 +225,7 @@ CURRENT-P optionally checks that an asynchronous result still owns its attempt.
 Only source descriptors and serializable finalization data enter the worker."
   (unless (ende-transport-session-input-valid-p lifecycle) (cl-return-from ende-request-prepare nil))
   (let* ((replay (and retained t))
+         (turn (ende-transport-recording lifecycle))
          (context (ende-transport-session-diagnostics lifecycle))
          (started (and context (float-time)))
          (origin (and retained (ende-request-retained-debug-origin retained)))
@@ -199,7 +246,9 @@ Only source descriptors and serializable finalization data enter the worker."
         (unwind-protect
             (progn
               (setq release-baseline (ende-request-retained-read baseline))
-              (pcase-let ((`(,data ,body ,record)
+              (pcase-let* ((capture (and turn (make-ende-request-capture)))
+                           (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
+                           (`(,data ,body ,record)
                            (ende-request--encode builder messages profile debug preparation finalization replay)))
               (when finalization
                 (unless retained
@@ -214,9 +263,10 @@ Only source descriptors and serializable finalization data enter the worker."
                 (ende-diagnostics-record 'prep-ready context
                                          :bytes (length (if finalization (plist-get data :data) data))
                                          :elapsed (and started (max 0 (- (float-time) started))))
+                (ende-request--capture-prepared turn messages data capture replay)
                 (funcall callback data body record))))
           (when release-baseline (funcall release-baseline)))
-      (let* (file wire full-file release-wire release-source
+      (let* (file wire full-file capture-file release-wire release-source
              (bindings (list (cons 'ende-debugging-enabled (and debug t))
                              (cons 'ende-max-request-chars ende-max-request-chars)
                              (cons 'ende-debug--session-directory (plist-get preparation :directory))
@@ -254,6 +304,7 @@ Only source descriptors and serializable finalization data enter the worker."
                            (ende-diagnostics-record 'prep-ready context :transport 'worker
                                                     :bytes (plist-get result :bytes)
                                                     :elapsed (and started (max 0 (- (float-time) started))))
+                           (ende-request--capture-prepared turn messages (list :file file) (plist-get result :capture) replay)
                            (funcall callback
                                   (if finalization
                                       (append (list :file file :bytes (plist-get result :bytes)
@@ -277,9 +328,15 @@ Only source descriptors and serializable finalization data enter the worker."
                         retained (ende-request--retain (list :full-file full-file) lifecycle)))
                 (setq release-source (ende-request-retained-read retained)
                       release-baseline (ende-request-retained-read baseline))
+                (when turn
+                  (condition-case err
+                      (progn
+                        (setq capture-file (make-temp-file (expand-file-name "ende-capture-" (ende-curl-local-directory))))
+                        (ende-transport-session-add-canceller lifecycle (lambda () (delete-file capture-file))))
+                    (error (ende-recorder--failed (ende-recorder-turn-run turn) err))))
                 (ende-worker-run
                  'ende-request #'ende-request--write
-                 (list library builder messages profile file full-file debug preparation finalization replay) bindings
+                 (list library builder messages profile file full-file debug preparation finalization replay capture-file) bindings
                  #'finish
                  (lambda (function)
                    (setq cancel function)
@@ -318,12 +375,17 @@ scope a fresh capture.  CALLBACK receives the prepared request."
   "Submit prepared DATA with curl OPTIONS, guarded by LIFECYCLE's input check."
   (when-let* (((not (ende-transport-session-terminal lifecycle)))
               (request (apply #'ende-curl-start-request
+                              :observe-body (when-let* ((turn (ende-transport-recording lifecycle)))
+                                              (apply-partially #'ende-recorder-received turn))
                               :current-p (apply-partially #'ende-transport-session-input-valid-p lifecycle)
                               options)))
     (ende-transport-session-set-resources lifecycle request)
     ;; A file body was offered at process creation.  Stdin is offered here.
-    (when (or (listp data) (ende-transport-session-input-valid-p lifecycle))
-      (ende-request-send (plist-get request :process) data))))
+    (let ((process (plist-get request :process)) (turn (ende-transport-recording lifecycle)))
+      (when (or (listp data) (ende-transport-session-input-valid-p lifecycle))
+        (unless (listp data) (process-send-string process data))
+        (ende-recorder-delivered turn)
+        (process-send-eof process)))))
 
 (provide 'ende-request)
 

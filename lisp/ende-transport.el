@@ -60,6 +60,10 @@ Freeze numeric correlation from optional PROFILE, without retaining it."
         (ende-transport-session-diagnostic-details session) nil
         (ende-transport-session-diagnostic-failure session) nil))
 
+(defun ende-transport-recording (session)
+  "Return SESSION's logical recorder turn, independent of diagnostics."
+  (plist-get (ende-transport-session-callbacks session) :recording))
+
 (defun ende-transport-session-first-response (session &rest fields)
   "Record the first response milestone for SESSION's attempt with FIELDS."
   (unless (ende-transport-session-response-seen session)
