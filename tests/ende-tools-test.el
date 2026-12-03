@@ -2697,6 +2697,19 @@
                            [(:line 1 :char_offset 0 :match "hit")]))
             (should (eq (plist-get result :truncated) (not (equal glob "a.txt"))))))))))
 
+(ert-deftest ende-test/search-limit-on-the-last-known-entry-is-complete ()
+  (dolist (name '("only" "src/nested/only"))
+    (ende-test--with-project (root)
+      (let ((path (expand-file-name name root)))
+        (make-directory (file-name-directory path) t)
+        (write-region "hit" nil path nil 'silent))
+      (dolist (glob (list nil (concat (file-name-directory name) "*only")))
+        (let ((result (ende-test--tool-result 'search_project (list :query "hit" :glob glob :max_results 1) root)))
+          (should (= (plist-get result :files_inspected) 1))
+          (should (equal (plist-get (aref (plist-get result :files) 0) :matches)
+                         [(:line 1 :char_offset 0 :match "hit")]))
+          (should-not (plist-get result :truncated)))))))
+
 (ert-deftest ende-test/search-fits-smaller-snippets-without-reencoding-unusable-context ()
   (with-temp-buffer
     (insert-char ?\t 1000) (insert "X") (insert-char ?\t 1000)

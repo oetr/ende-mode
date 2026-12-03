@@ -276,12 +276,13 @@ absolute and resolved; the trailing separator enforces component boundaries."
       path
     (file-truename path)))
 
-(defun ende-project--map-files (root visit &optional descend-p candidate-p)
+(defun ende-project--map-files (root visit &optional descend-p candidate-p stop-p)
   "Visit current regular files below canonical ROOT in directory order.
 Call VISIT with canonical path, project-relative name, and attributes.
 A nil return stops traversal.  Return non-nil only for a complete traversal.
 DESCEND-P filters relative directory names; CANDIDATE-P cheaply filters file
-names before resolution.  Symlinks to directories are never traversed."
+names before resolution.  Symlinks to directories are never traversed.
+A non-nil result from STOP-P stops before examining the next directory entry."
   (let ((seen (make-hash-table :test #'equal))
         (ignore-case (file-name-case-insensitive-p root)))
     (catch 'stopped
@@ -289,6 +290,7 @@ names before resolution.  Symlinks to directories are never traversed."
           ((walk (directory)
              (dolist (entry (directory-files
                              directory t directory-files-no-dot-files-regexp))
+               (when (and stop-p (funcall stop-p)) (throw 'stopped nil))
                (let* ((relative (ende-project--relative-name entry root))
                       (attributes (file-attributes entry))
                       (type (file-attribute-type attributes)))

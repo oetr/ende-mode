@@ -1177,9 +1177,10 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
       (append (list :kind 'file :path path :attributes attributes)
               scope (list :project-relative relative)))))
 
-(defun ende-tools--map-project-sources (context visit)
+(defun ende-tools--map-project-sources (context visit &optional stop-p)
   "Call VISIT for currently discovered, selected, authorized sources.
-Return non-nil when selection was exhausted, nil when VISIT stopped it."
+Return non-nil when selection was exhausted.  On directory walks STOP-P
+can also stop traversal before the next entry is examined."
   (let* ((root (plist-get context :root))
          (literal (plist-get context :literal))
          (regexp (plist-get context :glob-regexp))
@@ -1205,7 +1206,7 @@ Return non-nil when selection was exhausted, nil when VISIT stopped it."
               (let ((directory (file-name-as-directory relative)))
                 (or (string-prefix-p directory prefix case-fold-search)
                     (string-prefix-p prefix directory case-fold-search)))))
-       (and regexp (lambda (relative) (string-match-p regexp relative)))))))
+       (and regexp (lambda (relative) (string-match-p regexp relative))) stop-p))))
 
 (defun ende-tools--project-info (_arguments root)
   "Count the current project scope without search authorization work."
@@ -1549,9 +1550,7 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
                (setq remaining match-room)
                (plist-put file :matches (vconcat (nreverse matches)))
                (push file files))
-             ;; Below the limit a shorter path or smaller line number may
-             ;; still fit.  A literal selector has no remaining traversal.
-             (or (< count maximum) (plist-get ende-tools--project-context :literal))))
+             t))
          (visit (source)
            (let* ((digit (if (= (1+ inspected) next-digit) 1 0)) (comma (if files 1 0))
                   (room (- remaining digit comma)))
@@ -1565,8 +1564,11 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
                           (cl-incf inspected) (cl-decf remaining digit)
                           (when (> digit 0) (setq next-digit (* next-digit 10)))
                           (scan source file match-room))))))))
+      ;; The limiting hit may be the last entry in every enumerated directory.
+      ;; Stop before stat'ing another entry, not before learning that there is none.
       (let ((complete (and (>= remaining min-group)
-                           (ende-tools--map-project-sources ende-tools--project-context #'visit))))
+                           (ende-tools--map-project-sources ende-tools--project-context #'visit
+                                                            (lambda () (>= count maximum))))))
         (list :files (vconcat (nreverse files)) :files_inspected inspected
               ;; At the exact byte boundary only "true" fits, not "false".
               :truncated (or omitted (not complete) (< remaining 1)))))))
