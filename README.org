@@ -95,6 +95,8 @@ The developer archive is *off by default*. To record prompts, replies, tool call
 
 ~ende-dev-database-file~ selects the location (by default, ~ende/activity.sqlite3~ under ~user-emacs-directory~). Setting a path alone does not enable recording. Turning recording off stops further writes without deleting existing data. The separate Org tool store is unaffected.
 
+With project skills enabled (~(skills t)~) in this checkout, try: /Were our slower disk reads returning more text?/ The [[file:.agents/skills/activity-plot/SKILL.md][activity-plot skill]] chooses a measurement and uses Elisp to turn recorded values into SVG. It needs an authorized archive or numeric export; enabling the skill grants neither file nor command access. You can save the numeric series and replay it on the same axes after a change, without sharing prompts or replies.
+
 * Agent permissions
 
 By default, no project, web, or command tools are enabled; the progress tool remains available.
