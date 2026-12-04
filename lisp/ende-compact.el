@@ -80,8 +80,9 @@ Use (:tokens N) or (:percent P :fallback-tokens N).  N is a positive
 integer; P is strictly between zero and 100.  The fallback applies
 when model capacity is unknown.  After an attempt resumes work on the
 same context, retry when new input fills the gap from the 60% target
-to the trigger, or the usable input ceiling is reached.  Without a
-known capacity the trigger is also the ceiling."
+to the trigger, the usable input ceiling is reached, or the request
+exceeds `ende-max-request-chars'.  Without a known capacity the trigger
+is also the ceiling."
   :type '(choice (const :tag "Disabled" nil)
                  (plist :tag "Policy" :options (:tokens :percent :fallback-tokens)))
   :group 'ende)
@@ -539,7 +540,8 @@ generation silently discards continuations, including late provider callbacks."
                  controls (ende-compact--controls instructions target)
                  original-size (ende-compact-estimate history nil))
            (let ((request (append messages controls)))
-             (if (<= (ende-compact--request-size request definitions) limit)
+             (if (and (<= (ende-compact--request-size request definitions) limit)
+                      (not (ende--request-char-error request)))
                  (send request #'finish t)
                (chunk-pass (ende-compact--source history))))))
       (enqueue #'start))))
@@ -601,8 +603,9 @@ Forget STATE's baseline when PROFILE, GENERATION or the MESSAGES prefix changes.
   "Gate one pending work send with STATE and context CALLBACKS.
 SEND accepts the validated replacement or original input, without rechecking.
 After an attempt, wait for the trigger-to-target gap in new input before a
-soft retry.  At the input ceiling (the trigger if capacity is unknown), always
-attempt compaction.  Adapters own persistence; failure never changes history."
+soft retry.  Always attempt compaction at the input ceiling (the trigger if
+capacity is unknown), or above the character limit.  Adapters own persistence;
+failure never changes history."
   (let* ((refresh (plist-get callbacks :refresh-context))
          (messages (if refresh (funcall refresh job messages) messages))
          (profile (ende-provider-config-copy (ende-job-profile job)))
@@ -636,14 +639,15 @@ attempt compaction.  Adapters own persistence; failure never changes history."
                 (when (and refresh
                            (not (ende-protocol-json-equal-p messages (funcall refresh job messages))))
                   (error "Compaction context changed while summarizing")))
-              (let ((reason (format "Automatic compaction: input about %d tokens; trigger %d; capacity %s: %s"
-                                    size trigger (or capacity "unknown")
-                                    (ende-error-display-message failure))))
-                (if (and capacity (<= size capacity))
+              (let* ((char-error (ende--request-char-error messages))
+                     (reason (format "Automatic compaction: input about %d tokens; trigger %d; capacity %s: %s"
+                                     size trigger (or capacity "unknown")
+                                     (ende-error-display-message failure))))
+                (if (and (not char-error) capacity (<= size capacity))
                     (progn
                       (display-warning 'ende reason)
                       (resume messages raw-size))
-                  (error "%s" reason))))))
+                  (error "%s" (if char-error (concat reason "; " char-error) reason)))))))
          (accept (summary &optional _metadata)
            (ende--call-with-job-error
             job
@@ -651,17 +655,18 @@ attempt compaction.  Adapters own persistence; failure never changes history."
               (current)
               (let* ((candidate (funcall (plist-get callbacks :compaction-messages)
                                          snapshot summary include-recent))
-                     (candidate-size (ende-compact-size state candidate definitions)))
-                (when (and include-recent (> candidate-size ceiling))
+                     (candidate-size (ende-compact-size state candidate definitions))
+                     (char-error (ende--request-char-error candidate)))
+                (when (and include-recent (or char-error (> candidate-size ceiling)))
                   (setq include-recent nil
                         candidate (funcall (plist-get callbacks :compaction-messages)
                                            snapshot summary nil)
-                        candidate-size (ende-compact-size state candidate definitions)))
-                (if (or (not (< candidate-size raw-size))
+                        candidate-size (ende-compact-size state candidate definitions)
+                        char-error (ende--request-char-error candidate)))
+                (if (or char-error (not (< candidate-size raw-size))
                         (> candidate-size ceiling))
-                    (failed (format "Replacement needs about %d tokens; no useful fitting reduction"
-                                    candidate-size))
-                  (ende--validate-messages candidate)
+                    (failed (or char-error (format "Replacement needs about %d tokens; no useful fitting reduction"
+                                                   candidate-size)))
                   ;; Persistence errors, including stale sources, must never fall back.
                   (let ((applied (funcall (plist-get callbacks :apply-compaction)
                                           job snapshot summary include-recent)))
@@ -669,8 +674,9 @@ attempt compaction.  Adapters own persistence; failure never changes history."
                       (error "Compaction adapter changed its validated candidate"))
                     (setf (ende-compact-state-observation state) nil)
                     (resume applied candidate-size))))))))
-      (if (or (< size trigger)
-              (and base-size (< size ceiling) (< (- raw-size base-size) (- trigger target))))
+      (if (and (not (ende--request-char-error messages))
+               (or (< size trigger)
+                   (and base-size (< size ceiling) (< (- raw-size base-size) (- trigger target)))))
           (funcall send messages)
         (let ((failure
                (condition-case caught

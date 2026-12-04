@@ -299,20 +299,23 @@ multi-turn operation."
     (ende--validate-messages messages)
     (ende--send-llm job messages on-done on-error no-begin)))
 
+(defun ende--request-char-error (messages)
+  "Return a diagnostic if MESSAGES exceed `ende-max-request-chars', else nil.
+Signal an error if the configured limit is invalid."
+  (when ende-max-request-chars
+    (unless (and (integerp ende-max-request-chars) (> ende-max-request-chars 0))
+      (error "ende-max-request-chars must be nil or a positive integer"))
+    (let ((chars (cl-loop for message in messages
+                          sum (+ (length (or (ende-content-role message) ""))
+                                 (length (ende-content-readable (ende-content-body message)))
+                                 (length (format "%s" (plist-get message :tool-calls)))))))
+      (when (> chars ende-max-request-chars)
+        (format "request is %d characters; ende-max-request-chars is %d"
+                chars ende-max-request-chars)))))
+
 (defun ende--validate-messages (messages)
   "Return MESSAGES after enforcing character limits."
-  (unless (or (null ende-max-request-chars)
-              (and (integerp ende-max-request-chars)
-                   (> ende-max-request-chars 0)))
-    (error "ende-max-request-chars must be nil or a positive integer"))
-  (let ((chars (cl-loop for message in messages
-                        sum (+ (length (or (ende-content-role message) ""))
-                               (length (ende-content-readable (ende-content-body message)))
-                               (length (format "%s" (plist-get message :tool-calls)))))))
-    (when (and ende-max-request-chars
-               (> chars ende-max-request-chars))
-      (error "request is %d characters; ende-max-request-chars is %d"
-             chars ende-max-request-chars)))
+  (when-let* ((reason (ende--request-char-error messages))) (error "%s" reason))
   messages)
 
 (defun ende--selected-job-source (job operation &optional writable)

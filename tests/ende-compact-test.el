@@ -399,15 +399,18 @@
           (should (eq (ende-job-state job) 'running)))))))
 
 (ert-deftest ende-compact-work-gate-failure-and-observation ()
-  (dolist (mode '(reduce fail identical-refresh changed-refresh unknown oversized stale cancel generation drop-recent))
-    (let* ((caps (ende-content-capabilities "Current capabilities"))
+  (dolist (mode '(reduce fail identical-refresh changed-refresh unknown oversized stale cancel generation
+                         drop-recent char-drop-recent))
+    (let* ((drop (memq mode '(drop-recent char-drop-recent)))
+           (ende-max-request-chars (when (eq mode 'char-drop-recent) 8500))
+           (caps (ende-content-capabilities "Current capabilities"))
            (messages (list '("system" . "Root") '("user" . "Task") (ende-content-capabilities "Superseded")
-                           (cons "assistant" (make-string (if (eq mode 'drop-recent) 12000 6000) ?x)) caps))
+                           (cons "assistant" (make-string (if drop 12000 6000) ?x)) caps))
            (summary (pcase mode
                       ('oversized (make-string 40000 ?s))
-                      ('drop-recent (make-string 8000 ?s))
+                      ((guard drop) (make-string 8000 ?s))
                       (_ "Useful summary")))
-           (recent (when (memq mode '(reduce drop-recent))
+           (recent (when (or (eq mode 'reduce) drop)
                      (list '(:role "assistant" :content "" :tool-calls ((:id "one" :name "read_file" :arguments "{}")))
                            (list :role "tool" :tool-call-id "one" :content (make-string 720 ?r)))))
            (profile (list :api 'anthropic-messages :model "work"
@@ -456,9 +459,9 @@
             (funcall (cadr pending) "Summary unavailable")
           (funcall (car pending) summary))
         (cond
-         ((memq mode '(reduce drop-recent))
+         ((or (eq mode 'reduce) drop)
           (should (= (length sent) 1))
-          (when (eq mode 'drop-recent)
+          (when drop
             (should (equal (reverse recent-selections) '(t nil))))
           (let* ((input (car sent))
                  (checkpoint (nth 2 input))
@@ -485,6 +488,39 @@
         sent)
     (ende-compact-before-send job messages state callbacks (lambda (input) (setq sent input)))
     sent))
+
+(ert-deftest ende-compact-character-limit-overrides-token-gate ()
+  (dolist (recover '(t nil))
+    (let* ((task '("user" . "Task"))
+           (messages (list '("system" . "Root") task (cons "assistant" (make-string 6000 ?x))))
+           (exchange (list '(:role "assistant" :content "" :tool-calls
+                             ((:id "call" :name "read_file" :arguments "{\"path\":\"source.el\"}")))
+                           (list :role "tool" :tool-call-id "call" :content (make-string 430 ?r))))
+           (profile '(:api openai-responses :context-window 10000))
+           (job (ende--make-job :type 'agent :state 'running :profile profile))
+           (ende--active-jobs (list job))
+           (state (ende-compact-state-create :policy '(:tokens 1000)))
+           (ende-max-request-chars 6500)
+           (requests 0) available
+           (ende-llm-function (lambda (_input callbacks _profile)
+                                (cl-incf requests)
+                                (if available (funcall (plist-get callbacks :on-done) "Recovered facts")
+                                  (funcall (plist-get callbacks :on-error) "Unavailable")))))
+      (cl-letf (((symbol-function 'display-warning) #'ignore))
+        (should (eq (ende-compact-test--child-send job messages state task) messages)))
+      (should (= requests 1))
+      ;; The small exchange fits the retry gap.  Its printed call tips the
+      ;; request over the character limit, even with a low provider count.
+      (unless recover (ende-compact-observe state profile messages '(:input_tokens 10)))
+      (setq available recover requests 0)
+      (let ((sent (ende-compact-test--child-send job (append messages exchange) state task)))
+        (if recover
+            (progn (should (> requests 1)) ; chunk and merge, then resume
+                   (should (string-suffix-p "Recovered facts" (ende-content-body (nth 2 sent))))
+                   (should (equal (nthcdr 3 sent) exchange)))
+          (should (= requests 1))
+          (should-not sent)
+          (should (eq (ende-job-state job) 'failed)))))))
 
 (ert-deftest ende-compact-soft-retries-wait-for-material-growth ()
   (dolist (failure '(nil t))
