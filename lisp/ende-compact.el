@@ -202,7 +202,8 @@ counts return nil.  PROTOCOL is the profile's canonical :api symbol."
 Count text at one token per three bytes plus structural overhead,
 including system text, reasoning, tool calls/results and tool schemas.
 Images and unresolved sources reserve 16384 tokens each without reading
-files or decoding payloads.  Opaque references reserve the same per item.
+files or decoding payloads.  Restored provider items are sized from their
+contents, like live items.  Unresolved opaque references reserve 16384 each.
 Encrypted reasoning and signatures are bounded to 1024..16384 tokens.
 Deep or cyclic structures stop at depth 32 with a 16384-token allowance.
 This conservative heuristic is not a tokenizer or a context-fit guarantee."
@@ -211,7 +212,8 @@ This conservative heuristic is not a tokenizer or a context-fit guarantee."
        (field (key value depth)
          (+ 4
             (cond
-             ((member key '(:protocol-opaque "protocol-opaque"))
+             ((and (member key '(:protocol-opaque "protocol-opaque"))
+                   (not (hash-table-p value)))
               (* 16384 (if (proper-list-p value) (length value) 1)))
              ((member key '(:encrypted_content "encrypted_content" :signature "signature"))
               (if (stringp value) (min 16384 (max 1024 (text value))) 16384))
@@ -388,19 +390,22 @@ DEFINITIONS.  Even a single giant tool result can span several fragments."
 
 (defun ende-compact-manual-budget (profile messages instructions)
   "Budget a manual summary of MESSAGES with PROFILE and INSTRUCTIONS.
+Return the estimated input size before summary controls in :tokens-before.
 Manual requests do not depend on automatic enablement or trigger validation.
 Use known input capacity and output reserves, otherwise a configured fallback
 or the current request estimate.  Provider size failures remain bounded by the
 runner; an unknown model never implies an arbitrary default context window."
   (let* ((definitions (plist-get profile :tool-definitions))
-         (target (max 1 (floor (* 60 (ende-compact-estimate messages definitions)) 100)))
+         (tokens-before (ende-compact-estimate messages definitions))
+         (target (max 1 (floor (* 60 tokens-before) 100)))
          (estimate (ende-compact--request-size
                     (append messages (ende-compact--controls instructions target)) definitions))
          (capacity (plist-get (ende-compact-budget profile (list :tokens estimate)) :capacity))
          (ceiling (or capacity
                       (ende-compact--positive (plist-get ende-auto-compact :fallback-tokens))
                       estimate)))
-    (list :capacity capacity :trigger ceiling :target (min target (floor (* 60 ceiling) 100)))))
+    (list :capacity capacity :trigger ceiling :target (min target (floor (* 60 ceiling) 100))
+          :tokens-before tokens-before)))
 
 (defun ende-compact-summarize (job messages budget on-done on-error &optional instructions)
   "Asynchronously summarize MESSAGES for JOB without editing history.
@@ -546,10 +551,23 @@ generation silently discards continuations, including late provider callbacks."
                (chunk-pass (ende-compact--source history))))))
       (enqueue #'start))))
 
+(defvar-local ende-compact--last-chat-observation nil
+  "Most recent measured work input in this chat buffer.")
+
 (cl-defstruct (ende-compact-state (:constructor ende-compact-state-create))
-  policy observation
+  policy observation chat-buffer
   (sizes (make-hash-table :test #'eq :weakness 'key))
   definitions definitions-size retry-base)
+
+(defun ende-compact-start (job policy)
+  "Create JOB's budget state for POLICY, retaining measured chat history."
+  (let ((buffer (and (eq (ende-job-type job) 'chat)
+                     (ende-target-p (ende-job-target job))
+                     (ende-target-buffer (ende-job-target job)))))
+    (ende-compact-state-create
+     :policy policy :chat-buffer buffer
+     :observation (and (buffer-live-p buffer)
+                       (copy-sequence (buffer-local-value 'ende-compact--last-chat-observation buffer))))))
 
 (defun ende-compact-size (state messages definitions)
   "Estimate MESSAGES and DEFINITIONS, reusing STATE's immutable message sizes."
@@ -564,13 +582,25 @@ generation silently discards continuations, including late provider callbacks."
                       (puthash message (- (ende-compact-estimate (list message) nil) 20)
                                (ende-compact-state-sizes state))))))
 
+(defun ende-compact--work-profile (profile)
+  "Return the part of PROFILE used to compare measured work requests.
+Job ownership, credential handles and the image-generation profile can change
+between questions while the main model receives the same input."
+  (cl-loop for (key value) on profile by #'cddr
+           unless (memq key '(:job-id :credential-binding :codex-binding :image-profile))
+           append (list key value)))
+
 (defun ende-compact-observe (state profile messages usage)
   "Save the latest work request's USAGE and immutable input in STATE."
   (setf (ende-compact-state-observation state)
         (when-let* ((tokens (ende-compact-input-tokens usage (plist-get profile :api))))
-          (list :profile (ende-provider-config-copy profile) :messages messages
-                :tokens tokens :size (ende-compact-size
-                                     state messages (plist-get profile :tool-definitions))))))
+          (list :profile (ende-provider-config-copy (ende-compact--work-profile profile))
+                :messages messages :tokens tokens
+                :size (ende-compact-size state messages (plist-get profile :tool-definitions)))))
+  (when (and (ende-compact-state-observation state)
+             (buffer-live-p (ende-compact-state-chat-buffer state)))
+    (with-current-buffer (ende-compact-state-chat-buffer state)
+      (setq ende-compact--last-chat-observation (ende-compact-state-observation state)))))
 
 (defun ende-compact--text-assistant-p (message)
   "Whether MESSAGE is an assistant turn we can encode without reading files."
@@ -616,10 +646,18 @@ different representation.  Only newly appended messages count as growth."
 Compute ESTIMATE when omitted."
   (let ((size (or estimate (ende-compact-size state messages (plist-get profile :tool-definitions))))
         (observation (ende-compact-state-observation state)))
-    (if-let* ((base-size (ende-compact--prefix-size state observation profile messages)))
+    (if-let* ((base-size (ende-compact--prefix-size
+                          state observation (ende-compact--work-profile profile) messages)))
         (+ (plist-get observation :tokens) (max 0 (- size base-size)))
       (setf (ende-compact-state-observation state) nil)
       size)))
+
+(defun ende-compact-tokens-before (snapshot)
+  "Return the estimated input tokens before compacting SNAPSHOT.
+Prefer the automatic gate's usage-calibrated size when available."
+  (or (plist-get snapshot :tokens-before)
+      (ende-compact-estimate (plist-get snapshot :messages)
+                             (plist-get (ende-job-profile (plist-get snapshot :job)) :tool-definitions))))
 
 (defun ende-compact--retry-base-size (state profile messages)
   "Return the raw size of the input last sent after an attempt, if still valid.
@@ -710,6 +748,7 @@ failure never changes history."
                (condition-case caught
                    (progn
                      (setq snapshot (funcall (plist-get callbacks :compaction-context) job messages))
+                     (setf (plist-get snapshot :tokens-before) size)
                      (let* ((retained (plist-get snapshot :retained))
                             (recent (plist-get snapshot :recent))
                             (fixed (ende-compact-size state retained definitions))

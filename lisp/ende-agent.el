@@ -981,7 +981,8 @@ When INCLUDE-RECENT is non-nil, append the latest complete tool exchange."
                (ende-job-execution-current-p job (plist-get snapshot :generation)))
     (error "Stale child compaction"))
   (let ((candidate (ende-agent--compaction-messages snapshot summary include-recent)))
-    (ende-transcript-record-context-fence (ende-job-ensure-transcript job) summary)
+    (ende-transcript-record-context-fence (ende-job-ensure-transcript job) summary
+                                          (ende-compact-tokens-before snapshot))
     candidate))
 
 (defun ende-agent-run (job messages configuration callbacks)
@@ -1019,7 +1020,7 @@ Chat persistence and guidance stay in those callbacks."
            (base-messages messages))
       (when policy
         (let* ((task (cl-find "user" messages :key #'ende-content-role :test #'equal))
-               (state (ende-compact-state-create :policy policy)))
+               (state (ende-compact-start job policy)))
           (setq callbacks (plist-put (copy-sequence callbacks) :compaction-state state))
           (when (eq (ende-job-type job) 'agent)
             (setq callbacks

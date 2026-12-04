@@ -182,6 +182,9 @@ assistant role of its enclosing section."
 (defconst ende-chat-context-fence-property "ENDE_CHAT_CONTEXT_FENCE"
   "Local Org property whose value t marks a completed context summary.")
 
+(defconst ende-chat-context-tokens-before-property "ENDE_CHAT_CONTEXT_TOKENS_BEFORE"
+  "Org property storing the estimated input tokens before compaction.")
+
 (defconst ende-chat-context-sources-property "ENDE_CHAT_CONTEXT_SOURCES"
   "Validated source identities retained by a generated context fence.")
 
@@ -250,6 +253,7 @@ assistant role of its enclosing section."
 (defconst ende-chat--reserved-properties
   (append (mapcar #'car ende-chat--parsed-property-descriptors)
           (list ende-chat-model-property
+                ende-chat-context-tokens-before-property
                 ende-chat-input-tokens-property
                 ende-chat-output-tokens-property
                 ende-chat-cached-tokens-property
@@ -2261,7 +2265,7 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
               (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
-    (ende-chat--insert-context-fence job summary sources)
+    (ende-chat--insert-context-fence job summary sources (ende-compact-tokens-before snapshot))
     (let ((effective (ende-chat-refresh-context job candidate t)))
       (unless (ende-chat--context-equal-p candidate effective)
         (error "Compacted input disagrees with durable context"))
@@ -2870,6 +2874,10 @@ An additive Org property needs the full lookup to resolve its value."
 (defun ende-chat--response-property (name value)
   "Return one Org property line for NAME and VALUE."
   (format ":%s: %s\n" name value))
+
+(defun ende-chat--context-tokens-before-property (tokens)
+  "Render the pre-compaction input estimate TOKENS, when known."
+  (when tokens (ende-chat--response-property ende-chat-context-tokens-before-property tokens)))
 
 (defun ende-chat--placeholder-text (level question-id request-id &optional compact)
   "Return a hidden pending response section at LEVEL.
@@ -3696,11 +3704,11 @@ Return its committed entry count.  Do not materialize an active response."
             (setf (plist-get (ende-transcript-entry-data last) :chat-segment-end) old)))))
     (length entries)))
 
-(defun ende-chat--insert-context-fence (job summary &optional sources)
+(defun ende-chat--insert-context-fence (job summary &optional sources tokens-before)
   "Append a durable SUMMARY fence after JOB's completed work.
 Work materialization and fence insertion have separate undo boundaries.
-SOURCES optionally records retained source identities.  This writer does
-not choose or replace the provider's live context."
+SOURCES records retained source identities; TOKENS-BEFORE records the prior
+input size estimate.  This writer does not change the provider's live context."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
   (ende-chat--materialize-work job)
@@ -3709,7 +3717,7 @@ not choose or replace the provider's live context."
   (let* ((transcript (ende-job-transcript job))
          (tail (ende-transcript-tail transcript))
          (next-id (ende-transcript-next-id transcript))
-         (entry (ende-transcript-record-context-fence transcript summary))
+         (entry (ende-transcript-record-context-fence transcript summary tokens-before))
          committed)
     (unwind-protect
         (progn
@@ -4471,7 +4479,9 @@ The value `preview' renders only completed exchanges, without caching."
                           (ende-chat--response-property
                            ende-chat-id-property
                            (format "%s-fence-%d" request-id (ende-transcript-entry-id entry)))
-                          (ende-chat--transcript-range-properties index index)))
+                          (ende-chat--transcript-range-properties index index)
+                          (ende-chat--context-tokens-before-property
+                           (plist-get (ende-transcript-entry-data entry) :tokens-before))))
                         sections)
                   (setq start (1+ index)))
               (when (memq kind '(capabilities skills summary progress tool-result response))
@@ -4702,7 +4712,8 @@ FINAL includes retained tool images and trims compaction output."
                  (answer
                   (ende-chat--assistant-text
                    level question-id request-id
-                   (concat result-properties (ende-org--duration-property (plist-get result :duration-ms)))
+                   (concat result-properties (ende-org--duration-property (plist-get result :duration-ms))
+                           (ende-chat--context-tokens-before-property (plist-get result :tokens-before)))
                    normalized t))
                  (response (concat answer reasoning))
                  (buffer (ende-target-buffer (ende-job-target job)))
@@ -4886,12 +4897,14 @@ SOURCE-FENCE uses the default, never the earlier summary as instructions."
                                           (plist-get (ende-job-profile job) :api)))
         (ende-job-access-policy job) '(:active-tools nil)
         (ende-job-request-phase job) 'compact)
-  (ende-compact-summarize
-   job request (ende-compact-manual-budget (ende-job-profile job) request instructions)
-   (lambda (summary metadata)
-     (ende-chat--apply-compact-result job (plist-put (copy-sequence metadata) :content summary)))
-   (lambda (failure) (ende-job-fail job failure))
-   instructions))
+  (let ((budget (ende-compact-manual-budget (ende-job-profile job) request instructions)))
+    (ende-compact-summarize
+     job request budget
+     (lambda (summary metadata)
+       (ende-chat--apply-compact-result
+        job (ende-plist-merge metadata (list :content summary :tokens-before (plist-get budget :tokens-before)))))
+     (lambda (failure) (ende-job-fail job failure))
+     instructions)))
 
 (defun ende-chat--consume-user-guidance (job &optional assistant-result)
   "Consume JOB's pending guidance as a stored synthetic tool exchange.

@@ -199,6 +199,18 @@
       (setcdr cycle cycle)
       (should (< (ende-compact-estimate cycle nil) 17000)))))
 
+(ert-deftest ende-compact-sizes-restored-reasoning-from-the-provider-item ()
+  (let* ((item (ende-protocol-json-read-string
+                "{\"type\":\"reasoning\",\"encrypted_content\":\"short\",\"summary\":[]}"))
+         (live (list (list :role "assistant" :protocol-items (list 'openai-responses item))))
+         (restored (list (list :role "assistant" :protocol-opaque item
+                               :protocol-provider "openai-responses" :protocol-item-kind "opaque-reasoning")))
+         (small (ende-compact-estimate restored nil)))
+    (should (<= 1024 small 1200))
+    (puthash "encrypted_content" (make-string 12000 ?a) item)
+    (should (= (- (ende-compact-estimate restored nil) small) (- 4000 1024)))
+    (should (< (abs (- (ende-compact-estimate live nil) (ende-compact-estimate restored nil))) 32))))
+
 (ert-deftest ende-compact-manual-budget-without-automatic-trigger ()
   (let* ((messages (list '("system" . "Stable") (cons "user" (make-string 3000 ?x))))
          (ende-auto-compact nil)
