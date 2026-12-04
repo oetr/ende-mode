@@ -915,8 +915,14 @@ by the following host capability snapshot."
                      (next))))))))
       (next))))
 
+(defconst ende-agent--checkpoint-preamble
+  "Continuation checkpoint for the task above. Resume from the progress below;
+do not start over or repeat completed work.\n\n"
+  "Assistant lead-in to the summary of a child agent's prior work.")
+
 (defun ende-agent--compaction-context (job messages task)
-  "Snapshot child JOB's MESSAGES, protecting its initially captured TASK."
+  "Snapshot child JOB's MESSAGES, protecting its initially captured TASK.
+The fixed checkpoint preamble is part of the retained input budget."
   (let ((systems (cl-remove-if-not
                   (lambda (message)
                     (and (equal (ende-content-role message) "system")
@@ -940,21 +946,21 @@ by the following host capability snapshot."
                             :test #'equal)))
             (setq recent (cons assistant (nreverse batch)))))))
     (list :job job :generation (or (ende-job-execution-generation job) 0)
-          :messages messages :retained (append systems (list task) (when caps (list caps)))
+          :messages messages :retained (append systems (list task (cons "assistant" ende-agent--checkpoint-preamble))
+                                               (when caps (list caps)))
           :recent recent)))
 
 (defun ende-agent--compaction-messages (snapshot summary include-recent)
-  "Build child SNAPSHOT's replacement with assistant SUMMARY."
+  "Fill child SNAPSHOT's assistant checkpoint with SUMMARY.
+When INCLUDE-RECENT is non-nil, append the latest complete tool exchange."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "Compaction returned no summary text"))
-  (let* ((retained (plist-get snapshot :retained))
-         (systems (cl-remove-if-not
-                   (lambda (message)
-                     (and (equal (ende-content-role message) "system")
-                          (not (ende-content-capabilities-p message)))) retained)))
-    (append systems (list (cons "assistant" summary))
-            (cl-remove-if (lambda (message) (memq message systems)) retained)
-            (when include-recent (plist-get snapshot :recent)))))
+  (append (mapcar (lambda (message)
+                    (if (equal (ende-content-role message) "assistant")
+                        (cons "assistant" (concat (ende-content-body message) summary))
+                      message))
+                  (plist-get snapshot :retained))
+          (when include-recent (plist-get snapshot :recent))))
 
 (defun ende-agent--apply-compaction (job snapshot summary include-recent)
   "Persist child JOB's validated SUMMARY fence, retaining its original transcript."
