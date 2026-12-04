@@ -52,6 +52,8 @@
                             (if (memq (plist-get case :variant) '(compact-named compact-blank))
                                 '(title compact work)
                               '(title work))))
+             (when (eq (plist-get case :variant) 'blank)
+               (should (zerop (nth 1 (assq 'projection (plist-get sample :timings))))))
              (should (>= (plist-get sample :timer-lateness) 0))
              (should (>= (plist-get sample :elapsed) 0)))))))))
 

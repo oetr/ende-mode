@@ -2707,6 +2707,41 @@ The :edits describe normalization in the repaired block content's coordinates."
       (ende-chat--hide-control-drawers-at-heading
        (org-element-property :begin question)))))
 
+(defun ende-chat--title-context-key (question)
+  "Identify the text around QUESTION except its display title and title flag.
+Use raw text digests outside the header so even edits made with modification
+hooks inhibited are detected, without parsing the surrounding conversation."
+  (let* ((begin (org-element-begin question))
+         (bounds (org-get-property-block begin))
+         (coding-system-for-write 'utf-8-emacs))
+    (when bounds
+      (save-excursion
+        (goto-char begin)
+        (forward-line)
+        (let ((header (buffer-substring-no-properties (point) (cdr bounds))))
+          (list (ende-chat--empty-headline-text question)
+                (replace-regexp-in-string
+                 (concat "^[ \t]*:" ende-chat-generated-title-property ":[ \t]+t[ \t]*\n")
+                 "" header t t)
+                (secure-hash 'sha256 (current-buffer) (point-min) begin t)
+                (secure-hash 'sha256 (current-buffer) (cdr bounds) (point-max) t)))))))
+
+(defun ende-chat--apply-question-title (job question title)
+  "Apply TITLE to QUESTION and advance only JOB's matching work source."
+  (let* ((source (plist-get (ende-job-instruction job) :work-source))
+         (before (and source (equal source (ende-chat--source-stamp job))
+                      (ende-chat--title-context-key question))))
+    (ende-chat--set-generated-title question title)
+    (when before
+      (let* ((header (ende-chat--question-header-document-at (org-element-begin question)))
+             (updated (car (ende-chat--document-headlines header))))
+        (when (and updated (equal (ende-chat--property header updated :generated-title) "t")
+                   (equal before (ende-chat--title-context-key updated)))
+          ;; Other stamp fields, especially consent, still describe the input
+          ;; that was prepared before the title.  Refresh checks them at send.
+          (setf (plist-get (ende-job-instruction job) :work-source)
+                (plist-put (copy-sequence source) :tick (buffer-chars-modified-tick))))))))
+
 (defun ende-chat--property-outside-p (property value begin end)
   "Check for a possible local PROPERTY with VALUE outside BEGIN..END.
 An additive Org property needs the full lookup to resolve its value."
@@ -2739,7 +2774,7 @@ An additive Org property needs the full lookup to resolve its value."
                (setq document (ende-chat--build-document)
                      question (ende-chat--find-by-property document :id id)))
              (when (and question (eq (ende-chat--effective-role document question) 'user))
-               (ende-chat--set-generated-title question title)))))))))
+               (ende-chat--apply-question-title job question title)))))))))
 
 ;;;; Placeholder and response placement
 

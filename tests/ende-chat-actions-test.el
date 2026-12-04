@@ -116,6 +116,37 @@
          (ende-ignore-errors (plist-get instruction :generated-title-function) "Generated")
          (should-not (string-search "Generated" (buffer-string))))))))
 
+(ert-deftest ende-test/chat-title-handoff-preserves-edited-work-input ()
+  (dolist (case '(todo before-title during-title))
+    (ende-test--reset)
+    (let* ((ende-test--title-prelude t)
+           (ende-auto-compact '(:tokens 1000000))
+           (title (if (eq case 'todo) "TODO Review the parser" "Review the parser"))
+           (ende-llm-function
+            (ende-test--fake-llm
+             (list (list :tool-calls (list (list :id "title" :name "generate_title"
+                                                 :arguments (json-encode (list :title title)))))) t)))
+      (ende-test--with-buffer "* Root\n** \nOriginal question.\n"
+       (org-mode)
+       (ende-test--chat-goto "** ")
+       (let ((job (ende-ask)))
+         (cl-labels ((edit ()
+                       (save-excursion
+                         (goto-char (point-min))
+                         (search-forward "Original question.")
+                         (insert " New evidence."))))
+           (when (eq case 'before-title) (edit))
+           (let ((org-property-changed-functions
+                  (when (eq case 'during-title)
+                    (list (lambda (key _value)
+                            (when (equal key ende-chat-generated-title-property) (edit)))))))
+             (ende-test--complete-call (car ende-test--calls))))
+         (ende-test--wait-for (lambda () (cadr ende-test--calls)))
+         (let ((input (ende-test--chat-context-text (plist-get (cadr ende-test--calls) :messages))))
+           (should (string-match-p (if (eq case 'todo) "\\*\\* TODO " "Original question. New evidence.") input))
+           (should-not (string-search "Review the parser" input)))
+         (ende-queue-cancel-ids (list (ende-job-id job))))))))
+
 (ert-deftest ende-test/direct-chat-request-uses-buffer-selection ()
   (ende-test--reset)
   (let ((ende-builtin-provider-settings '((openrouter :models ("chat-model"))))
