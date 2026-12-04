@@ -700,12 +700,17 @@ around rendered chat sections, not arbitrary text slices."
         (ende-chat--hide-control-drawers-in-tree tree)))))
 
 (defun ende-chat--hide-control-drawers-at-heading (position)
-  "Hide control drawers in the heading header at POSITION."
-  (save-excursion
-    (goto-char position)
-    (let ((begin (point)))
-      (org-end-of-meta-data t)
-      (ende-chat--hide-control-drawers-in-region begin (point)))))
+  "Fold the property drawer at POSITION when every literal key belongs to Ende."
+  (when-let* ((bounds (org-get-property-block position)))
+    (save-excursion
+      (goto-char (car bounds))
+      ;; `org-entry-properties' adds a synthetic CATEGORY and merges KEY+
+      ;; properties.  Folding must respect the actual keys in the drawer.
+      (when (cl-loop while (re-search-forward org-property-re (cdr bounds) t)
+                     always (member (upcase (match-string-no-properties 2))
+                                    ende-chat--reserved-properties))
+        (goto-char (cdr bounds))
+        (org-fold-region (1- (car bounds)) (line-end-position) t 'drawer)))))
 
 (defun ende-chat--hide-reasoning-section-at-marker (marker)
   "Hide the validated reasoning subtree starting at MARKER."
