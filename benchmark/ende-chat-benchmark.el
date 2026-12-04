@@ -27,8 +27,8 @@
 ;; Run with:
 ;;   emacs -Q --batch -L lisp -L benchmark -l ende-chat-benchmark \
 ;;     -f ende-chat-benchmark-run
-;; `ende-chat-benchmark-startup-run' measures handoff to the first LLM call,
-;; including the title phase, without completing that call.
+;; `ende-chat-benchmark-startup-run' measures the title and optional compaction
+;; handoffs through the first work call, including event-loop latency.
 ;; The benchmark uses fresh Org buffers for each mutating operation.  Parser
 ;; counts distinguish the target transcript from response-sized temporary
 ;; buffers, and timing is informational rather than a test threshold.
@@ -144,6 +144,9 @@
         (let* ((user-emacs-directory (file-name-as-directory directory))
                (default-directory user-emacs-directory)
                (ende-tool-store-file (expand-file-name "tools.sqlite3" directory))
+               (ende-dev-database-file (expand-file-name "activity.sqlite3" directory))
+               (ende-recorder--pending nil) (ende-recorder--tail nil)
+               (ende-recorder--timer nil) (ende-recorder--draining nil)
                (ende-tool-store--next-id ende-tool-store--next-id)
                (ende-chat--next-id ende-chat--next-id)
                (ende-queue nil) (ende--queue-tail nil)
@@ -274,9 +277,12 @@ Mutating drawer and completion samples always use fresh buffers."
   '(plain deep unrelated-roots folded-hidden context-fence tool-heavy)
   "Org constellations supported by `ende-chat-benchmark-startup-run'.")
 
-(defun ende-chat-benchmark--startup-fixture (size scenario)
+(defconst ende-chat-benchmark-startup-variants '(named blank compact-named compact-blank)
+  "Title and compaction conditions supported by the startup benchmark.")
+
+(defun ende-chat-benchmark--startup-fixture (size scenario &optional variant)
   "Insert SIZE historical exchanges for SCENARIO and select the final question.
-Return fixture dimensions before any job or timing is started."
+VARIANT chooses the title and whether to add history requiring compaction."
   (unless (eq scenario 'unrelated-roots)
     (insert "* Synthetic conversation\nRoot context.\n"))
   (dotimes (offset size)
@@ -305,8 +311,11 @@ Return fixture dimensions before any job or timing is started."
     ('context-fence
      (insert "** Summary\n:PROPERTIES:\n:ENDE_ROLE: assistant\n"
              ":ENDE_CHAT_CONTEXT_FENCE: t\n:END:\nFENCE_SUMMARY\n")))
-  (insert (make-string (if (eq scenario 'deep) (+ 2 (min size 7)) 2) ?*)
-          " Benchmark startup question\n:PROPERTIES:\n:ENDE_ROLE: user\n:END:\n"
+  (let ((stars (make-string (if (eq scenario 'deep) (+ 2 (min size 7)) 2) ?*)))
+    (when (memq variant '(compact-named compact-blank))
+      (insert stars " Earlier exchange\n" (make-string 30000 ?h) "\n"))
+    (insert stars " " (if (memq variant '(blank compact-blank)) "" "Benchmark startup question")))
+  (insert "\n:PROPERTIES:\n:ENDE_ROLE: user\n:END:\n"
           "BENCHMARK_STARTUP_QUESTION: Please provide a concise answer.\n")
   (org-fold-show-all)
   (when (eq scenario 'folded-hidden)
@@ -334,55 +343,93 @@ Return fixture dimensions before any job or timing is started."
           :db-bytes (file-attribute-size
                      (file-attributes (ende-tool-store--filename))))))
 
-(defun ende-chat-benchmark--startup-sample (size scenario)
-  "Measure handoff to first LLM entry for SIZE and SCENARIO."
+(defun ende-chat-benchmark--startup-timings (function)
+  "Time FUNCTION and the operations it invokes, including nested calls.
+Report total seconds per operation and the worst lateness of a 10 ms timer.
+Keep the probe armed until Emacs services it after the first work dispatch."
+  (let ((interval 0.01) (maximum 0.0) deadline timer sampled advice timings)
+    (cl-labels ((arm ()
+                  (setq deadline (+ (float-time) interval)
+                        timer (run-at-time interval nil #'tick)))
+                (tick ()
+                  (setq maximum (max maximum (- (float-time) deadline)) sampled t)
+                  (arm)))
+      (unwind-protect
+          (progn
+            (dolist (entry '((submit . ende-ask)
+                             (title . ende-chat--set-question-generated-title)
+                             (refresh . ende-chat--refresh-work-context)
+                             (size . ende-compact-size)
+                             (snapshot . ende-chat-compaction-context)
+                             (projection . ende-chat--context-projection)
+                             (record . ende-recorder--begin)))
+              (let* ((total (list (car entry) 0 0.0))
+                     (wrapper (lambda (original &rest args)
+                                (let ((start (float-time)))
+                                  (unwind-protect (apply original args)
+                                    (cl-incf (nth 1 total))
+                                    (cl-incf (nth 2 total) (- (float-time) start)))))))
+                (push total timings)
+                (advice-add (cdr entry) :around wrapper)
+                (push (cons (cdr entry) wrapper) advice)))
+            (arm)
+            (let ((result (funcall function)))
+              (setq sampled nil)
+              (while (not sampled) (accept-process-output nil interval))
+              (append result (list :timer-lateness maximum :timings (nreverse timings)))))
+        (when timer (cancel-timer timer))
+        (dolist (entry advice) (advice-remove (car entry) (cdr entry)))))))
+
+(defun ende-chat-benchmark--startup-sample (size scenario &optional variant)
+  "Measure startup through the first work call for SIZE, SCENARIO and VARIANT."
   (ende-chat-benchmark--call-isolated
    (lambda (_buffer)
-     (let ((fixture (ende-chat-benchmark--startup-fixture size scenario))
-           (ende-chat-context-policy 'root-prefix)
-           (ende-chat-include-reasoning nil)
-           (ende-max-request-chars nil)
-           (dispatches 0)
-           started gc-count-before gc-time-before elapsed gc-count gc-seconds
-           prompt request-profile job)
-       (let ((ende-llm-function
-              (lambda (messages _callbacks profile)
-                (let ((stopped (current-time)))
-                  (when (zerop dispatches)
-                    (setq elapsed (float-time (time-subtract stopped started))
-                          gc-count (- gcs-done gc-count-before)
-                          gc-seconds (- gc-elapsed gc-time-before))))
-                (cl-incf dispatches)
-                (setq prompt messages request-profile profile))))
-         (garbage-collect)
-         (setq gc-count-before gcs-done gc-time-before gc-elapsed)
-         (setq started (current-time))
-         (setq job (ende-ask ende-chat-benchmark--profile)))
-       (unless (and (= dispatches 1) (ende-job-current-p job)
-                    (eq (plist-get request-profile :request-phase) 'title)
-                    (equal (car (last prompt 2))
-                           (cons "system" ende-agent--title-control))
-                    (ende-content-capabilities-p (car (last prompt))))
-         (error "Startup benchmark expected one title dispatch, got %d (%s): %S"
-                dispatches (ende-job-state job) (ende-job-error job)))
-       (let ((text (ende-chat--render-context prompt))
-             (calls 0) (results 0) (history 0) (position 0))
-         (dolist (message prompt)
-           (cl-incf calls (length (plist-get message :tool-calls)))
-           (when (equal (ende-content-role message) "tool")
-             (cl-incf results)))
-         (while (string-match "User turn [0-9]+" text position)
-           (cl-incf history)
-           (setq position (match-end 0)))
-         (unless (and (string-match-p "BENCHMARK_STARTUP_QUESTION" text)
-                      (= history 0)
-                      (= calls 0)
-                      (= results calls)
-                      (not (string-match-p "UNRELATED_HISTORY\\|FENCE_SUMMARY" text)))
-           (error "Unexpected startup benchmark prompt for %s/%d" scenario size)))
-       (list :fixture fixture :elapsed elapsed :gc-count gc-count
-             :gc-seconds gc-seconds :dispatches dispatches
-             :phase (plist-get request-profile :request-phase))))))
+     (let* ((fixture (ende-chat-benchmark--startup-fixture size scenario variant))
+            (compact (memq variant '(compact-named compact-blank)))
+            (ende-auto-compact (list :tokens (if compact 6000 most-positive-fixnum)))
+            (profile (plist-put (copy-sequence ende-chat-benchmark--profile)
+                                :context-window most-positive-fixnum))
+            (ende-chat-context-policy 'root-prefix)
+            (ende-chat-include-reasoning nil)
+            (ende-max-request-chars nil)
+            started gc-count-before gc-time-before job phases elapsed)
+       (garbage-collect)
+       (ende-chat-benchmark--startup-timings
+        (lambda ()
+          (let ((ende-llm-function
+                 (lambda (messages callbacks options)
+                   (let ((phase (plist-get options :request-phase)))
+                     (push (cons phase (- (float-time) started)) phases)
+                     (pcase phase
+                       ('title
+                        (unless (and (= (length messages) 3)
+                                     (string-match-p "BENCHMARK_STARTUP_QUESTION" (cdar messages))
+                                     (not (string-match-p "User turn [0-9]+\\|UNRELATED_HISTORY\\|FENCE_SUMMARY"
+                                                          (cdar messages)))
+                                     (equal (cadr messages) (cons "system" ende-agent--title-control))
+                                     (ende-content-capabilities-p (car (last messages))))
+                          (error "Unexpected startup title input"))
+                        (run-at-time
+                         0 nil (plist-get callbacks :on-done)
+                         '(:tool-calls ((:id "title" :name "generate_title"
+                                             :arguments "{\"title\":\"Benchmark task\"}")))))
+                       ('compact
+                        (run-at-time 0 nil (plist-get callbacks :on-done)
+                                     '(:content "Benchmark summary.")))
+                       ('work (setq elapsed (cdar phases))))))))
+            (setq started (float-time) gc-count-before gcs-done gc-time-before gc-elapsed)
+            (setq job (ende-ask profile))
+            (while (and (not elapsed) (ende-job-live-p job))
+              (accept-process-output nil 0.01))
+            (setq phases (nreverse phases))
+            (unless (and elapsed (ende-job-title-generated-p job)
+                         (equal (mapcar #'car phases)
+                                (if compact '(title compact work) '(title work))))
+              (error "Startup %s/%s/%d stopped in %S: %S"
+                     scenario variant size phases (ende-job-error job)))
+            (list :fixture fixture :elapsed elapsed :gc-count (- gcs-done gc-count-before)
+                  :gc-seconds (- gc-elapsed gc-time-before)
+                  :dispatches (length phases) :phases phases))))))))
 
 (defun ende-chat-benchmark--timing-summary (samples)
   "Return elapsed min/median/max and total GC for SAMPLES."
@@ -398,50 +445,49 @@ Return fixture dimensions before any job or timing is started."
           :gc-seconds (cl-loop for sample in samples sum (plist-get sample :gc-seconds)))))
 
 ;;;###autoload
-(defun ende-chat-benchmark-startup-run (&optional sizes samples scenarios)
-  "Benchmark handoff immediately before `ende-ask' to first LLM entry.
-SIZES defaults to (10 100) historical exchanges; SAMPLES defaults to 3.
-SCENARIOS defaults to `ende-chat-benchmark-startup-scenarios'.  Deep history
-uses up to eight nested history levels; unrelated roots move all history out
-of the selected conversation.  Tool-heavy adds a stored tool pair per exchange.
-Fixture construction, folding, database writes, and explicit GC are not timed.
-Normal job hooks run, but no title is completed and no network is contacted.
-Print raw/summary seconds and GC, and return a plist with versions and cases."
+(defun ende-chat-benchmark-startup-run (&optional sizes samples scenarios variants)
+  "Benchmark `ende-ask' through its first ordinary work dispatch.
+SIZES defaults to (10 100) historical exchanges and SAMPLES to 3.
+SCENARIOS selects from `ende-chat-benchmark-startup-scenarios'.
+VARIANTS defaults to `ende-chat-benchmark-startup-variants'.
+Named and blank tasks run below the trigger.  Compact variants add a large
+history entry and run above it.  Mock title and summary responses arrive via
+timers.  Normal job hooks and private SQLite recording run in every case.
+Return phase entry times, inclusive operation counts/times, GC and timer
+lateness in seconds.  Fixture construction and explicit GC precede timing."
   (interactive)
   (let ((sizes (or sizes '(10 100)))
         (samples (or samples 3))
         (scenarios (or scenarios ende-chat-benchmark-startup-scenarios))
+        (variants (or variants ende-chat-benchmark-startup-variants))
         cases)
     (unless (and (consp sizes) (proper-list-p sizes)
                  (cl-every (lambda (size) (and (integerp size) (> size 0))) sizes)
                  (integerp samples) (> samples 0)
                  (consp scenarios) (proper-list-p scenarios)
-                 (cl-every (lambda (scenario)
-                             (memq scenario ende-chat-benchmark-startup-scenarios))
-                           scenarios))
-      (error "Expected positive SIZES/SAMPLES and supported startup SCENARIOS"))
-    (princ (format "Startup: Emacs %s; Org %s; %d samples; seconds to first title dispatch\n"
+                 (cl-subsetp scenarios ende-chat-benchmark-startup-scenarios)
+                 (consp variants) (proper-list-p variants)
+                 (cl-subsetp variants ende-chat-benchmark-startup-variants))
+      (error "Expected positive sizes/samples and supported scenarios/variants"))
+    (princ (format "Startup: Emacs %s; Org %s; %d samples; seconds to first work dispatch\n"
                    emacs-version (org-version) samples))
     (dolist (size sizes)
       (dolist (scenario scenarios)
-        (let (raw fixture)
-          (dotimes (index samples)
-            (let ((sample (ende-chat-benchmark--startup-sample size scenario)))
-              (setq fixture (plist-get sample :fixture))
-              (cl-remf sample :fixture)
-              (push sample raw)
-              (princ
-               (format "raw size=%d scenario=%s sample=%d fixture=%S elapsed=%.6f gc=%d/%.6fs\n"
-                       size scenario (1+ index) fixture (plist-get sample :elapsed)
-                       (plist-get sample :gc-count) (plist-get sample :gc-seconds)))))
-          (setq raw (nreverse raw))
-          (let ((summary (ende-chat-benchmark--timing-summary raw)))
-            (push (list :size size :scenario scenario :fixture fixture
-                        :samples raw :summary summary) cases)
-            (princ (format "summary size=%d scenario=%s n=%d min/median/max=%.6f/%.6f/%.6fs gc-total=%d/%.6fs\n"
-                           size scenario samples (plist-get summary :min)
-                           (plist-get summary :median) (plist-get summary :max)
-                           (plist-get summary :gc-count) (plist-get summary :gc-seconds)))))))
+        (dolist (variant variants)
+          (let (raw fixture)
+            (dotimes (index samples)
+              (let ((sample (ende-chat-benchmark--startup-sample size scenario variant)))
+                (setq fixture (plist-get sample :fixture))
+                (cl-remf sample :fixture)
+                (push sample raw)
+                (princ (format "raw size=%d scenario=%s variant=%s sample=%d fixture=%S %S\n"
+                               size scenario variant (1+ index) fixture sample))))
+            (setq raw (nreverse raw))
+            (let ((summary (ende-chat-benchmark--timing-summary raw)))
+              (push (list :size size :scenario scenario :variant variant :fixture fixture
+                          :samples raw :summary summary) cases)
+              (princ (format "summary size=%d scenario=%s variant=%s %S\n"
+                             size scenario variant summary)))))))
     (list :emacs-version emacs-version :org-version (org-version)
           :cases (nreverse cases))))
 
