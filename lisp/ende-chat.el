@@ -1948,6 +1948,20 @@ Preserve full-document lookup for a displaced marker or an ambiguous ID."
             (when ende-chat--snapshot-documents (puthash key document ende-chat--snapshot-documents))
             document)))))
 
+(defun ende-chat--projection-org-mode (source)
+  "Initialize a private Org projection with SOURCE's effective heading syntax."
+  (delay-mode-hooks (org-mode))
+  ;; Re-reading file keywords would miss settings established only in SOURCE.
+  ;; Copy the parsing options, including the regexps Org derives from them.
+  (org-clone-local-variables
+   source (rx string-start
+              (or "outline-regexp"
+                  (seq "org-" (or "odd-levels-only" "inlinetask-min-level" "outline-regexp-bol"
+                                  "todo-keywords" "todo-keywords-1" "done-keywords" "todo-regexp"
+                                  "complex-heading-regexp" "todo-line-regexp" "todo-line-tags-regexp"
+                                  "priority-regexp" "tag-group-re" "comment-string")))
+              string-end)))
+
 (defun ende-chat--context-projection (job function &optional preview read-only)
   "Call FUNCTION with the document and pending destination of JOB's input.
 PREVIEW stops before an active exchange.  Normally FUNCTION runs in a private
@@ -1969,7 +1983,7 @@ when all completed entries are already materialized."
                (store (ende-tool-store--filename))
                (source (current-buffer)))
            (with-temp-buffer
-             (org-mode)
+             (ende-chat--projection-org-mode source)
              (setq-local ende-tool-store--local-file store)
              (let ((buffer-file-name file)
                    (default-directory directory))
@@ -2183,9 +2197,10 @@ content properties last; a prospective fence puts SOURCES last."
 INCLUDE-RECENT retains the entire optional tool batch; essential input is never
 shortened.  SUMMARY remains assistant content, not system instructions."
   (let* ((retained (plist-get snapshot :retained))
+         (source (ende-target-buffer (ende-job-target (plist-get snapshot :job))))
          (summary-messages
           (with-temp-buffer
-            (org-mode)
+            (ende-chat--projection-org-mode source)
             (insert (ende-chat--compaction-fence-text snapshot summary))
             (let* ((document (ende-chat--build-document))
                    (fence (car (ende-chat--document-headlines document))))

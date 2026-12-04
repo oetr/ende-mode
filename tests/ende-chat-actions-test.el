@@ -147,6 +147,41 @@
            (should-not (string-search "Review the parser" input)))
          (ende-queue-cancel-ids (list (ende-job-id job))))))))
 
+(ert-deftest ende-test/chat-compaction-keeps-custom-todo-on-generated-task ()
+  (dolist (configuration '(file buffer))
+    (ert-info ((symbol-name configuration))
+      (ende-test--reset)
+      (let* ((ende-test--title-prelude t)
+             (ende-auto-compact '(:tokens 6000))
+             (keyword (if (eq configuration 'file) "WAITING" "CHECK"))
+             (title (concat keyword " Review :perf:"))
+             (ende-llm-function
+              (ende-test--fake-llm
+               (list (list :tool-calls (list (list :id "title" :name "generate_title"
+                                                   :arguments (json-encode (list :title title)))))
+                     "Retained history" "Final answer") t)))
+        (ende-test--with-buffer
+         (concat (when (eq configuration 'file) "#+TODO: WAITING | DONE\n")
+                 "* Root\n" (make-string 30000 ?h) "\n** \nOriginal task\n")
+         (if (eq configuration 'buffer)
+             (let ((org-todo-keywords '((sequence "CHECK" "|" "FIN")))) (org-mode))
+           (org-mode))
+         (ende-test--chat-goto "** ")
+         (let ((job (ende-ask (ende-test--request-profile
+                               '(:name remote :model "fixture" :context-window 60000)))))
+           (ende-test--complete-call (car ende-test--calls))
+           (let ((summary (ende-test--wait-for (lambda () (cadr ende-test--calls)))))
+             (should (eq (plist-get (plist-get summary :options) :request-phase) 'compact))
+             (ende-test--complete-call summary))
+           (should-not (ende-job-error job))
+           (let ((work (ende-test--wait-for (lambda () (nth 2 ende-test--calls)))))
+             (should (eq (plist-get (plist-get work :options) :request-phase) 'work))
+             (let ((text (ende-test--chat-context-text (plist-get work :messages))))
+               (should (string-search (concat "** " keyword " :perf:\nOriginal task") text))
+               (should (string-search "Retained history" text)))
+             (ende-test--complete-call work))
+           (should (eq (ende-job-state job) 'completed))))))))
+
 (ert-deftest ende-test/direct-chat-request-uses-buffer-selection ()
   (ende-test--reset)
   (let ((ende-builtin-provider-settings '((openrouter :models ("chat-model"))))
