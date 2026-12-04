@@ -114,7 +114,7 @@
                             (add-to-list 'load-path ,(file-name-directory (locate-library "ende")))
                             (add-to-list 'load-path ,(file-name-directory (locate-library "ende-recorder-release-test")))
                             (require 'ende-recorder-release-test)
-                            (setq ende-dev-database-file ,ende-dev-database-file auth-sources nil)
+                            (setq ende-dev-database-file ,ende-dev-database-file ende-dev-recording-enabled t auth-sources nil)
                             (message "RECOVERY-ORACLE: %S" (ende-recorder-release--client ,repo)))))
             (ende-lock-test--await child "RECOVERY-ORACLE: (")
             (ende-test--wait-for (lambda () (not (process-live-p child))))

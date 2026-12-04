@@ -17,6 +17,50 @@
 (require 'ende-responses-ws-test-helpers)
 (require 'ende-artifact-test)
 
+(ert-deftest ende-recorder/off-by-default ()
+  (ende-test--reset)
+  (should-not ende-dev-recording-enabled)
+  (let* ((dir (make-temp-file "ende-no-archive-" t))
+         (ende-dev-database-file (expand-file-name "dev/archive.sqlite" dir))
+         (ende-tool-store-file (expand-file-name "tools.sqlite" dir))
+         (callbacks (list :on-done #'ignore))
+         (ende-llm-function (ende-test--fake-llm '((:content "" :tool-calls ((:id "lookup" :name "unknown" :arguments "{}")))
+                                                   "reply without recording"))))
+    (unwind-protect
+        (progn
+          (let ((direct (ende-recorder-callbacks '(("user" . "direct")) callbacks nil)))
+            (should-not (plist-get direct :recording))
+            (should (eq (plist-get direct :on-done) (plist-get callbacks :on-done))))
+          (should-error (ende--invoke-model (ende--make-job :type 'chat) (lambda (&rest _) (user-error "model error"))
+                                            nil nil nil) :type 'user-error)
+          (with-temp-buffer
+            (setq default-directory (file-name-as-directory dir) buffer-file-name (expand-file-name "chat.org" dir))
+            (org-mode) (insert "* Question\nAsk.\n") (goto-char (point-min))
+            (let ((job (ende-ask)))
+              (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+              (should (eq (ende-job-state job) 'completed))
+              (should-not (ende-job-recording job))
+              (should (string-search "reply without recording" (buffer-string)))))
+          (should (file-regular-p ende-tool-store-file))
+          (should-not (file-exists-p (file-name-directory ende-dev-database-file))))
+      (delete-directory dir t))))
+
+(ert-deftest ende-recorder/disabling-stops-in-flight-writes ()
+  (ende-recorder-test--with-archive
+    (let* (result
+           (callbacks (ende-recorder-callbacks '(("user" . "record this"))
+                                               (list :on-done (lambda (value) (setq result value))) nil))
+           (turn (plist-get callbacks :recording)))
+      (let ((ende-recorder--draining t)) (ende-recorder-received turn "queued"))
+      (should ende-recorder--pending)
+      (let ((ende-dev-recording-enabled nil))
+        (ende-recorder--drain)
+        (should-not ende-recorder--pending)
+        (funcall (plist-get callbacks :on-done) "don't record this"))
+      (should (equal result "don't record this"))
+      (should-not (ende-recorder-test--rows "SELECT seq FROM events"))
+      (should (equal (ende-recorder-test--rows "SELECT direction FROM messages") '(("input")))))))
+
 (ert-deftest ende-recorder/private-content-addressed-archive ()
   (ende-recorder-test--with-archive
     (let ((bytes (unibyte-string 0 128 255 65)))
@@ -63,7 +107,7 @@
                   (ende-lock-test--start
                    `(progn
                       (add-to-list 'load-path ,(file-name-directory (locate-library "ende-recorder")))
-                      (setq ende-dev-database-file ,ende-dev-database-file)
+                      (setq ende-dev-database-file ,ende-dev-database-file ende-dev-recording-enabled t)
                       (require 'ende-recorder)
                       (let* ((run (ende-recorder-start-run nil 'writer nil nil))
                              (turn (ende-recorder--begin run nil nil nil)))

@@ -48,6 +48,7 @@
   "The sole starting or ready project worker, never an assigned worker.")
 
 (defvar ende-dev-database-file)
+(defvar ende-dev-recording-enabled)
 
 (defvar ende-worker--generation 0
   "Shutdown generation preventing old requests from replenishing a standby.")
@@ -329,9 +330,11 @@ Startup failure or expiry never schedules a replacement."
             (funcall register-cancellation cancel))
           (unless (eq (ende-worker--worker-phase worker) 'finished)
             (let ((process (ende-worker--worker-process worker)))
-              (when (boundp 'ende-dev-database-file)
-                (push (cons 'ende-dev-database-file (expand-file-name ende-dev-database-file
-                                                                     user-emacs-directory)) bindings))
+              (when (bound-and-true-p ende-dev-recording-enabled)
+                (push '(ende-dev-recording-enabled . t) bindings)
+                (when (boundp 'ende-dev-database-file)
+                  (push (cons 'ende-dev-database-file (expand-file-name ende-dev-database-file
+                                                                       user-emacs-directory)) bindings)))
               (when filename-decider
                 (push '(ende-worker--filename-channel . t) bindings)
                 (set-process-filter process (lambda (proc text) (ende-worker--filename-filter worker proc text))))

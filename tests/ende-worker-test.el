@@ -35,34 +35,29 @@
 
 (ert-deftest ende-worker/round-trip-keeps-the-event-loop-free ()
   :tags '(integration)
-  (let* ((load-path (cons "/tmp/ende-parent-only-load-path" load-path))
-         (tick nil)
-         (done nil)
-         (value nil)
-         (failure nil)
-         (cancel nil)
-         (timer (run-at-time 0 nil (lambda () (setq tick t)))))
-    (unwind-protect
-        (progn
-          (setq cancel
-                (ende-worker-run
-                 'cl-lib 'eval
-                 '((progn (sleep-for 0.05)
-                          (list (emacs-pid) ende-dev-database-file case-fold-search "λ\nquoted \"text\""
-                                (member "/tmp/ende-parent-only-load-path" load-path))))
-                 '((case-fold-search . nil))
-                 (lambda (result error)
-                   (setq value result failure error done t))))
-          (should-not done)
-          (ende-test--wait-for (lambda () done)
-                               :description "worker result callback")
-          (should tick)
-          (should-not failure)
-          (should-not (= (car value) (emacs-pid)))
-          (should (file-in-directory-p (nth 1 value) ende-test-storage-directory))
-          (should (equal (cdr value) (list ende-dev-database-file nil "λ\nquoted \"text\"" nil))))
-      (when cancel (funcall cancel))
-      (cancel-timer timer))))
+  (dolist (enabled '(nil t))
+    (let* ((ende-dev-recording-enabled enabled)
+           (load-path (cons "/tmp/ende-parent-only-load-path" load-path))
+           tick done value failure cancel
+           (timer (run-at-time 0 nil (lambda () (setq tick t)))))
+      (unwind-protect
+          (progn
+            (setq cancel
+                  (ende-worker-run
+                   'cl-lib 'eval
+                   '((progn (sleep-for 0.05)
+                            (list (emacs-pid) (and (bound-and-true-p ende-dev-recording-enabled) ende-dev-database-file)
+                                  case-fold-search "λ\nquoted \"text\"" (member "/tmp/ende-parent-only-load-path" load-path))))
+                   '((case-fold-search . nil))
+                   (lambda (result error) (setq value result failure error done t))))
+            (should-not done)
+            (ende-test--wait-for (lambda () done) :description "worker result callback")
+            (should tick)
+            (should-not failure)
+            (should-not (= (car value) (emacs-pid)))
+            (should (equal (cdr value) (list (and enabled ende-dev-database-file) nil "λ\nquoted \"text\"" nil))))
+        (when cancel (funcall cancel))
+        (cancel-timer timer)))))
 
 (ert-deftest ende-worker/errors-and-cancellation-settle-once ()
   :tags '(integration)

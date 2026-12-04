@@ -14,10 +14,18 @@
 (require 'ende-file)
 (require 'ende-worker)
 
+(defcustom ende-dev-recording-enabled nil
+  "Non-nil means record live Ende activity in `ende-dev-database-file'.
+This developer archive includes prompts, replies, tool payloads and
+attachments across projects.  Turning recording off stops further writes;
+it does not delete existing data, and an in-flight run may be incomplete."
+  :type 'boolean :risky t :group 'ende)
+
 (defcustom ende-dev-database-file (expand-file-name "ende/activity.sqlite3" user-emacs-directory)
   "Private local SQLite archive of live Ende activity, including payloads.
-All jobs use this file independently of project and Org tool store.  Relative
-paths are resolved against `user-emacs-directory', never the current project."
+Used only when `ende-dev-recording-enabled' is non-nil, independently of
+project and Org tool store.  Relative paths are resolved against
+`user-emacs-directory', never the current project."
   :type 'file :group 'ende)
 
 (defconst ende-recorder--application-id #x454e4445) ; ENDE
@@ -126,13 +134,19 @@ paths are resolved against `user-emacs-directory', never the current project."
     (display-warning 'ende (format "Activity recording incomplete (%s): %s"
                                    (ende-recorder-run-file run) (error-message-string err)) :error)))
 
+(defun ende-recorder--writable-run (runs)
+  "Return a writable owner in RUNS, or retire them if recording is off."
+  (if ende-dev-recording-enabled
+      (cl-find-if-not #'ende-recorder-run-failed runs)
+    (dolist (run runs) (setf (ende-recorder-run-failed run) t))))
+
 (defun ende-recorder--drain ()
   "Commit ordered records, yielding to Emacs on SQLite contention."
   (setq ende-recorder--timer nil)
   (let ((ende-recorder--draining t) (until (+ (float-time) 0.02)) delay)
     (while (and ende-recorder--pending (not delay))
       (pcase-let ((`(,runs ,function ,queued) (car ende-recorder--pending)))
-        (when-let* ((run (cl-find-if-not #'ende-recorder-run-failed runs)))
+        (when-let* ((run (ende-recorder--writable-run runs)))
           (condition-case err (ende-recorder--transaction (ende-recorder-run-file run) function)
             (sqlite-locked-error
              (if (< (- (float-time) queued) 30) (setq delay 0.05)
@@ -148,20 +162,22 @@ paths are resolved against `user-emacs-directory', never the current project."
 (defun ende-recorder--write (owners function)
   "Queue atomic FUNCTION for OWNERS, a run or co-submitted runs in one file."
   (let ((runs (if (ende-recorder-run-p owners) (list owners) owners)))
-    (let ((cell (list (list runs function (float-time)))))
-      (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
-      (setq ende-recorder--tail cell))
-    (unless (or ende-recorder--timer ende-recorder--draining) (ende-recorder--drain))))
+    (when (ende-recorder--writable-run runs)
+      (let ((cell (list (list runs function (float-time)))))
+        (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
+        (setq ende-recorder--tail cell))
+      (unless (or ende-recorder--timer ende-recorder--draining) (ende-recorder--drain)))))
 
 (defun ende-recorder-start-run (job kind source directory &optional parent-call)
-  "Start an independent run for JOB of KIND in SOURCE and DIRECTORY."
-  (let ((run (if parent-call (ende-recorder--run :file (ende-recorder-run-file (car parent-call)))
-               (ende-recorder--run))) (now (float-time)))
-    (ende-recorder--write
-     run (lambda (db)
-           (sqlite-execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
-                           (vector (ende-recorder-run-id run) job (symbol-name kind) source directory (cdr parent-call) now))))
-    run))
+  "If recording is enabled, start a run for JOB of KIND in SOURCE and DIRECTORY."
+  (when ende-dev-recording-enabled
+    (let ((run (if parent-call (ende-recorder--run :file (ende-recorder-run-file (car parent-call)))
+                 (ende-recorder--run))) (now (float-time)))
+      (ende-recorder--write
+       run (lambda (db)
+             (sqlite-execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
+                             (vector (ende-recorder-run-id run) job (symbol-name kind) source directory (cdr parent-call) now))))
+      run)))
 
 (defun ende-recorder-finish-run (run status)
   "Close RUN with scheduler STATUS, unless recording is incomplete."
@@ -325,7 +341,7 @@ paths are resolved against `user-emacs-directory', never the current project."
 
 (defun ende-recorder-settle (turn success value)
   "Settle TURN once; only a SUCCESS adds the accepted assistant VALUE."
-  (unless (ende-recorder-turn-settled turn)
+  (when (and turn (not (ende-recorder-turn-settled turn)))
     (setf (ende-recorder-turn-settled turn) t)
     (let ((run (ende-recorder-turn-run turn)) (now (float-time))
           (id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn))
@@ -345,8 +361,12 @@ paths are resolved against `user-emacs-directory', never the current project."
         (error (ende-recorder--failed run err))))))
 
 (defun ende-recorder-callbacks (messages callbacks profile &optional run)
-  "Attach one capture to CALLBACKS for MESSAGES and PROFILE, under RUN."
-  (if (plist-get callbacks :recording) callbacks
+  "Attach a capture to CALLBACKS for MESSAGES and PROFILE under RUN, if enabled."
+  (cond
+   ;; A transport handoff must preserve the original decision, including nil.
+   ((plist-member callbacks :recording) callbacks)
+   ((not ende-dev-recording-enabled) (cons :recording (cons nil callbacks)))
+   (t
     (let* ((turn (ende-recorder--begin (or run (ende-recorder-start-run (plist-get profile :job-id) 'inference
                                                                         buffer-file-name default-directory))
                                       messages profile (not run)))
@@ -354,7 +374,7 @@ paths are resolved against `user-emacs-directory', never the current project."
       (append (list :recording turn
                     :on-done (lambda (value) (ende-recorder-settle turn t value) (when done (funcall done value)))
                     :on-error (lambda (value) (ende-recorder-settle turn nil value) (when fail (funcall fail value))))
-              callbacks))))
+              callbacks)))))
 
 (provide 'ende-recorder)
 ;;; ende-recorder.el ends here

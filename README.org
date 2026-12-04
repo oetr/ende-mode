@@ -89,6 +89,12 @@ Run ~M-x customize-group RET ende RET~ to browse settings and their descriptions
 
 Choose a compaction threshold appropriate for your model's context size. Other options include ~ende-insert-instruction~ and ~ende-history-retain-prompts~; use ~C-h v~ to read what each setting does.
 
+*** Developer activity archive
+
+The developer archive is *off by default*. To record prompts, replies, tool calls and results, and attachment contents across projects, set ~(setq ende-dev-recording-enabled t)~ in your init file.
+
+~ende-dev-database-file~ selects the location (by default, ~ende/activity.sqlite3~ under ~user-emacs-directory~). Setting a path alone does not enable recording. Turning recording off stops further writes without deleting existing data. The separate Org tool store is unaffected.
+
 * Agent permissions
 
 By default, no project, web, or command tools are enabled; the progress tool remains available.

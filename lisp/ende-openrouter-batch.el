@@ -184,12 +184,13 @@
     (error "Batch profile has an invalid :batch-endpoint"))
   t)
 
-(defun ende-openrouter-batch--profile-key (profile)
-  "Return a stable key for compatible request PROFILE values."
+(defun ende-openrouter-batch--profile-key (profile &optional recorded-p)
+  "Return a stable key for requests compatible with PROFILE and RECORDED-P."
   (secure-hash
    'sha256
    (prin1-to-string
-    (list (plist-get profile :name)
+    ;; Shared wire data and provider errors can contain every member's payload.
+    (list recorded-p (plist-get profile :name)
           (plist-get profile :batch-url)
           (plist-get profile :batch-endpoint)
           (plist-get profile :auth-source-host)
@@ -202,7 +203,8 @@
           (plist-get profile :parameters)
           (plist-get profile :request-timeout)
           (ende-controls-encode nil (plist-get profile :controls) profile)
-          (plist-get profile :request-headers)))))
+          (plist-get profile :request-headers))
+    nil t))) ; Hash the complete key regardless of display limits.
 
 (defun ende-openrouter-batch--active-requests (group)
   "Return unsettled requests in GROUP."
@@ -1165,7 +1167,7 @@ one remote batch."
          (request nil)
          (group nil))
     (ende-openrouter-batch--validate-options profile)
-    (setq key (ende-openrouter-batch--profile-key profile)
+    (setq key (ende-openrouter-batch--profile-key profile (and (plist-get callbacks :recording) t))
           request
           (ende-openrouter-batch--make-request
            :custom-id

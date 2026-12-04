@@ -8,6 +8,7 @@
 ;;; Code:
 
 (defvar ende-dev-database-file)
+(defvar ende-dev-recording-enabled)
 (defvar ende-test-storage-directory (make-temp-file "ende-test-storage-" t))
 (setq ende-dev-database-file (expand-file-name "archive.sqlite" ende-test-storage-directory))
 (add-hook 'kill-emacs-hook (lambda () (delete-directory ende-test-storage-directory t)))
@@ -15,7 +16,8 @@
 (defmacro ende-recorder-test--with-archive (&rest body)
   (declare (indent 0) (debug t))
   `(let* ((dir (make-temp-file "ende-archive-" t))
-          (ende-dev-database-file (expand-file-name "capture.sqlite" dir)))
+          (ende-dev-database-file (expand-file-name "capture.sqlite" dir))
+          (ende-dev-recording-enabled t))
      (unwind-protect (progn ,@body) (delete-directory dir t))))
 
 (defun ende-recorder-test--rows (sql &optional values)

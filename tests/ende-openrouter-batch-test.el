@@ -871,6 +871,34 @@
                                (list (list (cadr ids) "member one attachment")))))))
         (ende-openrouter-batch-abort) (funcall (plist-get server :stop))))))
 
+(ert-deftest ende-test/openrouter-batch-isolates-recording-decisions ()
+  (ende-recorder-test--with-archive
+    (let* ((profile (plist-put (copy-sequence (ende-provider-profile 'router-batch)) :batch-window 60))
+           (ende-openrouter-batch--groups (make-hash-table :test #'equal))
+           (ende-openrouter-batch--known-groups nil)
+           ;; Display limits must not collapse distinct batch keys.
+           (print-length 0) (print-level 0)
+           (input '(("user" . "private-batch-prompt"))) private-error
+           (callbacks (let ((ende-dev-recording-enabled nil))
+                        (ende-recorder-callbacks input (list :on-error (lambda (err) (setq private-error err))) profile))))
+      (unwind-protect
+          (progn
+            ;; A stream started while off, then required batch fallback after opt-in.
+            (should-not (ende-openrouter-batch-handoff input callbacks (plist-put (copy-sequence profile) :transport 'auto)))
+            (should-not (file-exists-p ende-dev-database-file))
+            (let* ((private-group (car ende-openrouter-batch--known-groups))
+                   (recorded (ende-openrouter-batch-default '(("user" . "recorded prompt")) nil profile)))
+              (should (= (hash-table-count ende-openrouter-batch--groups) 2))
+              (should-not (memq recorded (ende-openrouter-batch--group-requests private-group)))
+              (ende-openrouter-batch--poll-finished private-group 200 "{\"status\":\"failed\",\"detail\":\"private-batch-reply\"}" nil)
+              (should (equal (ende-protocol-json-get "detail" (ende-error-details private-error)) "private-batch-reply"))
+              (should-not (ende-openrouter-batch--request-settled recorded))
+              (ende-openrouter-batch--settle-request recorded 'success '(:content "recorded reply"))
+              (should (equal (ende-recorder-test--rows "SELECT bytes FROM messages JOIN blobs ON hash=content ORDER BY direction")
+                             '(("recorded prompt") ("recorded reply"))))
+              (should-not (ende-recorder-test--rows "SELECT hash FROM blobs WHERE instr(bytes,'private-batch-')"))))
+        (ende-openrouter-batch-abort)))))
+
 (ert-deftest ende-test/openrouter-auto-handoff-transfers-stream-ownership ()
   (dolist (action '(cancel complete))
     (ende-test--reset)
