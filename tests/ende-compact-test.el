@@ -554,7 +554,7 @@
         (should (= warnings (if failure 2 0)))))))
 
 (ert-deftest ende-compact-retries-on-new-context-or-at-the-ceiling ()
-  (dolist (change '(context profile generation calibrated-ceiling unknown-capacity))
+  (dolist (change '(context profile calibrated-ceiling unknown-capacity))
     (let* ((task '("user" . "Task"))
            (messages (list '("system" . "Root") task (cons "assistant" (make-string 9500 ?x))))
            (profile (list :api 'openai-responses :context-window (unless (eq change 'unknown-capacity) 10000)))
@@ -572,7 +572,6 @@
         (pcase change
           ('context (setq messages (cons '("system" . "Edited root") (cdr messages))))
           ('profile (setf (ende-job-profile job) (plist-put (copy-sequence profile) :model "other")))
-          ('generation (cl-incf (ende-job-execution-generation job)))
           ('calibrated-ceiling (ende-compact-observe state profile messages '(:input_tokens 10001)))
           ('unknown-capacity (setq messages (append messages (list (cons "assistant" (make-string 900 ?a)))))))
         (let ((sent (ende-compact-test--child-send job messages state task)))

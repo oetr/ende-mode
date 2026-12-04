@@ -590,12 +590,11 @@ Compute ESTIMATE when omitted."
       (setf (ende-compact-state-observation state) nil)
       size)))
 
-(defun ende-compact--retry-base-size (state profile generation messages)
+(defun ende-compact--retry-base-size (state profile messages)
   "Return the raw size of the input last sent after an attempt, if still valid.
-Forget STATE's baseline when PROFILE, GENERATION or the MESSAGES prefix changes."
+Forget STATE's baseline when PROFILE or the MESSAGES prefix changes."
   (when-let* ((base (ende-compact-state-retry-base state)))
-    (if (and (= generation (plist-get base :generation))
-             (ende-compact--continues-p base profile messages))
+    (if (ende-compact--continues-p base profile messages)
         (plist-get base :size)
       (setf (ende-compact-state-retry-base state) nil))))
 
@@ -618,7 +617,7 @@ failure never changes history."
          (capacity (plist-get budget :capacity))
          (ceiling (or capacity trigger))
          (generation (or (ende-job-execution-generation job) 0))
-         (base-size (ende-compact--retry-base-size state profile generation messages))
+         (base-size (ende-compact--retry-base-size state profile messages))
          snapshot include-recent allowance)
     (cl-labels
         ((current ()
@@ -627,7 +626,7 @@ failure never changes history."
              (error "Compaction request changed while summarizing")))
          (resume (input estimate)
            (setf (ende-compact-state-retry-base state)
-                 (list :profile profile :generation generation :messages input :size estimate))
+                 (list :profile profile :messages input :size estimate))
            (funcall send input))
          (failed (failure)
            (ende--call-with-job-error

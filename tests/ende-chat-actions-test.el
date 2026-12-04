@@ -2001,6 +2001,31 @@
       (ende-test--reset)
       (delete-directory directory t))))
 
+(ert-deftest ende-test/chat-small-tool-result-does-not-retry-compaction-after-yield ()
+  (ende-test--reset)
+  (let ((ende-auto-compact '(:tokens 6000))
+        (profile (ende-test--request-profile '(:name remote :model "fixture" :context-window 100000)))
+        (ende-llm-function
+         (ende-test--fake-llm '(:error (:usage (:prompt_tokens 8000) :tool-calls
+                                       ((:id "one" :name "about_thinking" :arguments "{}"))) "Done") t)))
+    (ende-test--with-buffer (concat "* Root\n" (make-string 18000 ?h) "\n** Task\nKeep working\n")
+      (org-mode)
+      (ende-test--chat-goto "** Task")
+      (let* ((job (ende-ask profile)) (generation (ende-job-execution-generation job)) (clock (float-time)))
+        (should (eq (plist-get (plist-get (car ende-test--calls) :options) :request-phase) 'compact))
+        (cl-letf (((symbol-function 'display-warning) #'ignore))
+          (ende-test--complete-call (car ende-test--calls))) ; safe fallback
+        (cl-letf (((symbol-function 'float-time) (lambda (&optional _) clock))
+                  ((symbol-function 'ende-tools-call-async)
+                   (lambda (_call _config done) (cl-incf clock 0.065) (funcall done "Small result"))))
+          (ende-test--complete-call (cadr ende-test--calls)))
+        (should (> (ende-job-execution-generation job) generation))
+        (let ((next (nth 2 ende-test--calls)))
+          (should (eq (plist-get (plist-get next :options) :request-phase) 'work))
+          (should (equal (ende-content-body (car (last (plist-get next :messages)))) "Small result"))
+          (ende-test--complete-call next))
+        (should (eq (ende-job-state job) 'completed))))))
+
 (ert-deftest ende-test/chat-rebuilt-tool-history-preserves-usage-unless-input-changed ()
   (dolist (outside '(t nil))
     (ende-test--reset)
