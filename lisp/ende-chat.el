@@ -1926,51 +1926,61 @@ Quoted examples can produce a conservative match."
                     thereis (or (match-beginning 1) (gethash (match-string-no-properties 2) ids))))
          (list (cons (point-min) begin) (cons end (point-max))))))))
 
+(defvar ende-chat--snapshot-documents nil
+  "Parsed documents reused during one synchronous compaction commit.")
+
 (defun ende-chat--snapshot-document (request-id position)
   "Parse the root near POSITION when it contains REQUEST-ID's pending reply.
 Preserve full-document lookup for a displaced marker or an ambiguous ID."
-  (save-excursion
-    (let ((scoped
-           (when (and position (or (not (markerp position)) (eq (marker-buffer position) (current-buffer))))
-             (goto-char position)
-             (unless (org-before-first-heading-p)
-               (condition-case nil (ende-chat--conversation-document) (user-error nil))))))
-      (if (and scoped (ende-chat--request-state-headline scoped request-id "pending")
-               (not (ende-chat--external-identities-p scoped)))
-          scoped
-        (ende-chat--build-document)))))
+  (let* ((key (list (current-buffer) (buffer-chars-modified-tick) request-id))
+         (cached (and ende-chat--snapshot-documents (gethash key ende-chat--snapshot-documents))))
+    (or cached
+        (save-excursion
+          (let* ((scoped
+                  (when (and position (or (not (markerp position)) (eq (marker-buffer position) (current-buffer))))
+                    (goto-char position)
+                    (unless (org-before-first-heading-p)
+                      (condition-case nil (ende-chat--conversation-document) (user-error nil)))))
+                 (document (if (and scoped (ende-chat--request-state-headline scoped request-id "pending")
+                                    (not (ende-chat--external-identities-p scoped)))
+                               scoped
+                             (ende-chat--build-document))))
+            (when ende-chat--snapshot-documents (puthash key document ende-chat--snapshot-documents))
+            document)))))
 
-(defun ende-chat--context-projection (job function &optional preview)
-  "Call FUNCTION in a temporary Org projection of JOB's completed input.
-Pass its document and pending destination.  Never checkpoint or edit the source.
-PREVIEW stops before any active exchange rather than requiring an idle boundary."
+(defun ende-chat--context-projection (job function &optional preview read-only)
+  "Call FUNCTION with the document and pending destination of JOB's input.
+PREVIEW stops before an active exchange.  Normally FUNCTION runs in a private
+Org projection.  A READ-ONLY function may use the validated source directly
+when all completed entries are already materialized."
   (unless preview (ende-chat--completed-entries job))
   (with-current-buffer (ende-target-buffer (ende-job-target job))
-    (save-restriction
-      (widen)
-      (pcase-let* ((`(,document ,pending) (ende-chat--resolve-request-destination job 'snapshot))
-                   (frontier (ende-chat--materialized-through document pending))
-                   (suffix (ende-chat--transcript-suffix
-                            job (or (ende-chat--render-transcript job (if preview 'preview t)) "") frontier))
-                   (position (org-element-property :begin pending))
-                   (text (buffer-substring-no-properties (point-min) (point-max)))
-                   (file (buffer-file-name (buffer-base-buffer)))
-                   (directory default-directory)
-                   (store (ende-tool-store--filename))
-                   (source (current-buffer)))
-        (with-temp-buffer
-          (org-mode)
-          (setq-local ende-tool-store--local-file store)
-          (let ((buffer-file-name file)
-                (default-directory directory))
-            (ende-chat--with-context-from source
-              (insert text)
-              (goto-char position)
-              (insert suffix)
-              (let* ((id (plist-get (ende-job-instruction job) :request-id))
-                     (projected (ende-chat--snapshot-document id (point)))
-                     (destination (ende-chat--request-state-headline projected id "pending")))
-                (funcall function projected destination)))))))))
+    (org-with-wide-buffer
+     (pcase-let* ((`(,document ,pending) (ende-chat--resolve-request-destination job 'snapshot))
+                  (frontier (ende-chat--materialized-through document pending))
+                  (suffix (ende-chat--transcript-suffix
+                           job (or (ende-chat--render-transcript job (if preview 'preview t)) "") frontier)))
+       (if (and read-only (string-empty-p suffix))
+           (funcall function document pending)
+         (let ((position (org-element-begin pending))
+               (text (buffer-substring-no-properties (point-min) (point-max)))
+               (file (buffer-file-name (buffer-base-buffer)))
+               (directory default-directory)
+               (store (ende-tool-store--filename))
+               (source (current-buffer)))
+           (with-temp-buffer
+             (org-mode)
+             (setq-local ende-tool-store--local-file store)
+             (let ((buffer-file-name file)
+                   (default-directory directory))
+               (ende-chat--with-context-from source
+                 (insert text)
+                 (goto-char position)
+                 (insert suffix)
+                 (let* ((id (plist-get (ende-job-instruction job) :request-id))
+                        (projected (ende-chat--snapshot-document id (point)))
+                        (destination (ende-chat--request-state-headline projected id "pending")))
+                   (funcall function projected destination)))))))))))
 
 (defun ende-chat--selected-task-messages (document task)
   "Read TASK and its reasoning ancestry with the original selection rules."
@@ -2064,80 +2074,82 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
           (ende-transcript-entry-id entry))
         (ende-job-execution-generation job)))
 
+(defun ende-chat--compaction-snapshot (job messages document pending)
+  "Read JOB's compaction inputs from DOCUMENT at PENDING using MESSAGES."
+  (unless (and (eq (ende-job-type job) 'chat) (ende-job-current-p job)
+               (equal (ende-content-role (car messages)) "system"))
+    (error "Compaction requires a running chat and its system prompt"))
+  (let* ((question-id (plist-get (ende-job-instruction job) :question-id))
+         (request-id (plist-get (ende-job-instruction job) :request-id))
+         (ende-chat--continuation-task question-id)
+         (task (ende-chat--context-source document pending :id question-id))
+         (system (car messages))
+         (context (ende-chat--pending-context job document pending))
+         (caps (cl-find-if #'ende-content-capabilities-p context :from-end t))
+         (live-caps (cl-find-if #'ende-content-capabilities-p messages :from-end t))
+         (skills-id (when-let* ((entry (ende-chat--skills-entry job)))
+                      (plist-get (ende-transcript-entry-data entry) :item-id)))
+         (skills (ende-chat--retained-skills document pending skills-id))
+         (root (ende-chat--root document pending))
+         (end (org-element-property :begin pending))
+         (cap (and caps (ende-chat--latest-capability-reference document task end request-id t)))
+         (sources (list :task question-id))
+         recent)
+    (when skills (setq sources (plist-put sources :skills skills-id)))
+    (when (and live-caps (not (equal live-caps caps)))
+      (error "Authoritative capabilities do not match chat sources"))
+    (when caps
+      (unless (and cap (equal caps (ende-chat--protocol-host-message document cap)))
+        (error "Current capabilities have no retained source"))
+      (setq sources (plist-put sources :cap (ende-chat--property document cap :protocol-item-id))))
+    (dolist (node (reverse (ende-chat--document-headlines document)))
+      (when (and (not recent) (< (org-element-property :begin node) end)
+                 (eq (ende-chat--root document node) root)
+                 (ende-chat--tool-call-protocol-p document node) (ende-chat--eligible-p document node))
+        (when-let* ((work (ende-chat--work-ancestor document node))
+                    (id (ende-chat--property document work :id))
+                    (response (ende-chat--property document node :response-id))
+                    (batch (ignore-errors (ende-chat--select-tool-batch document work response)))
+                    (events (ignore-errors (ende-chat--tool-batch-messages document work batch)))
+                    ((cl-search events context :test #'ende-chat--context-equal-p)))
+          (setq recent events
+                sources (plist-put sources :work id)
+                sources (plist-put sources :response response)
+                sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
+    (let* ((canonical (cons system context))
+           (retained (append (list system)
+                             (ende-chat--job-file-context
+                              job document (lambda () (ende-chat--selected-task-messages document task)))
+                             (delq nil (list caps skills)))))
+      (list :job job :generation (or (ende-job-execution-generation job) 0)
+            :messages canonical :retained retained :recent recent :sources sources
+            :level (plist-get (ende-job-instruction job) :response-level)
+            :before-task
+            (and (not recent)
+                 (not (ende-chat--reasoning-ancestors document task))
+                 (eq (ende-chat--parent document task) (ende-chat--parent document pending))
+                 (cl-every (lambda (entry) (memq (ende-transcript-entry-kind entry) '(capabilities skills)))
+                           (ende-transcript-entries (ende-job-transcript job)))
+                 (cl-loop for sibling in (cdr (memq task (ende-chat--children
+                                                          document (ende-chat--parent document task))))
+                          until (eq sibling pending)
+                          always (equal (ende-chat--property document sibling :request-id) request-id))
+                 (or (not caps)
+                     (equal (ende-chat--property document
+                                                (ende-chat--context-source document pending :protocol-item-id
+                                                                           (plist-get sources :cap))
+                                                :request-id)
+                            request-id)))
+            :identity (list canonical retained sources)))))
+
 (defun ende-chat-compaction-context (job messages)
   "Snapshot JOB's canonical input for explicit compaction, without checkpointing.
 Return :messages, :retained (system, full task, capabilities and skills),
 :recent (latest complete tool batch or nil), and opaque identity/source fields.
 MESSAGES supplies the stable system prompt and authoritative capability check.
 The snapshot is valid only for this running job, generation and source input."
-  (unless (and (eq (ende-job-type job) 'chat) (ende-job-current-p job)
-               (equal (ende-content-role (car messages)) "system"))
-    (error "Compaction requires a running chat and its system prompt"))
   (ende-chat--context-projection
-   job
-   (lambda (document pending)
-     (let* ((question-id (plist-get (ende-job-instruction job) :question-id))
-            (request-id (plist-get (ende-job-instruction job) :request-id))
-            (ende-chat--continuation-task question-id)
-            (task (ende-chat--context-source document pending :id question-id))
-            (system (car messages))
-            (context (ende-chat--pending-context job document pending))
-            (caps (cl-find-if #'ende-content-capabilities-p context :from-end t))
-            (live-caps (cl-find-if #'ende-content-capabilities-p messages :from-end t))
-            (skills-id (when-let* ((entry (ende-chat--skills-entry job)))
-                         (plist-get (ende-transcript-entry-data entry) :item-id)))
-            (skills (ende-chat--retained-skills document pending skills-id))
-            (root (ende-chat--root document pending))
-            (end (org-element-property :begin pending))
-            (cap (and caps (ende-chat--latest-capability-reference document task end request-id t)))
-            (sources (list :task question-id))
-            recent)
-       (when skills (setq sources (plist-put sources :skills skills-id)))
-       (when (and live-caps (not (equal live-caps caps)))
-         (error "Authoritative capabilities do not match chat sources"))
-       (when caps
-         (unless (and cap (equal caps (ende-chat--protocol-host-message document cap)))
-           (error "Current capabilities have no retained source"))
-         (setq sources (plist-put sources :cap (ende-chat--property document cap :protocol-item-id))))
-       (dolist (node (reverse (ende-chat--document-headlines document)))
-         (when (and (not recent) (< (org-element-property :begin node) end)
-                    (eq (ende-chat--root document node) root)
-                    (ende-chat--tool-call-protocol-p document node) (ende-chat--eligible-p document node))
-           (when-let* ((work (ende-chat--work-ancestor document node))
-                       (id (ende-chat--property document work :id))
-                       (response (ende-chat--property document node :response-id))
-                       (batch (ignore-errors (ende-chat--select-tool-batch document work response)))
-                       (events (ignore-errors (ende-chat--tool-batch-messages document work batch)))
-                       ((cl-search events context :test #'ende-chat--context-equal-p)))
-             (setq recent events
-                   sources (plist-put sources :work id)
-                   sources (plist-put sources :response response)
-                   sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
-       (let* ((canonical (cons system context))
-              (retained (append (list system)
-                                (ende-chat--job-file-context
-                                 job document (lambda () (ende-chat--selected-task-messages document task)))
-                                (delq nil (list caps skills)))))
-         (list :job job :generation (or (ende-job-execution-generation job) 0)
-               :messages canonical :retained retained :recent recent :sources sources
-               :level (plist-get (ende-job-instruction job) :response-level)
-               :before-task
-               (and (not recent)
-                    (not (ende-chat--reasoning-ancestors document task))
-                    (eq (ende-chat--parent document task) (ende-chat--parent document pending))
-                    (cl-every (lambda (entry) (memq (ende-transcript-entry-kind entry) '(capabilities skills)))
-                              (ende-transcript-entries (ende-job-transcript job)))
-                    (cl-loop for sibling in (cdr (memq task (ende-chat--children
-                                                             document (ende-chat--parent document task))))
-                             until (eq sibling pending)
-                             always (equal (ende-chat--property document sibling :request-id) request-id))
-                    (or (not caps)
-                        (equal (ende-chat--property document
-                                                   (ende-chat--context-source document pending :protocol-item-id
-                                                                              (plist-get sources :cap))
-                                                   :request-id)
-                               request-id)))
-               :identity (list canonical retained sources)))))))
+   job (apply-partially #'ende-chat--compaction-snapshot job messages) nil t))
 
 (defun ende-chat--render-context-fence
     (level question-id request-id summary sources &optional transcript-properties)
@@ -2181,28 +2193,33 @@ shortened.  SUMMARY remains assistant content, not system instructions."
     (append (list (car retained)) summary-messages (cdr retained)
             (when include-recent (plist-get snapshot :recent)))))
 
-(defun ende-chat--validate-compaction (job snapshot)
-  "Reject SNAPSHOT if JOB's generation or canonical source identity changed."
+(defun ende-chat--validate-compaction (job snapshot &optional inspect)
+  "Validate JOB's SNAPSHOT and optionally INSPECT the same projected input.
+INSPECT receives the temporary document and its pending destination."
   (unless (and (eq job (plist-get snapshot :job))
                (ende-job-execution-current-p job (plist-get snapshot :generation)))
     (error "Stale chat compaction generation"))
-  (let ((current (ende-chat-compaction-context job (plist-get snapshot :messages))))
-    (unless (ende-chat--context-equal-p (plist-get snapshot :identity) (plist-get current :identity))
-      (error "Chat compaction sources changed"))))
+  (ende-chat--context-projection
+   job (lambda (document pending)
+         (let ((current (ende-chat--compaction-snapshot job (plist-get snapshot :messages) document pending)))
+           (unless (ende-chat--context-equal-p (plist-get snapshot :identity) (plist-get current :identity))
+             (error "Chat compaction sources changed")))
+         (when inspect (funcall inspect document pending)))
+   nil (not inspect)))
 
 (defun ende-chat-apply-compaction (job snapshot summary include-recent)
   "Validate SNAPSHOT, persist SUMMARY's fence and return its replacement input.
 Reject stale source input, execution generations and cancelled jobs before any
 write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
-  (ende-chat--validate-compaction job snapshot)
-  (let ((candidate (ende-chat-compaction-messages snapshot summary include-recent))
+  (let ((ende-chat--snapshot-documents (make-hash-table :test #'equal))
+        (candidate (ende-chat-compaction-messages snapshot summary include-recent))
         (sources (copy-sequence (plist-get snapshot :sources))))
     (unless include-recent
       (dolist (key '(:work :response :executions)) (cl-remf sources key)))
     (when (plist-get snapshot :before-task)
       (setq sources (list :task (plist-get sources :task) :before-task t)))
-    (ende-chat--context-projection
-     job
+    (ende-chat--validate-compaction
+     job snapshot
      (lambda (document pending)
        (goto-char (org-element-property
                    :begin (if (plist-get sources :before-task)
@@ -2224,7 +2241,8 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
 (defun ende-chat--live-input (job messages &optional bind-input)
   "Rebuild JOB's live input with the system prompt from MESSAGES and BIND-INPUT."
   (ende-chat--context-projection
-   job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending bind-input)))))
+   job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending bind-input)))
+   nil t))
 
 (defun ende-chat-refresh-context (job messages &optional bind-input)
   "Return effective live input after source edits, including uncommitted work.
