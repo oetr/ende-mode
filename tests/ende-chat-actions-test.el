@@ -1209,7 +1209,7 @@
            (list (list :tool-calls (list call)) "Unused final") t)))
     (unwind-protect
         (ende-test--with-buffer
-         "* Root\n** Question\nAsk\n"
+         "** Orphan before any root\n* Root\n** Question\nAsk\n"
          (org-mode)
          (ende-test--chat-goto "** Question")
          (let* ((job (ende-ask))
@@ -2054,6 +2054,56 @@
              (should-not (string-match-p "Initial summary" (buffer-string))))))
       (ende-test--reset)
       (delete-directory directory t))))
+
+(ert-deftest ende-test/chat-interrupted-compaction-retains-recoverable-work ()
+  (ende-test--reset)
+  (let* ((user-emacs-directory (make-temp-file "ende-compact-recovery-" t))
+         (ende-auto-compact '(:tokens 6000))
+         (ende-test--title-prelude t)
+         (ende-llm-function
+          (ende-test--fake-llm
+           '((:tool-calls ((:id "title" :name "generate_title" :arguments "{\"title\":\"Task\"}")))
+             "Retained summary") t)))
+    (unwind-protect
+        (ende-test--with-buffer
+         (concat "* Topic\n" (make-string 30000 ?h) "\n** Question\nOriginal task\n")
+         (org-mode)
+         (ende-test--chat-goto "** Question")
+         (let* ((source (current-buffer))
+                (job (ende-ask (ende-test--request-profile
+                                '(:name remote :model "fixture" :context-window 60000))))
+                (id (plist-get (ende-job-instruction job) :request-id))
+                (checkpoint (symbol-function 'ende-chat--checkpoint-transcript)))
+           (ende-test--complete-call (car ende-test--calls))
+           (let ((summary (ende-test--wait-for (lambda () (cadr ende-test--calls)))))
+             (should (eq (plist-get (plist-get summary :options) :request-phase) 'compact))
+             (cl-letf (((symbol-function 'ende-chat--checkpoint-transcript)
+                        (lambda (current)
+                          (funcall checkpoint current)
+                          (when (eq (ende-transcript-entry-kind
+                                     (car (ende-transcript-tail (ende-job-transcript current)))) 'context-fence)
+                            (with-current-buffer source
+                              (goto-char (point-max))
+                              (insert "My pending reply note\n"))
+                            (signal 'quit nil)))))
+               (ende-test--complete-call summary)))
+           (should (eq (ende-job-state job) 'failed))
+           (should (equal (ende-job-error job) '(quit)))
+           (should (= (length ende-test--calls) 2))
+           (should (ende-chat--request-state-headline (ende-chat--build-document) id "pending"))
+           (let ((file (plist-get (ende-job-instruction job) :recovery-file)))
+             (pcase-let ((`(,metadata ,transcript) (ende-chat--read-recovery-file file)))
+               (should (equal (plist-get metadata :request-id) id))
+               (should (string-match-p "Retained summary" transcript)))
+             (goto-char (point-max))
+             (search-backward "My pending reply note\n")
+             (delete-region (point) (point-max))
+             (ende-chat--recover-one-file file)
+             (should-not (file-exists-p file))
+             (should (ende-chat--request-state-headline (ende-chat--build-document) id "failed"))
+             (should (= (ende-test--count-matches "Retained summary" (buffer-string)) 1)))))
+      (ende-test--reset)
+      (delete-directory user-emacs-directory t))))
 
 (ert-deftest ende-test/chat-small-tool-result-does-not-retry-compaction-after-yield ()
   (ende-test--reset)
