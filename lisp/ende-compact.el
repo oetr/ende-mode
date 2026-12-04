@@ -572,29 +572,60 @@ generation silently discards continuations, including late provider callbacks."
                 :tokens tokens :size (ende-compact-size
                                      state messages (plist-get profile :tool-definitions))))))
 
-(defun ende-compact--continues-p (record profile messages)
-  "Whether MESSAGES extend RECORD's input under the same PROFILE."
-  (and record (ende-protocol-json-equal-p profile (plist-get record :profile))
-       (cl-loop for previous in (plist-get record :messages)
-                always (and messages (ende-protocol-json-equal-p previous (pop messages))))))
+(defun ende-compact--text-assistant-p (message)
+  "Whether MESSAGE is an assistant turn we can encode without reading files."
+  (and (equal (ende-content-role message) "assistant")
+       (let ((body (ende-content-body message)))
+         (or (stringp body) (cl-every (lambda (part) (eq (plist-get part :type) :text)) body)))))
+
+(defun ende-compact--wire-turn (messages profile)
+  "Return PROFILE's encoded assistant MESSAGES as a comparable JSON array."
+  (let ((rows (pcase-exhaustive (plist-get profile :api)
+                ('openai-chat-completions (ende-llm--request-messages messages profile))
+                ('openai-responses (ende-codex--request-messages messages profile))
+                ('anthropic-messages (alist-get :messages (ende-messages--request-body messages profile))))))
+    (ende-protocol-json-read-string (json-encode (vconcat rows)))))
+
+(defun ende-compact--prefix-size (state record profile messages)
+  "Return RECORD's raw size in MESSAGES for PROFILE, or nil if not a prefix.
+Rebase the estimate when Org rebuilds the same provider input in a
+different representation.  Only newly appended messages count as growth."
+  (when (and record (ende-protocol-json-equal-p profile (plist-get record :profile)))
+    (let ((previous (plist-get record :messages)) (rest messages) rebuilt)
+      (catch 'changed
+        (while previous
+          (if (and rest (ende-protocol-json-equal-p (car previous) (car rest)))
+              (setq previous (cdr previous) rest (cdr rest))
+            ;; Org can split native reasoning and calls into several assistant messages.
+            (let ((old (cl-loop while (ende-compact--text-assistant-p (car previous)) collect (pop previous)))
+                  (new (cl-loop while (ende-compact--text-assistant-p (car rest)) collect (pop rest))))
+              (unless (and (or old new)
+                           (ignore-errors ; unavailable native history is not a match
+                             (ende-protocol-json-equal-p (ende-compact--wire-turn old profile)
+                                                         (ende-compact--wire-turn new profile))))
+                (throw 'changed nil))
+              (setq rebuilt t))))
+        (when rebuilt
+          (let ((prefix (cl-ldiff messages rest)))
+            (setf (plist-get record :messages) prefix
+                  (plist-get record :size) (ende-compact-size state prefix (plist-get profile :tool-definitions)))))
+        (plist-get record :size)))))
 
 (defun ende-compact-work-size (state profile messages &optional estimate)
   "Calibrate the raw ESTIMATE for MESSAGES with STATE's work usage on PROFILE.
 Compute ESTIMATE when omitted."
   (let ((size (or estimate (ende-compact-size state messages (plist-get profile :tool-definitions))))
         (observation (ende-compact-state-observation state)))
-    (if (ende-compact--continues-p observation profile messages)
-        (+ (plist-get observation :tokens) (max 0 (- size (plist-get observation :size))))
+    (if-let* ((base-size (ende-compact--prefix-size state observation profile messages)))
+        (+ (plist-get observation :tokens) (max 0 (- size base-size)))
       (setf (ende-compact-state-observation state) nil)
       size)))
 
 (defun ende-compact--retry-base-size (state profile messages)
   "Return the raw size of the input last sent after an attempt, if still valid.
 Forget STATE's baseline when PROFILE or the MESSAGES prefix changes."
-  (when-let* ((base (ende-compact-state-retry-base state)))
-    (if (ende-compact--continues-p base profile messages)
-        (plist-get base :size)
-      (setf (ende-compact-state-retry-base state) nil))))
+  (or (ende-compact--prefix-size state (ende-compact-state-retry-base state) profile messages)
+      (setf (ende-compact-state-retry-base state) nil)))
 
 (defun ende-compact-before-send (job messages state callbacks send)
   "Gate one pending work send with STATE and context CALLBACKS.

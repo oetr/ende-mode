@@ -2026,32 +2026,76 @@
           (ende-test--complete-call next))
         (should (eq (ende-job-state job) 'completed))))))
 
+(defun ende-test--native-tool-result (backend)
+  "Return a tool call with the original replay data supplied by BACKEND."
+  (append
+   '(:tool-calls ((:key (tool-call . 0) :name "about_thinking" :arguments "{}" :id "one")))
+   (pcase backend
+     ('deepseek '(:reasoning-content "Native reasoning, not display text."))
+     ((or 'openai-responses 'anthropic-messages)
+      (let ((items (if (eq backend 'openai-responses)
+                       '("{\"type\":\"reasoning\",\"encrypted_content\":\"ciphertext\",\"summary\":[]}"
+                         "{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"one\",\"name\":\"about_thinking\",\"arguments\":\"{}\",\"status\":\"completed\"}")
+                     '("{\"type\":\"thinking\",\"thinking\":\"Checking\",\"signature\":\"signed\"}"
+                       "{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"about_thinking\",\"input\":{}}"))))
+        (list :protocol-items (cons backend (mapcar #'ende-protocol-json-read-string items))))))))
+
+(defun ende-test--rebuilt-tool-phase (backend edit &optional retry)
+  "Return the phase after EDIT to a nearly full BACKEND conversation.
+With RETRY, first attempt a soft compaction and resume below capacity."
+  (ende-test--reset)
+  (let* ((api (if (eq backend 'deepseek) 'openai-chat-completions backend))
+         (profile (ende-test--request-profile
+                   (list :name 'remote :model "fixture" :api api :context-window (if retry 25000 22000) :output-tokens 1000
+                         :reasoning-history-field (when (eq backend 'deepseek) 'reasoning_content))))
+         (usage (list (if (eq api 'openai-chat-completions) :prompt_tokens :input_tokens) 20950))
+         ;; Keep the raw rebuilt estimate below the hard ceiling but above the soft retry trigger.
+         (ende-tools--registry (list (assq 'about_thinking ende-tools--registry)))
+         (ende-auto-compact (list :tokens (if retry 12000 21000)))
+         (ende-llm-function
+          (ende-test--fake-llm
+           `(,(append (ende-test--native-tool-result backend) (when retry (list :usage usage)))
+             ,@(when retry '(:error))
+             (:usage ,usage :tool-calls ((:id "two" :name "about_thinking" :arguments "{}")))
+             "Facts so far" "Done") t)))
+    (ende-test--with-buffer "* Root\nEarlier facts\n** Task\nKeep working\n* Other root\n"
+      (org-mode)
+      (ende-test--chat-goto "** Task")
+      (cl-letf (((symbol-function 'ende-tools-call-async)
+                 (lambda (_call _config done) (funcall done (make-string 300 ?r)))))
+        (let* ((job (ende-ask profile)) (index 0)
+               (next (lambda () (prog1 (ende-test--wait-for (lambda () (nth index ende-test--calls)))
+                                  (cl-incf index)))))
+          (ende-test--complete-call (funcall next))
+          (when retry
+            (let ((attempt (funcall next)))
+              (should (eq (plist-get (plist-get attempt :options) :request-phase) 'compact))
+              (cl-letf (((symbol-function 'display-warning) #'ignore)) (ende-test--complete-call attempt))))
+          (let ((measured (funcall next)))
+            (pcase edit
+              ('unrelated (goto-char (point-max)) (insert "Other note\n"))
+              ('authored (goto-char (point-min)) (search-forward "Earlier facts") (replace-match "Changed facts"))
+              ('reasoning
+               (if (eq backend 'deepseek)
+                   (progn (ende-chat--materialize-work job)
+                          (goto-char (point-min)) (search-forward ende-chat-reasoning-id-property)
+                          (org-entry-delete nil ende-chat-reasoning-id-property))
+                 (setq-local ende-chat-replay-opaque-reasoning nil))))
+            (ende-test--complete-call measured))
+          (let* ((call (funcall next)) (phase (plist-get (plist-get call :options) :request-phase)))
+            (ende-test--complete-call call)
+            (when (eq phase 'compact) (ende-test--complete-call (funcall next)))
+            (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+            (should (eq (ende-job-state job) 'completed))
+            phase))))))
+
 (ert-deftest ende-test/chat-rebuilt-tool-history-preserves-usage-unless-input-changed ()
-  (dolist (outside '(t nil))
-    (ende-test--reset)
-    (let ((ende-auto-compact '(:tokens 21000))
-          (profile (ende-test--request-profile '(:name remote :model "fixture" :context-window 21000)))
-          (ende-llm-function
-           (ende-test--fake-llm
-            '((:tool-calls ((:key (tool-call . 0) :name "about_thinking" :arguments "{}" :id "one")))
-              (:usage (:prompt_tokens 20950) :tool-calls ((:id "two" :name "about_thinking" :arguments "{}")))
-              "Facts so far" "Done") t)))
-      (ende-test--with-buffer "* Root\nEarlier facts\n** Task\nKeep working\n* Other root\n"
-        (org-mode)
-        (ende-test--chat-goto "** Task")
-        (cl-letf (((symbol-function 'ende-tools-call-async)
-                   (lambda (_call _config done) (funcall done (make-string 300 ?r)))))
-          (let ((job (ende-ask profile)))
-            (ende-test--complete-call (car ende-test--calls))
-            (goto-char (point-min))
-            (search-forward (if outside "Other root" "Earlier facts"))
-            (replace-match (if outside "Other note" "Changed facts") t t)
-            (ende-test--complete-call (cadr ende-test--calls))
-            (let ((next (nth 2 ende-test--calls)))
-              (should (eq (plist-get (plist-get next :options) :request-phase) (if outside 'compact 'work)))
-              (ende-test--complete-call next))
-            (when outside (ende-test--complete-call (nth 3 ende-test--calls)))
-            (should (eq (ende-job-state job) 'completed))))))))
+  (dolist (backend '(openai-chat-completions deepseek openai-responses anthropic-messages))
+    (ert-info ((symbol-name backend))
+      (should (eq (ende-test--rebuilt-tool-phase backend 'unrelated) 'compact))
+      (should (eq (ende-test--rebuilt-tool-phase backend (if (eq backend 'openai-chat-completions) 'authored 'reasoning))
+                  'work))))
+  (should (eq (ende-test--rebuilt-tool-phase 'openai-responses 'unrelated t) 'work)))
 
 (ert-deftest ende-test/chat-compaction-rejects-stale-input-not-unrelated-edits ()
   (ende-test--reset)
