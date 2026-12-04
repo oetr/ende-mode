@@ -60,6 +60,30 @@
           (should-error (series "read-file-latency" "/here/") :type 'user-error))
         (should-not (seq-some (lambda (sql) (string-search "blobs" sql)) queries))))))
 
+(ert-deftest ende-activity-plot/durations-cover-all-recorded-executions ()
+  (ende-recorder-test--with-archive
+    (ende-activity-plot-test--tools)
+    (let ((series (ende-activity-plot-data ende-dev-database-file "tool-durations")))
+      ;; 0, 0, 125, 500, 750, 1000, 1000, 1000, 65000 ms, including the
+      ;; failed reply and both run directories. All provider call IDs coincide.
+      (should (equal (plist-get series :rows)
+                     [["0 ms" 2] ["Over 0, under 100 ms" 0] ["100 ms to under 1 s" 3]
+                      ["1 s to under 10 s" 3] ["10 s to under 1 min" 0] ["1 min or more" 1]]))
+      (should (= (plist-get series :unfinished) 1))
+      (should (= (plist-get series :invalid) 1)))
+    (should-error (ende-activity-plot-data ende-dev-database-file "tool-durations" 100 200)
+                  :type 'user-error)
+    (ende-recorder--transaction
+     ende-dev-database-file
+     (lambda (db)
+       (sqlite-execute db "UPDATE tools SET started=0, finished=CASE id
+                             WHEN 'a' THEN .099 WHEN 'b' THEN .1 WHEN 'd' THEN 10 WHEN 'g' THEN 60
+                             WHEN 'e' THEN 'bad clock' WHEN 'f' THEN 1e999 END")))
+    (let ((series (ende-activity-plot-data ende-dev-database-file "tool-durations")))
+      (should (equal (seq-map (lambda (r) (aref r 1)) (plist-get series :rows)) '(0 1 1 0 1 1)))
+      (should (= (plist-get series :unfinished) 5))
+      (should (= (plist-get series :invalid) 2)))))
+
 (ert-deftest ende-activity-plot/retries-count-logical-requests-at-cutoff ()
   (ende-recorder-test--with-archive
     (ende-recorder--transaction

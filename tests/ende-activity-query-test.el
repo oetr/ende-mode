@@ -1,0 +1,111 @@
+;;; ende-activity-query-test.el --- Skill-local activity query tests -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Commentary:
+;; Use only the temporary, multi-project recorder fixture.  No user archive.
+;;; Code:
+
+(require 'ende-activity-plot-test)
+(require 'ende-activity-query)
+
+(defun ende-activity-query-test--sql (sql &optional params)
+  "Run SQL and JSON PARAMS on the current fixture; decode the whole result."
+  (json-parse-string (ende-activity-query--sql ende-dev-database-file sql params)
+                     :object-type 'plist :null-object nil))
+
+(defun ende-activity-query-test--batch (expected &rest args)
+  "Run host Emacs with ARGS under the fixture HOME and return its output.
+Fail unless the process exits with EXPECTED."
+  (let ((default-directory (expand-file-name "../" (file-name-directory (locate-library "ende-activity-plot"))))
+        (coding-system-for-read 'utf-8-unix))
+    (with-temp-buffer
+      (let ((code (apply #'call-process (expand-file-name invocation-name invocation-directory) nil '(t t) nil
+                         "-Q" "--batch" "-L" "lisp" "-l" ".agents/skills/activity-plot/ende-activity-query.el"
+                         "-f" "ende-activity-query-batch" args)))
+        (unless (equal expected code) (ert-fail (list :exit code :output (buffer-string))))
+        (buffer-string)))))
+
+(ert-deftest ende-activity-query/pinned-command-plots-the-whole-archive ()
+  (ende-recorder-test--with-archive
+    (let ((process-environment (copy-sequence process-environment))
+          (user-emacs-directory (expand-file-name ".emacs.d/" dir)))
+      (setenv "HOME" dir)
+      (setenv "XDG_CONFIG_HOME" (expand-file-name ".config" dir))
+      (make-directory user-emacs-directory)
+      (setq ende-dev-database-file (expand-file-name "ende/activity.sqlite3" user-emacs-directory))
+      (should (string-search "No local Ende activity archive" (ende-activity-query-test--batch 1 "svg" "tool-durations")))
+      (should-not (file-exists-p ende-dev-database-file))
+      (ende-activity-plot-test--tools)
+      (let* ((svg (ende-activity-query-test--batch 0 "svg" "tool-durations"))
+             (root (ende-activity-plot-test--document svg))
+             (labels (mapcar #'caddr (dom-by-tag root 'text)))
+             (bars (dom-by-class root "bar"))
+             (json (ende-activity-query-test--batch 0 "data" "tool-durations")))
+        (should (string-search (secure-hash 'sha256 (encode-coding-string json 'utf-8-unix)) svg))
+        (dolist (label '("Tool-call durations" "All projects · all recorded time" "9 timed · 1 unfinished · 1 invalid"
+                         "0 ms" "1 min or more" "Tool executions per duration band"))
+          (should (member label labels)))
+        ;; Counts 2,0,3,3,0,1 on a 0–5 axis, all measured from the same x.
+        (should (cl-every (lambda (b) (equal (dom-attr b 'x) "16")) bars))
+        (should (equal (mapcar (lambda (b) (string-to-number (dom-attr b 'width))) bars)
+                       '(160.0 0.0 240.0 240.0 0.0 80.0))))
+      (when (executable-find "python3")
+        (should (equal (json-parse-string (ende-activity-query-test--batch
+                                           0 "sql" "SELECT count(*) AS n FROM tools WHERE name=?" "[\"read_file\"]")
+                                          :object-type 'plist)
+                       '(:columns ["n"] :rows [[10]]))))
+      (ende-recorder--transaction ende-dev-database-file
+                                  (lambda (db) (sqlite-execute db "UPDATE tools SET finished=NULL WHERE finished>=started")))
+      (should (string-search "No plottable tool durations: 10 unfinished · 1 invalid"
+                             (ende-activity-query-test--batch 1 "svg" "tool-durations"))))))
+
+(ert-deftest ende-activity-query/joins-parameters-and-live-wal ()
+  (skip-unless (executable-find "python3"))
+  (ende-recorder-test--with-archive
+    (setq ende-dev-database-file (expand-file-name "é#?% archive.sqlite" dir))
+    (ende-activity-plot-test--tools)
+    (let ((writer (sqlite-open ende-dev-database-file)))
+      (unwind-protect
+          (progn
+            (sqlite-execute writer "UPDATE runs SET directory='/café/' WHERE id='here'")
+            (should (> (file-attribute-size (file-attributes (concat ende-dev-database-file "-wal"))) 0))
+            (should (equal (ende-activity-query-test--sql
+                            "WITH calls AS (SELECT r.directory, t.name FROM tools t
+                               JOIN attempts a ON t.attempt=a.id JOIN requests q ON a.request=q.id
+                               JOIN runs r ON q.run=r.id)
+                             SELECT directory,count(*) AS n FROM calls WHERE name=? GROUP BY 1 ORDER BY 1"
+                            "[\"read_file\"]")
+                           '(:columns ["directory" "n"] :rows [["/café/" 9] ["/elsewhere/" 1]])))
+            (should (equal (ende-activity-query-test--sql "SELECT ? AS s, NULL AS missing" "[\"α;β'\"]")
+                           '(:columns ["s" "missing"] :rows [["α;β'" nil]])))
+            (should (equal (ende-activity-query-test--sql "SELECT id FROM tools WHERE 0")
+                           '(:columns ["id"] :rows []))))
+        (sqlite-close writer)))))
+
+(ert-deftest ende-activity-query/denies-side-effects-and-incomplete-results ()
+  (skip-unless (executable-find "python3"))
+  (ende-recorder-test--with-archive
+    (ende-activity-plot-test--tools)
+    (let ((other (expand-file-name "other.sqlite" dir)))
+      (pcase-dolist (`(,sql ,reason)
+                     `(("DELETE FROM tools" "authorized")
+                       ("WITH c AS (SELECT 1) UPDATE tools SET name='no' WHERE (SELECT * FROM c)" "authorized")
+                       ("PRAGMA query_only=OFF" "authorized")
+                       (,(format "ATTACH DATABASE '%s' AS other" other) "authorized")
+                       ("CREATE TEMP TABLE scratch(x)" "authorized")
+                       ("SELECT load_extension('not-loaded')" "authorized")
+                       ("SELECT * FROM pragma_function_list" "authorized\\|prohibited\\|vtable constructor failed")
+                       ("SELECT 1; SELECT 2" "one statement")
+                       ("SELECT bytes FROM blobs LIMIT 1" "raw BLOB")
+                       ("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<500) SELECT i FROM n" "500 rows")
+                       ("SELECT printf('%040000d', 1)" "32768 bytes")))
+        (let ((err (should-error (ende-activity-query-test--sql sql) :type 'user-error)))
+          (should (string-match-p reason (error-message-string err)))
+          (should-not (string-search "{\"columns\":" (error-message-string err)))))
+      (should-not (file-exists-p other))
+      (should (equal (plist-get (ende-activity-query-test--sql "SELECT count(*) FROM tools") :rows) [[11]])))))
+
+(provide 'ende-activity-query-test)
+;;; ende-activity-query-test.el ends here

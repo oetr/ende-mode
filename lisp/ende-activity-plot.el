@@ -31,6 +31,31 @@
                                      ende-activity-plot--tool-cohort
                                      "GROUP BY 1 ORDER BY 2 DESC,1 COLLATE BINARY") bounds)))))
 
+(defun ende-activity-plot--durations (db)
+  "Count every execution in DB by duration band or reason for exclusion."
+  (let ((rows (vconcat (mapcar (lambda (label) (vector label 0))
+                               '("0 ms" "Over 0, under 100 ms" "100 ms to under 1 s"
+                                 "1 s to under 10 s" "10 s to under 1 min" "1 min or more"))))
+        (unfinished 0) (invalid 0))
+    ;; REAL affinity does not require numeric storage. Exclude bad clocks and
+    ;; non-finite differences rather than silently putting them in a tail bin.
+    (pcase-dolist (`(,band ,n)
+                   (sqlite-select
+                    db "WITH timings AS (
+                          SELECT started,finished,1000.0*(finished-started) AS ms FROM archive.tools)
+                        SELECT CASE WHEN finished IS NULL THEN 'unfinished'
+                                    WHEN typeof(started) NOT IN ('integer','real')
+                                      OR typeof(finished) NOT IN ('integer','real')
+                                      OR ms IS NULL OR ms NOT BETWEEN 0 AND 1.7976931348623157e308 THEN 'invalid'
+                                    WHEN ms=0 THEN 0 WHEN ms<100 THEN 1 WHEN ms<1000 THEN 2
+                                    WHEN ms<10000 THEN 3 WHEN ms<60000 THEN 4 ELSE 5 END AS band,count(*)
+                          FROM timings GROUP BY band"))
+      (pcase band
+        ("unfinished" (setq unfinished n))
+        ("invalid" (setq invalid n))
+        (_ (aset (aref rows band) 1 n))))
+    (list :rows rows :unfinished unfinished :invalid invalid)))
+
 (defun ende-activity-plot--retries (db bounds)
   "Classify requests with an observed failed attempt in DB within BOUNDS."
   (let ((rows (sqlite-select
@@ -95,37 +120,54 @@ ATTACH accepts a parameterized SQLite URI and honors live committed WAL."
          (uri (concat "file://" (mapconcat #'url-hexify-string (split-string path "/") "/") "?mode=ro&cache=private")))
     (sqlite-execute db "ATTACH DATABASE ? AS archive" (vector uri))))
 
-(defun ende-activity-plot-data (file recipe from until &optional directory)
-  "Read a RECIPE series from one read-only transaction on local archive FILE.
-FROM (inclusive) and UNTIL (exclusive) are integer UTC epoch seconds.
-DIRECTORY, if non-nil, matches the recorded run directory exactly.
-Select by tool start or (for retries) request start; observe finishes before
-UNTIL.  Rows are [label count] for `tool-calls' and `retry-outcomes', or
-[execution-id UTF-8-content-bytes elapsed-ms] for `read-file-latency' and
-`read-buffer-latency'.  The latter also report excluded outcome counts."
-  (unless (and (integerp from) (integerp until) (< from until))
-    (user-error "Expected integer UTC epoch seconds FROM < UNTIL"))
+(defun ende-activity-plot--checked-file (file)
+  "Return the absolute name of existing private v1 archive FILE, without writes."
   (unless (and (stringp file) (not (file-remote-p file)) (file-regular-p file))
-    (user-error "An existing local Ende activity archive is required"))
+    (user-error "No local Ende activity archive at %s (recording is optional)" file))
   (setq file (expand-file-name file))
   (ende-file-protect-sqlite file nil t)
   (ende-recorder--check-header file)
-  (let ((db (sqlite-open)) (bounds (vector from until directory)))
+  file)
+
+(defun ende-activity-plot--read (file function)
+  "Call FUNCTION with a read-only snapshot of private v1 archive FILE."
+  (setq file (ende-activity-plot--checked-file file))
+  (let ((db (sqlite-open)))
     (unwind-protect
         (progn
           (ende-activity-plot--attach db file)
           (sqlite-execute db "BEGIN")
           (unless (and (= (caar (sqlite-select db "PRAGMA archive.application_id")) ende-recorder--application-id)
-                       (= (caar (sqlite-select db "PRAGMA archive.user_version")) 1))
+                       (= (caar (sqlite-select db "PRAGMA archive.user_version")) ende-recorder--version))
             (error "Not a supported Ende v1 activity archive"))
-          (append (list :version 1 :recipe recipe :from from :until until :directory directory)
-                  (pcase recipe
-                    ("tool-calls" (ende-activity-plot--calls db bounds))
-                    ("retry-outcomes" (ende-activity-plot--retries db bounds))
-                    ("read-file-latency" (ende-activity-plot--reads db bounds "read_file"))
-                    ("read-buffer-latency" (ende-activity-plot--reads db bounds "read_buffer"))
-                    (_ (user-error "Unknown activity plot recipe: %s" recipe)))))
+          (funcall function db))
       (sqlite-close db))))
+
+(defun ende-activity-plot-data (file recipe &optional from until directory)
+  "Read a RECIPE series from one read-only transaction on local archive FILE.
+For `tool-durations', omit all bounds: rows are [duration-band count] for
+all recorded executions, plus separate counts of unfinished and invalid times.
+Otherwise FROM (inclusive) and UNTIL (exclusive) are integer UTC seconds.
+DIRECTORY, if non-nil, matches the recorded run directory exactly.
+Select by tool start or (for retries) request start; observe finishes before
+UNTIL.  Rows are [label count] for `tool-calls' and `retry-outcomes', or
+[execution-id UTF-8-content-bytes elapsed-ms] for `read-file-latency' and
+`read-buffer-latency'.  The latter also report excluded outcome counts."
+  (if (equal recipe "tool-durations")
+      (when (or from until directory) (user-error "tool-durations takes no time or directory bounds"))
+    (unless (and (integerp from) (integerp until) (< from until))
+      (user-error "Expected integer UTC epoch seconds FROM < UNTIL")))
+  (ende-activity-plot--read
+   file (lambda (db)
+          (let ((bounds (vector from until directory)))
+            (append (list :version 1 :recipe recipe :from from :until until :directory directory)
+                    (pcase recipe
+                      ("tool-durations" (ende-activity-plot--durations db))
+                      ("tool-calls" (ende-activity-plot--calls db bounds))
+                      ("retry-outcomes" (ende-activity-plot--retries db bounds))
+                      ("read-file-latency" (ende-activity-plot--reads db bounds "read_file"))
+                      ("read-buffer-latency" (ende-activity-plot--reads db bounds "read_buffer"))
+                      (_ (user-error "Unknown activity plot recipe: %s" recipe))))))))
 
 (defun ende-activity-plot--domain (peak limit)
   "Return a positive zero-based axis extent for PEAK, or use explicit LIMIT."
@@ -145,10 +187,10 @@ UNTIL.  Rows are [label count] for `tool-calls' and `retry-outcomes', or
   "Return canonical JSON as text, not the unibyte UTF-8 of `json-serialize'."
   (decode-coding-string (json-serialize data :null-object nil) 'utf-8-unix))
 
-(defun ende-activity-plot--bars (svg rows unit x-max)
-  "Draw ordered count ROWS, with a shared zero baseline and UNIT on SVG."
-  (let* ((n (min 6 (length rows)))
-         (extent (ende-activity-plot--domain (seq-max (seq-map (lambda (r) (aref r 1)) rows)) x-max)))
+(defun ende-activity-plot--bars (svg rows n unit x-max)
+  "Draw the first N count ROWS on SVG with a shared zero baseline and UNIT.
+X-MAX, if non-nil, locks the upper count bound."
+  (let ((extent (ende-activity-plot--domain (seq-max (seq-map (lambda (r) (aref r 1)) rows)) x-max)))
     (dotimes (i n)
       (let* ((row (aref rows i)) (label (aref row 0)) (value (aref row 1)) (y (+ 90 (* i 37))))
         (ende-activity-plot--text svg 16 y (truncate-string-to-width label 34 nil nil "…") 14)
@@ -184,44 +226,57 @@ windows.  Reject clipping and empty series rather than draw a misleading mark."
   (unless (eq (plist-get data :version) 1) (user-error "Unsupported activity plot series version"))
   (let* ((recipe (plist-get data :recipe)) (rows (plist-get data :rows))
          (n (length rows)) (title (pcase recipe
+                                    ("tool-durations" "Tool-call durations")
                                     ("tool-calls" "Recorded tool calls")
                                     ("retry-outcomes" "After a failed attempt")
                                     ("read-file-latency" "Disk reads: size vs time")
                                     ("read-buffer-latency" "Buffer reads: size vs time")
                                     (_ (user-error "Unknown activity plot recipe: %s" recipe))))
          (scatter (member recipe '("read-file-latency" "read-buffer-latency")))
-         (height (if scatter 312 (+ 96 (* 37 (min n 6)))))
+         (durations (equal recipe "tool-durations")) (calls (equal recipe "tool-calls"))
+         (shown (if calls (min 6 n) n))
+         (total (unless scatter (seq-reduce (lambda (sum row) (+ sum (aref row 1))) rows 0)))
+         (height (if scatter 312 (+ 96 (* 37 shown))))
          (svg (dom-node 'svg `((xmlns . "http://www.w3.org/2000/svg") (width . 432) (height . ,height)
                                (viewBox . ,(format "0 0 432 %d" height)) (role . "img")
                                (aria-labelledby . "title details") (font-family . "sans-serif"))))
          (from (plist-get data :from)) (until (plist-get data :until)))
+    (when (and durations (zerop total))
+      (user-error "No plottable tool durations: %d unfinished · %d invalid"
+                  (plist-get data :unfinished) (plist-get data :invalid)))
     (unless (> n 0) (user-error "No plottable records for %s; inspect the data and exclusions" recipe))
     (when (and y-max (not scatter)) (user-error "Count bars have no numeric Y axis"))
     (dom-append-child svg (dom-node 'title '((id . "title")) title))
     (dom-append-child
      svg (dom-node 'desc '((id . "details"))
-                   (format "Ende v1, %s. Starts in [%d, %d) UTC epoch seconds; %s. Series SHA-256: %s.%s"
-                           recipe from until (if (plist-get data :directory) "one run directory" "all run directories")
+                   (format "Ende v1, %s. %s. Series SHA-256: %s.%s"
+                           recipe (if durations "All projects, all recorded time"
+                                    (format "Starts in [%d, %d) UTC epoch seconds; %s" from until
+                                            (if (plist-get data :directory) "one run directory" "all run directories")))
                            (secure-hash 'sha256 (encode-coding-string (concat (ende-activity-plot--series-json data) "\n")
                                                                       'utf-8-unix))
-                           (if scatter " One dot per completed successful read with text. Dots can coincide." ""))))
+                           (cond (scatter " One dot per completed successful read with text. Dots can coincide.")
+                                 (durations " Each valid completed execution counts once, including failures and zero durations.")
+                                 (t "")))))
     (svg-rectangle svg 0 0 432 height :fill "#f6f9f8")
     (ende-activity-plot--text svg 16 27 title 20 nil "bold")
-    (ende-activity-plot--text svg 16 48
-                              (format "UTC   %s  →  %s"
-                                      (format-time-string "%Y-%m-%d %H:%M:%S" from t)
-                                      (format-time-string "%Y-%m-%d %H:%M:%S" until t)) 13)
+    (ende-activity-plot--text
+     svg 16 48 (if durations "All projects · all recorded time"
+                 (format "UTC   %s  →  %s" (format-time-string "%Y-%m-%d %H:%M:%S" from t)
+                         (format-time-string "%Y-%m-%d %H:%M:%S" until t))) 13)
     (if scatter
         (progn
           (ende-activity-plot--scatter svg rows x-max y-max)
           (ende-activity-plot--text
            svg 16 298 (format "%d plotted · %d unfinished · %d failed · %d unusable"
                               n (plist-get data :unfinished) (plist-get data :failed) (plist-get data :unusable)) 13))
-      (let* ((total (seq-reduce (lambda (sum row) (+ sum (aref row 1))) rows 0))
-             (calls (equal recipe "tool-calls")))
-        (ende-activity-plot--text svg 16 68 (if calls (format "%d calls · %d of %d tools shown" total (min 6 n) n)
-                                             (format "%d requests with a failed attempt" total)) 13)
-        (ende-activity-plot--bars svg rows (if calls "Tool executions" "Logical requests") x-max)))
+      (ende-activity-plot--text
+       svg 16 68 (cond (durations (format "%d timed · %d unfinished · %d invalid" total
+                                          (plist-get data :unfinished) (plist-get data :invalid)))
+                       (calls (format "%d calls · %d of %d tools shown" total shown n))
+                       (t (format "%d requests with a failed attempt" total))) 13)
+      (ende-activity-plot--bars svg rows shown (cond (durations "Tool executions per duration band")
+                                                     (calls "Tool executions") (t "Logical requests")) x-max))
     (let ((xml (with-temp-buffer (svg-print svg) (buffer-string))))
       (ende-artifact--svg (encode-coding-string xml 'utf-8-unix))
       xml)))
@@ -245,6 +300,9 @@ windows.  Reject clipping and empty series rather than draw a misleading mark."
           (goto-char (point-min))
           (apply #'ende-activity-plot-svg (json-parse-buffer :object-type 'plist :null-object nil)
                  (mapcar #'ende-activity-plot--integer limits))))
+       (`(,(and mode (or "data" "svg")) ,file "tool-durations")
+        (let ((data (ende-activity-plot-data file "tool-durations")))
+          (if (equal mode "data") (ende-activity-plot--series-json data) (ende-activity-plot-svg data))))
        (`(,(and mode (or "data" "svg")) ,file ,recipe ,from ,until . ,options)
         (unless (<= (length options) (if (equal mode "svg") 3 1)) (user-error "Too many plot arguments"))
         (let ((data (ende-activity-plot-data file recipe (ende-activity-plot--integer from)
@@ -252,7 +310,7 @@ windows.  Reject clipping and empty series rather than draw a misleading mark."
                                              (unless (equal (car options) "-") (car options)))))
           (if (equal mode "data") (ende-activity-plot--series-json data)
             (apply #'ende-activity-plot-svg data (mapcar #'ende-activity-plot--integer (cdr options))))))
-       (_ (user-error "Usage: {data|svg} ARCHIVE RECIPE FROM UNTIL [DIRECTORY|- [XMAX [YMAX]]], or replay SERIES.json [XMAX [YMAX]]"))))
+       (_ (user-error "Usage: {data|svg} ARCHIVE tool-durations, {data|svg} ARCHIVE RECIPE FROM UNTIL [DIRECTORY|- [XMAX [YMAX]]], or replay SERIES.json [XMAX [YMAX]]"))))
     (terpri)))
 
 (provide 'ende-activity-plot)
