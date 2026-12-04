@@ -435,8 +435,9 @@ clarification; do not proceed with the disputed change.\n\n"
      calls)))
 
 (defun ende-agent--continuation-call (call &optional stored-id)
-  "Return the model-facing fields of CALL, using STORED-ID for a replayed execution.
-Stream keys and host execution metadata belong to the transcript, not the next request."
+  "Return the model-facing fields of CALL.
+Omit stream keys and host-only execution metadata.
+A non-nil STORED-ID overrides the call ID on replay."
   (append (list :id (or stored-id (ende-tools-call-value call :id))
                 :name (ende-tools-call-value call :name)
                 :arguments (ende-tools-call-value call :arguments))
