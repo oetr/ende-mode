@@ -346,10 +346,8 @@ VARIANT chooses the title and whether to add history requiring compaction."
 (defun ende-chat-benchmark--startup-timings (function)
   "Time FUNCTION and the operations it invokes, including nested calls.
 Report total seconds per operation and the worst lateness of a 10 ms timer.
-Pass FUNCTION a private pipe for waiting on timers while other jobs are
-isolated.  Keep the probe armed through the first work dispatch."
-  (let ((interval 0.01) (maximum 0.0) deadline timer sampled advice timings
-        (pipe (make-pipe-process :name "ende-chat-benchmark-timers" :noquery t)))
+Keep the probe armed through the first work dispatch."
+  (let ((interval 0.01) (maximum 0.0) deadline timer sampled advice timings)
     (cl-labels ((arm ()
                   (setq deadline (+ (float-time) interval)
                         timer (run-at-time interval nil #'tick)))
@@ -375,16 +373,15 @@ isolated.  Keep the probe armed through the first work dispatch."
                 (advice-add (cdr entry) :around wrapper)
                 (push (cons (cdr entry) wrapper) advice)))
             (arm)
-            (let ((result (funcall function pipe)))
+            (let ((result (funcall function)))
               (setq sampled nil)
-              (while (not sampled) (accept-process-output pipe interval nil t))
+              (while (not sampled) (accept-process-output nil interval))
               (append result (list :timer-lateness maximum :timings (nreverse timings)))))
         (when timer (cancel-timer timer))
-        (delete-process pipe)
         (dolist (entry advice) (advice-remove (car entry) (cdr entry)))))))
 
-(defun ende-chat-benchmark--startup-sample (size scenario &optional variant)
-  "Measure startup through the first work call for SIZE, SCENARIO and VARIANT."
+(defun ende-chat-benchmark--measure-startup (size scenario variant)
+  "Measure SIZE, SCENARIO and VARIANT in an Emacs with no other jobs."
   (ende-chat-benchmark--call-isolated
    (lambda (_buffer)
      (let* ((fixture (ende-chat-benchmark--startup-fixture size scenario variant))
@@ -398,7 +395,7 @@ isolated.  Keep the probe armed through the first work dispatch."
             started gc-count-before gc-time-before job phases elapsed)
        (garbage-collect)
        (ende-chat-benchmark--startup-timings
-        (lambda (pipe)
+        (lambda ()
           (let ((ende-llm-function
                  (lambda (messages callbacks options)
                    (let ((phase (plist-get options :request-phase)))
@@ -423,7 +420,7 @@ isolated.  Keep the probe armed through the first work dispatch."
             (setq started (float-time) gc-count-before gcs-done gc-time-before gc-elapsed)
             (setq job (ende-ask profile))
             (while (and (not elapsed) (ende-job-live-p job))
-              (accept-process-output pipe 0.01 nil t))
+              (accept-process-output nil 0.01))
             (setq phases (nreverse phases))
             (unless (and elapsed (ende-job-title-generated-p job)
                          (equal (mapcar #'car phases)
@@ -433,6 +430,38 @@ isolated.  Keep the probe armed through the first work dispatch."
             (list :fixture fixture :elapsed elapsed :gc-count (- gcs-done gc-count-before)
                   :gc-seconds (- gc-elapsed gc-time-before)
                   :dispatches (length phases) :phases phases))))))))
+
+(defun ende-chat-benchmark--startup-sample (size scenario &optional variant)
+  "Measure startup through the first work call for SIZE, SCENARIO and VARIANT.
+Use a private Emacs when other jobs or processes may deliver callbacks."
+  (if (not (or (ende-all-live-jobs) (process-list)))
+      (ende-chat-benchmark--measure-startup size scenario variant)
+    ;; Reaping a child may run its final filter even when waiting on a
+    ;; different process.  Its callback must see the real job registry.
+    (let* ((directory (file-name-as-directory (make-temp-file "ende-startup-sample-" t)))
+           (default-directory directory)
+           (result (expand-file-name "result.el" directory)))
+      (unwind-protect
+          (with-temp-buffer
+            (let ((status
+                   (call-process
+                    (expand-file-name invocation-name invocation-directory) nil t nil
+                    "--init-directory" directory "-Q" "--batch"
+                    "-L" (file-name-directory (symbol-file 'org-mode 'defun))
+                    "-L" (file-name-directory (symbol-file 'ende-mode 'defun))
+                    "-L" (file-name-directory (symbol-file 'ende-chat-benchmark--measure-startup 'defun))
+                    "--eval" "(setq load-prefer-newer t)" "-l" "ende-chat-benchmark"
+                    "--eval" (prin1-to-string
+                              `(with-temp-file ,result
+                                 (prin1 (apply #'ende-chat-benchmark--measure-startup ',(list size scenario variant))
+                                        (current-buffer)))))))
+              (unless (equal status 0)
+                (error "Startup benchmark exited with %s: %s" status (string-trim (buffer-string)))))
+            (erase-buffer)
+            (insert-file-contents result)
+            (goto-char (point-min))
+            (read (current-buffer)))
+        (delete-directory directory t)))))
 
 (defun ende-chat-benchmark--timing-summary (samples)
   "Return elapsed min/median/max and total GC for SAMPLES."
@@ -456,6 +485,7 @@ VARIANTS defaults to `ende-chat-benchmark-startup-variants'.
 Named and blank tasks run below the trigger.  Compact variants add a large
 history entry and run above it.  Mock title and summary responses arrive via
 timers.  Normal job hooks and private SQLite recording run in every case.
+Sessions with existing jobs or processes run each sample in a private Emacs.
 Return phase entry times, inclusive operation counts/times, GC and timer
 lateness in seconds.  Fixture construction and explicit GC precede timing."
   (interactive)

@@ -33,29 +33,30 @@
 (require 'ende-chat-benchmark)
 
 (ert-deftest ende-chat-benchmark-preserves-other-process-responses ()
-  (ende-chat-benchmark--call-isolated
-   (lambda (_buffer)
-     (insert "* Existing job\nKeep this response.\n")
-     (goto-char (point-min))
-     (let* (done received
-            (ende-llm-function (lambda (_messages callbacks _options)
-                                 (setq done (plist-get callbacks :on-done))))
-            (job (let ((ende-test--title-prelude nil)) (ende-ask ende-chat-benchmark--profile)))
-            (process (make-process :name "ende-benchmark-pending-work" :command '("cat")
-                                   :connection-type 'pipe :noquery t
-                                   :filter (lambda (_process text)
-                                             (setq received t)
-                                             (funcall done (list :content text))))))
-       (unwind-protect
-           (progn
-             (process-send-string process "Original work completed\n")
-             (let ((ende-test--title-prelude t))
-               (ende-chat-benchmark--startup-sample 2 'plain 'compact-blank))
-             (should-not received)
-             (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
-             (should (eq (ende-job-state job) 'completed))
-             (should (string-match-p "Original work completed" (buffer-string))))
-         (delete-process process))))))
+  (dolist (command '(("cat") ("sh" "-c" "sleep .03 && printf 'Original work completed\n'")))
+    (ende-chat-benchmark--call-isolated
+     (lambda (_buffer)
+       (insert "* Existing job\nKeep this response.\n")
+       (goto-char (point-min))
+       (let* (done received current
+              (ende-llm-function (lambda (_messages callbacks _options)
+                                   (setq done (plist-get callbacks :on-done))))
+              (job (let ((ende-test--title-prelude nil)) (ende-ask ende-chat-benchmark--profile)))
+              (process (make-process :name "ende-benchmark-pending-work" :command command
+                                     :connection-type 'pipe :noquery t
+                                     :filter (lambda (_process text)
+                                               (setq received t current (ende-job-current-p job))
+                                               (funcall done (list :content text))))))
+         (unwind-protect
+             (progn
+               (when (equal command '("cat")) (process-send-string process "Original work completed\n"))
+               (let ((ende-test--title-prelude t))
+                 (ende-chat-benchmark--startup-sample 2 'plain 'compact-blank))
+               (ende-test--wait-for (lambda () received))
+               (should current)
+               (should (eq (ende-job-state job) 'completed))
+               (should (string-match-p "Original work completed" (buffer-string))))
+           (delete-process process)))))))
 
 (ert-deftest ende-chat-benchmark-startup-invariants ()
   (let ((ende-test--title-prelude t))
