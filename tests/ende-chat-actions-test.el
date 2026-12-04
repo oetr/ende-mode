@@ -93,6 +93,29 @@
 
 
 
+(ert-deftest ende-test/chat-generated-title-requires-an-unambiguous-user-question ()
+  (dolist (case '(inherited-assistant duplicate))
+    (ende-test--reset)
+    (let ((ende-test--title-prelude t)
+          (ende-llm-function (ende-test--fake-llm nil t)))
+      (ende-test--with-buffer "* Root\n** \nRequest body.\n"
+       (org-mode)
+       (ende-test--chat-goto "** ")
+       (let* ((job (ende-ask))
+              (instruction (ende-job-instruction job))
+              (id (plist-get instruction :question-id)))
+         (pcase case
+           ('inherited-assistant
+            (goto-char (point-min))
+            (org-entry-put nil "ENDE_ROLE" "assistant")
+            (ende-test--chat-goto "** ")
+            (org-entry-delete nil "ENDE_ROLE"))
+           ('duplicate
+            (goto-char (point-max))
+            (insert "* Copy\n:PROPERTIES:\n:ENDE_CHAT_ID: " id "\n:END:\n")))
+         (ende-ignore-errors (plist-get instruction :generated-title-function) "Generated")
+         (should-not (string-search "Generated" (buffer-string))))))))
+
 (ert-deftest ende-test/direct-chat-request-uses-buffer-selection ()
   (ende-test--reset)
   (let ((ende-builtin-provider-settings '((openrouter :models ("chat-model"))))

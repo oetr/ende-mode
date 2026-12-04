@@ -2707,22 +2707,39 @@ The :edits describe normalization in the repaired block content's coordinates."
       (ende-chat--hide-control-drawers-at-heading
        (org-element-property :begin question)))))
 
-(defun ende-chat--set-question-generated-title (buffer question-id title)
-  "Set TITLE on the still-untitled question identified by QUESTION-ID in BUFFER."
-  (when (and (buffer-live-p buffer) question-id
-             (ende-chat--valid-title-text-p title))
-    (with-current-buffer buffer
-      (save-excursion
-        (save-restriction
-          (widen)
-          (let* ((document (ende-chat--build-document))
-                 (question (ende-chat--find-by-property
-                            document ende-chat-id-property question-id)))
-            (when (and question
-                       (eq (ende-chat--effective-role document question) 'user)
-                       (equal (ende-chat--property document question :id)
-                              question-id))
-              (ende-chat--set-generated-title question title))))))))
+(defun ende-chat--property-outside-p (property value begin end)
+  "Check for a possible local PROPERTY with VALUE outside BEGIN..END.
+An additive Org property needs the full lookup to resolve its value."
+  (let ((regexp (concat "^[ \t]*:" (regexp-quote property)
+                        "\\(?:\\+:\\|:[ \t]*" (regexp-quote value) "[ \t]*$\\)"))
+        (case-fold-search t))
+    (save-excursion
+      (goto-char (point-min))
+      (or (re-search-forward regexp begin t)
+          (progn (goto-char end) (re-search-forward regexp nil t))))))
+
+(defun ende-chat--set-question-generated-title (job title)
+  "Set TITLE on JOB's still-untitled user question."
+  (let* ((instruction (ende-job-instruction job))
+         (buffer (ende-target-buffer (ende-job-target job)))
+         (id (plist-get instruction :question-id)))
+    (when (and (buffer-live-p buffer) id (ende-chat--valid-title-text-p title))
+      (with-current-buffer buffer
+        (org-with-wide-buffer
+         (pcase-let ((`(,document ,question ,marker)
+                      (ende-chat--resolve-question-marker
+                       buffer (plist-get instruction :question-marker) id)))
+           (setf (plist-get (ende-job-instruction job) :question-marker) marker)
+           (when (string-blank-p (org-element-property :raw-value question))
+             ;; A header alone cannot establish inherited role or disambiguate
+             ;; another occurrence of the durable ID.
+             (when (or (not (ende-chat--property document question :role))
+                       (ende-chat--property-outside-p ende-chat-id-property id
+                                                     (org-element-begin question) (org-element-end question)))
+               (setq document (ende-chat--build-document)
+                     question (ende-chat--find-by-property document :id id)))
+             (when (and question (eq (ende-chat--effective-role document question) 'user))
+               (ende-chat--set-generated-title question title)))))))))
 
 ;;;; Placeholder and response placement
 
@@ -4967,8 +4984,6 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
   "Dispatch JOB after resolving injection consent in QUESTION's MESSAGES."
   (let* ((compact (eq (ende-job-type job) 'chat-compact))
          (instruction (ende-job-instruction job))
-         (buffer (current-buffer))
-         (question-id (plist-get instruction :question-id))
          (environment (ende-chat--environment document question))
          (policy (plist-get environment :access-policy))
          (skills (unless compact (ende-chat--capture-skills document question policy)))
@@ -4977,7 +4992,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
     (unless messages (error "Chat question has no eligible content"))
     (unless compact
       (setf (plist-get (ende-job-instruction job) :generated-title-function)
-            (lambda (title) (ende-chat--set-question-generated-title buffer question-id title))
+            (apply-partially #'ende-chat--set-question-generated-title job)
             (ende-job-access-policy job) policy
             (ende-job-family-registry (ende-job-family job))
             (ende-agent-freeze-registry (ende-job-family job) (plist-get environment :registry)))
