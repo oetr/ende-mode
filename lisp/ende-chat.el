@@ -1526,13 +1526,7 @@ If an edited drawer is malformed, fall back to the line after the heading."
                    (ende-chat--property document assistant :request-id))
       (error "Malformed generated tool call under %s: request ID mismatch"
              (org-element-property :raw-value assistant)))
-    (append
-     (list :id (plist-get execution :provider-call-id)
-           :name (plist-get execution :name)
-           :arguments (plist-get execution :arguments))
-     (when (plist-get execution :protocol-item)
-       (list :protocol-provider (plist-get execution :protocol-provider)
-             :protocol-item (plist-get execution :protocol-item))))))
+    (ende-agent--continuation-call execution (plist-get execution :provider-call-id))))
 
 (defun ende-chat--restore-response-parts (parts normalized)
   "Restore presentation in already split PARTS using NORMALIZED metadata.
@@ -1701,8 +1695,9 @@ edited role boundary does not own a second copy of its native reasoning."
                 (setq assistant (list :role "assistant" :content (or (ende-content-body assistant) ""))))
               (when-let* ((ref (ende-chat--reasoning-reference document child)))
                 (setf (plist-get assistant :reasoning-ref) ref))
-              (setf (plist-get assistant :tool-calls)
-                    (append (plist-get assistant :tool-calls) (list call))))))
+              ;; Append the field after role/content, as in a live tool turn.
+              (setq assistant (plist-put assistant :tool-calls
+                                         (append (plist-get assistant :tool-calls) (list call)))))))
          ((ende-chat--tool-result-protocol-p document child)
           (when-let* ((execution
                        (gethash (ende-chat--property
@@ -4778,17 +4773,8 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                            :name "user_guidance" :arguments "{}")
                      (plist-get instruction :tool-store-file)))
                   guidance))
-         (normalized-calls
-          (mapcar (lambda (call)
-                    (list :id (ende-tools-call-value call :id)
-                          :name (ende-tools-call-value call :name)
-                          :arguments (ende-tools-call-value call :arguments)))
-                  calls))
          (assistant
-          (list :role "assistant" :content (plist-get prepared :parts)
-                :tool-calls normalized-calls
-                :reasoning-content (plist-get assistant-result :reasoning-content)
-                :protocol-items (plist-get assistant-result :protocol-items)))
+          (ende-agent--assistant-tool-turn (plist-get prepared :parts) calls assistant-result))
          (messages (list assistant)))
     (ende-chat--record-response job (or assistant-result '(:content "")) calls
                                 prepared nil (null assistant-result))
@@ -4862,15 +4848,9 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                                call (plist-get instruction :tool-store-file)
                                (plist-get result :protocol-items)))
                             calls)))
-                 (assistant
-                  (list :role "assistant"
-                        :content (if title-phase
-                                     (or (ende--result-content result) "")
-                                   (plist-get prepared :parts))
-                        :tool-calls calls
-                        :reasoning-content
-                        (plist-get result :reasoning-content)
-                        :protocol-items (plist-get result :protocol-items))))
+                 (assistant (ende-agent--assistant-tool-turn
+                             (if title-phase (or (ende--result-content result) "") (plist-get prepared :parts))
+                             calls result)))
             (unless title-phase
               (ende-chat--record-response job result stored-calls prepared))
             (list :message assistant :calls stored-calls)))

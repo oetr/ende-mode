@@ -434,6 +434,22 @@ clarification; do not proceed with the disputed change.\n\n"
                :protocol-provider (when item "openai-responses") :protocol-item item)))
      calls)))
 
+(defun ende-agent--continuation-call (call &optional stored-id)
+  "Return the model-facing fields of CALL, using STORED-ID for a replayed execution.
+Stream keys and host execution metadata belong to the transcript, not the next request."
+  (append (list :id (or stored-id (ende-tools-call-value call :id))
+                :name (ende-tools-call-value call :name)
+                :arguments (ende-tools-call-value call :arguments))
+          (cl-loop for key in '(:namespace :protocol-provider :protocol-item)
+                   for value = (ende-tools-call-value call key)
+                   when value append (list key value))))
+
+(defun ende-agent--assistant-tool-turn (content calls result)
+  "Build the continuation message for CONTENT and ordered CALLS from RESULT."
+  (append (list :role "assistant" :content content :tool-calls (mapcar #'ende-agent--continuation-call calls))
+          (cl-loop for key in '(:reasoning-content :protocol-items)
+                   for value = (plist-get result key) when value append (list key value))))
+
 (defun ende-agent--assistant-message (job result calls &optional synthetic)
   "Record JOB's RESULT and CALLS and return their continuation data.
 SYNTHETIC records a separate exchange without changing the provider response."
@@ -445,11 +461,7 @@ SYNTHETIC records a separate exchange without changing the provider response."
            :metadata (ende-provider-response-metadata
                       (ende-job-profile job) (ende-transcript-metadata transcript)
                       result (ende-transcript-usage transcript))))
-    (list :message
-          (list :role "assistant" :content (or (plist-get result :content) "")
-                :tool-calls calls
-                :reasoning-content (plist-get result :reasoning-content)
-                :protocol-items (plist-get result :protocol-items))
+    (list :message (ende-agent--assistant-tool-turn (or (plist-get result :content) "") calls result)
           :calls stored-calls)))
 
 (defun ende-agent--tool-result-message (job call content)

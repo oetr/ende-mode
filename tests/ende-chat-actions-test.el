@@ -2001,6 +2001,33 @@
       (ende-test--reset)
       (delete-directory directory t))))
 
+(ert-deftest ende-test/chat-rebuilt-tool-history-preserves-usage-unless-input-changed ()
+  (dolist (outside '(t nil))
+    (ende-test--reset)
+    (let ((ende-auto-compact '(:tokens 21000))
+          (profile (ende-test--request-profile '(:name remote :model "fixture" :context-window 21000)))
+          (ende-llm-function
+           (ende-test--fake-llm
+            '((:tool-calls ((:key (tool-call . 0) :name "about_thinking" :arguments "{}" :id "one")))
+              (:usage (:prompt_tokens 20950) :tool-calls ((:id "two" :name "about_thinking" :arguments "{}")))
+              "Facts so far" "Done") t)))
+      (ende-test--with-buffer "* Root\nEarlier facts\n** Task\nKeep working\n* Other root\n"
+        (org-mode)
+        (ende-test--chat-goto "** Task")
+        (cl-letf (((symbol-function 'ende-tools-call-async)
+                   (lambda (_call _config done) (funcall done (make-string 300 ?r)))))
+          (let ((job (ende-ask profile)))
+            (ende-test--complete-call (car ende-test--calls))
+            (goto-char (point-min))
+            (search-forward (if outside "Other root" "Earlier facts"))
+            (replace-match (if outside "Other note" "Changed facts") t t)
+            (ende-test--complete-call (cadr ende-test--calls))
+            (let ((next (nth 2 ende-test--calls)))
+              (should (eq (plist-get (plist-get next :options) :request-phase) (if outside 'compact 'work)))
+              (ende-test--complete-call next))
+            (when outside (ende-test--complete-call (nth 3 ende-test--calls)))
+            (should (eq (ende-job-state job) 'completed))))))))
+
 (ert-deftest ende-test/chat-compaction-rejects-stale-input-not-unrelated-edits ()
   (ende-test--reset)
   (let* ((directory (make-temp-file "ende-chat-stale-context-" t))
