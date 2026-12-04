@@ -346,8 +346,10 @@ VARIANT chooses the title and whether to add history requiring compaction."
 (defun ende-chat-benchmark--startup-timings (function)
   "Time FUNCTION and the operations it invokes, including nested calls.
 Report total seconds per operation and the worst lateness of a 10 ms timer.
-Keep the probe armed until Emacs services it after the first work dispatch."
-  (let ((interval 0.01) (maximum 0.0) deadline timer sampled advice timings)
+Pass FUNCTION a private pipe for waiting on timers while other jobs are
+isolated.  Keep the probe armed through the first work dispatch."
+  (let ((interval 0.01) (maximum 0.0) deadline timer sampled advice timings
+        (pipe (make-pipe-process :name "ende-chat-benchmark-timers" :noquery t)))
     (cl-labels ((arm ()
                   (setq deadline (+ (float-time) interval)
                         timer (run-at-time interval nil #'tick)))
@@ -373,11 +375,12 @@ Keep the probe armed until Emacs services it after the first work dispatch."
                 (advice-add (cdr entry) :around wrapper)
                 (push (cons (cdr entry) wrapper) advice)))
             (arm)
-            (let ((result (funcall function)))
+            (let ((result (funcall function pipe)))
               (setq sampled nil)
-              (while (not sampled) (accept-process-output nil interval))
+              (while (not sampled) (accept-process-output pipe interval nil t))
               (append result (list :timer-lateness maximum :timings (nreverse timings)))))
         (when timer (cancel-timer timer))
+        (delete-process pipe)
         (dolist (entry advice) (advice-remove (car entry) (cdr entry)))))))
 
 (defun ende-chat-benchmark--startup-sample (size scenario &optional variant)
@@ -395,7 +398,7 @@ Keep the probe armed until Emacs services it after the first work dispatch."
             started gc-count-before gc-time-before job phases elapsed)
        (garbage-collect)
        (ende-chat-benchmark--startup-timings
-        (lambda ()
+        (lambda (pipe)
           (let ((ende-llm-function
                  (lambda (messages callbacks options)
                    (let ((phase (plist-get options :request-phase)))
@@ -420,7 +423,7 @@ Keep the probe armed until Emacs services it after the first work dispatch."
             (setq started (float-time) gc-count-before gcs-done gc-time-before gc-elapsed)
             (setq job (ende-ask profile))
             (while (and (not elapsed) (ende-job-live-p job))
-              (accept-process-output nil 0.01))
+              (accept-process-output pipe 0.01 nil t))
             (setq phases (nreverse phases))
             (unless (and elapsed (ende-job-title-generated-p job)
                          (equal (mapcar #'car phases)
