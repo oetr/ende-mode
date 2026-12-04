@@ -136,7 +136,24 @@
      (should (string-match-p ":BENCHMARK_CUSTOM: keep-visible"
                              (buffer-string)))
      (should (string-match-p "Mixed drawer content remains visible"
-                             (buffer-string))))))
+                             (buffer-string)))
+     ;; A follow-up cancelled before dispatch edits only its placeholder.
+     (ende-test--chat-goto "** Question")
+     (let* ((ende--queue-suspended t)
+            (queued (ende-ask))
+            (id (plist-get (ende-job-instruction queued) :request-id)))
+       (ende-test--chat-goto "** Agent: Work")
+       (org-fold-show-subtree)
+       (forward-line 1)
+       (org-fold-hide-drawer-toggle 'off)
+       (save-excursion (ende-abort-queue))
+       (should (eq (ende-job-state queued) 'cancelled))
+       (should-not (org-fold-folded-p (line-end-position) 'drawer))
+       (let ((failed (ende-chat--request-state-headline (ende-chat--build-document) id "failed")))
+         (should failed)
+         (goto-char (org-element-begin failed))
+         (forward-line 1)
+         (should (org-fold-folded-p (line-end-position) 'drawer)))))))
 
 
 

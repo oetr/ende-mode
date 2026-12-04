@@ -3960,7 +3960,8 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
                             (goto-char (org-element-property :end failed))
                             (unless (bolp) (insert "\n"))
                             (insert (ende-chat--failure-text error))
-                            (ende-chat--hide-control-drawers))))))))))))
+                            (ende-chat--hide-control-drawers-at-heading
+                             (org-element-begin failed)))))))))))))
     ((error quit) nil)))
 
 (defun ende-chat--response-metadata (job result)
