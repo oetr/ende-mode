@@ -1918,16 +1918,17 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
                    (source (current-buffer)))
         (with-temp-buffer
           (org-mode)
-          (setq buffer-file-name file default-directory directory)
           (setq-local ende-tool-store--local-file store)
-          (ende-chat--with-context-from source
-            (insert text)
-            (goto-char position)
-            (insert suffix)
-            (let* ((projected (ende-chat--build-document))
-                   (destination (ende-chat--request-state-headline
-                                 projected (plist-get (ende-job-instruction job) :request-id) "pending")))
-              (funcall function projected destination))))))))
+          (let ((buffer-file-name file)
+                (default-directory directory))
+            (ende-chat--with-context-from source
+              (insert text)
+              (goto-char position)
+              (insert suffix)
+              (let* ((projected (ende-chat--build-document))
+                     (destination (ende-chat--request-state-headline
+                                   projected (plist-get (ende-job-instruction job) :request-id) "pending")))
+                (funcall function projected destination)))))))))
 
 (defun ende-chat--selected-task-messages (document task)
   "Read TASK and its reasoning ancestry with the original selection rules."
