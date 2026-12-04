@@ -576,9 +576,7 @@ generation silently discards continuations, including late provider callbacks."
   "Whether MESSAGES extend RECORD's input under the same PROFILE."
   (and record (ende-protocol-json-equal-p profile (plist-get record :profile))
        (cl-loop for previous in (plist-get record :messages)
-                always (and messages
-                            (let ((next (pop messages)))
-                              (or (eq previous next) (ende-protocol-json-equal-p previous next)))))))
+                always (and messages (ende-protocol-json-equal-p previous (pop messages))))))
 
 (defun ende-compact-work-size (state profile messages &optional estimate)
   "Calibrate the raw ESTIMATE for MESSAGES with STATE's work usage on PROFILE.

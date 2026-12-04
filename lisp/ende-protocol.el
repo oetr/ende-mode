@@ -310,10 +310,12 @@ Normalize context, input, and output limits without inferring model capacity."
   "Compare JSON trees LEFT and RIGHT, ignoring only object-key order.
 Arrays retain their order; false and null remain distinct."
   (cond
+   ((eq left right) t)
    ((consp left)
-    (and (consp right)
-         (ende-protocol-json-equal-p (car left) (car right))
-         (ende-protocol-json-equal-p (cdr left) (cdr right))))
+    (and (cl-loop repeat (safe-length left)
+                  always (and (consp right) (ende-protocol-json-equal-p (pop left) (pop right))))
+         (not (consp left)) ; circular lists are not trees
+         (ende-protocol-json-equal-p left right)))
    ((hash-table-p left)
     (and (hash-table-p right) (= (hash-table-count left) (hash-table-count right))
          (cl-loop for key being the hash-keys of left using (hash-values value)

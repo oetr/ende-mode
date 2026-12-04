@@ -489,6 +489,17 @@
     (ende-compact-before-send job messages state callbacks (lambda (input) (setq sent input)))
     sent))
 
+(ert-deftest ende-compact-calibrates-copied-long-multipart-input ()
+  (let* ((profile '(:api openai-responses))
+         (state (ende-compact-state-create))
+         (input (list (list :role "user" :content (make-list 2000 '(:type :text :text "a")))))
+         (rebuilt (copy-tree input))
+         (changed (copy-tree input)))
+    (setf (plist-get (car (last (ende-content-body (car changed)))) :text) "b")
+    (ende-compact-observe state profile input '(:input_tokens 70000))
+    (should (= (ende-compact-work-size state profile rebuilt) 70000))
+    (should (= (ende-compact-work-size state profile changed) (ende-compact-estimate changed nil)))))
+
 (ert-deftest ende-compact-character-limit-overrides-token-gate ()
   (dolist (recover '(t nil))
     (let* ((task '("user" . "Task"))
