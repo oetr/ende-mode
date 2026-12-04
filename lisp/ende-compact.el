@@ -78,14 +78,17 @@ title.\n\n"
   "Chat compaction policy, or nil to disable automatic compaction.
 Use (:tokens N) or (:percent P :fallback-tokens N).  N is a positive
 integer; P is strictly between zero and 100.  The fallback applies
-when model capacity is unknown."
+when model capacity is unknown.  After an attempt resumes work on the
+same context, retry when new input fills the gap from the 60% target
+to the trigger, or the usable input ceiling is reached.  Without a
+known capacity the trigger is also the ceiling."
   :type '(choice (const :tag "Disabled" nil)
                  (plist :tag "Policy" :options (:tokens :percent :fallback-tokens)))
   :group 'ende)
 
 (defcustom ende-agent-auto-compact nil
   "Agent compaction policy, independent of `ende-auto-compact'.
-Accept the same forms; nil disables automatic agent compaction."
+Use the same policy forms and retry rules; nil disables agent compaction."
   :type '(choice (const :tag "Disabled" nil)
                  (plist :tag "Policy" :options (:tokens :percent :fallback-tokens)))
   :group 'ende)
@@ -544,7 +547,7 @@ generation silently discards continuations, including late provider callbacks."
 (cl-defstruct (ende-compact-state (:constructor ende-compact-state-create))
   policy observation
   (sizes (make-hash-table :test #'eq :weakness 'key))
-  definitions definitions-size)
+  definitions definitions-size retry-base)
 
 (defun ende-compact-size (state messages definitions)
   "Estimate MESSAGES and DEFINITIONS, reusing STATE's immutable message sizes."
@@ -567,38 +570,62 @@ generation silently discards continuations, including late provider callbacks."
                 :tokens tokens :size (ende-compact-size
                                      state messages (plist-get profile :tool-definitions))))))
 
-(defun ende-compact-work-size (state profile messages)
-  "Estimate pending MESSAGES using a compatible work observation in STATE."
-  (let* ((size (ende-compact-size state messages (plist-get profile :tool-definitions)))
-         (observation (ende-compact-state-observation state))
-         (prefix (plist-get observation :messages))
-         (tail messages))
-    (if (and observation (ende-protocol-json-equal-p profile (plist-get observation :profile))
-             (cl-loop for message in prefix
-                      always (and tail (eq message (pop tail)))))
+(defun ende-compact--continues-p (record profile messages)
+  "Whether MESSAGES extend RECORD's input under the same PROFILE."
+  (and record (ende-protocol-json-equal-p profile (plist-get record :profile))
+       (cl-loop for previous in (plist-get record :messages)
+                always (and messages
+                            (let ((next (pop messages)))
+                              (or (eq previous next) (ende-protocol-json-equal-p previous next)))))))
+
+(defun ende-compact-work-size (state profile messages &optional estimate)
+  "Calibrate the raw ESTIMATE for MESSAGES with STATE's work usage on PROFILE.
+Compute ESTIMATE when omitted."
+  (let ((size (or estimate (ende-compact-size state messages (plist-get profile :tool-definitions))))
+        (observation (ende-compact-state-observation state)))
+    (if (ende-compact--continues-p observation profile messages)
         (+ (plist-get observation :tokens) (max 0 (- size (plist-get observation :size))))
       (setf (ende-compact-state-observation state) nil)
       size)))
 
+(defun ende-compact--retry-base-size (state profile generation messages)
+  "Return the raw size of the input last sent after an attempt, if still valid.
+Forget STATE's baseline when PROFILE, GENERATION or the MESSAGES prefix changes."
+  (when-let* ((base (ende-compact-state-retry-base state)))
+    (if (and (= generation (plist-get base :generation))
+             (ende-compact--continues-p base profile messages))
+        (plist-get base :size)
+      (setf (ende-compact-state-retry-base state) nil))))
+
 (defun ende-compact-before-send (job messages state callbacks send)
   "Gate one pending work send with STATE and context CALLBACKS.
 SEND accepts the validated replacement or original input, without rechecking.
-Adapters own persistence; the runner never changes history on failure."
+After an attempt, wait for the trigger-to-target gap in new input before a
+soft retry.  At the input ceiling (the trigger if capacity is unknown), always
+attempt compaction.  Adapters own persistence; failure never changes history."
   (let* ((refresh (plist-get callbacks :refresh-context))
          (messages (if refresh (funcall refresh job messages) messages))
          (profile (ende-provider-config-copy (ende-job-profile job)))
          (definitions (plist-get profile :tool-definitions))
          (budget (ende-compact-budget profile (ende-compact-state-policy state)))
-         (size (ende-compact-work-size state profile messages))
          (raw-size (ende-compact-size state messages definitions))
+         (size (ende-compact-work-size state profile messages raw-size))
+         (trigger (plist-get budget :trigger))
+         (target (plist-get budget :target))
          (capacity (plist-get budget :capacity))
+         (ceiling (or capacity trigger))
          (generation (or (ende-job-execution-generation job) 0))
+         (base-size (ende-compact--retry-base-size state profile generation messages))
          snapshot include-recent allowance)
     (cl-labels
         ((current ()
            (unless (and (ende-job-execution-current-p job generation)
                         (ende-protocol-json-equal-p profile (ende-job-profile job)))
              (error "Compaction request changed while summarizing")))
+         (resume (input estimate)
+           (setf (ende-compact-state-retry-base state)
+                 (list :profile profile :generation generation :messages input :size estimate))
+           (funcall send input))
          (failed (failure)
            (ende--call-with-job-error
             job
@@ -610,12 +637,12 @@ Adapters own persistence; the runner never changes history on failure."
                            (not (ende-protocol-json-equal-p messages (funcall refresh job messages))))
                   (error "Compaction context changed while summarizing")))
               (let ((reason (format "Automatic compaction: input about %d tokens; trigger %d; capacity %s: %s"
-                                    size (plist-get budget :trigger) (or capacity "unknown")
+                                    size trigger (or capacity "unknown")
                                     (ende-error-display-message failure))))
                 (if (and capacity (<= size capacity))
                     (progn
                       (display-warning 'ende reason)
-                      (funcall send messages))
+                      (resume messages raw-size))
                   (error "%s" reason))))))
          (accept (summary &optional _metadata)
            (ende--call-with-job-error
@@ -624,8 +651,7 @@ Adapters own persistence; the runner never changes history on failure."
               (current)
               (let* ((candidate (funcall (plist-get callbacks :compaction-messages)
                                          snapshot summary include-recent))
-                     (candidate-size (ende-compact-size state candidate definitions))
-                     (ceiling (or capacity (plist-get budget :trigger))))
+                     (candidate-size (ende-compact-size state candidate definitions)))
                 (when (and include-recent (> candidate-size ceiling))
                   (setq include-recent nil
                         candidate (funcall (plist-get callbacks :compaction-messages)
@@ -642,8 +668,9 @@ Adapters own persistence; the runner never changes history on failure."
                     (unless (ende-protocol-json-equal-p candidate applied)
                       (error "Compaction adapter changed its validated candidate"))
                     (setf (ende-compact-state-observation state) nil)
-                    (funcall send applied))))))))
-      (if (< size (plist-get budget :trigger))
+                    (resume applied candidate-size))))))))
+      (if (or (< size trigger)
+              (and base-size (< size ceiling) (< (- raw-size base-size) (- trigger target))))
           (funcall send messages)
         (let ((failure
                (condition-case caught
@@ -652,9 +679,8 @@ Adapters own persistence; the runner never changes history on failure."
                      (let* ((retained (plist-get snapshot :retained))
                             (recent (plist-get snapshot :recent))
                             (fixed (ende-compact-size state retained definitions))
-                            (with-recent (ende-compact-size state (append retained recent) definitions))
-                            (target (plist-get budget :target)))
-                       (when (>= (+ fixed 64) (or capacity (plist-get budget :trigger)))
+                            (with-recent (ende-compact-size state (append retained recent) definitions)))
+                       (when (>= (+ fixed 64) ceiling)
                          (error "Protected task, system and schemas need about %d tokens" fixed))
                        (setq include-recent (and recent (<= (+ with-recent 64) target))
                              allowance (max 1 (- target (if include-recent with-recent fixed)))))

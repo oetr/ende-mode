@@ -2040,7 +2040,6 @@
              (setf (ende-job-profile job)
                    (plist-put (copy-sequence (ende-job-profile job)) :context-window 1000000))
              (let* ((live (ende-chat-refresh-context job input))
-                    (state (ende-compact-state-create :policy '(:tokens 1)))
                     (callbacks (list :refresh-context #'ende-chat--refresh-work-context
                                      :compaction-context #'ende-chat-compaction-context
                                      :validate-compaction #'ende-chat--validate-compaction))
@@ -2052,7 +2051,8 @@
                           (lambda (&rest _) (setq warnings t))))
                  (dolist (edit '(unrelated relevant))
                    (setq failed nil sent nil warnings nil)
-                   (ende-compact-before-send job live state callbacks (lambda (messages) (setq sent messages)))
+                   (ende-compact-before-send job live (ende-compact-state-create :policy '(:tokens 1))
+                                             callbacks (lambda (messages) (setq sent messages)))
                    (should failed)
                    (if (eq edit 'unrelated)
                        (progn (goto-char (point-max)) (insert "Another unrelated edit\n"))
