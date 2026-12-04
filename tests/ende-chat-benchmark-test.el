@@ -32,6 +32,18 @@
 (require 'ende-test-helpers)
 (require 'ende-chat-benchmark)
 
+(ert-deftest ende-chat-benchmark-reports-a-missing-title-continuation ()
+  (let ((ende-test--title-prelude t)
+        (ende-chat-benchmark--idle-wait-limit 3))
+    (cl-letf (((symbol-function 'ende-agent--handle-title)
+               (lambda (job &rest _)
+                 ;; End the fixture even if the benchmark loses its idle limit.
+                 (run-at-time 1 nil #'ende-queue-cancel-ids (list (ende-job-id job))))))
+      (let ((message (error-message-string
+                      (should-error (ende-chat-benchmark--measure-startup 2 'plain 'blank)))))
+        (should (string-match-p "stalled waiting for a callback" message))
+        (should (string-match-p "job [0-9]+, state running, phase title" message))))))
+
 (ert-deftest ende-chat-benchmark-preserves-other-process-responses ()
   (dolist (command '(("cat") ("sh" "-c" "sleep .03 && printf 'Original work completed\n'")))
     (ende-chat-benchmark--call-isolated

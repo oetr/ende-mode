@@ -280,6 +280,9 @@ Mutating drawer and completion samples always use fresh buffers."
 (defconst ende-chat-benchmark-startup-variants '(named blank compact-named compact-blank)
   "Title and compaction conditions supported by the startup benchmark.")
 
+(defvar ende-chat-benchmark--idle-wait-limit 500
+  "Maximum consecutive 10 ms event-loop waits without benchmark progress.")
+
 (defun ende-chat-benchmark--startup-fixture (size scenario &optional variant)
   "Insert SIZE historical exchanges for SCENARIO and select the final question.
 VARIANT chooses the title and whether to add history requiring compaction."
@@ -343,6 +346,20 @@ VARIANT chooses the title and whether to add history requiring compaction."
           :db-bytes (file-attribute-size
                      (file-attributes (ende-tool-store--filename))))))
 
+(defun ende-chat-benchmark--wait (done &optional progress)
+  "Pump timers until DONE returns a value or the idle wait limit is reached.
+When PROGRESS changes identity, start the idle count again.  Time spent
+inside synchronous callbacks does not count toward the limit."
+  (let ((remaining ende-chat-benchmark--idle-wait-limit)
+        (previous (and progress (funcall progress)))
+        result)
+    (while (and (not (setq result (funcall done))) (> remaining 0))
+      (accept-process-output nil 0.01)
+      (let ((next (and progress (funcall progress))))
+        (if (eq previous next) (cl-decf remaining)
+          (setq previous next remaining ende-chat-benchmark--idle-wait-limit))))
+    result))
+
 (defun ende-chat-benchmark--startup-timings (function)
   "Time FUNCTION and the operations it invokes, including nested calls.
 Report total seconds per operation and the worst lateness of a 10 ms timer.
@@ -375,7 +392,8 @@ Keep the probe armed through the first work dispatch."
             (arm)
             (let ((result (funcall function)))
               (setq sampled nil)
-              (while (not sampled) (accept-process-output nil interval))
+              (unless (ende-chat-benchmark--wait (lambda () sampled))
+                (error "First work request dispatched but the benchmark latency timer did not run"))
               (append result (list :timer-lateness maximum :timings (nreverse timings)))))
         (when timer (cancel-timer timer))
         (dolist (entry advice) (advice-remove (car entry) (cdr entry)))))))
@@ -419,8 +437,12 @@ Keep the probe armed through the first work dispatch."
                        ('work (setq elapsed (cdar phases))))))))
             (setq started (float-time) gc-count-before gcs-done gc-time-before gc-elapsed)
             (setq job (ende-ask profile))
-            (while (and (not elapsed) (ende-job-live-p job))
-              (accept-process-output nil 0.01))
+            (unless (ende-chat-benchmark--wait
+                     (lambda () (or elapsed (not (ende-job-live-p job))))
+                     (lambda () phases))
+              (error "Startup %s/%s/%d stalled waiting for a callback (job %d, state %S, phase %S, dispatches %S, error %S)"
+                     scenario variant size (ende-job-id job) (ende-job-state job) (ende-job-request-phase job)
+                     (mapcar #'car (reverse phases)) (ende-job-error job)))
             (setq phases (nreverse phases))
             (unless (and elapsed (ende-job-title-generated-p job)
                          (equal (mapcar #'car phases)
