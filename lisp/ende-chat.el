@@ -656,7 +656,7 @@ OMIT-P excludes subtrees belonging to a different selection."
      (when (cl-every #'ende-chat--reserved-property-p
                      (org-element-map drawer 'node-property #'identity))
        (goto-char (org-element-property :begin drawer))
-       (org-fold-hide-drawer-toggle t t)))
+       (org-fold-hide-drawer-toggle t t drawer)))
    nil nil nil))
 
 (defun ende-chat--parse-complete-sections (begin end)
@@ -718,6 +718,20 @@ around rendered chat sections, not arbitrary text slices."
     (save-excursion
       (goto-char marker)
       (org-fold-hide-subtree))))
+
+(defun ende-chat--fold-transcript-sections (document sections begin end)
+  "Hide control drawers in inserted SECTIONS and collapse generated Work.
+SECTIONS are complete siblings in DOCUMENT order; only fold those newly
+inserted in BEGIN..END."
+  (save-excursion
+    (cl-loop for section in sections
+             for pos = (org-element-begin section)
+             while (< pos end)
+             when (>= pos begin) do
+             (ende-chat--hide-control-drawers-in-tree section)
+             (when (ende-chat--work-section-p document section)
+               (goto-char pos)
+               (org-fold-hide-subtree)))))
 
 (defun ende-chat--lineage-headline (element)
   "Return the headline owning ELEMENT, or nil."
@@ -3610,6 +3624,12 @@ Advance the pending frontier in the same transaction."
                           (ende-chat--resolve-request-destination job 'snapshot))
                          (frontier (ende-chat--materialized-through document pending))
                          (suffix (ende-chat--transcript-suffix job transcript frontier))
+                         (begin (if before-task
+                                    (org-element-begin
+                                     (ende-chat--find-by-property
+                                      document ende-chat-id-property
+                                      (plist-get (ende-job-instruction job) :question-id)))
+                                  (org-element-begin pending)))
                          (marker (copy-marker (org-element-property :begin pending) t))
                          (old (ende-chat--property document pending :materialized-through))
                          (committed nil))
@@ -3617,12 +3637,7 @@ Advance the pending frontier in the same transaction."
                   (progn
                     (unless (>= through frontier)
                       (error "Transcript is older than its materialization frontier"))
-                    (goto-char (if before-task
-                                   (org-element-property
-                                    :begin (ende-chat--find-by-property
-                                            document ende-chat-id-property
-                                            (plist-get (ende-job-instruction job) :question-id)))
-                                 marker))
+                    (goto-char begin)
                     (insert suffix)
                     (goto-char marker)
                     ;; Undoing a fence removes its text, not the committed frontier.
@@ -3632,7 +3647,10 @@ Advance the pending frontier in the same transaction."
                     (let* ((id (plist-get (ende-job-instruction job) :request-id))
                            (updated (ende-chat--snapshot-document id marker))
                            (reply (ende-chat--request-state-headline updated id "pending")))
-                      (ende-chat--validate-pending-placeholder job updated reply))
+                      (ende-chat--validate-pending-placeholder job updated reply)
+                      (ende-chat--fold-transcript-sections
+                       updated (ende-chat--request-work-sections updated id)
+                       begin (+ begin (length suffix))))
                     (set-marker (ende-target-cursor-marker (ende-job-target job)) marker)
                     (setq committed t))
                 (unless committed

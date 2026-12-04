@@ -1674,6 +1674,17 @@
              (ende-job-fail job "test cleanup"))))
       (delete-directory directory t))))
 
+(defun ende-test--chat-should-fold-work (work)
+  "Check that WORK's outline and its generated drawers are independently folded."
+  (save-excursion
+    (goto-char (org-element-begin work))
+    (should (org-fold-folded-p (line-end-position) 'outline))
+    (let ((drawers (org-element-map work 'property-drawer #'identity)))
+      (should (cdr drawers))
+      (dolist (drawer drawers)
+        (goto-char (org-element-begin drawer))
+        (should (org-fold-folded-p (line-end-position) 'drawer))))))
+
 (ert-deftest ende-test/chat-fence-frontier-preserves-edits-through-settlement ()
   (dolist (outcome '(final failure recovery))
     (dolist (delete-all '(nil t))
@@ -2340,6 +2351,11 @@ With RETRY, first attempt a soft compaction and resume below capacity."
            (buffer-enable-undo)
            (setq buffer-undo-list nil)
            (ende-chat--insert-context-fence job "Undo this summary")
+           (let* ((document (ende-chat--build-document))
+                  (id (plist-get (ende-job-instruction job) :request-id))
+                  (works (ende-chat--request-work-sections document id)))
+             (should (= (length works) 1))
+             (ende-test--chat-should-fold-work (car works)))
            (undo-boundary)
            (undo 1)
            (should (string-match-p "Original work" (buffer-string)))
