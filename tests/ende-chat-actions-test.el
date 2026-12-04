@@ -2151,6 +2151,23 @@ With RETRY, first attempt a soft compaction and resume below capacity."
                   'work))))
   (should (eq (ende-test--rebuilt-tool-phase 'openai-responses 'unrelated t) 'work)))
 
+(ert-deftest ende-test/chat-compaction-rejects-duplicate-identities-in-another-root ()
+  (dolist (duplicate '(:question-id :request-id))
+    (ende-test--reset)
+    (let ((ende-llm-function (ende-test--fake-llm nil t)))
+      (ende-test--with-buffer "* Topic\n** Question\nOriginal task\n* Unrelated\n"
+       (org-mode)
+       (ende-test--chat-goto "** Question")
+       (let* ((job (ende-ask))
+              (input (plist-get (car ende-test--calls) :messages))
+              (snapshot (ende-chat-compaction-context job input))
+              (id (plist-get (ende-job-instruction job) duplicate)))
+         (ende-test--chat-goto "* Unrelated")
+         (org-entry-put nil (if (eq duplicate :request-id) "ENDE_CHAT_REQUEST_ID" "ENDE_CHAT_ID") id)
+         (let ((before (buffer-string)))
+           (should-error (ende-chat-apply-compaction job snapshot "Summary" nil))
+           (should (equal before (buffer-string)))))))))
+
 (ert-deftest ende-test/chat-compaction-rejects-stale-input-not-unrelated-edits ()
   (ende-test--reset)
   (let* ((directory (make-temp-file "ende-chat-stale-context-" t))

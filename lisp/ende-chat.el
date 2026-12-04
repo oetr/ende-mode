@@ -1898,6 +1898,48 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
             (ende-chat-replay-opaque-reasoning (buffer-local-value 'ende-chat-replay-opaque-reasoning ,source)))
        ,@body)))
 
+(defconst ende-chat--external-identity-regexp
+  (concat "^[ \t]*:" (regexp-opt (list ende-chat-id-property ende-chat-request-id-property
+                                       ende-chat-protocol-item-id-property ende-chat-reasoning-for-property))
+          "\\(\\+\\)?:[ \t]*\\(.*?\\)[ \t]*$")
+  "Literal Org properties used in cross-document chat identity checks.")
+
+(defun ende-chat--external-identities-p (document)
+  "Check whether identities in DOCUMENT's root may also occur outside it.
+A textual match or additive identity property requires full Org resolution.
+Quoted examples can produce a conservative match."
+  (let* ((root (car (ende-chat--document-headlines document)))
+         (begin (org-element-begin root))
+         (end (org-element-end root))
+         (ids (make-hash-table :test #'equal))
+         (case-fold-search t))
+    (unless (and (= begin (point-min)) (= end (point-max)))
+      (maphash (lambda (_heading properties)
+                 (dolist (key '(:id :request-id :protocol-item-id :reasoning-for))
+                   (when-let* ((id (plist-get properties key))) (puthash id t ids))))
+               (ende-chat--document-properties document))
+      (save-excursion
+        (cl-some
+         (lambda (region)
+           (goto-char (car region))
+           (cl-loop while (re-search-forward ende-chat--external-identity-regexp (cdr region) t)
+                    thereis (or (match-beginning 1) (gethash (match-string-no-properties 2) ids))))
+         (list (cons (point-min) begin) (cons end (point-max))))))))
+
+(defun ende-chat--snapshot-document (request-id position)
+  "Parse the root near POSITION when it contains REQUEST-ID's pending reply.
+Preserve full-document lookup for a displaced marker or an ambiguous ID."
+  (save-excursion
+    (let ((scoped
+           (when (and position (or (not (markerp position)) (eq (marker-buffer position) (current-buffer))))
+             (goto-char position)
+             (unless (org-before-first-heading-p)
+               (condition-case nil (ende-chat--conversation-document) (user-error nil))))))
+      (if (and scoped (ende-chat--request-state-headline scoped request-id "pending")
+               (not (ende-chat--external-identities-p scoped)))
+          scoped
+        (ende-chat--build-document)))))
+
 (defun ende-chat--context-projection (job function &optional preview)
   "Call FUNCTION in a temporary Org projection of JOB's completed input.
 Pass its document and pending destination.  Never checkpoint or edit the source.
@@ -1925,9 +1967,9 @@ PREVIEW stops before any active exchange rather than requiring an idle boundary.
               (insert text)
               (goto-char position)
               (insert suffix)
-              (let* ((projected (ende-chat--build-document))
-                     (destination (ende-chat--request-state-headline
-                                   projected (plist-get (ende-job-instruction job) :request-id) "pending")))
+              (let* ((id (plist-get (ende-job-instruction job) :request-id))
+                     (projected (ende-chat--snapshot-document id (point)))
+                     (destination (ende-chat--request-state-headline projected id "pending")))
                 (funcall function projected destination)))))))))
 
 (defun ende-chat--selected-task-messages (document task)
@@ -2167,9 +2209,9 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
                               (ende-chat--context-source document pending :id (plist-get sources :task))
                             pending)))
        (insert (ende-chat--compaction-fence-text snapshot summary sources))
-       (let* ((updated (ende-chat--build-document))
-              (destination (ende-chat--request-state-headline
-                            updated (plist-get (ende-job-instruction job) :request-id) "pending"))
+       (let* ((id (plist-get (ende-job-instruction job) :request-id))
+              (updated (ende-chat--snapshot-document id (point)))
+              (destination (ende-chat--request-state-headline updated id "pending"))
               (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
@@ -3372,7 +3414,9 @@ ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
           (save-restriction
             (widen)
             (if allow-edited
-                (let* ((document (ende-chat--build-document))
+                (let* ((document (if (eq allow-edited 'snapshot)
+                                     (ende-chat--snapshot-document request-id destination-marker)
+                                   (ende-chat--build-document)))
                        (headline (ende-chat--request-state-headline
                                   document request-id "pending")))
                   (when headline
@@ -3552,10 +3596,9 @@ Advance the pending frontier in the same transaction."
                     (let ((buffer-undo-list t))
                       (org-entry-put nil ende-chat-materialized-through-property
                                      (number-to-string through)))
-                    (let* ((updated (ende-chat--build-document))
-                           (reply (ende-chat--request-state-headline
-                                   updated (plist-get (ende-job-instruction job) :request-id)
-                                   "pending")))
+                    (let* ((id (plist-get (ende-job-instruction job) :request-id))
+                           (updated (ende-chat--snapshot-document id marker))
+                           (reply (ende-chat--request-state-headline updated id "pending")))
                       (ende-chat--validate-pending-placeholder job updated reply))
                     (set-marker (ende-target-cursor-marker (ende-job-target job)) marker)
                     (setq committed t))
