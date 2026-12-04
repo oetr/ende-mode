@@ -719,17 +719,17 @@ around rendered chat sections, not arbitrary text slices."
       (goto-char marker)
       (org-fold-hide-subtree))))
 
-(defun ende-chat--fold-transcript-sections (document sections begin end)
-  "Hide control drawers in inserted SECTIONS and collapse generated Work.
-SECTIONS are complete siblings in DOCUMENT order; only fold those newly
-inserted in BEGIN..END."
+(defun ende-chat--fold-transcript-sections (document sections begin end &optional reasoning)
+  "Hide control drawers in inserted SECTIONS from BEGIN up to END.
+SECTIONS are siblings in DOCUMENT order.  Collapse generated Work and the
+validated REASONING section, if supplied."
   (save-excursion
     (cl-loop for section in sections
              for pos = (org-element-begin section)
              while (< pos end)
              when (>= pos begin) do
              (ende-chat--hide-control-drawers-in-tree section)
-             (when (ende-chat--work-section-p document section)
+             (when (or (eq section reasoning) (ende-chat--work-section-p document section))
                (goto-char pos)
                (org-fold-hide-subtree)))))
 
@@ -3817,9 +3817,7 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
          (question-id (plist-get instruction :question-id))
          (response-level (plist-get instruction :response-level))
          (inserted-start nil)
-         (inserted-end nil)
-         (work-marker nil)
-         (reasoning-marker nil))
+         (inserted-end nil))
     (unless (and (buffer-live-p buffer) (stringp transcript)
                  (not (string-empty-p transcript)))
       (error "Rendered agent transcript is unavailable"))
@@ -3921,27 +3919,15 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
 					   (< (org-element-property :begin section)
                                               (org-element-property :begin reply)))
                                     (error "Malformed rendered Agent: Reasoning")))
-                                (setq work-marker
-                                      (copy-marker (org-element-property :begin updated-work))
-                                      reasoning-marker
-                                      (and section
-                                           (copy-marker (org-element-property :begin section)))))))
-			  (ende-chat--hide-control-drawers-in-region
-			   inserted-start inserted-end)
-			  (when (and work-marker (derived-mode-p 'org-mode))
-                            (goto-char work-marker)
-                            (org-fold-hide-subtree))
-			  (when (and reasoning-marker (derived-mode-p 'org-mode))
-                            (goto-char reasoning-marker)
-                            (org-fold-hide-subtree)))
+                                (ende-chat--fold-transcript-sections
+                                 updated (org-element-contents (org-element-parent reply))
+                                 inserted-start inserted-end section)))))
                       (when old-start (set-marker old-start nil))
                       (when old-end (set-marker old-end nil))))))
               (when (bound-and-true-p ende-mode)
 		(ende-artifact-refresh inserted-start inserted-end)))))
       (when inserted-start (set-marker inserted-start nil))
-      (when inserted-end (set-marker inserted-end nil))
-      (when work-marker (set-marker work-marker nil))
-      (when reasoning-marker (set-marker reasoning-marker nil)))
+      (when inserted-end (set-marker inserted-end nil)))
     (setf (ende-job-instruction job)
           (plist-put (ende-job-instruction job) :transcript-materialized t))
     t))

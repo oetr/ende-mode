@@ -1534,7 +1534,7 @@
                 (before (buffer-string)))
            (ende-test--complete-call (car ende-test--calls))
            ;; Fail after insertion so the atomic commit must restore the source.
-           (cl-letf (((symbol-function 'ende-chat--hide-control-drawers-in-region)
+           (cl-letf (((symbol-function 'ende-chat--fold-transcript-sections)
                       (lambda (&rest _) (error "Injected transcript commit failure"))))
              (ende-test--complete-call (nth 1 ende-test--calls)))
            (should (eq (ende-job-state job) 'failed))
@@ -1685,6 +1685,18 @@
         (goto-char (org-element-begin drawer))
         (should (org-fold-folded-p (line-end-position) 'drawer))))))
 
+(defun ende-test--chat-check-frontier-folds (works)
+  "Check that new WORKS fold without hiding reopened Work or handwritten notes."
+  (save-excursion
+    (goto-char (org-element-begin (car works)))
+    (should-not (org-fold-folded-p (line-end-position) 'outline))
+    (forward-line 1)
+    (should-not (org-fold-folded-p (line-end-position) 'drawer))
+    (goto-char (point-min))
+    (search-forward ":PERSONAL: handwritten")
+    (should-not (invisible-p (match-beginning 0))))
+  (ende-test--chat-should-fold-work (car (last works))))
+
 (ert-deftest ende-test/chat-fence-frontier-preserves-edits-through-settlement ()
   (dolist (outcome '(final failure recovery))
     (dolist (delete-all '(nil t))
@@ -1695,15 +1707,24 @@
              (ende-llm-function (ende-test--fake-llm '("Final answer") t)))
         (unwind-protect
             (ende-test--with-buffer
-             "* Root\n** Question\nCurrent task\n** Follow-up\nContinue\n"
+             (concat "* Root\n** Question\nCurrent task\n** Follow-up\nContinue\n"
+                     "** Agent: Work\n:PROPERTIES:\n:ENDE_ROLE: user\n"
+                     ":PERSONAL: handwritten\n:END:\nMy own notes\n")
              (org-mode)
              (setq-local ende-tool-store--local-file store)
+             (ende-test--chat-goto "** Agent: Work")
+             (forward-line 1)
+             (org-fold-hide-drawer-toggle 'off)
              (ende-test--chat-goto "** Question")
              (let* ((job (ende-ask))
                     (request-id (plist-get (ende-job-instruction job) :request-id)))
                (ende-test--wait-for (lambda () ende-test--calls))
                (ende-chat--record-response job '(:content "Original first work") nil)
                (ende-chat--insert-context-fence job "First summary")
+               (ende-test--chat-goto "** Agent: Work")
+               (org-fold-show-subtree)
+               (forward-line 1)
+               (org-fold-hide-drawer-toggle 'off)
                (ende-transcript-begin-response (ende-job-transcript job))
                (ende-chat--record-response job '(:content "Original second work") nil)
                (ende-chat--insert-context-fence job "Second summary")
@@ -1711,6 +1732,7 @@
                       (works (ende-chat--request-work-sections document request-id))
                       (ids (mapcar (lambda (work) (ende-chat--property document work :id)) works)))
                  (should (= (length works) 2))
+                 (ende-test--chat-check-frontier-folds works)
                  (should (= (length (delete-dups ids)) 2)))
                ;; Both summaries remain in the inspection snapshot after deletion.
                (let* ((file (plist-get (ende-job-instruction job) :recovery-file))
@@ -1746,7 +1768,10 @@
                  (if (eq outcome 'final)
                      (progn
                        (ende-test--complete-call (car ende-test--calls))
-                       (ende-test--wait-for (lambda () (eq (ende-job-state job) 'completed))))
+                       (ende-test--wait-for (lambda () (eq (ende-job-state job) 'completed)))
+                       (ende-test--chat-goto "** Agent: Reply")
+                       (search-forward "Final answer")
+                       (should-not (invisible-p (match-beginning 0))))
                    (ende-chat--record-response job '(:content "Unmaterialized suffix") nil)
                    (if (eq outcome 'failure)
                        (ende-job-fail job "Test failure")
@@ -1760,12 +1785,16 @@
                          (insert source)
                          (should (ende-chat--recover-into-buffer
                                   (current-buffer) (car snapshot) (cadr snapshot)))
+                         (ende-test--chat-check-frontier-folds
+                          (ende-chat--request-work-sections (ende-chat--build-document) request-id))
                          (setq source (buffer-string)))
                        (erase-buffer)
                        (insert source))))
                  (let* ((document (ende-chat--build-document))
                         (works (ende-chat--request-work-sections document request-id)))
                    (should (= (length works) 3))
+                   (unless (eq outcome 'recovery)
+                     (ende-test--chat-check-frontier-folds works))
                    (should (equal originals
                                   (mapcar (lambda (work)
                                             (buffer-substring-no-properties
@@ -2381,6 +2410,9 @@ With RETRY, first attempt a soft compaction and resume below capacity."
          (let* ((job (ende-ask))
                 (request-id (plist-get (ende-job-instruction job) :request-id)))
            (ende-chat--record-response job '(:content "Recovered turn") nil)
+           (ende-transcript-record-context-fence (ende-job-transcript job) "Recovered fence")
+           (ende-transcript-begin-response (ende-job-transcript job))
+           (ende-chat--record-response job '(:content "After the fence") nil)
            (setq file (plist-get (ende-job-instruction job) :recovery-file))
            (cl-letf (((symbol-function 'completing-read)
                       (lambda (&rest _) file)))
@@ -2389,9 +2421,12 @@ With RETRY, first attempt a soft compaction and resume below capacity."
            (should (string-match-p "Recovered turn" (buffer-string)))
            (should-not (file-exists-p file))
            (let* ((document (ende-chat--build-document))
+                  (works (ende-chat--request-work-sections document request-id))
                   (reply (ende-chat--request-state-headline
                           document request-id "failed")))
-             (should reply))
+             (should reply)
+             (should (= (length works) 2))
+             (mapc #'ende-test--chat-should-fold-work works))
            (ende-job-fail job "test cleanup")))
       (delete-directory directory t))))
 
