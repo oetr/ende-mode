@@ -399,10 +399,17 @@ process group; its caller also owns teardown of the named container."
   (with-file-modes #o700
     (make-temp-file (expand-file-name (concat "io/" prefix) (ende-eval-box--root box)) t)))
 
+(defun ende-eval-box--resource-args (build)
+  ;; Buildah does not generally implement the run command's --cpus shortcut.
+  (append (if build '("--cpu-period=100000" "--cpu-quota=100000") '("--cpus=1"))
+          (list (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
+                (format "--pids-limit=%d" ende-eval-box--pids))))
+
 (defun ende-eval-box-build (box containerfile)
   "Explicitly build BOX's image from trusted local CONTAINERFILE; return its ID.
-Only the recipe is copied into the private build context.  This operation,
-unlike inspection and offline calls, may download anonymous dependencies."
+Only the recipe is copied into the private context.  Refuse if Podman's
+build frontend cannot limit build steps to one CPU, 512 MiB, no swap and
+128 PIDs.  Unlike offline calls, builds may download anonymous dependencies."
   (ende-eval-box--storage box)
   (setq containerfile (ende-eval-box--path (expand-file-name containerfile)))
   (let ((attrs (file-attributes containerfile 'integer)))
@@ -411,20 +418,31 @@ unlike inspection and offline calls, may download anonymous dependencies."
                  (zerop (logand (file-modes containerfile) #o022))
                  (<= 1 (file-attribute-size attrs) 65536))
       (ende-eval-box--fail 'build "Expected a trusted regular Containerfile of at most 64 KiB")))
-  (let ((context (ende-eval-box--temp-dir box "build-"))
-        (deadline (+ (float-time) ende-eval-box--max-seconds)))
+  (let ((root (ende-eval-box--root box)) (limits (ende-eval-box--resource-args t))
+        (deadline (+ (float-time) ende-eval-box--max-seconds)) context)
+    ;; Podman parses build's own flags before displaying help.  A supported
+    ;; run flag, a per-UID nproc ulimit or a stage count is not a PID limit.
+    (unless (zerop (car (ende-eval-box--podman box (append '("build") limits '("--help"))
+                                              (min deadline (+ (float-time) 30)) 0)))
+      (ende-eval-box--fail 'build "Podman build must accept CPU quota/period, memory, memory-swap and --pids-limit"))
+    (setq context (ende-eval-box--temp-dir box "ende-build-"))
     (unwind-protect
-        (progn
+        (let* ((parent (ende-eval-box--parent box))
+               ;; Buildah can use --cgroup-parent as the OCI leaf itself.
+               ;; Never apply the step limits to the delegation root.
+               (group (and parent (concat (file-name-as-directory parent) (file-name-nondirectory context)))))
+          (when (and group (file-exists-p (concat "/sys/fs/cgroup" group)))
+            (ende-eval-box--fail 'cgroup "Expected a fresh build cgroup"))
           (copy-file containerfile (expand-file-name "Containerfile" context))
           (setf (ende-eval-box--id box) nil)
-          (unless (zerop (car (ende-eval-box--podman
-                               box (list "build" "--pull=missing" "--http-proxy=false" "--no-hosts" "--no-hostname"
-                                         "--authfile" (expand-file-name "home/.config/containers/auth.json" (ende-eval-box--root box))
-                                         "--cert-dir" (expand-file-name "certs" (ende-eval-box--root box))
-                                         "--hooks-dir" (expand-file-name "hooks" (ende-eval-box--root box))
-                                         "--force-rm" "--layers=false" "--tag" (ende-eval-box--image-name box)
-                                         "--" context) deadline 4096)))
-            (ende-eval-box--fail 'build "Image preparation failed in the dedicated RAM store"))
+          (let ((args (append '("build" "--isolation=rootless" "--jobs=1" "--network=private" "--uts=private"
+                                "--pull=missing" "--http-proxy=false" "--no-hosts" "--force-rm" "--layers=false")
+                              limits (when group (list (concat "--cgroup-parent=" group)))
+                              (list "--authfile" (expand-file-name "home/.config/containers/auth.json" root)
+                                    "--cert-dir" (expand-file-name "certs" root) "--hooks-dir" (expand-file-name "hooks" root)
+                                    "--tag" (ende-eval-box--image-name box) "--" context))))
+            (unless (zerop (car (ende-eval-box--podman box args deadline 4096)))
+              (ende-eval-box--fail 'build "Resource-limited image preparation failed in the dedicated RAM store")))
           (ende-eval-box--image box deadline))
       (ende-sandbox--delete-tree context))))
 
@@ -578,14 +596,13 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
            "--tmpfs=/home/eval:rw,noexec,nosuid,nodev,size=32m,mode=0700" "--shm-size=8m"
            "--ipc=private" "--pid=private" "--uts=private" "--hostname=ende-eval" "--user=0:0" "--cap-drop=ALL"
            "--security-opt=no-new-privileges" "--ulimit=core=0:0" "--ulimit=nofile=1024:1024"
-           "--cgroups=no-conmon" "--cgroupns=private"
-           "--cpus=1" (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
-           (format "--pids-limit=%d" ende-eval-box--pids) (format "--timeout=%d" (ceiling (ende-eval-box--remaining deadline)))
+           "--cgroups=no-conmon" "--cgroupns=private" (format "--timeout=%d" (ceiling (ende-eval-box--remaining deadline)))
            "--stop-timeout=0" "--log-driver=none" "--sdnotify=ignore" "--no-healthcheck" "--image-volume=ignore"
            "--unsetenv-all" "--http-proxy=false" "--no-hosts" "--env=PATH=/usr/bin:/bin" "--env=LC_ALL=C.UTF-8"
            "--env=HOME=/home/eval" "--env=TMPDIR=/tmp" (if repo "--workdir=/src" "--workdir=/home/eval"))
      (if live '("--network=slirp4netns:allow_host_loopback=false" "--env=ENDE_EVAL_API_KEY")
        '("--network=none"))
+     (ende-eval-box--resource-args nil)
      (when parent (list (concat "--cgroup-parent=" parent)))
      (unless repo (list (format "--ulimit=fsize=%d:%d" ende-eval-box--state-bytes ende-eval-box--state-bytes)))
      mounts (when input (list (ende-eval-box--bind input "/input.json" nil)))
