@@ -149,13 +149,21 @@ benchmark-chat-startup:
 # Only eval-build prepares an image (may download); it prints the image ID.
 # Preflight probes the adapters offline; smoke runs unscored fixtures.  Both
 # require the local image and print a new private session directory.
-# Export the literal field, including any dollar signs, not Make or shell code.
+# For offline eval-packet and eval-report, set EVAL_SESSION to that absolute
+# directory.  EVAL_PACKET optionally names a new packet (default packet.json).
+# EVAL_REVIEW and EVAL_PRICES are optional private JSON basenames for regrading;
+# eval-report writes report.json.  Both commands print the output path.
+# Export literal fields, including any dollar signs, not Make or shell code.
 override export EVAL_CONFIG := $(value EVAL_CONFIG)
+override export EVAL_SESSION := $(value EVAL_SESSION)
+override export EVAL_PACKET := $(value EVAL_PACKET)
+override export EVAL_REVIEW := $(value EVAL_REVIEW)
+override export EVAL_PRICES := $(value EVAL_PRICES)
 EVAL_BATCH = $(EMACS) -Q --batch -L lisp -L benchmark --eval '(setq load-prefer-newer t)' \
 	-l ende-eval-batch.el -f ende-eval-batch
 
-.PHONY: eval-config eval-plan eval-doctor eval-build eval-preflight eval-smoke eval-live RUN-SCORED
-eval-config eval-plan eval-doctor eval-build eval-preflight eval-smoke:
+.PHONY: eval-config eval-plan eval-doctor eval-build eval-preflight eval-smoke eval-live RUN-SCORED eval-packet eval-report
+eval-config eval-plan eval-doctor eval-build eval-preflight eval-smoke eval-packet eval-report:
 	@$(EVAL_BATCH) $(@:eval-%=%)
 
 # A paid run requires `make eval-live RUN-SCORED` every time.  Accept the
@@ -163,7 +171,8 @@ eval-config eval-plan eval-doctor eval-build eval-preflight eval-smoke:
 eval-live:
 	@$(EVAL_BATCH) live $(if $(and $(filter default,$(origin MAKECMDGOALS)),$(filter RUN-SCORED,$(value MAKECMDGOALS))),RUN-SCORED)
 
-RUN-SCORED: ;
+RUN-SCORED:
+	@:
 
 test-run:
 	@log=$$(mktemp); \

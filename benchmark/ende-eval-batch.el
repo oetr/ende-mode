@@ -9,6 +9,7 @@
 
 ;;; Code:
 
+(require 'json)
 (require 'ende-eval-run)
 
 (defun ende-eval-batch--field (name)
@@ -17,6 +18,9 @@
 
 (defun ende-eval-batch--config ()
   (ende-eval-plan-config (ende-eval-batch--field "EVAL_CONFIG")))
+
+(defun ende-eval-batch--session ()
+  (or (ende-eval-batch--field "EVAL_SESSION") (user-error "Set EVAL_SESSION to the absolute frozen session directory")))
 
 (defun ende-eval-batch--plan (config)
   (let* ((revisions (ende-eval-plan-revisions default-directory config))
@@ -47,6 +51,9 @@
     ('("smoke") (ende-eval-run-smoke default-directory (ende-eval-batch--config)))
     ('("live" "RUN-SCORED") (ende-eval-run-live default-directory (ende-eval-batch--config) (cadr args)))
     (`("live" . ,_) (user-error "Use make eval-live RUN-SCORED to confirm a scored run"))
+    ('("packet") (ende-eval-run-packet (ende-eval-batch--session) (ende-eval-batch--field "EVAL_PACKET")))
+    ('("report") (ende-eval-run-report (ende-eval-batch--session) (ende-eval-batch--field "EVAL_REVIEW")
+                                       (ende-eval-batch--field "EVAL_PRICES")))
     (_ (user-error "Expected one eval operator; see the eval-* targets in Makefile"))))
 
 (defun ende-eval-batch ()
@@ -55,6 +62,8 @@ Config prints complete validated JSON (EVAL_CONFIG, or the default); plan
 prints pinned revisions and public trials; doctor prints readiness JSON.
 Build prints the local image ID.  Preflight, smoke and live print the new
 private session directory.  Only `live RUN-SCORED' starts scored trials.
+Packet and report print new or regraded JSON paths in frozen EVAL_SESSION;
+EVAL_PACKET, EVAL_REVIEW and EVAL_PRICES are optional private basenames.
 Failures, including an unready doctor, exit nonzero."
   (let ((args (prog1 command-line-args-left (setq command-line-args-left nil)))
         (coding-system-for-write 'utf-8-unix))
