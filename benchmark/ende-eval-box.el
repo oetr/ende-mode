@@ -576,16 +576,16 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
      (list "run" "--rm" "--name" name "--pull=never" "--read-only" "--read-only-tmpfs=false"
            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"
            "--tmpfs=/home/eval:rw,noexec,nosuid,nodev,size=32m,mode=0700" "--shm-size=8m"
-           "--ipc=private" "--pid=private" "--uts=private" "--user=0:0" "--cap-drop=ALL"
+           "--ipc=private" "--pid=private" "--uts=private" "--hostname=ende-eval" "--user=0:0" "--cap-drop=ALL"
            "--security-opt=no-new-privileges" "--ulimit=core=0:0" "--ulimit=nofile=1024:1024"
            "--cgroups=no-conmon" "--cgroupns=private"
            "--cpus=1" (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
            (format "--pids-limit=%d" ende-eval-box--pids) (format "--timeout=%d" (ceiling (ende-eval-box--remaining deadline)))
            "--stop-timeout=0" "--log-driver=none" "--sdnotify=ignore" "--no-healthcheck" "--image-volume=ignore"
-           "--unsetenv-all" "--http-proxy=false" "--no-hosts" "--no-hostname" "--env=PATH=/usr/bin:/bin" "--env=LC_ALL=C.UTF-8"
+           "--unsetenv-all" "--http-proxy=false" "--no-hosts" "--env=PATH=/usr/bin:/bin" "--env=LC_ALL=C.UTF-8"
            "--env=HOME=/home/eval" "--env=TMPDIR=/tmp" (if repo "--workdir=/src" "--workdir=/home/eval"))
      (if live '("--network=slirp4netns:allow_host_loopback=false" "--env=ENDE_EVAL_API_KEY")
-       '("--network=none" "--dns=none"))
+       '("--network=none"))
      (when parent (list (concat "--cgroup-parent=" parent)))
      (unless repo (list (format "--ulimit=fsize=%d:%d" ende-eval-box--state-bytes ende-eval-box--state-bytes)))
      mounts (when input (list (ende-eval-box--bind input "/input.json" nil)))

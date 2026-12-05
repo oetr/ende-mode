@@ -266,12 +266,13 @@
   (dolist (arg '("--read-only" "--pull=never" "--cpus=1" "--memory=536870912" "--memory-swap=536870912"
                  "--pids-limit=128" "--cgroupns=private" "--cap-drop=ALL" "--security-opt=no-new-privileges"
                  "--read-only-tmpfs=false" "--image-volume=ignore" "--unsetenv-all" "--log-driver=none" "--http-proxy=false"
-                 "--no-hosts" "--no-hostname" "--shm-size=8m" "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"
+                 "--no-hosts" "--uts=private" "--hostname=ende-eval" "--shm-size=8m" "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"
                  "--tmpfs=/home/eval:rw,noexec,nosuid,nodev,size=32m,mode=0700"))
     (should (member arg argv)))
-  (should-not (cl-intersection argv '("-i" "--interactive" "--privileged" "--env-host" "--network=host") :test #'equal))
+  (should-not (cl-intersection argv '("-i" "--interactive" "--privileged" "--env-host" "--network=host" "--no-hostname") :test #'equal))
   (should (equal (cadr (member "--" argv)) id))
   (should (member (if live "--network=slirp4netns:allow_host_loopback=false" "--network=none") argv))
+  (unless live (should-not (cl-find-if (lambda (s) (string-prefix-p "--dns" s)) argv)))
   (should (eq (not (null (member "--env=ENDE_EVAL_API_KEY" argv))) live)))
 
 (ert-deftest ende-eval-box-call-separates-capabilities-by-kind ()
