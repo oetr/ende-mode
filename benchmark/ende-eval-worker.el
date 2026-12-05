@@ -28,8 +28,9 @@
                 ("bash" '((command . "rg -Hn --no-heading --color=never -e fixture-color -- fixture.el")))
                 ("read_file" '((path . "fixture.el") (start_line . 2) (line_count . 1)))
                 ("line_read" '((path . "fixture.el") (start_line . 2) (end_line . 2))))))
-    `((role . "assistant") (content . "")
-      (calls . [((id . ,id) (name . ,name) (arguments . ,(ende-eval-worker--json args)))]))))
+    (when args
+      `((role . "assistant") (content . "")
+        (calls . [((id . ,id) (name . ,name) (arguments . ,(ende-eval-worker--json args)))])))))
 
 (defun ende-eval-worker--fixture-observed (message id name)
   "Does MESSAGE show the agreed fixture line at its cited location?"
@@ -49,23 +50,22 @@
                                 (cl-loop for hit across (alist-get 'matches f []) thereis
                                          (and (eql (alist-get 'line hit) 2) (equal (alist-get 'match hit) line)))))))))))))
 
+(defun ende-eval-worker--fixture-turn (menu replies)
+  "Exercise each tool in MENU once, requiring its observed line in REPLIES."
+  (cl-loop for name across menu for id = (concat "fixture-" name)
+           when (null replies) return (ende-eval-worker--fixture-call id name)
+           unless (ende-eval-worker--fixture-observed (pop replies) id name) return nil
+           finally return (and (> (length menu) 0) (null replies)
+                               '((role . "assistant") (content . "The fixture uses indigo (fixture.el:2).") (calls . [])))))
+
 (defun ende-eval-worker--scripted (request)
   (let* ((at (float-time)) (menu (alist-get 'tools request)) (history (alist-get 'messages request))
-         (search (cl-find-if (lambda (n) (seq-contains-p menu n #'equal)) '("search_project" "rg" "bash")))
-         (read (cl-find-if (lambda (n) (seq-contains-p menu n #'equal)) '("read_file" "line_read")))
          (received (cl-loop for m across history when (equal (alist-get 'role m) "tool") collect m))
          (delivered (cl-loop for m in received for id = (alist-get 'id m) for text = (alist-get 'content m) collect
                              (progn
                                (unless (and (stringp id) (stringp text)) (error "Invalid fixture tool message"))
                                `((id . ,id) (sha256 . ,(secure-hash 'sha256 (encode-coding-string text 'utf-8-unix)))))))
-         (assistant
-          (cond ((not search) nil)
-                ((null received) (ende-eval-worker--fixture-call "fixture-search" search))
-                ((not (ende-eval-worker--fixture-observed (car received) "fixture-search" search)) nil)
-                ((and read (= 1 (length received))) (ende-eval-worker--fixture-call "fixture-read" read))
-                ((if read (and (= 2 (length received)) (ende-eval-worker--fixture-observed (cadr received) "fixture-read" read))
-                   (= 1 (length received)))
-                 '((role . "assistant") (content . "The fixture uses indigo (fixture.el:2).") (calls . []))))))
+         (assistant (ende-eval-worker--fixture-turn menu received)))
     ;; These are observed inputs to a local fixture, NOT an HTTP send or
     ;; provider-reported token counts.  Keep the live recorder path separate.
     `((fixture . t) (delivery_origin . "scripted-fixture") (usage_origin . "fixture-unmetered")

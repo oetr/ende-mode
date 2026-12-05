@@ -84,6 +84,25 @@
                  (should (equal (alist-get 'id d) (alist-get 'id tool)))
                  (should (equal (alist-get 'sha256 d) (secure-hash 'sha256 (encode-coding-string (alist-get 'reply tool) 'utf-8-unix)))))))))
 
+(ert-deftest ende-eval-loop-fixture-observes-reader-only-menus-before-answering ()
+  (ert-with-temp-directory root
+    (let ((file (expand-file-name "fixture.el" root)) (invoke (apply-partially #'ende-eval-loop-test--boundary root)))
+      (with-temp-file file (insert ";; sample fixture\n(defconst fixture-color \"indigo\")\n"))
+      (dolist (menu '(["read_file"] ["line_read"] ["line_read" "read_file"]))
+        (let* ((trace (ende-eval-loop-solve ende-eval-loop-test--profile menu ende-eval-loop-test--question
+                                            (ende-eval-loop-test--limits) invoke t))
+               (tools (cl-loop for event across (alist-get 'events trace) when (equal (alist-get 'type event) "tool")
+                               collect (alist-get 'name event))))
+          (should (equal (vconcat tools) menu))
+          (should (equal (alist-get 'answer trace) "The fixture uses indigo (fixture.el:2)."))
+          (should (equal (alist-get 'status (ende-eval-judge-trial ende-eval-loop-test--task trace root ende-eval-loop-test--review))
+                         "grounded-pass"))))
+      (with-temp-file file (insert "(defconst fixture-color \"indigo\")\n;; not the cited line\n"))
+      (let ((trace (ende-eval-loop-solve ende-eval-loop-test--profile ["line_read"] ende-eval-loop-test--question
+                                         (ende-eval-loop-test--limits) invoke t)))
+        (should (equal (alist-get 'reason trace) "fixture-mismatch"))
+        (should (eq (alist-get 'answer trace) :null))))))
+
 (ert-deftest ende-eval-loop-batched-calls-private-envelopes-and-fresh-history ()
   (let* ((menu ["bash" "line_read"]) (limits (ende-eval-loop-test--limits '(calls . 2) '(rounds . 2) '(tool_bytes . 30)))
          (a (ende-eval-loop-test--call "a" "bash" "{\"command\":\"not executed\"}"))
