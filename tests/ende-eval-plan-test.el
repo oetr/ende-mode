@@ -6,6 +6,7 @@
 
 (require 'ert)
 (require 'ende-eval-plan)
+(require 'ende-eval-fixtures)
 
 (defun ende-eval-plan-test--json (object)
   (json-serialize object :null-object :null :false-object :false))
@@ -104,82 +105,37 @@
       (maphash (lambda (_ count) (should (= count 2))) positions)
       (maphash (lambda (_ count) (should (= count 2))) pairs))))
 
-(defun ende-eval-plan-test--git (root &rest args)
-  (let ((default-directory (file-name-as-directory root))
-        (process-environment '("PATH=/usr/bin:/bin" "LC_ALL=C" "GIT_CONFIG_NOSYSTEM=1" "GIT_CONFIG_GLOBAL=/dev/null"
-                               "GIT_AUTHOR_NAME=Fixture" "GIT_AUTHOR_EMAIL=f@example.invalid"
-                               "GIT_COMMITTER_NAME=Fixture" "GIT_COMMITTER_EMAIL=f@example.invalid")))
-    (with-temp-buffer
-      (unless (zerop (apply #'call-process "git" nil t nil "-c" "core.hooksPath=/dev/null" args))
-        (ert-fail (buffer-string)))
-      (string-trim-right (buffer-string)))))
-
-(defun ende-eval-plan-test--write (dir name text)
-  (let ((file (expand-file-name name dir)) (coding-system-for-write 'utf-8-unix))
-    (make-directory (file-name-directory file) t) (write-region text nil file nil 'silent)))
-
-(defun ende-eval-plan-test--fixture (function)
-  "Call FUNCTION with temporary repository, private session, config and HEAD.
-Only this synthetic repo has its own vetted source; no real checkout is
-used for either revision checking or export."
-  (let* ((tmp (make-temp-file "ende-eval-git-" t)) (root (expand-file-name "repo" tmp))
-         (session (make-temp-file (expand-file-name "session-" tmp) t)) (config (ende-eval-plan-config)))
-    (unwind-protect
-        (progn
-          (make-directory root) (ende-eval-plan-test--git root "init" "-b" "main" "--object-format=sha1")
-          (ende-eval-plan-test--git root "commit" "--allow-empty" "-m" "base")
-          (dolist (name '("lisp/fixture.el" "tests/test-%:x.el" "tests/ende-eval-worker-test.el" "tests/qa-harness-test.el"
-                          "tests/internal-grader.el" "tests/answer-key.el" "lisp/a-grading.el" "lisp/stale.elc" "lisp/nested/skip.el"
-                          "lisp/.hidden.el" "evals/answer.el" "Makefile" "Containerfile" "benchmark/unrelated.el" "notes"))
-            (ende-eval-plan-test--write root name (concat "source λ\r\n" name "\r\n")))
-          (make-symbolic-link "../evals/answer.el" (expand-file-name "lisp/link.el" root))
-          (ende-eval-plan-test--git root "add" "-A")
-          (ende-eval-plan-test--git root "update-index" "--add" "--cacheinfo"
-                                    (concat "160000," (ende-eval-plan-test--git root "rev-parse" "HEAD") ",lisp/vendor.el"))
-          (ende-eval-plan-test--git root "commit" "-m" "source")
-          (setf (alist-get 'source_revision config) (ende-eval-plan-test--git root "rev-parse" "HEAD"))
-          (ende-eval-plan-test--write root "lisp/fixture.el" "(error \"Runner must not load here\")\r\n")
-          (ende-eval-plan-test--git root "add" "--" "lisp/fixture.el")
-          (ende-eval-plan-test--git root "commit" "-m" "runner")
-          (setf (alist-get 'runner_revision config) (ende-eval-plan-test--git root "rev-parse" "HEAD"))
-          (dolist (name '("ende-eval-tools.el" "ende-eval-provider.el" "ende-eval-plan.el" "ende-eval-worker.elc"))
-            (ende-eval-plan-test--write root (concat "benchmark/" name) "(error \"Harness blob\")\n"))
-          (ende-eval-plan-test--git root "add" "--" "benchmark") (ende-eval-plan-test--git root "commit" "-m" "harness")
-          (let ((ende-eval-plan--suite-sources (list (cons "pilot-v1" (alist-get 'source_revision config)))))
-            (funcall function root session config (ende-eval-plan-test--git root "rev-parse" "HEAD"))))
-      (delete-directory tmp t))))
-
 (ert-deftest ende-eval-plan-pins-are-exact-main-commits-and-keys-match ()
-  (ende-eval-plan-test--fixture
+  (ende-eval-fixtures--call-with-repo
    (lambda (root _session config head)
      (let ((source (alist-get 'source_revision config)) (runner (alist-get 'runner_revision config)))
        (should (equal (ende-eval-plan-revisions root config) `((runner_revision . ,runner) (source_revision . ,source)
                                                               (harness_revision . ,head))))
-       (ende-eval-plan-test--git root "tag" "-a" "tagged" runner "-m" "annotated")
+       (ende-eval-fixtures--git root "tag" "-a" "tagged" runner "-m" "annotated")
        (dolist (bad (list "HEAD" "main" "tagged" (substring runner 0 7) (make-string 40 ?f) (upcase runner)
-                          (ende-eval-plan-test--git root "rev-parse" "refs/tags/tagged")
-                          (ende-eval-plan-test--git root "rev-parse" ":lisp/fixture.el")
-                          (ende-eval-plan-test--git root "commit-tree" "HEAD^{tree}" "-m" "off main")))
+                          (ende-eval-fixtures--git root "rev-parse" "refs/tags/tagged")
+                          (ende-eval-fixtures--git root "rev-parse" ":lisp/fixture.el")
+                          (ende-eval-fixtures--git root "commit-tree" "HEAD^{tree}" "-m" "off main")))
          (setf (alist-get 'runner_revision config) bad)
          (should-error (ende-eval-plan-revisions root config)))
        (setf (alist-get 'runner_revision config) runner (alist-get 'source_revision config) head)
        (should-error (ende-eval-plan-revisions root config))
        (should-error (ende-eval-plan-schedule config ende-eval-plan-test--tasks))
-       (should (equal head (ende-eval-plan-test--git root "rev-parse" "HEAD")))))))
+       (should (equal head (ende-eval-fixtures--git root "rev-parse" "HEAD")))))))
 
 (defun ende-eval-plan-test--names (dir)
   (sort (mapcar (lambda (f) (file-relative-name f dir)) (directory-files-recursively dir ".")) #'string<))
 
 (ert-deftest ende-eval-plan-exports-isolated-frozen-blobs-not-checkouts ()
-  (ende-eval-plan-test--fixture
+  (ende-eval-fixtures--call-with-repo
    (lambda (root session config head)
      (dolist (file '("lisp/fixture.el" "tests/test-%:x.el" "lisp/untracked.el" "benchmark/ende-eval-worker.el" "notes"))
-       (ende-eval-plan-test--write root file "changed in worktree"))
+       (ende-eval-fixtures--write-text root file "changed in worktree"))
      (let ((revisions (ende-eval-plan-revisions root config)))
        (should (equal (alist-get 'harness_revision revisions) head))
-       (ende-eval-plan-test--write root "benchmark/ende-eval-tools.el" "changed harness")
+       (ende-eval-fixtures--write-text root "benchmark/ende-eval-tools.el" "changed harness")
        (should-error (ende-eval-plan-revisions root config))
-       (ende-eval-plan-test--git root "add" "--" "benchmark") (ende-eval-plan-test--git root "commit" "-m" "new harness")
+       (ende-eval-fixtures--git root "add" "--" "benchmark") (ende-eval-fixtures--git root "commit" "-m" "new harness")
        (let* ((exports (ende-eval-plan-export root config revisions session)) (runner (alist-get 'runner exports))
               (harness (alist-get 'harness exports)) (source (alist-get 'source exports)))
          (should (equal exports (mapcar (lambda (r) (cons r (expand-file-name (symbol-name r) session))) '(runner harness source))))
@@ -199,23 +155,23 @@ used for either revision checking or export."
                         '("ende-eval-provider.el" "ende-eval-tools.el" "ende-eval-worker.el"))))))))
 
 (ert-deftest ende-eval-plan-dirty-gate-covers-staged-and-unstaged-machinery-only ()
-  (ende-eval-plan-test--fixture
+  (ende-eval-fixtures--call-with-repo
    (lambda (root _session config _head)
-     (ende-eval-plan-test--write root "benchmark/unrelated.el" "edited")
-     (ende-eval-plan-test--git root "add" "--" "benchmark/unrelated.el")
+     (ende-eval-fixtures--write-text root "benchmark/unrelated.el" "edited")
+     (ende-eval-fixtures--git root "add" "--" "benchmark/unrelated.el")
      (dolist (file '("Makefile" "Containerfile"))
-       (ende-eval-plan-test--write root file "modified recipe")
+       (ende-eval-fixtures--write-text root file "modified recipe")
        (should-error (ende-eval-plan-revisions root config))
-       (ende-eval-plan-test--git root "add" "--" file)
-       (ende-eval-plan-test--write root file (concat "source λ\r\n" file "\r\n"))
+       (ende-eval-fixtures--git root "add" "--" file)
+       (ende-eval-fixtures--write-text root file (concat "source λ\r\n" file "\r\n"))
        (should-error (ende-eval-plan-revisions root config))
-       (ende-eval-plan-test--git root "add" "--" file)
+       (ende-eval-fixtures--git root "add" "--" file)
        (should (ende-eval-plan-revisions root config)))
      (delete-file (expand-file-name "evals/answer.el" root))
      (should-error (ende-eval-plan-revisions root config)))))
 
 (ert-deftest ende-eval-plan-export-rejects-overlap-stale-destinations-and-oversize-blobs ()
-  (ende-eval-plan-test--fixture
+  (ende-eval-fixtures--call-with-repo
    (lambda (root session config _head)
      (let ((revisions (ende-eval-plan-revisions root config)))
        (should-error (ende-eval-plan-export root config revisions (make-temp-file (expand-file-name "inside-" root) t)))
@@ -227,9 +183,9 @@ used for either revision checking or export."
        (let ((forged (copy-tree revisions)))
          (setf (alist-get 'source_revision forged) (alist-get 'runner_revision config))
          (should-error (ende-eval-plan-export root config forged session))))
-     (ende-eval-plan-test--write root "lisp/oversize.el" (make-string (1+ (* 2 1024 1024)) ?x))
-     (ende-eval-plan-test--git root "add" "--" "lisp/oversize.el") (ende-eval-plan-test--git root "commit" "-m" "oversize")
-     (setf (alist-get 'runner_revision config) (ende-eval-plan-test--git root "rev-parse" "HEAD"))
+     (ende-eval-fixtures--write-text root "lisp/oversize.el" (make-string (1+ (* 2 1024 1024)) ?x))
+     (ende-eval-fixtures--git root "add" "--" "lisp/oversize.el") (ende-eval-fixtures--git root "commit" "-m" "oversize")
+     (setf (alist-get 'runner_revision config) (ende-eval-fixtures--git root "rev-parse" "HEAD"))
      (should-error (ende-eval-plan-export root config (ende-eval-plan-revisions root config) session))
      (should-not (directory-files session nil directory-files-no-dot-files-regexp)))))
 

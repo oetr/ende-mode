@@ -5,8 +5,8 @@
 (require 'ert)
 (add-to-list 'load-path (expand-file-name "../benchmark" (file-name-directory (or load-file-name buffer-file-name))))
 (require 'ende-eval-run)
-(require 'ende-eval-session-test)
-(require 'ende-eval-loop-test)
+(require 'ende-eval-fixtures)
+(require 'ende-eval-provider)
 
 (defvar ende-eval-run-test--key-function nil)
 
@@ -15,7 +15,7 @@
   ;; local image and every execution boundary; there is no fallback launch.
   (unless (ignore-errors (ende-eval-box--verify-ram "/mnt/ramdisk" "/mnt/ramdisk/run-ert"))
     (ert-skip "No verified writable /mnt/ramdisk"))
-  (ende-eval-session-test--store (config revisions box)
+  (ende-eval-fixtures--with-store (config revisions box)
     (should (file-in-directory-p (alist-get 'ram config) "/mnt/ramdisk"))
     (setf (alist-get 'repetitions config) 1
           (alist-get 'profiles config)
@@ -27,14 +27,14 @@
       (cl-letf (((symbol-function 'ende-eval-plan-revisions)
                  (lambda (root _plan) (should (equal root "/test-worktree")) (setq phase 'pins) revisions))
                 ((symbol-function 'ende-eval-pilot-for-revision)
-                 (lambda (sha) (should (equal sha ende-eval-pilot-source-revision)) ende-eval-session-test--tasks))
+                 (lambda (sha) (should (equal sha ende-eval-pilot-source-revision)) ende-eval-fixtures--tasks))
                 ((symbol-function 'ende-eval-box-open)
                  (lambda (ram image) (should (eq phase 'pins)) (should (equal ram (alist-get 'ram config)))
                    (should (equal image (alist-get 'image config))) (setq phase 'box) box))
                 ((symbol-function 'ende-eval-box-image-id)
-                 (lambda (b) (should (eq b box)) (should (eq phase 'box)) (setq phase 'image) ende-eval-session-test--image))
+                 (lambda (b) (should (eq b box)) (should (eq phase 'box)) (setq phase 'image) ende-eval-fixtures--image))
                 ((symbol-function 'ende-eval-plan-export)
-                 (lambda (&rest args) (should (eq phase 'image)) (setq phase 'export) (apply #'ende-eval-session-test--export args)))
+                 (lambda (&rest args) (should (eq phase 'image)) (setq phase 'export) (apply #'ende-eval-fixtures--export args)))
                 ((symbol-function 'getenv)
                  (lambda (name &optional frame)
                    (if (string-suffix-p "_KEY" name) (funcall (or ende-eval-run-test--key-function deny) name)
@@ -272,7 +272,7 @@
                (lambda (argv _cwd _seconds callback _register)
                  (should (equal (car argv) "/simulated/rg")) (should (member "--regexp=fixture-color" argv))
                  (funcall callback '(:exit_code 0 :stdout "fixture.el\0002:(defconst fixture-color \"indigo\")\n") nil))))
-      (ende-eval-loop-test--boundary source kind request seconds bytes))))
+      (ende-eval-fixtures--boundary source kind request seconds bytes))))
 
 (ert-deftest ende-eval-run-smoke-freezes-all-menus-and-regrades-only-fixture-evidence ()
   (ende-eval-run-test--store

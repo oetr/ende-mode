@@ -8,6 +8,7 @@
 (require 'ende-eval-worker)
 (require 'ende-eval-provider)
 (require 'ende-eval-judge)
+(require 'ende-eval-fixtures)
 
 (defconst ende-eval-loop-test--profile
   '((id . "private-label") (provider . "openai") (model . "gpt-5") (api . "openai-responses")
@@ -40,22 +41,12 @@
   (json-parse-string (json-serialize value :null-object :null :false-object :false)
                      :object-type 'alist :array-type 'array :null-object :null :false-object :false))
 
-(defun ende-eval-loop-test--boundary (root kind request seconds bytes)
-  ;; Use the real box codecs, never its launch path.  No live or shell kind
-  ;; can accidentally enter a real worker during these tests.
-  (unless (memq kind '(scripted tool)) (ert-fail "Unexpected live/shell dispatch"))
-  (let* ((json (ende-eval-box--request kind request seconds bytes nil))
-         (received (json-parse-string json :object-type 'alist :null-object :null :false-object :false))
-         (reply (ende-eval-worker-step received root)))
-    (ende-eval-box--json-reply kind (encode-coding-string (json-serialize reply :null-object :null :false-object :false) 'utf-8-unix)
-                               bytes nil)))
-
 (ert-deftest ende-eval-loop-native-solve-requires-delivered-evidence-for-a-pass ()
   (ert-with-temp-directory root
     (with-temp-file (expand-file-name "fixture.el" root) (insert ";; sample fixture\n(defconst fixture-color \"indigo\")\n"))
     (let* (sent snapshots (ende-eval-loop-journal-function (lambda (snapshot) (push snapshot snapshots)))
           (invoke (lambda (kind req seconds bytes)
-                    (push (cons kind req) sent) (ende-eval-loop-test--boundary root kind req seconds bytes)))
+                    (push (cons kind req) sent) (ende-eval-fixtures--boundary root kind req seconds bytes)))
           (menu ["search_project" "read_file"]) (limits (ende-eval-loop-test--limits)) trace)
       (unwind-protect
           (cl-letf (((symbol-function 'ende-eval-provider-step) (lambda (&rest _) (ert-fail "Fixture called the provider"))))
@@ -86,7 +77,7 @@
 
 (ert-deftest ende-eval-loop-fixture-observes-reader-only-menus-before-answering ()
   (ert-with-temp-directory root
-    (let ((file (expand-file-name "fixture.el" root)) (invoke (apply-partially #'ende-eval-loop-test--boundary root)))
+    (let ((file (expand-file-name "fixture.el" root)) (invoke (apply-partially #'ende-eval-fixtures--boundary root)))
       (with-temp-file file (insert ";; sample fixture\n(defconst fixture-color \"indigo\")\n"))
       (dolist (menu '(["read_file"] ["line_read"] ["line_read" "read_file"]))
         (let* ((trace (ende-eval-loop-solve ende-eval-loop-test--profile menu ende-eval-loop-test--question

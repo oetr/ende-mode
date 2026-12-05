@@ -6,8 +6,7 @@
 
 (require 'ert)
 (require 'ende-eval-batch)
-(require 'ende-eval-plan-test)
-(require 'ende-eval-session-test)
+(require 'ende-eval-fixtures)
 
 (ert-deftest ende-eval-batch-preview-uses-the-requested-config-and-only-public-tasks ()
   (let* ((config (ende-eval-plan-config)) (file (make-temp-file "ende eval '$-" nil ".json"))
@@ -51,7 +50,7 @@
                      '((status . "error") (code . "cgroup") (message . "Not delegated") (manager . "systemd")))))))
 
 (ert-deftest ende-eval-batch-build-requires-clean-tracked-recipe-before-opening-box ()
-  (ende-eval-plan-test--fixture
+  (ende-eval-fixtures--call-with-repo
    (lambda (root _session config _head)
      (let ((default-directory (file-name-as-directory root)) opened)
        (cl-letf (((symbol-function 'ende-eval-batch--config) (lambda () config))
@@ -63,12 +62,12 @@
          (should (equal (ende-eval-batch--dispatch '("build")) "image-id"))
          (should (equal opened (list (alist-get 'ram config) (alist-get 'image config))))
          (setq opened nil)
-         (ende-eval-plan-test--write root "Makefile" "edited launcher")
+         (ende-eval-fixtures--write-text root "Makefile" "edited launcher")
          (should-error (ende-eval-batch--dispatch '("build")))
          (should-not opened)
-         (ende-eval-plan-test--git root "add" "Makefile")
-         (ende-eval-plan-test--git root "rm" "--cached" "Containerfile")
-         (ende-eval-plan-test--git root "commit" "-m" "untrack recipe")
+         (ende-eval-fixtures--git root "add" "Makefile")
+         (ende-eval-fixtures--git root "rm" "--cached" "Containerfile")
+         (ende-eval-fixtures--git root "commit" "-m" "untrack recipe")
          (should-error (ende-eval-batch--dispatch '("build")))
          (should-not opened))))))
 
@@ -100,10 +99,10 @@
 (ert-deftest ende-eval-batch-offline-operators-reopen-only-the-frozen-session ()
   (unless (ignore-errors (ende-eval-box--verify-ram "/mnt/ramdisk" "/mnt/ramdisk/batch-ert"))
     (ert-skip "No verified writable /mnt/ramdisk"))
-  (ende-eval-session-test--store (config revisions box)
+  (ende-eval-fixtures--with-store (config revisions box)
     (setf (alist-get 'repetitions config) 1 (alist-get 'active_workflows config) ["native"]
           (alist-get 'profiles config) (vector (aref (alist-get 'profiles config) 0)))
-    (let* ((session (ende-eval-session-test--create config revisions box "fixture")) (default-directory session)
+    (let* ((session (ende-eval-fixtures--create-session config revisions box "fixture")) (default-directory session)
            (process-environment (list (concat "EVAL_SESSION=" session) "EVAL_PACKET=review-copy.json" "EVAL_PRICES=rates.json"))
            (prices [((profile . "openai-low") (date . "2025-01-02") (cache_policy . "flat") (usd_per_million (input . 2) (output . 3)))])
            (getenv (symbol-function 'getenv))
