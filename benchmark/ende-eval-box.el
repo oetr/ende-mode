@@ -18,9 +18,16 @@
 
 (define-error 'ende-eval-box-error "Eval isolation error")
 
+(defcustom ende-eval-box-podman-program nil
+  "Absolute symlink-free path to the operator's trusted local Podman.
+Nil searches trusted absolute directories in `exec-path' and PATH.  This
+search path is never passed to Podman or its helpers."
+  :type '(choice (const :tag "Search the operator's path" nil) file)
+  :risky t :group 'ende)
+
 (cl-defstruct (ende-eval-box (:constructor ende-eval-box--create)
                              (:conc-name ende-eval-box--))
-  ram root mount-id image-name id blocked)
+  ram root mount-id program image-name id blocked)
 
 (defconst ende-eval-box--memory (* 512 1024 1024))
 (defconst ende-eval-box--pids 128)
@@ -52,6 +59,45 @@
   (unless (and (equal path (expand-file-name path)) (equal path (file-truename path)))
     (ende-eval-box--fail 'path "Symlinks and path traversal are not allowed"))
   path)
+
+(defun ende-eval-box--trusted-dirs-p (dir)
+  "Whether DIR and all ancestors are real, root/operator-owned, unshared dirs."
+  (catch 'unsafe
+    (while dir
+      (let ((attrs (file-attributes dir 'integer)))
+        (unless (and (eq t (file-attribute-type attrs))
+                     (member (file-attribute-user-id attrs) (list 0 (user-uid)))
+                     (zerop (logand (file-modes dir 'nofollow) #o022)))
+          (throw 'unsafe nil)))
+      (setq dir (unless (equal dir "/") (directory-file-name (file-name-directory dir)))))
+    t))
+
+(defun ende-eval-box--trusted-program-p (path box)
+  (condition-case nil
+      (and (equal path (ende-eval-box--path path))
+           (not (ende-eval-box--below path (ende-eval-box--root box)))
+           (not (file-remote-p default-directory))
+           (let* ((dir (file-name-directory path)) (cwd (file-truename default-directory))
+                  (checkout (locate-dominating-file cwd ".git"))
+                  (attrs (file-attributes path 'integer)))
+             (and attrs (eq (aref (file-attribute-modes attrs) 0) ?-)
+                  (= (file-attribute-link-number attrs) 1) (file-executable-p path)
+                  (member (file-attribute-user-id attrs) (list 0 (user-uid)))
+                  (zerop (logand (file-modes path 'nofollow) #o6022))
+                  (not (equal dir (file-name-as-directory cwd)))
+                  (not (and checkout (ende-eval-box--below path (expand-file-name checkout))))
+                  (ende-eval-box--trusted-dirs-p (directory-file-name dir)))))
+    ((ende-eval-box-error file-error) nil)))
+
+(defun ende-eval-box--resolve-program (box)
+  (let ((path (if ende-eval-box-podman-program
+                  (and (ende-eval-box--trusted-program-p ende-eval-box-podman-program box)
+                       ende-eval-box-podman-program)
+                (cl-loop for dir in (delete-dups (append exec-path (split-string (or (getenv "PATH") "") ":" t)))
+                         thereis (and (stringp dir) (string-prefix-p "/" dir)
+                                      (let ((candidate (concat (file-name-as-directory dir) "podman")))
+                                        (and (ende-eval-box--trusted-program-p candidate box) candidate)))))))
+    (or path (ende-eval-box--fail 'prerequisite "Set ende-eval-box-podman-program to a trusted local executable"))))
 
 (defun ende-eval-box--read (path)
   (condition-case nil
@@ -142,6 +188,7 @@
     (when (and (ende-eval-box--mount-id box) (not (equal id (ende-eval-box--mount-id box))))
       (ende-eval-box--fail 'ram "RAM mount changed; reopen the eval box"))
     (setf (ende-eval-box--mount-id box) id)
+    (when create (setf (ende-eval-box--program box) (ende-eval-box--resolve-program box)))
     (ende-eval-box--private-dir root create)
     (dolist (dir ende-eval-box--dirs)
       (ende-eval-box--private-dir (expand-file-name dir root) create))
@@ -233,13 +280,14 @@ process group; its caller also owns teardown of the named container."
 
 (defun ende-eval-box--podman (box args deadline out-limit &optional key)
   (ende-eval-box--storage box)
-  (let* ((root (ende-eval-box--root box)) (exec-path '("/usr/bin" "/bin"))
-         (exe (or (executable-find "podman") (ende-eval-box--fail 'prerequisite "Install local rootless Podman")))
+  (let* ((root (ende-eval-box--root box)) (exe (ende-eval-box--program box))
          (env (ende-eval-box--environment box))
          (argv (append (list exe "--remote=false" "--log-level=error" "--cgroup-manager=cgroupfs"
                              "--storage-driver=overlay" "--events-backend=none"
                              "--root" (expand-file-name "graph" root) "--runroot" (expand-file-name "run" root)
                              "--tmpdir" (expand-file-name "libpod" root) "--hooks-dir" (expand-file-name "hooks" root)) args)))
+    (unless (ende-eval-box--trusted-program-p exe box)
+      (ende-eval-box--fail 'prerequisite "The selected Podman executable is no longer trusted"))
     (condition-case nil
         (ende-eval-box--exec argv root (if key (cons (concat "ENDE_EVAL_API_KEY=" key) env) env)
                              deadline out-limit ende-eval-box--stderr-bytes)
