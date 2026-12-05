@@ -18,10 +18,16 @@
 (defvar ende-eval-run-last-session nil
   "Most recently frozen private session directory, including on interruption.")
 
+(defconst ende-eval-run--fixture-task
+  '((id . "fixture-color") (family . "lookup") (prompt . "What color does fixture-color specify? Cite its definition.")
+    (facts . [((id . "color") (claim . "The fixture uses indigo.")
+               (proofs . [[((path . "fixture.el") (start . 2) (end . 2))]]))])))
+
 (defun ende-eval-run--new (root config mode function)
   (ende-eval-plan--validate config)
   (let* ((revisions (ende-eval-plan-revisions root config))
-         (tasks (ende-eval-pilot-for-revision (alist-get 'source_revision revisions)))
+         (tasks (if (equal mode "fixture") (vector ende-eval-run--fixture-task)
+                  (ende-eval-pilot-for-revision (alist-get 'source_revision revisions))))
          (box (ende-eval-box-open (alist-get 'ram config) (alist-get 'image config)))
          (image (ende-eval-box-image-id box))
          (session (ende-eval-session-create root config revisions box image mode tasks)))
@@ -182,6 +188,60 @@ costs remain unknown.  No model request or Podman inspection is made."
                                          (when review-name (ende-eval-session-read session review-name))
                                          (when prices-name (ende-eval-session-read session prices-name)))))
     (ende-eval-session-write session "report.json" report)))
+
+(defun ende-eval-run--fixture-review (packet)
+  "Review only the exact scripted answer and fixture rubric in blind PACKET.
+Omit any other item: its answer remains pending, not an automatic pass."
+  (let* ((task ende-eval-run--fixture-task) (key (aref (alist-get 'facts task) 0))
+         (vote `((contradiction . :false)
+                 (facts . [(,@key (correct . t) (entailed . t) (citations . ,(aref (alist-get 'proofs key) 0)))]))))
+    `((version . 1)
+      (items . ,(vconcat
+                 (cl-loop for item across (alist-get 'items packet) for facts = (alist-get 'facts item)
+                          when (and (equal (alist-get 'prompt item) (alist-get 'prompt task))
+                                    (equal (alist-get 'answer item) "The fixture uses indigo (fixture.el:2).")
+                                    (= (length facts) 1)
+                                    (ende-eval-report--equal key (ende-eval-report--select (aref facts 0) '(id claim proofs))))
+                          collect (append (ende-eval-report--select item '(id prompt answer)) vote)))))))
+
+(defun ende-eval-run--fixture-card-p (arm card)
+  "Does CARD count ARM only as a scheduled fixture?"
+  (let ((rounds (alist-get 'rounds (alist-get 'resources card))))
+    (and (equal arm (alist-get 'workflow card)) (eql (alist-get 'scheduled card) 1) (eql (alist-get 'fixture card) 1)
+         (cl-every (lambda (field) (eql (alist-get field card) 0))
+                   '(attempted not_attempted attempt_unknown passed failed timeout unknown pending_review excluded))
+         ;; Resource aggregation has its own nonfixture attempt filter.
+         (eql (alist-get 'known rounds) 0) (eql (alist-get 'unknown rounds) 0))))
+
+(defun ende-eval-run--smoke (session manifest box)
+  (let ((rows (append (alist-get 'schedule manifest) nil)) (review-name "fixture-review.json"))
+    (ende-eval-run--solve-rows session manifest box rows)
+    (ende-eval-run-packet session)
+    (ende-eval-session-write session review-name (ende-eval-run--fixture-review (ende-eval-session-read session "packet.json")) t)
+    (ende-eval-run-report session review-name)
+    (let* ((report (ende-eval-session-read session "report.json")) (trials (alist-get 'trials report))
+           (cards (alist-get 'scorecards report)) (arms (alist-get 'active_workflows (alist-get 'config manifest))))
+      (unless (and (equal (alist-get 'mode report) "fixture")
+                   (= (length arms) (length rows) (length trials) (length cards))
+                   (cl-every (lambda (row trial) (and (equal (alist-get 'id row) (alist-get 'id trial))
+                                                      (equal (alist-get 'outcome trial) "fixture")
+                                                      (equal (alist-get 'verdict trial) "grounded-pass"))) rows trials)
+                   (cl-every #'ende-eval-run--fixture-card-p arms cards))
+        (error "Fixture smoke failed; inspect %s/report.json" session)))))
+
+(defun ende-eval-run-smoke (root config)
+  "Freeze a fresh, unscored fixture session for checkout ROOT and CONFIG.
+Use the first profile and exercise every defined workflow once with a
+scripted solver, never preflight, credentials or a provider.  Save the
+blank packet.json, separate fixture-review.json and graded report.json.
+Return the session only if every arm has a grounded fixture pass and no
+scored attempts or passes.  On failure see `ende-eval-run-last-session'."
+  ;; Check even the profiles, repetitions and active selection smoke won't use.
+  (let ((plan (copy-tree (ende-eval-plan--validate config) t)))
+    (setf (alist-get 'profiles plan) (vector (aref (alist-get 'profiles plan) 0))
+          (alist-get 'active_workflows plan) (cl-map 'vector (lambda (w) (alist-get 'id w)) (alist-get 'workflows plan))
+          (alist-get 'repetitions plan) 1)
+    (ende-eval-run--new root plan "fixture" #'ende-eval-run--smoke)))
 
 (provide 'ende-eval-run)
 ;;; ende-eval-run.el ends here
