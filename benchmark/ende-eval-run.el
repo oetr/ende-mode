@@ -162,5 +162,26 @@ directory; on interruption consult `ende-eval-run-last-session'."
   (unless (equal confirmation "RUN-SCORED") (user-error "Live evaluation requires the literal RUN-SCORED"))
   (ende-eval-run--new root config "live" #'ende-eval-run--live))
 
+(defun ende-eval-run-packet (session &optional name)
+  "Write the blind review packet from SESSION to a new NAME (packet.json).
+Return its path.  Never overwrite votes.  Use a different basename to
+regenerate a packet after an interruption.  No runtime or key is needed."
+  (let* ((manifest (ende-eval-session-manifest session)) (tasks (ende-eval-session-tasks session manifest))
+         (packet (ende-eval-report-packet manifest tasks (apply-partially #'ende-eval-session-trace session))))
+    (ende-eval-session-write session (or name "packet.json") packet t)))
+
+(defun ende-eval-run-report (session &optional review-name prices-name)
+  "Regrade SESSION offline and return the path to its report.json.
+Optional REVIEW-NAME and PRICES-NAME are private JSON basenames in the
+same session.  Without votes, answers remain pending; without prices,
+costs remain unknown.  No model request or Podman inspection is made."
+  (when (member "report.json" (list review-name prices-name)) (user-error "report.json is reserved for output"))
+  (let* ((manifest (ende-eval-session-manifest session)) (tasks (ende-eval-session-tasks session manifest))
+         (source (ende-eval-session-source session manifest))
+         (report (ende-eval-report-score manifest tasks source (apply-partially #'ende-eval-session-trace session)
+                                         (when review-name (ende-eval-session-read session review-name))
+                                         (when prices-name (ende-eval-session-read session prices-name)))))
+    (ende-eval-session-write session "report.json" report)))
+
 (provide 'ende-eval-run)
 ;;; ende-eval-run.el ends here

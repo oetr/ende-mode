@@ -272,10 +272,11 @@ Choose only a fixed sibling of the runner/harness, never a stored path."
   (ende-eval-session--stamp session)
   (expand-file-name name session))
 
-(defun ende-eval-session-write (session name data)
-  "Atomically replace top-level JSON artifact NAME with DATA; return its path."
+(defun ende-eval-session-write (session name data &optional new)
+  "Atomically write top-level JSON artifact NAME with DATA; return its path.
+If NEW is non-nil, refuse to replace an existing file."
   (ende-eval-session--publish (ende-eval-session--artifact session name)
-                              (ende-eval-session--encode data ende-eval-session--artifact-bytes) t))
+                              (ende-eval-session--encode data ende-eval-session--artifact-bytes) (not new)))
 
 (defun ende-eval-session-read (session name)
   "Read top-level JSON artifact NAME in SESSION; signal if missing or invalid."
