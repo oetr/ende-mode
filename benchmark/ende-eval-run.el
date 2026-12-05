@@ -11,6 +11,7 @@
 
 (require 'cl-lib)
 (require 'ende-eval-pilot)
+(require 'ende-eval-loop)
 (require 'ende-eval-session)
 (require 'ende-eval-report)
 
@@ -90,6 +91,76 @@ Return the session directory.  Its preflight.json records observations,
 not service availability.  Unsupported settings do not start solves;
 protocol, isolation and persistence failures stop the command."
   (ende-eval-run--new root config "preflight" #'ende-eval-run--preflights))
+
+(defun ende-eval-run--eligible (session manifest index)
+  "Record all known exclusions, even if a later solve never starts."
+  (let (ready)
+    (cl-loop for row across (alist-get 'schedule manifest)
+             for probe = (gethash (cons (alist-get 'profile row) (alist-get 'workflow row)) index) do
+             (pcase (alist-get 'status probe)
+               ("ready" (push row ready))
+               ("unsupported"
+                (ende-eval-session-save-trace
+                 session (alist-get 'id row)
+                 `((status . "excluded") (reason . ,(alist-get 'reason probe)) (attempted . :false) (fixture . :false)
+                   (started . :null) (finished . ,(float-time)) (answer . :null) (rounds . 0) (calls . 0) (pending . :null) (events . []))))
+               (_ (error "Missing completed preflight"))))
+    (nreverse ready)))
+
+(defun ende-eval-run--keys (rows profiles)
+  "Resolve just the credential variables required by ready live ROWS."
+  (let ((keys (make-hash-table :test #'equal)) needed missing)
+    (dolist (row rows)
+      (cl-pushnew (alist-get 'key_env (ende-eval-run--by-id profiles (alist-get 'profile row))) needed :test #'equal))
+    (dolist (name (nreverse needed))
+      (let ((key (getenv name)))
+        (if (and (stringp key) (<= 1 (string-bytes key) 16384) (not (string-match-p "[[:cntrl:]]" key)))
+            (puthash name key keys)
+          (push name missing))))
+    (when missing (user-error "Set valid single-line API keys in: %s" (string-join (nreverse missing) ", ")))
+    keys))
+
+(defun ende-eval-run--invoker (box runner harness source state solver key)
+  (lambda (kind request seconds bytes)
+    (cond ((eq kind 'bash) (ende-eval-box-call box kind nil nil source nil request seconds bytes))
+          ((eq kind 'tool) (ende-eval-box-call box kind runner harness source nil request seconds bytes))
+          ((eq kind solver) (ende-eval-box-call box kind runner harness nil (and (eq kind 'round) state) request seconds bytes key))
+          (t (error "Unexpected worker kind for session")))))
+
+(defun ende-eval-run--solve-rows (session manifest box rows &optional keys)
+  (let* ((config (alist-get 'config manifest)) (tasks (ende-eval-session-tasks session manifest))
+         (source (ende-eval-session-source session manifest)) (runner (expand-file-name "runner" session))
+         (harness (expand-file-name "harness" session)) (mode (alist-get 'mode manifest)) (fixture (equal mode "fixture")))
+    (unless (or (and fixture (null keys)) (and (equal mode "live") (hash-table-p keys))) (error "Invalid solve mode"))
+    (dolist (row rows)
+      (let* ((id (alist-get 'id row)) (profile (ende-eval-run--by-id (alist-get 'profiles config) (alist-get 'profile row)))
+             (workflow (ende-eval-run--by-id (alist-get 'workflows config) (alist-get 'workflow row)))
+             (prompt (alist-get 'prompt (ende-eval-run--by-id tasks (alist-get 'task row))))
+             (key (unless fixture (or (gethash (alist-get 'key_env profile) keys) (error "No checked live credential"))))
+             (state (ende-eval-session-state session id))
+             (invoke (ende-eval-run--invoker box runner harness source state (if fixture 'scripted 'round) key))
+             (ende-eval-loop-journal-function (apply-partially #'ende-eval-session-save-trace session id))
+             (trace (ende-eval-loop-solve profile (alist-get 'tools workflow) prompt (alist-get 'limits config) invoke fixture)))
+        (let ((inhibit-quit t)) (ende-eval-session-save-trace session id trace))
+        ;; The loop returns even on C-g, failed journal callbacks and box
+        ;; teardown errors.  A final record is not permission to continue.
+        (when (equal (alist-get 'status trace) "cancelled") (signal 'quit nil))
+        (when (or (ende-eval-box--blocked box) (member (alist-get 'reason trace) '("journal-error" "box-cleanup" "supervisor-error")))
+          (error "Stopped evaluation; inspect private session %s" session))))))
+
+(defun ende-eval-run--live (session manifest box)
+  (let* ((index (ende-eval-run--preflights session manifest box)) (rows (ende-eval-run--eligible session manifest index)))
+    (when rows
+      (ende-eval-run--solve-rows session manifest box rows (ende-eval-run--keys rows (alist-get 'profiles (alist-get 'config manifest)))))))
+
+(defun ende-eval-run-live (root config confirmation)
+  "Start one fresh, sequential scored session in checkout ROOT for CONFIG.
+Require literal CONFIRMATION \"RUN-SCORED\" before any preparation.  Finish
+all offline preflights and check ready profiles' credentials before starting
+solves.  Never resume a previous session or retry a trial.  Return the new
+directory; on interruption consult `ende-eval-run-last-session'."
+  (unless (equal confirmation "RUN-SCORED") (user-error "Live evaluation requires the literal RUN-SCORED"))
+  (ende-eval-run--new root config "live" #'ende-eval-run--live))
 
 (provide 'ende-eval-run)
 ;;; ende-eval-run.el ends here
