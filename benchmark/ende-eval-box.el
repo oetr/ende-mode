@@ -27,7 +27,7 @@ search path is never passed to Podman or its helpers."
 
 (cl-defstruct (ende-eval-box (:constructor ende-eval-box--create)
                              (:conc-name ende-eval-box--))
-  ram root mount-id program image-name id blocked)
+  ram root mount-id program manager parent image-name id blocked)
 
 (defconst ende-eval-box--memory (* 512 1024 1024))
 (defconst ende-eval-box--pids 128)
@@ -37,7 +37,7 @@ search path is never passed to Podman or its helpers."
 (defconst ende-eval-box--max-seconds 3600)
 (defconst ende-eval-box--cleanup-seconds 10)
 (defconst ende-eval-box--dirs
-  '("graph" "run" "tmp" "libpod" "runtime" "hooks" "certs" "io" "sessions" "home"
+  '("graph" "run" "tmp" "libpod" "hooks" "certs" "io" "sessions" "home"
     "home/.config" "home/.config/containers" "home/.cache" "home/.local" "home/.local/share" "home/.local/state"))
 (defconst ende-eval-box--worker-files
   '("ende-eval-worker.el" "ende-eval-provider.el" "ende-eval-tools.el"))
@@ -163,59 +163,141 @@ search path is never passed to Podman or its helpers."
     (nth 1 mount)))
 
 (defun ende-eval-box--private-dir (path create)
-  (when (and create (not (file-exists-p path)) (not (file-symlink-p path)))
+  (when (and (eq create t) (not (file-exists-p path)) (not (file-symlink-p path)))
     (with-file-modes #o700 (make-directory path)))
   (let ((attrs (file-attributes path 'integer)))
-    (unless (and (eq t (file-attribute-type attrs)) (= (file-attribute-user-id attrs) (user-uid))
-                 (= (file-modes path 'nofollow) #o700))
+    (unless (or (and (eq create 'doctor) (null attrs))
+                (and (eq t (file-attribute-type attrs)) (= (file-attribute-user-id attrs) (user-uid))
+                     (= (file-modes path 'nofollow) #o700)))
       (ende-eval-box--fail 'path "Private directories must be real, user-owned and mode 0700"))))
 
 (defun ende-eval-box--config-file (path content create)
-  (when (and create (not (file-exists-p path)) (not (file-symlink-p path)))
+  (when (and (eq create t) (not (file-exists-p path)) (not (file-symlink-p path)))
     (with-file-modes #o600
       (let ((coding-system-for-write 'utf-8-unix))
         (write-region content nil path nil 'silent nil 'excl))))
   (let ((attrs (file-attributes path 'integer)))
-    (unless (and attrs (not (file-attribute-type attrs)) (file-regular-p path)
-                 (= (file-attribute-link-number attrs) 1) (= (file-attribute-user-id attrs) (user-uid))
-                 (= (file-modes path) #o600) (= (file-attribute-size attrs) (string-bytes content))
-                 (equal (ende-eval-box--read path) (encode-coding-string content 'utf-8-unix)))
+    (unless (or (and (eq create 'doctor) (null attrs))
+                (and attrs (not (file-attribute-type attrs)) (file-regular-p path)
+                     (= (file-attribute-link-number attrs) 1) (= (file-attribute-user-id attrs) (user-uid))
+                     (= (file-modes path) #o600) (= (file-attribute-size attrs) (string-bytes content))
+                     (equal (ende-eval-box--read path) (encode-coding-string content 'utf-8-unix))))
       (ende-eval-box--fail 'path "Unexpected Podman configuration in private RAM store"))))
 
+(defconst ende-eval-box--controllers '("cpu" "memory" "pids"))
+
+(defun ende-eval-box--controllers-p (file)
+  (and (file-readable-p file)
+       (not (cl-set-difference ende-eval-box--controllers (split-string (ende-eval-box--read file)) :test #'equal))))
+
+(defun ende-eval-box--user-runtime () (format "/run/user/%d" (user-uid)))
+
+(defun ende-eval-box--user-bus-p ()
+  ;; A socket can be 0666: privacy comes from the real, 0700 runtime directory.
+  (let* ((dir (ende-eval-box--user-runtime)) (attrs (file-attributes dir 'integer)))
+    (and attrs (= (file-attribute-user-id attrs) (user-uid)) (= (file-modes dir 'nofollow) #o700)
+         (ende-eval-box--trusted-dirs-p (concat dir "/systemd"))
+         (cl-every (lambda (name)
+                     (let* ((path (concat dir name)) (socket (file-attributes path 'integer)))
+                       (and socket (eq (aref (file-attribute-modes socket) 0) ?s)
+                            (= (file-attribute-user-id socket) (user-uid)) (file-writable-p path))))
+                   '("/bus" "/systemd/private")))))
+
+(defun ende-eval-box--select-host (box)
+  (let ((parent (ende-eval-box--cgroup-parent)))
+    (setf (ende-eval-box--parent box) parent
+          (ende-eval-box--manager box) (cond (parent 'cgroupfs)
+                                             ((and (ende-eval-box--controllers-p "/sys/fs/cgroup/cgroup.controllers")
+                                                   (ende-eval-box--user-bus-p)) 'systemd))
+          (ende-eval-box--program box) (ende-eval-box--resolve-program box)))
+  (unless (ende-eval-box--manager box)
+    (ende-eval-box--fail 'cgroup "Require a delegated cgroup v2 parent or a private local systemd user session"))
+  (when (eq (ende-eval-box--manager box) 'systemd)
+    ;; Controllers *available* to the user manager, not subtree_control of
+    ;; this Emacs scope. The manager enables available controllers on demand.
+    (let ((service (format "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/cgroup.controllers"
+                           (user-uid) (user-uid))))
+      (when (and (file-exists-p service) (not (ende-eval-box--controllers-p service)))
+        (ende-eval-box--fail 'cgroup "Delegate cpu, memory and pids to the systemd user manager")))))
+
+(defun ende-eval-box--runtime-dir (box)
+  (expand-file-name (if (eq (ende-eval-box--manager box) 'systemd) "runtime-systemd" "runtime")
+                    (ende-eval-box--root box)))
+
+(defun ende-eval-box--runtime (box create)
+  (let ((dir (ende-eval-box--runtime-dir box)))
+    (ende-eval-box--private-dir dir create)
+    (when (eq (ende-eval-box--manager box) 'systemd)
+      (unless (ende-eval-box--user-bus-p)
+        (ende-eval-box--fail 'cgroup "The private local systemd user session is unavailable"))
+      ;; Podman and OCI helpers can address these directly via XDG_RUNTIME_DIR
+      ;; even when given a bus address. Keep all other runtime files in BOX.
+      (ende-eval-box--private-dir (concat dir "/systemd") create)
+      (dolist (name '("/bus" "/systemd/private"))
+        (let ((path (concat dir name)) (target (concat (ende-eval-box--user-runtime) name)))
+          (when (and (eq create t) (not (file-attributes path))) (make-symbolic-link target path))
+          (unless (or (equal (file-symlink-p path) target)
+                      (and (eq create 'doctor) (not (file-attributes path))))
+            (ende-eval-box--fail 'path "Unexpected host socket link in private Podman runtime")))))))
+
+(defun ende-eval-box--conf (box)
+  (expand-file-name (format "containers-%s.conf" (ende-eval-box--manager box)) (ende-eval-box--root box)))
+
 (defun ende-eval-box--storage (box &optional create)
+  "Validate BOX.  CREATE t initializes it; `doctor' allows absent entries."
   (let* ((root (ende-eval-box--root box))
          (id (ende-eval-box--verify-ram (ende-eval-box--ram box) root)))
     (when (and (ende-eval-box--mount-id box) (not (equal id (ende-eval-box--mount-id box))))
       (ende-eval-box--fail 'ram "RAM mount changed; reopen the eval box"))
     (setf (ende-eval-box--mount-id box) id)
-    (when create (setf (ende-eval-box--program box) (ende-eval-box--resolve-program box)))
+    (when create (ende-eval-box--select-host box))
     (ende-eval-box--private-dir root create)
     (dolist (dir ende-eval-box--dirs)
       (ende-eval-box--private-dir (expand-file-name dir root) create))
+    (ende-eval-box--runtime box create)
     ;; An existing empty user mounts.conf takes precedence over host subscription
     ;; mounts.  HOME itself is private to Podman, never the operator's home.
     (dolist (item '(("home/.config/containers/mounts.conf" . "")
                     ("home/.config/containers/auth.json" . "{\"auths\":{}}\n")
-                    ("home/.config/containers/registries.conf" . "credential-helpers=[\"containers-auth.json\"]\n[aliases]\ndebian=\"docker.io/library/debian\"\n")
-                    ("containers.conf" . "[engine]\nlock_type=\"file\"\nevents_logger=\"none\"\ncgroup_manager=\"cgroupfs\"\n")))
+                    ("home/.config/containers/registries.conf" . "credential-helpers=[\"containers-auth.json\"]\n[aliases]\ndebian=\"docker.io/library/debian\"\n")))
       (ende-eval-box--config-file (expand-file-name (car item) root) (cdr item) create))
+    (ende-eval-box--config-file (ende-eval-box--conf box)
+                                (format "[engine]\nlock_type=\"file\"\nevents_logger=\"none\"\ncgroup_manager=\"%s\"\n"
+                                        (ende-eval-box--manager box)) create)
     (dolist (empty '("hooks" "certs"))
-      (when (directory-files (expand-file-name empty root) nil directory-files-no-dot-files-regexp t 1)
-        (ende-eval-box--fail 'path "The OCI hooks and registry client certificate directories must be empty")))
+      (let ((dir (expand-file-name empty root)))
+        (when (and (file-directory-p dir) (directory-files dir nil directory-files-no-dot-files-regexp t 1))
+          (ende-eval-box--fail 'path "The OCI hooks and registry client certificate directories must be empty"))))
     (when (ende-eval-box--blocked box)
       (ende-eval-box--fail 'cleanup (format "Check removal of %s before reopening" (ende-eval-box--blocked box))))))
 
-(defun ende-eval-box-open (ram image)
-  "Open a private per-UID store on existing writable tmpfs RAM for local IMAGE.
-Nil RAM means /mnt/ramdisk.  No process, pull or build is started.
-Return an opaque box handle."
+(defun ende-eval-box--spec (ram image)
   (setq ram (ende-eval-box--path (or ram "/mnt/ramdisk")))
   (unless (and (stringp image) (<= (length image) 255)
                (string-match-p "\\`[a-zA-Z0-9][a-zA-Z0-9._:/@-]*\\'" image)
                (not (string-match-p "//\\|:/" image)))
     (ende-eval-box--fail 'image "Expected a local Podman image name or ID"))
-  (let ((box (ende-eval-box--create :ram ram :image-name image
-                                    :root (expand-file-name (format "ende-eval-%d" (user-uid)) ram))))
+  (ende-eval-box--create :ram ram :image-name image :root (expand-file-name (format "ende-eval-%d" (user-uid)) ram)))
+
+(defun ende-eval-box-doctor (ram image)
+  "Check host prerequisites for RAM and IMAGE without writing or running Podman.
+Return a symbol-key alist with status `ready' or `error', and the chosen
+executable and manager when known.  Ready does not imply that Podman can
+run, the image exists, or effective payload limits have been verified."
+  (let (box result)
+    (condition-case err
+        (progn (setq box (ende-eval-box--spec ram image)) (ende-eval-box--storage box 'doctor)
+               (setq result '((status . ready))))
+      (ende-eval-box-error (setq result `((status . error) (code . ,(cadr err)) (message . ,(caddr err)))))
+      (file-error (setq result '((status . error) (code . prerequisite) (message . "Cannot inspect local prerequisites")))))
+    (append result (when (and box (ende-eval-box--program box)) `((executable . ,(ende-eval-box--program box))))
+            (when (and box (ende-eval-box--manager box)) `((manager . ,(ende-eval-box--manager box)))))))
+
+(defun ende-eval-box-open (ram image)
+  "Open a private per-UID store on existing writable tmpfs RAM for local IMAGE.
+Nil RAM means /mnt/ramdisk.  No process, pull or build is started.
+Return an opaque box handle."
+  (let ((box (ende-eval-box--spec ram image)))
     (ende-eval-box--storage box t)
     box))
 
@@ -228,11 +310,14 @@ Return an opaque box handle."
 (defun ende-eval-box--environment (box)
   (let ((root (ende-eval-box--root box)))
     (append '("PATH=/usr/sbin:/usr/bin:/sbin:/bin" "LC_ALL=C.UTF-8" "CONTAINERS_STORAGE_CONF=/dev/null")
+            (list (concat "XDG_RUNTIME_DIR=" (ende-eval-box--runtime-dir box))
+                  (concat "CONTAINERS_CONF=" (ende-eval-box--conf box)))
+            (when (eq (ende-eval-box--manager box) 'systemd)
+              (list (concat "DBUS_SESSION_BUS_ADDRESS=unix:path=" (ende-eval-box--user-runtime) "/bus")))
             (mapcar (lambda (p) (concat (car p) "=" (expand-file-name (cdr p) root)))
-                    '(("HOME" . "home") ("TMPDIR" . "tmp") ("XDG_RUNTIME_DIR" . "runtime")
+                    '(("HOME" . "home") ("TMPDIR" . "tmp")
                       ("XDG_CACHE_HOME" . "home/.cache") ("XDG_CONFIG_HOME" . "home/.config")
                       ("XDG_DATA_HOME" . "home/.local/share") ("XDG_STATE_HOME" . "home/.local/state")
-                      ("CONTAINERS_CONF" . "containers.conf")
                       ("REGISTRY_AUTH_FILE" . "home/.config/containers/auth.json"))))))
 
 (defun ende-eval-box--remaining (deadline)
@@ -282,7 +367,7 @@ process group; its caller also owns teardown of the named container."
   (ende-eval-box--storage box)
   (let* ((root (ende-eval-box--root box)) (exe (ende-eval-box--program box))
          (env (ende-eval-box--environment box))
-         (argv (append (list exe "--remote=false" "--log-level=error" "--cgroup-manager=cgroupfs"
+         (argv (append (list exe "--remote=false" "--log-level=error" (format "--cgroup-manager=%s" (ende-eval-box--manager box))
                              "--storage-driver=overlay" "--events-backend=none"
                              "--root" (expand-file-name "graph" root) "--runroot" (expand-file-name "run" root)
                              "--tmpdir" (expand-file-name "libpod" root) "--hooks-dir" (expand-file-name "hooks" root)) args)))
@@ -353,9 +438,7 @@ unlike inspection and offline calls, may download anonymous dependencies."
             (while (not (equal path "/"))
               (let* ((dir (concat "/sys/fs/cgroup" path))
                      (file (concat dir "/cgroup.subtree_control")))
-                (when (and (file-writable-p dir) (file-readable-p file)
-                           (not (cl-set-difference '("cpu" "memory" "pids")
-                                                   (split-string (ende-eval-box--read file)) :test #'equal)))
+                (when (and (file-writable-p dir) (ende-eval-box--controllers-p file))
                   (throw 'found path)))
               (setq path (directory-file-name (file-name-directory path))))))))))
 
@@ -495,7 +578,7 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
            "--tmpfs=/home/eval:rw,noexec,nosuid,nodev,size=32m,mode=0700" "--shm-size=8m"
            "--ipc=private" "--pid=private" "--uts=private" "--user=0:0" "--cap-drop=ALL"
            "--security-opt=no-new-privileges" "--ulimit=core=0:0" "--ulimit=nofile=1024:1024"
-           "--cgroups=no-conmon" "--cgroupns=private" (concat "--cgroup-parent=" parent)
+           "--cgroups=no-conmon" "--cgroupns=private"
            "--cpus=1" (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
            (format "--pids-limit=%d" ende-eval-box--pids) (format "--timeout=%d" (ceiling (ende-eval-box--remaining deadline)))
            "--stop-timeout=0" "--log-driver=none" "--sdnotify=ignore" "--no-healthcheck" "--image-volume=ignore"
@@ -503,6 +586,7 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
            "--env=HOME=/home/eval" "--env=TMPDIR=/tmp" (if repo "--workdir=/src" "--workdir=/home/eval"))
      (if live '("--network=slirp4netns:allow_host_loopback=false" "--env=ENDE_EVAL_API_KEY")
        '("--network=none" "--dns=none"))
+     (when parent (list (concat "--cgroup-parent=" parent)))
      (unless repo (list (format "--ulimit=fsize=%d:%d" ende-eval-box--state-bytes ende-eval-box--state-bytes)))
      mounts (when input (list (ende-eval-box--bind input "/input.json" nil)))
      (list "--entrypoint=/bin/sh" "--" image "-c"
@@ -582,8 +666,7 @@ MAX-BYTES bounds the provider wire reply or the returned tool/Bash text.  Signal
          (deadline (+ start seconds)))
     (ende-eval-box--storage box)
     (let* ((mounts (ende-eval-box--mount-args box kind runner harness source state deadline))
-           (parent (or (ende-eval-box--cgroup-parent)
-                       (ende-eval-box--fail 'cgroup "Run under a delegated cgroup v2 parent with cpu, memory and pids enabled")))
+           (parent (ende-eval-box--parent box))
            (image (ende-eval-box--image box deadline))
            (dir (ende-eval-box--temp-dir box "ende-eval-")) (name (file-name-nondirectory dir))
            (input (unless (eq kind 'bash) (expand-file-name "input.json" dir))))
