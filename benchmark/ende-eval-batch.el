@@ -29,27 +29,43 @@
             (cons key (if (symbolp value) (symbol-name value) value)))
           (ende-eval-box-doctor (alist-get 'ram config) (alist-get 'image config))))
 
+(defun ende-eval-batch--build (config)
+  (ende-eval-plan-revisions default-directory config)
+  ;; Unlike a frozen worker export, the build reads a worktree file.  A
+  ;; clean tracked diff alone would also accept an untracked replacement.
+  (ende-eval-plan--git default-directory "verify tracked Containerfile" "ls-files" "--error-unmatch" "--" "Containerfile")
+  (ende-eval-box-build (ende-eval-box-open (alist-get 'ram config) (alist-get 'image config))
+                       (expand-file-name "Containerfile" default-directory)))
+
 (defun ende-eval-batch--dispatch (args)
   (pcase args
     ('("config") (ende-eval-batch--config))
     ('("plan") (ende-eval-batch--plan (ende-eval-batch--config)))
     ('("doctor") (ende-eval-batch--doctor (ende-eval-batch--config)))
+    ('("build") (ende-eval-batch--build (ende-eval-batch--config)))
+    ('("preflight") (ende-eval-run-preflight default-directory (ende-eval-batch--config)))
+    ('("smoke") (ende-eval-run-smoke default-directory (ende-eval-batch--config)))
+    ('("live" "RUN-SCORED") (ende-eval-run-live default-directory (ende-eval-batch--config) (cadr args)))
+    (`("live" . ,_) (user-error "Use make eval-live RUN-SCORED to confirm a scored run"))
     (_ (user-error "Expected one eval operator; see the eval-* targets in Makefile"))))
 
 (defun ende-eval-batch ()
   "Consume one operator and its arguments from `command-line-args-left'.
 Config prints complete validated JSON (EVAL_CONFIG, or the default); plan
 prints pinned revisions and public trials; doctor prints readiness JSON.
-None starts a worker.  Failures, including an unready doctor, exit nonzero."
+Build prints the local image ID.  Preflight, smoke and live print the new
+private session directory.  Only `live RUN-SCORED' starts scored trials.
+Failures, including an unready doctor, exit nonzero."
   (let ((args (prog1 command-line-args-left (setq command-line-args-left nil)))
         (coding-system-for-write 'utf-8-unix))
     (condition-case err
         (let ((result (ende-eval-batch--dispatch args))
               (json-encoding-pretty-print t) (json-null :null) (json-false :false))
-          (princ (json-encode result))
+          (princ (if (stringp result) result (json-encode result)))
           (terpri)
-          (when (equal (alist-get 'status result) "error") (kill-emacs 1)))
+          (when (and (listp result) (equal (alist-get 'status result) "error")) (kill-emacs 1)))
       ;; In particular, never dump a backtrace of a private session.
+      (quit (message "Evaluation interrupted") (kill-emacs 130))
       (error (message "%s" (error-message-string err)) (kill-emacs 1)))))
 
 (provide 'ende-eval-batch)
