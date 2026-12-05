@@ -8,10 +8,11 @@ PACKAGE_USER_DIR ?= $(HOME)/.emacs.d/elpa
 .DEFAULT_GOAL := check
 
 # All project Elisp files, excluding Git and Ende internals.
-EL_FILES := $(sort $(shell find . -type d \( -name .git -o -name .ende \) -prune -o \
+# Expand on demand: eval operators don't enumerate sources or load packages.
+EL_FILES = $(sort $(shell find . -type d \( -name .git -o -name .ende \) -prune -o \
 	-type f -name '*.el' -print))
-EL_DIRS := $(sort $(dir $(EL_FILES)))
-TEST_FILES := $(filter %-test.el %-tests.el,$(EL_FILES))
+EL_DIRS = $(sort $(dir $(EL_FILES)))
+TEST_FILES = $(filter %-test.el %-tests.el,$(EL_FILES))
 TEST_SELECTOR ?= t
 TEST_VERBOSE ?= 0
 BENCHMARK_SIZES ?= 100 1000 10000
@@ -21,7 +22,7 @@ CHAT_BENCHMARK_SIZES ?= 10 100
 CHAT_BENCHMARK_SCENARIOS ?= plain deep unrelated-roots folded-hidden context-fence tool-heavy
 
 # Libraries shipped by the MELPA recipe; do not lint test fixtures as packages.
-PACKAGE_FILES := $(sort $(wildcard lisp/ende*.el))
+PACKAGE_FILES = $(sort $(wildcard lisp/ende*.el))
 
 EMACS_BATCH = $(EMACS) -Q --batch \
 	$(foreach dir,$(EL_DIRS),-L "$(dir)") \
@@ -141,6 +142,18 @@ benchmark-chat-startup:
 	@$(MAKE) --no-print-directory compile >/dev/null
 	@$(EMACS_BATCH) -l ende-chat-benchmark \
 		--eval '(ende-chat-benchmark-startup-run (quote ($(CHAT_BENCHMARK_SIZES))) $(BENCHMARK_SAMPLES) (quote ($(CHAT_BENCHMARK_SCENARIOS))))'
+
+# Independent repository Q&A operators.  Optional EVAL_CONFIG is a complete
+# local JSON file (empty = defaults).  Config prints it; plan prints pinned
+# revisions and the public schedule; doctor checks local host prerequisites.
+# Export the literal field, including any dollar signs, not Make or shell code.
+override export EVAL_CONFIG := $(value EVAL_CONFIG)
+EVAL_BATCH = $(EMACS) -Q --batch -L lisp -L benchmark --eval '(setq load-prefer-newer t)' \
+	-l ende-eval-batch.el -f ende-eval-batch
+
+.PHONY: eval-config eval-plan eval-doctor
+eval-config eval-plan eval-doctor:
+	@$(EVAL_BATCH) $(@:eval-%=%)
 
 test-run:
 	@log=$$(mktemp); \

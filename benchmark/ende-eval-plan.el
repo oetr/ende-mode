@@ -221,13 +221,13 @@ reverse alternate complete cycles of repeats to balance predecessors too."
   "Validate CONFIG's commit pins against ROOT and freeze the host harness ID.
 Runner and source must be exact commits reachable from refs/heads/main.
 The harness is HEAD's commit.  Refuse staged or unstaged tracked changes
-to the eval modules/tests, evals/ or Containerfile, not unrelated changes
-or untracked files.  No checkout, reset, fetch or index refresh is used.
+to the eval modules/tests, evals/, Makefile or Containerfile.  Ignore other
+changes and untracked files.  No checkout, reset, fetch or index refresh.
 Return a symbol-key alist of runner_revision, source_revision, harness_revision."
   (setq root (ende-eval-plan--root root))
   (ende-eval-plan--pins root config)
   (let ((harness (ende-eval-plan--sha (string-trim-right (ende-eval-plan--git root "freeze harness" "rev-parse" "--verify" "HEAD^{commit}") "\n")))
-        (paths '("--" "benchmark/ende-eval*.el" "tests/ende-eval*.el" "evals" "Containerfile")))
+        (paths '("--" "benchmark/ende-eval*.el" "tests/ende-eval*.el" "evals" "Makefile" "Containerfile")))
     (dolist (against (list (list "--cached" harness) nil))
       (apply #'ende-eval-plan--git root "verify clean tracked eval machinery; commit its changes before launch"
              "diff" "--quiet" "--no-ext-diff" "--no-textconv" (append against paths)))
