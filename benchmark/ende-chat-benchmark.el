@@ -283,9 +283,24 @@ Mutating drawer and completion samples always use fresh buffers."
 (defvar ende-chat-benchmark--idle-wait-limit 500
   "Maximum consecutive 10 ms event-loop waits without benchmark progress.")
 
-(defun ende-chat-benchmark--startup-fixture (size scenario &optional variant)
+(defun ende-chat-benchmark--prior-work (profile)
+  "Complete the preceding question on PROFILE with mock provider usage."
+  (let* ((ende-auto-compact (list :tokens most-positive-fixnum))
+         (ende-llm-function
+          (lambda (_messages callbacks options)
+            (funcall (plist-get callbacks :on-done)
+                     (pcase-exhaustive (plist-get options :request-phase)
+                       ('title '(:tool-calls ((:id "earlier" :name "generate_title"
+                                               :arguments "{\"title\":\"Earlier exchange\"}"))))
+                       ('work '(:content "Earlier answer." :usage (:prompt_tokens 7000)))))))
+         (job (ende-ask profile)))
+    (unless (and (ende-chat-benchmark--wait (lambda () (ende-job-terminal-p job)))
+                 (eq (ende-job-state job) 'completed))
+      (error "Startup fixture's prior work did not complete: %S" (ende-job-error job)))))
+
+(defun ende-chat-benchmark--startup-fixture (size scenario variant profile)
   "Insert SIZE historical exchanges for SCENARIO and select the final question.
-VARIANT chooses the title and whether to add history requiring compaction."
+VARIANT chooses the title and whether to complete a prior request on PROFILE."
   (unless (eq scenario 'unrelated-roots)
     (insert "* Synthetic conversation\nRoot context.\n"))
   (dotimes (offset size)
@@ -316,7 +331,10 @@ VARIANT chooses the title and whether to add history requiring compaction."
              ":ENDE_CHAT_CONTEXT_FENCE: t\n:END:\nFENCE_SUMMARY\n")))
   (let ((stars (make-string (if (eq scenario 'deep) (+ 2 (min size 7)) 2) ?*)))
     (when (memq variant '(compact-named compact-blank))
-      (insert stars " Earlier exchange\n" (make-string 30000 ?h) "\n"))
+      (insert stars " Earlier exchange\n" (make-string 30000 ?h) "\n")
+      (org-back-to-heading t)
+      (ende-chat-benchmark--prior-work profile)
+      (goto-char (point-max)))
     (insert stars " " (if (memq variant '(blank compact-blank)) "" "Benchmark startup question")))
   (insert "\n:PROPERTIES:\n:ENDE_ROLE: user\n:END:\n"
           "BENCHMARK_STARTUP_QUESTION: Please provide a concise answer.\n")
@@ -376,7 +394,7 @@ Keep the probe armed through the first work dispatch."
             (dolist (entry '((submit . ende-ask)
                              (title . ende-chat--set-question-generated-title)
                              (refresh . ende-chat--refresh-work-context)
-                             (size . ende-compact-size)
+                             (gate . ende-compact-before-send)
                              (snapshot . ende-chat-compaction-context)
                              (projection . ende-chat--context-projection)
                              (record . ende-recorder--begin)))
@@ -402,14 +420,14 @@ Keep the probe armed through the first work dispatch."
   "Measure SIZE, SCENARIO and VARIANT in an Emacs with no other jobs."
   (ende-chat-benchmark--call-isolated
    (lambda (_buffer)
-     (let* ((fixture (ende-chat-benchmark--startup-fixture size scenario variant))
-            (compact (memq variant '(compact-named compact-blank)))
+     (let* ((compact (memq variant '(compact-named compact-blank)))
             (ende-auto-compact (list :tokens (if compact 6000 most-positive-fixnum)))
             (profile (plist-put (copy-sequence ende-chat-benchmark--profile)
                                 :context-window most-positive-fixnum))
             (ende-chat-context-policy 'root-prefix)
             (ende-chat-include-reasoning nil)
             (ende-max-request-chars nil)
+            (fixture (ende-chat-benchmark--startup-fixture size scenario variant profile))
             started gc-count-before gc-time-before job phases elapsed)
        (garbage-collect)
        (ende-chat-benchmark--startup-timings
@@ -504,8 +522,9 @@ Use a private Emacs when other jobs or processes may deliver callbacks."
 SIZES defaults to (10 100) historical exchanges and SAMPLES to 3.
 SCENARIOS selects from `ende-chat-benchmark-startup-scenarios'.
 VARIANTS defaults to `ende-chat-benchmark-startup-variants'.
-Named and blank tasks run below the trigger.  Compact variants add a large
-history entry and run above it.  Mock title and summary responses arrive via
+Named and blank tasks start without prior usage.  Compact variants complete
+an untimed work request with mock input usage above the threshold, then time
+the following question.  Mock title and summary responses arrive via
 timers.  Normal job hooks and private SQLite recording run in every case.
 Sessions with existing jobs or processes run each sample in a private Emacs.
 Return phase entry times, inclusive operation counts/times, GC and timer

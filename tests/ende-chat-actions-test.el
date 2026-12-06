@@ -147,12 +147,26 @@
            (should-not (string-search "Review the parser" input)))
          (ende-queue-cancel-ids (list (ende-job-id job))))))))
 
+(defun ende-test--chat-measured-turn (profile tokens)
+  "Complete the question at point on PROFILE with TOKENS of reported work input."
+  (let* ((ende-test--title-prelude nil)
+         (ende-auto-compact (list :tokens most-positive-fixnum))
+         (ende-llm-function
+          (lambda (_messages callbacks options)
+            (should (eq (plist-get options :request-phase) 'work))
+            (funcall (plist-get callbacks :on-done)
+                     (list :content "Earlier answer" :usage (list :prompt_tokens tokens)))))
+         (job (ende-ask profile)))
+    (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+    (should (eq (ende-job-state job) 'completed))))
+
 (ert-deftest ende-test/chat-compaction-keeps-custom-todo-on-generated-task ()
   (dolist (configuration '(file buffer))
     (ert-info ((symbol-name configuration))
       (ende-test--reset)
       (let* ((ende-test--title-prelude t)
              (ende-auto-compact '(:tokens 6000))
+             (profile (ende-test--request-profile '(:name remote :model "fixture" :context-window 60000)))
              (keyword (if (eq configuration 'file) "WAITING" "CHECK"))
              (title (concat keyword " Review :perf:"))
              (ende-llm-function
@@ -162,14 +176,17 @@
                      "Retained history" "Final answer") t)))
         (ende-test--with-buffer
          (concat (when (eq configuration 'file) "#+TODO: WAITING | DONE\n")
-                 "* Root\n" (make-string 30000 ?h) "\n** \nOriginal task\n")
+                 "* Root\n" (make-string 30000 ?h) "\n")
          (if (eq configuration 'buffer)
              (let ((org-todo-keywords '((sequence "CHECK" "|" "FIN")))) (org-mode))
            (org-mode))
-         (ende-test--chat-goto "** ")
-         (let ((job (ende-ask (ende-test--request-profile
-                               '(:name remote :model "fixture" :context-window 60000)))))
-           (ende-test--complete-call (car ende-test--calls))
+         (ende-test--chat-goto "* Root")
+         (ende-test--chat-measured-turn profile 7000)
+         (goto-char (point-max))
+         (insert "** \nOriginal task\n")
+         (org-back-to-heading t)
+         (let ((job (ende-ask profile)))
+           (ende-test--complete-call (ende-test--wait-for (lambda () (car ende-test--calls))))
            (let ((summary (ende-test--wait-for (lambda () (cadr ende-test--calls)))))
              (should (eq (plist-get (plist-get summary :options) :request-phase) 'compact))
              (ende-test--complete-call summary))
@@ -2133,11 +2150,14 @@
 (ert-deftest ende-test/chat-interrupted-compaction-retains-recoverable-work ()
   (ende-test--reset)
   (let* ((user-emacs-directory (make-temp-file "ende-compact-recovery-" t))
-         (ende-auto-compact '(:tokens 6000))
+         (ende-auto-compact '(:tokens 50000))
+         (profile (ende-test--request-profile '(:name remote :model "fixture" :context-window 60000)))
          (ende-test--title-prelude t)
          (ende-llm-function
           (ende-test--fake-llm
            '((:tool-calls ((:id "title" :name "generate_title" :arguments "{\"title\":\"Task\"}")))
+             (:usage (:prompt_tokens 51000) :tool-calls
+              ((:id "work" :name "about_thinking" :arguments "{\"title\":\"Reading\",\"status\":\"Checking\"}")))
              "Retained summary") t)))
     (unwind-protect
         (ende-test--with-buffer
@@ -2145,12 +2165,14 @@
          (org-mode)
          (ende-test--chat-goto "** Question")
          (let* ((source (current-buffer))
-                (job (ende-ask (ende-test--request-profile
-                                '(:name remote :model "fixture" :context-window 60000))))
+                (job (ende-ask profile))
                 (id (plist-get (ende-job-instruction job) :request-id))
                 (checkpoint (symbol-function 'ende-chat--checkpoint-transcript)))
            (ende-test--complete-call (car ende-test--calls))
-           (let ((summary (ende-test--wait-for (lambda () (cadr ende-test--calls)))))
+           (let ((work (ende-test--wait-for (lambda () (cadr ende-test--calls)))))
+             (should (eq (plist-get (plist-get work :options) :request-phase) 'work))
+             (ende-test--complete-call work))
+           (let ((summary (ende-test--wait-for (lambda () (nth 2 ende-test--calls)))))
              (should (eq (plist-get (plist-get summary :options) :request-phase) 'compact))
              (cl-letf (((symbol-function 'ende-chat--checkpoint-transcript)
                         (lambda (current)
@@ -2164,7 +2186,7 @@
                (ende-test--complete-call summary)))
            (should (eq (ende-job-state job) 'failed))
            (should (equal (ende-job-error job) '(quit)))
-           (should (= (length ende-test--calls) 2))
+           (should (= (length ende-test--calls) 3))
            (should (ende-chat--request-state-headline (ende-chat--build-document) id "pending"))
            (let ((file (plist-get (ende-job-instruction job) :recovery-file)))
              (pcase-let ((`(,metadata ,transcript) (ende-chat--read-recovery-file file)))
