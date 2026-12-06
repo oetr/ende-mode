@@ -270,14 +270,15 @@ Omit accumulated arguments when METADATA-ONLY is non-nil."
    (apply-partially #'ende-messages--finish session)
    (apply-partially #'ende-messages--parse-error session)))
 
-(defun ende-messages--content (content)
-  "Encode internal CONTENT into Messages blocks."
+(defun ende-messages--content (content &optional profile)
+  "Encode internal CONTENT into Messages blocks supported by PROFILE."
   (if (stringp content)
       (unless (string-empty-p content) (list (list (cons :type "text") (cons :text content))))
     (mapcar (lambda (part)
               (pcase (plist-get part :type)
                 (:text (list (cons :type "text") (cons :text (plist-get part :text))))
                 (:image
+                 (ende-content-check-image-input profile)
                  (let ((data (ende-content-image-data part)))
                    (list (cons :type "image")
                          (cons :source (list (cons :type "base64") (cons :media_type (car data))
@@ -302,13 +303,14 @@ Omit accumulated arguments when METADATA-ONLY is non-nil."
              (role (if snapshot "user" (ende-content-role message)))
              (items (plist-get message-data :protocol-items))
              (opaque (plist-get message-data :protocol-opaque))
+             (body (ende-content-body message))
              (content (cond
                        (snapshot
                         (setq capabilities t)
                         (ende-messages--content (ende-content-labeled-capabilities message)))
                        (opaque (list opaque))
                        ((eq (car-safe items) 'anthropic-messages) (cdr items))
-                       (t (ende-messages--content (ende-content-body message)))))
+                       (t (ende-messages--content body profile))))
              (calls (plist-get message-data :tool-calls))
              (id (plist-get message-data :tool-call-id)))
         (if (equal role "system")
@@ -330,7 +332,7 @@ Omit accumulated arguments when METADATA-ONLY is non-nil."
           (when id
             (setq role "user" content (list (list (cons :type "tool_result")
                                                   (cons :tool_use_id id)
-                                                  (cons :content (ende-content-body message))))))
+                                                  (cons :content (if (stringp body) body content))))))
           (if (and encoded (equal role (alist-get :role (car encoded))))
               (setcdr (assq :content (car encoded))
                       (append (alist-get :content (car encoded)) content))

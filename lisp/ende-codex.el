@@ -1588,7 +1588,8 @@ When APPEND is non-nil, append the argument delta to the stored value."
           (call-id
            (list (list (cons :type "function_call_output")
                        (cons :call_id call-id)
-                       (cons :output (plist-get message :content)))))
+                       (cons :output (if (stringp content) content
+                                       (ende-codex--message-content "tool" content profile))))))
           (t
            (let ((role (ende-codex--message-role (plist-get message :role))))
              (list (list (cons :role role)

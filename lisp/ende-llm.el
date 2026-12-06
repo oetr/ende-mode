@@ -633,12 +633,29 @@ The :callbacks argument initializes the composed transport lifecycle."
     (push ende-content-capabilities-guidance instructions)
     (cons (cons "system" (string-join (nreverse instructions) "\n\n")) (nreverse turns))))
 
+(defun ende-llm--lower-tool-images (messages)
+  "Move image content to labelled user inputs after each group of tool results."
+  (let (projected images)
+    (dolist (message messages)
+      (if (equal (ende-content-role message) "tool")
+          (let ((content (ende-content-body message)))
+            (when (consp content)
+              (push (list :role "user" :content
+                          (cons (list :type :text :text
+                                      (format "Image returned by tool call %s:" (plist-get message :tool-call-id)))
+                                content)) images)
+              (setq message (plist-put (copy-sequence message) :content
+                                       "Image returned in the labelled input following these tool results."))))
+        (setq projected (nconc images projected) images nil))
+      (push message projected))
+    (nreverse (nconc images projected))))
+
 (defun ende-llm--request-messages (messages profile)
   "Project MESSAGES onto the Chat Completions history supported by PROFILE."
   (when (eq (ende-provider-config-chat-system-layout profile) 'leading-only)
     (setq messages (ende-llm--leading-system-messages messages)))
   (cl-flet ((encode ()
-              (cl-loop for message in (ende-content-provider-messages messages t)
+              (cl-loop for message in (ende-llm--lower-tool-images (ende-content-provider-messages messages t))
                        for row = (ende-llm--message-json message profile)
                        when (or (not (equal (alist-get :role row) "assistant"))
                                 (length> (alist-get :content row) 0)
