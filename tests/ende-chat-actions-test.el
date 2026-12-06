@@ -1086,7 +1086,7 @@
        (ende-test--complete-call (car ende-test--calls))
        (should-not (ende-job-children root))
        (should (zerop (ende-job-next-child-index root)))
-       (let* ((retry (cadr ende-test--calls))
+       (let* ((retry (ende-test--wait-for (lambda () (cadr ende-test--calls))))
               (results (cl-remove-if-not (lambda (message) (equal (plist-get message :role) "tool"))
                                          (ende-test--chat-protocol-messages (plist-get retry :messages)))))
          (should (equal (mapcar (lambda (result) (plist-get result :tool-call-id)) results)
@@ -1096,7 +1096,8 @@
          (ende-test--complete-call retry))
        (should (= (length (ende-job-children root)) 1))
        (should (equal (plist-get (ende-job-profile (car (ende-job-children root))) :model) "spare"))
-       (dolist (index '(2 3)) (ende-test--complete-call (nth index ende-test--calls)))
+       (dolist (index '(2 3))
+         (ende-test--complete-call (ende-test--wait-for (lambda () (nth index ende-test--calls)))))
        (should (eq (ende-job-state root) 'completed))))))
 
 (ert-deftest ende-test/chat-rejects-unauthorized-spawns-before-publishing-any-child ()
@@ -1906,7 +1907,7 @@
           (should-not (string-match-p "Independent\\|Superseded answer" context))
           (should (equal (cl-find-if #'ende-content-capabilities-p input :from-end t)
                          (cl-find-if #'ende-content-capabilities-p
-                                     (ende-chat-apply-compaction job snapshot "New summary" nil))))
+                                     (ende-chat-apply-compaction job snapshot "New summary"))))
           (goto-char (org-element-property :begin (cadr (ende-chat--resolve-request-destination job 'snapshot))))
           (forward-line -1)
           (insert "** Manual fence\n:PROPERTIES:\n:ENDE_ROLE: assistant\n:ENDE_CHAT_CONTEXT_FENCE: t\n:END:\n"
@@ -1922,7 +1923,7 @@
                   (nil root-prefix t) (t root-prefix t)
                   (nil current-section-only t) (t current-section-only t)))
     (ende-test--reset)
-    (let* ((include-recent (car case))
+    (let* ((intact (car case))
            (ende-chat-context-policy (cadr case))
            (reasoning (nth 2 case))
            (ende-chat-include-reasoning nil)
@@ -1981,8 +1982,7 @@
                     (before (buffer-string))
                     (snapshot (ende-chat-compaction-context
                                job (append input '(("user" . "Repair prompt, not the task")))))
-                    (candidate (ende-chat-compaction-messages snapshot "Useful summary" include-recent))
-                    (without (ende-chat-compaction-messages snapshot "Useful summary" nil)))
+                    (candidate (ende-chat-compaction-messages snapshot "Useful summary")))
                (should (equal before (buffer-string)))
                (should (= (cl-count-if #'ende-content-capabilities-p candidate) 1))
                (should (equal (car candidate) (car input)))
@@ -1995,14 +1995,14 @@
                (should (string-match-p "Selected detail" (prin1-to-string candidate)))
                (should (eq (and (string-match-p "Ancestor guidance" (prin1-to-string candidate)) t) reasoning))
                (should-not (string-match-p "Repair prompt\\|Earlier work" (prin1-to-string candidate)))
-               (should-not (cl-find-if (lambda (m) (equal (ende-content-role m) "tool")) without))
+               (should (equal (last candidate 2) (last (plist-get snapshot :recent) 2)))
                (should (= (cl-count-if (lambda (m) (equal (ende-content-role m) "tool"))
                                       (plist-get snapshot :recent)) 2))
                (should (equal (json-encode (vconcat (cl-remove-if-not
                                                     #'hash-table-p
                                                     (ende-codex--request-messages (plist-get snapshot :recent)))))
                               (json-encode (ende-protocol-json-for-request (vconcat items)))))
-               (should (equal candidate (ende-chat-apply-compaction job snapshot "Useful summary" include-recent)))
+               (should (equal candidate (ende-chat-apply-compaction job snapshot "Useful summary")))
                (let ((viewer (ende-work-buffer-open job)))
                  (unwind-protect
                      (save-window-excursion
@@ -2019,7 +2019,7 @@
                  (should (eq candidate (ende-chat-refresh-context job candidate))))
                (let ((source (buffer-string))
                      (request-id (plist-get (ende-job-instruction job) :request-id)))
-                 (when include-recent
+                 (when intact
                    (ende-test--with-buffer source
                      (org-mode)
                      (setq-local ende-tool-store--local-file store)
@@ -2061,21 +2061,21 @@
                  (delete-region (org-element-property :begin fence) (org-element-property :end fence)))
                (ende-transcript-begin-response (ende-job-transcript job))
                (ende-chat--record-response job '(:content "Uncommitted suffix") nil)
-               (unless include-recent
+               (unless intact
                  (let* ((document (ende-chat--build-document))
                         (result (cl-find-if (lambda (node) (ende-chat--tool-result-protocol-p document node))
                                             (ende-chat--document-headlines document))))
                    (delete-region (org-element-property :begin result) (org-element-property :end result))))
                (let* ((restored (ende-chat-refresh-context job candidate))
                       (next (ende-chat-compaction-context job restored)))
-                 (should (eq (and (plist-get next :recent) t) include-recent))
+                 (should (eq (and (plist-get next :recent) t) intact))
                  (should (string-match-p "Earlier work not retained" (prin1-to-string restored)))
                  (should (string-match-p "Uncommitted suffix" (prin1-to-string restored)))
                  (should (string-match-p "The complete original task" (prin1-to-string restored)))
                  (should (eq (and (string-match-p "Ancestor guidance" (prin1-to-string restored)) t) reasoning))
                  (should-not (string-match-p "Unselected thought" (prin1-to-string restored)))
                  (should-not (string-match-p "Useful summary\\|Edited summary" (prin1-to-string restored)))
-                 (should (ende-chat-apply-compaction job next "Regenerated summary" nil)))
+                 (should (ende-chat-apply-compaction job next "Regenerated summary")))
                (ende-transcript-begin-response (ende-job-transcript job))
                (ende-test--complete-call (cadr ende-test--calls))
                (ende-test--wait-for (lambda () (eq (ende-job-state job) 'completed)))
@@ -2096,12 +2096,12 @@
          (ende-llm-function
           (ende-test--fake-llm
            (list '(:content "Title attempt" :usage (:prompt_tokens 999999))
-                 "Title retry" "Initial summary"
-                 '(:usage (:prompt_tokens 100) :tool-calls
+                 "Title retry"
+                 '(:usage (:prompt_tokens 10001) :tool-calls
                    ((:id "one" :name "about_thinking" :arguments "{}")
                     (:id "two" :name "about_thinking" :arguments "{}")))
-                 "Regenerated summary"
-                 (list :content rejected :usage '(:prompt_tokens 10000))
+                 "Tool summary"
+                 (list :content rejected :usage '(:prompt_tokens 10002))
                  "Repair summary" "Final answer") t)))
     (unwind-protect
         (ende-test--with-buffer
@@ -2114,7 +2114,7 @@
                     (lambda (_call _configuration done) (funcall done (make-string 18000 ?t)))))
            (let ((job (ende-ask (ende-test--request-profile
                                  '(:name remote :model "fixture" :context-window 60000)))))
-             (dotimes (index 8)
+             (dotimes (index 7)
                (ende-test--wait-for (lambda () (> (length ende-test--calls) index)))
                (let* ((call (nth index ende-test--calls))
                       (input (plist-get call :messages)))
@@ -2123,13 +2123,15 @@
                       (should-not (string-match-p "Old history" (prin1-to-string input))))
                    (2 (should (string-match-p "Old history" (prin1-to-string input))))
                    (3
-                    (should (string-match-p "Initial summary" (buffer-string)))
-                    (let* ((document (ende-chat--build-document))
-                           (fence (cl-find-if (lambda (node) (ende-chat--context-fence-p document node))
-                                             (ende-chat--document-headlines document))))
-                      (delete-region (org-element-property :begin fence) (org-element-property :end fence))))
-                   (4 (should (string-match-p "Old history" (prin1-to-string input))))
-                   (6
+                    (let ((work (plist-get (nth 2 ende-test--calls) :messages)))
+                      (should (equal (seq-take input (length work)) work))
+                      (should (equal (mapcar #'ende-content-role (nthcdr (length work) (butlast input 2)))
+                                     '("assistant" "tool" "tool")))))
+                   (4
+                    (should (string-search "Tool summary" (buffer-string)))
+                    (should-not (string-search "Old history" (prin1-to-string input)))
+                    (should (equal (mapcar #'ende-content-body (last input 2)) (make-list 2 (make-string 18000 ?t)))))
+                   (5
                     (should (string-match-p "Ende rejected an artifact" (prin1-to-string input)))
                     (should (string-match-p "Rejected response" (prin1-to-string input)))
                     (should (string-match-p "Original task" (prin1-to-string input))))))
@@ -2137,13 +2139,14 @@
              (ende-test--wait-for (lambda () (eq (ende-job-state job) 'completed)))
              (should (equal (mapcar (lambda (call) (plist-get (plist-get call :options) :request-phase))
                                    ende-test--calls)
-                            '(title title compact work compact work compact work)))
+                            '(title title work compact work compact work)))
              (should (= (ende-transcript-round (ende-job-transcript job)) 3))
              (should (= (cl-count 'context-fence (ende-transcript-entries (ende-job-transcript job))
-                                 :key #'ende-transcript-entry-kind) 3))
+                                 :key #'ende-transcript-entry-kind) 2))
+             (dolist (tokens '(10001 10002))
+               (should (org-find-property ende-chat-context-tokens-before-property (number-to-string tokens))))
              (should (string-match-p "Old history" (buffer-string)))
-             (should (string-match-p "Final answer" (buffer-string)))
-             (should-not (string-match-p "Initial summary" (buffer-string))))))
+             (should (string-match-p "Final answer" (buffer-string))))))
       (ende-test--reset)
       (delete-directory directory t))))
 
@@ -2202,30 +2205,31 @@
       (ende-test--reset)
       (delete-directory user-emacs-directory t))))
 
-(ert-deftest ende-test/chat-small-tool-result-does-not-retry-compaction-after-yield ()
+(ert-deftest ende-test/chat-failed-auto-compaction-after-tool-yield-does-not-resume ()
   (ende-test--reset)
   (let ((ende-auto-compact '(:tokens 6000))
         (profile (ende-test--request-profile '(:name remote :model "fixture" :context-window 100000)))
         (ende-llm-function
-         (ende-test--fake-llm '(:error (:usage (:prompt_tokens 8000) :tool-calls
-                                       ((:id "one" :name "about_thinking" :arguments "{}"))) "Done") t)))
+         (ende-test--fake-llm '((:usage (:prompt_tokens 8000) :tool-calls
+                                ((:id "one" :name "about_thinking" :arguments "{}"))) :error) t)))
     (ende-test--with-buffer (concat "* Root\n" (make-string 18000 ?h) "\n** Task\nKeep working\n")
       (org-mode)
       (ende-test--chat-goto "** Task")
       (let* ((job (ende-ask profile)) (generation (ende-job-execution-generation job)) (clock (float-time)))
-        (should (eq (plist-get (plist-get (car ende-test--calls) :options) :request-phase) 'compact))
-        (cl-letf (((symbol-function 'display-warning) #'ignore))
-          (ende-test--complete-call (car ende-test--calls))) ; safe fallback
+        (should (eq (plist-get (plist-get (car ende-test--calls) :options) :request-phase) 'work))
         (cl-letf (((symbol-function 'float-time) (lambda (&optional _) clock))
                   ((symbol-function 'ende-tools-call-async)
                    (lambda (_call _config done) (cl-incf clock 0.065) (funcall done "Small result"))))
-          (ende-test--complete-call (cadr ende-test--calls)))
+          (ende-test--complete-call (car ende-test--calls)))
         (should (> (ende-job-execution-generation job) generation))
-        (let ((next (nth 2 ende-test--calls)))
-          (should (eq (plist-get (plist-get next :options) :request-phase) 'work))
-          (should (equal (ende-content-body (car (last (plist-get next :messages)))) "Small result"))
+        (let ((next (cadr ende-test--calls)))
+          (should (eq (plist-get (plist-get next :options) :request-phase) 'compact))
+          (should (equal (ende-content-body (car (last (plist-get next :messages) 3))) "Small result"))
           (ende-test--complete-call next))
-        (should (eq (ende-job-state job) 'completed))))))
+        (should (eq (ende-job-state job) 'failed))
+        (should (eq (ende-error-kind (ende-job-error job)) 'mock))
+        (should (= (length ende-test--calls) 2))
+        (should-not (org-find-property ende-chat-context-fence-property "t"))))))
 
 (defun ende-test--native-tool-result (backend)
   "Return a tool call with the original replay data supplied by BACKEND."
@@ -2241,22 +2245,19 @@
                        "{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"about_thinking\",\"input\":{}}"))))
         (list :protocol-items (cons backend (mapcar #'ende-protocol-json-read-string items))))))))
 
-(defun ende-test--rebuilt-tool-phase (backend edit &optional retry)
-  "Return the phase after EDIT to a nearly full BACKEND conversation.
-With RETRY, first attempt a soft compaction and resume below capacity."
+(defun ende-test--rebuilt-tool-phase (backend edit)
+  "Return the next phase after EDIT to a measured BACKEND conversation."
   (ende-test--reset)
   (let* ((api (if (eq backend 'deepseek) 'openai-chat-completions backend))
          (profile (ende-test--request-profile
-                   (list :name 'remote :model "fixture" :api api :context-window (if retry 25000 22000) :output-tokens 1000
+                   (list :name 'remote :model "fixture" :api api :output-tokens 1000
                          :reasoning-history-field (when (eq backend 'deepseek) 'reasoning_content))))
          (usage (list (if (eq api 'openai-chat-completions) :prompt_tokens :input_tokens) 20950))
-         ;; Keep the raw rebuilt estimate below the hard ceiling but above the soft retry trigger.
          (ende-tools--registry (list (assq 'about_thinking ende-tools--registry)))
-         (ende-auto-compact (list :tokens (if retry 12000 21000)))
+         (ende-auto-compact '(:tokens 20000))
          (ende-llm-function
           (ende-test--fake-llm
-           `(,(append (ende-test--native-tool-result backend) (when retry (list :usage usage)))
-             ,@(when retry '(:error))
+           `(,(ende-test--native-tool-result backend)
              (:usage ,usage :tool-calls ((:id "two" :name "about_thinking" :arguments "{}")))
              "Facts so far" "Done") t)))
     (ende-test--with-buffer "* Root\nEarlier facts\n** Task\nKeep working\n* Other root\n"
@@ -2268,11 +2269,8 @@ With RETRY, first attempt a soft compaction and resume below capacity."
                (next (lambda () (prog1 (ende-test--wait-for (lambda () (nth index ende-test--calls)))
                                   (cl-incf index)))))
           (ende-test--complete-call (funcall next))
-          (when retry
-            (let ((attempt (funcall next)))
-              (should (eq (plist-get (plist-get attempt :options) :request-phase) 'compact))
-              (cl-letf (((symbol-function 'display-warning) #'ignore)) (ende-test--complete-call attempt))))
           (let ((measured (funcall next)))
+            (should (eq (plist-get (plist-get measured :options) :request-phase) 'work))
             (pcase edit
               ('unrelated (goto-char (point-max)) (insert "Other note\n"))
               ('authored (goto-char (point-min)) (search-forward "Earlier facts") (replace-match "Changed facts"))
@@ -2295,15 +2293,14 @@ With RETRY, first attempt a soft compaction and resume below capacity."
     (ert-info ((symbol-name backend))
       (should (eq (ende-test--rebuilt-tool-phase backend 'unrelated) 'compact))
       (should (eq (ende-test--rebuilt-tool-phase backend (if (eq backend 'openai-chat-completions) 'authored 'reasoning))
-                  'work))))
-  (should (eq (ende-test--rebuilt-tool-phase 'openai-responses 'unrelated t) 'work)))
+                  'work)))))
 
-(ert-deftest ende-test/chat-followup-budgets-only-growth-of-the-measured-input ()
-  (dolist (edit '(nil t))
+(ert-deftest ende-test/chat-followup-compacts-only-matching-measured-input ()
+  (dolist (case '(matching edited missing-usage))
     (ende-test--reset)
     (let* ((profile (ende-test--request-profile '(:model "fixture" :context-window 200000)))
            (ende-tools--registry (list (assq 'about_thinking ende-tools--registry)))
-           (ende-auto-compact '(:tokens 150000))
+           (ende-auto-compact nil)
            (ende-llm-function
             (ende-test--fake-llm
              '((:content "First answer" :usage (:prompt_tokens 59613 :prompt_tokens_details (:cached_tokens 57344)))
@@ -2314,20 +2311,29 @@ With RETRY, first attempt a soft compaction and resume below capacity."
         (let ((job (ende-ask profile)))
           (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
           (should (eq (ende-job-state job) 'completed)))
-        (when edit
+        (when (eq case 'edited)
           (goto-char (point-min))
           (search-forward "Original text")
           (replace-match "Revised text"))
+        (when (eq case 'missing-usage)
+          (goto-char (point-max))
+          (insert "\n** Intermediate turn\nQuestion without a usage report\n")
+          (org-back-to-heading t)
+          (let ((job (ende-ask profile)))
+            (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+            (should (eq (ende-job-state job) 'completed))))
         (goto-char (point-max))
         (insert "\n** Follow up\nContinue\n")
         (ende-test--chat-goto "** Follow up")
-        (let* ((ende-auto-compact '(:tokens 65000))
+        (let* ((ende-auto-compact '(:tokens 59000))
                (job (ende-ask profile)))
           (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
           (should (eq (ende-job-state job) 'completed))
           (should (equal (mapcar (lambda (call) (plist-get (plist-get call :options) :request-phase))
                                  ende-test--calls)
-                         (if edit '(work compact work) '(work work)))))))))
+                         (pcase case
+                           ('matching '(work compact work)) ('edited '(work work))
+                           ('missing-usage '(work work work))))))))))
 
 (ert-deftest ende-test/chat-compaction-rejects-duplicate-identities-in-another-root ()
   (dolist (duplicate '(:question-id :request-id))
@@ -2343,7 +2349,7 @@ With RETRY, first attempt a soft compaction and resume below capacity."
          (ende-test--chat-goto "* Unrelated")
          (org-entry-put nil (if (eq duplicate :request-id) "ENDE_CHAT_REQUEST_ID" "ENDE_CHAT_ID") id)
          (let ((before (buffer-string)))
-           (should-error (ende-chat-apply-compaction job snapshot "Summary" nil))
+           (should-error (ende-chat-apply-compaction job snapshot "Summary"))
            (should (equal before (buffer-string)))))))))
 
 (ert-deftest ende-test/chat-compaction-rejects-stale-input-not-unrelated-edits ()
@@ -2364,16 +2370,16 @@ With RETRY, first attempt a soft compaction and resume below capacity."
              (search-forward "Original task")
              (replace-match "Changed task" t t)
              (let ((before (buffer-string)))
-               (should-error (ende-chat-apply-compaction job snapshot "Stale" nil))
+               (should-error (ende-chat-apply-compaction job snapshot "Stale"))
                (should (equal before (buffer-string))))
              (setq snapshot (ende-chat-compaction-context job input))
              (cl-incf (ende-job-execution-generation job))
-             (should-error (ende-chat-apply-compaction job snapshot "Old generation" nil))
+             (should-error (ende-chat-apply-compaction job snapshot "Old generation"))
              (setq snapshot (ende-chat-compaction-context job input))
              (goto-char (point-max))
              (insert "Unrelated edit\n")
              (should (plist-get snapshot :before-task))
-             (should (ende-chat-apply-compaction job snapshot "Current summary" nil))
+             (should (ende-chat-apply-compaction job snapshot "Current summary"))
              (let* ((document (ende-chat--build-document))
                     (question (ende-chat--find-by-property
                                document ende-chat-id-property
@@ -2382,38 +2388,8 @@ With RETRY, first attempt a soft compaction and resume below capacity."
                                        (ende-chat--document-headlines document))))
                (should (< (org-element-property :begin fence) (org-element-property :begin question))))
              (setq snapshot (ende-chat-compaction-context job input))
-             (setf (ende-job-profile job)
-                   (plist-put (copy-sequence (ende-job-profile job)) :context-window 1000000))
-             (let* ((live (ende-chat-refresh-context job input))
-                    (callbacks (list :refresh-context #'ende-chat--refresh-work-context
-                                     :compaction-context #'ende-chat-compaction-context
-                                     :validate-compaction #'ende-chat--validate-compaction))
-                    failed sent warnings)
-               (cl-letf (((symbol-function 'ende-compact-summarize)
-                          (lambda (_job _messages _done on-error &optional _instructions)
-                            (setq failed on-error)))
-                         ((symbol-function 'display-warning)
-                          (lambda (&rest _) (setq warnings t))))
-                 (dolist (edit '(unrelated relevant))
-                   (setq failed nil sent nil warnings nil)
-                   (ende-compact-before-send job live (ende-compact-state-create :policy '(:tokens 1))
-                                             callbacks (lambda (messages) (setq sent messages)))
-                   (should failed)
-                   (if (eq edit 'unrelated)
-                       (progn (goto-char (point-max)) (insert "Another unrelated edit\n"))
-                     (goto-char (point-min))
-                     (search-forward "Changed task")
-                     (replace-match "Changed again" t t))
-                   (funcall failed "Summary unavailable")
-                   (if (eq edit 'unrelated)
-                       (progn
-                         (should (eq sent live))
-                         (should warnings)
-                         (should (eq (ende-job-state job) 'running)))
-                     (should-not sent)
-                     (should-not warnings)))))
              (ende-job-fail job "Cancelled test")
-             (should-error (ende-chat-apply-compaction job snapshot "After cancellation" nil)))))
+             (should-error (ende-chat-apply-compaction job snapshot "After cancellation")))))
       (ende-test--reset)
       (delete-directory directory t))))
 

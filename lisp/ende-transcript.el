@@ -174,7 +174,7 @@ REQUEST-ID and QUESTION-ID default to JOB's instruction properties."
 
 (defun ende-transcript-record-context-fence (transcript summary &optional tokens-before)
   "Append a completed context fence containing SUMMARY to TRANSCRIPT.
-TOKENS-BEFORE is the estimated input size before compaction, when known."
+TOKENS-BEFORE is the matching work request's reported input count, when known."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
   (ende-transcript-append transcript 'context-fence summary

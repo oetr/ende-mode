@@ -624,7 +624,7 @@
              (snapshot (ende-chat-compaction-context job messages)))
         (should (ende-chat--context-equal-p messages (plist-get snapshot :messages)))
         (dolist (context (list messages (plist-get snapshot :retained)
-                               (ende-chat-apply-compaction job snapshot "Summary" nil)))
+                               (ende-chat-apply-compaction job snapshot "Summary")))
           (let ((body (ende-test--user-message context)))
             (should (string-prefix-p "\nAttached file contents:\nFile before metadata\nSource metadata:" body))
             (should (= 1 (ende-test--count-matches "File before metadata" (prin1-to-string context))))))

@@ -934,8 +934,7 @@ do not start over or repeat completed work.\n\n"
   "Assistant lead-in to the summary of a child agent's prior work.")
 
 (defun ende-agent--compaction-context (job messages task)
-  "Snapshot child JOB's MESSAGES, protecting its initially captured TASK.
-The fixed checkpoint preamble is part of the retained input budget."
+  "Snapshot child JOB's MESSAGES, protecting its initially captured TASK."
   (let ((systems (cl-remove-if-not
                   (lambda (message)
                     (and (equal (ende-content-role message) "system")
@@ -963,9 +962,8 @@ The fixed checkpoint preamble is part of the retained input budget."
                                                (when caps (list caps)))
           :recent recent)))
 
-(defun ende-agent--compaction-messages (snapshot summary include-recent)
-  "Fill child SNAPSHOT's assistant checkpoint with SUMMARY.
-When INCLUDE-RECENT is non-nil, append the latest complete tool exchange."
+(defun ende-agent--compaction-messages (snapshot summary)
+  "Fill child SNAPSHOT's checkpoint with SUMMARY and its latest complete exchange."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "Compaction returned no summary text"))
   (append (mapcar (lambda (message)
@@ -973,16 +971,16 @@ When INCLUDE-RECENT is non-nil, append the latest complete tool exchange."
                         (cons "assistant" (concat (ende-content-body message) summary))
                       message))
                   (plist-get snapshot :retained))
-          (when include-recent (plist-get snapshot :recent))))
+          (plist-get snapshot :recent)))
 
-(defun ende-agent--apply-compaction (job snapshot summary include-recent)
+(defun ende-agent--apply-compaction (job snapshot summary)
   "Persist child JOB's validated SUMMARY fence, retaining its original transcript."
   (unless (and (eq job (plist-get snapshot :job))
                (ende-job-execution-current-p job (plist-get snapshot :generation)))
     (error "Stale child compaction"))
-  (let ((candidate (ende-agent--compaction-messages snapshot summary include-recent)))
+  (let ((candidate (ende--validate-messages (ende-agent--compaction-messages snapshot summary))))
     (ende-transcript-record-context-fence (ende-job-ensure-transcript job) summary
-                                          (ende-compact-tokens-before snapshot))
+                                          (plist-get snapshot :tokens-before))
     candidate))
 
 (defun ende-agent-run (job messages configuration callbacks)
@@ -1018,7 +1016,8 @@ Chat persistence and guidance stay in those callbacks."
                          messages
                        (ende-operations--add-source-metadata job messages)))
            (base-messages messages))
-      (when policy
+      ;; Chat usage can inform the next question even if its policy changes.
+      (when (or policy (eq (ende-job-type job) 'chat))
         (let* ((task (cl-find "user" messages :key #'ende-content-role :test #'equal))
                (state (ende-compact-start job policy)))
           (setq callbacks (plist-put (copy-sequence callbacks) :compaction-state state))
@@ -1028,7 +1027,6 @@ Chat persistence and guidance stay in those callbacks."
                    callbacks
                    (list :compaction-context
                          (lambda (child input) (ende-agent--compaction-context child input task))
-                         :compaction-messages #'ende-agent--compaction-messages
                          :apply-compaction #'ende-agent--apply-compaction))))))
       (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)
             base-messages messages)

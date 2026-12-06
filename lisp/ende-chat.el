@@ -183,7 +183,7 @@ assistant role of its enclosing section."
   "Local Org property whose value t marks a completed context summary.")
 
 (defconst ende-chat-context-tokens-before-property "ENDE_CHAT_CONTEXT_TOKENS_BEFORE"
-  "Org property storing the estimated input tokens before compaction.")
+  "Org property storing the matching work request's reported input tokens.")
 
 (defconst ende-chat-context-sources-property "ENDE_CHAT_CONTEXT_SOURCES"
   "Validated source identities retained by a generated context fence.")
@@ -2210,10 +2210,9 @@ content properties last; a prospective fence puts SOURCES last."
      (plist-get snapshot :level) (plist-get instruction :question-id)
      (plist-get instruction :request-id) summary sources)))
 
-(defun ende-chat-compaction-messages (snapshot summary include-recent)
+(defun ende-chat-compaction-messages (snapshot summary)
   "Return SNAPSHOT's complete prospective input with SUMMARY, without effects.
-INCLUDE-RECENT retains the entire optional tool batch; essential input is never
-shortened.  SUMMARY remains assistant content, not system instructions."
+Retain the latest complete tool batch.  SUMMARY remains assistant content."
   (let* ((retained (plist-get snapshot :retained))
          (source (ende-target-buffer (ende-job-target (plist-get snapshot :job))))
          (summary-messages
@@ -2224,10 +2223,10 @@ shortened.  SUMMARY remains assistant content, not system instructions."
                    (fence (car (ende-chat--document-headlines document))))
               (ende-chat--fence-summary-messages document fence)))))
     (append (list (car retained)) summary-messages (cdr retained)
-            (when include-recent (plist-get snapshot :recent)))))
+            (plist-get snapshot :recent))))
 
-(defun ende-chat--validate-compaction (job snapshot &optional inspect)
-  "Validate JOB's SNAPSHOT and optionally INSPECT the same projected input.
+(defun ende-chat--validate-compaction (job snapshot inspect)
+  "Validate JOB's SNAPSHOT, then INSPECT the same projected input.
 INSPECT receives the temporary document and its pending destination."
   (unless (and (eq job (plist-get snapshot :job))
                (ende-job-execution-current-p job (plist-get snapshot :generation)))
@@ -2237,18 +2236,15 @@ INSPECT receives the temporary document and its pending destination."
          (let ((current (ende-chat--compaction-snapshot job (plist-get snapshot :messages) document pending)))
            (unless (ende-chat--context-equal-p (plist-get snapshot :identity) (plist-get current :identity))
              (error "Chat compaction sources changed")))
-         (when inspect (funcall inspect document pending)))
-   nil (not inspect)))
+         (funcall inspect document pending))))
 
-(defun ende-chat-apply-compaction (job snapshot summary include-recent)
+(defun ende-chat-apply-compaction (job snapshot summary)
   "Validate SNAPSHOT, persist SUMMARY's fence and return its replacement input.
 Reject stale source input, execution generations and cancelled jobs before any
-write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
+write.  The latest complete tool batch is retained verbatim."
   (let ((ende-chat--snapshot-documents (make-hash-table :test #'equal))
-        (candidate (ende-chat-compaction-messages snapshot summary include-recent))
-        (sources (copy-sequence (plist-get snapshot :sources))))
-    (unless include-recent
-      (dolist (key '(:work :response :executions)) (cl-remf sources key)))
+        (candidate (ende--validate-messages (ende-chat-compaction-messages snapshot summary)))
+        (sources (plist-get snapshot :sources)))
     (when (plist-get snapshot :before-task)
       (setq sources (list :task (plist-get sources :task) :before-task t)))
     (ende-chat--validate-compaction
@@ -2265,7 +2261,7 @@ write.  INCLUDE-RECENT selects the whole optional batch, never part of it."
               (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
-    (ende-chat--insert-context-fence job summary sources (ende-compact-tokens-before snapshot))
+    (ende-chat--insert-context-fence job summary sources (plist-get snapshot :tokens-before))
     (let ((effective (ende-chat-refresh-context job candidate t)))
       (unless (ende-chat--context-equal-p candidate effective)
         (error "Compacted input disagrees with durable context"))
@@ -2876,7 +2872,7 @@ An additive Org property needs the full lookup to resolve its value."
   (format ":%s: %s\n" name value))
 
 (defun ende-chat--context-tokens-before-property (tokens)
-  "Render the pre-compaction input estimate TOKENS, when known."
+  "Render the matching work request's reported input TOKENS, when known."
   (when tokens (ende-chat--response-property ende-chat-context-tokens-before-property tokens)))
 
 (defun ende-chat--placeholder-text (level question-id request-id &optional compact)
@@ -3707,8 +3703,8 @@ Return its committed entry count.  Do not materialize an active response."
 (defun ende-chat--insert-context-fence (job summary &optional sources tokens-before)
   "Append a durable SUMMARY fence after JOB's completed work.
 Work materialization and fence insertion have separate undo boundaries.
-SOURCES records retained source identities; TOKENS-BEFORE records the prior
-input size estimate.  This writer does not change the provider's live context."
+SOURCES records retained source identities; TOKENS-BEFORE is the matching
+work request's input usage.  This writer does not change the live context."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
   (ende-chat--materialize-work job)
@@ -4824,6 +4820,7 @@ FINAL includes retained tool images and trims compaction output."
                       (ende-chat--hide-reasoning-section-at-marker
                        reasoning-marker)))
                   (with-current-buffer buffer
+                    (setq ende-compact--last-chat-observation nil)
                     (when (bound-and-true-p ende-mode)
                       (when insertion-info
                         (ende-artifact-refresh (plist-get insertion-info :section-start)
@@ -4970,8 +4967,6 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
         :omit-source-metadata t ; Already placed after any preamble injections.
         :refresh-context (when live-context #'ende-chat--refresh-work-context)
         :compaction-context #'ende-chat-compaction-context
-        :validate-compaction #'ende-chat--validate-compaction
-        :compaction-messages #'ende-chat-compaction-messages
         :apply-compaction #'ende-chat-apply-compaction
         :tool-calls #'ende-agent--tool-call-list
         :tool-name (lambda (call) (ende-tools-call-value call :name))
