@@ -4712,8 +4712,7 @@ FINAL includes retained tool images and trims compaction output."
                  (answer
                   (ende-chat--assistant-text
                    level question-id request-id
-                   (concat result-properties (ende-org--duration-property (plist-get result :duration-ms))
-                           (ende-chat--context-tokens-before-property (plist-get result :tokens-before)))
+                   (concat result-properties (ende-org--duration-property (plist-get result :duration-ms)))
                    normalized t))
                  (response (concat answer reasoning))
                  (buffer (ende-target-buffer (ende-job-target job)))
@@ -4897,14 +4896,12 @@ SOURCE-FENCE uses the default, never the earlier summary as instructions."
                                           (plist-get (ende-job-profile job) :api)))
         (ende-job-access-policy job) '(:active-tools nil)
         (ende-job-request-phase job) 'compact)
-  (let ((budget (ende-compact-manual-budget (ende-job-profile job) request instructions)))
-    (ende-compact-summarize
-     job request budget
-     (lambda (summary metadata)
-       (ende-chat--apply-compact-result
-        job (ende-plist-merge metadata (list :content summary :tokens-before (plist-get budget :tokens-before)))))
-     (lambda (failure) (ende-job-fail job failure))
-     instructions)))
+  (ende-compact-summarize
+   job request
+   (lambda (summary metadata)
+     (ende-chat--apply-compact-result job (plist-put metadata :content summary)))
+   (lambda (failure) (ende-job-fail job failure))
+   instructions))
 
 (defun ende-chat--consume-user-guidance (job &optional assistant-result)
   "Consume JOB's pending guidance as a stored synthetic tool exchange.

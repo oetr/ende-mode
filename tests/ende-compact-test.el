@@ -211,25 +211,6 @@
     (should (= (- (ende-compact-estimate restored nil) small) (- 4000 1024)))
     (should (< (abs (- (ende-compact-estimate live nil) (ende-compact-estimate restored nil))) 32))))
 
-(ert-deftest ende-compact-manual-budget-without-automatic-trigger ()
-  (let* ((messages (list '("system" . "Stable") (cons "user" (make-string 3000 ?x))))
-         (ende-auto-compact nil)
-         (unknown (ende-compact-manual-budget nil messages "Keep facts"))
-         (known (ende-compact-manual-budget
-                 '(:context-window 5000 :output-tokens 1000) messages "Keep facts")))
-    (should-not (plist-get unknown :capacity))
-    (should (= (plist-get unknown :trigger)
-               (ende-compact--request-size
-                (append messages (ende-compact--controls "Keep facts" (plist-get unknown :target))) nil)))
-    (should (= (plist-get known :capacity) 4000))
-    (let ((ende-auto-compact '(:tokens 1)))
-      (should (equal known (ende-compact-manual-budget
-                            '(:context-window 5000 :output-tokens 1000) messages "Keep facts"))))
-    (let ((ende-auto-compact '(:percent nil :fallback-tokens 2000)))
-      (should (= (plist-get (ende-compact-manual-budget nil messages "Keep facts") :trigger) 2000))
-      (should (equal known (ende-compact-manual-budget
-                            '(:context-window 5000 :output-tokens 1000) messages "Keep facts"))))))
-
 (ert-deftest ende-compact-summary-preserves-prefix-and-host-gate ()
   (let* ((profile '(:model "test" :output-tokens 200 :job-id 7
                    :codex-session-id "session" :request-phase work
@@ -247,16 +228,21 @@
          (original (copy-tree messages))
          (job (ende--make-job :id 7 :state 'running :profile profile :request-phase 'work))
          (ende--active-jobs (list job))
-         request sent-profile summary failure
+         (ende-tools--request-phase 'work)
+         request sent-profile summary failure resume-phase
          (ende-llm-function
           (lambda (input callbacks &optional options)
             (setq request input sent-profile options)
+            (dolist (name (cons 'unknown (mapcar #'car ende-tools--registry)))
+              (should-not (ende-tools-phase-allows-p name ende-tools--request-phase)))
+            (should-not (plist-get (ende-tool-call 'about_thinking '(:title "No" :status "No")) :ok))
             (funcall (plist-get callbacks :on-done) '(:content "Useful summary" :finish-reason "stop")))))
-    (ende-compact-summarize job messages '(:capacity 10000 :target 300)
-                            (lambda (value &optional _metadata) (setq summary value))
+    (ende-compact-summarize job messages
+                            (lambda (value _metadata) (setq summary value resume-phase ende-tools--request-phase))
                             (lambda (value) (setq failure value)))
     (should (equal summary "Useful summary"))
     (should-not failure)
+    (should (eq resume-phase 'work))
     (should (equal (butlast request 2) original))
     (should (equal messages original))
     (should (eq (ende-job-profile job) profile))
@@ -277,70 +263,45 @@
         (should (equal (json-encode prefix)
                        (json-encode (cl-subseq (alist-get (cadr spec) after) 0 (length prefix)))))
         (dolist (key '(:system :tools :tool_choice :max_tokens :max_output_tokens :reasoning))
-          (should (equal (alist-get key before) (alist-get key after))))))
-    (let ((ende-tools--request-phase 'compact)
-          (ende-tools--report-activity-function (lambda (&rest _) (ert-fail "Tool executed"))))
-      (dolist (name (cons 'unknown (mapcar #'car ende-tools--registry)))
-        (should-not (ende-tools-phase-allows-p name 'compact)))
-      (should-not (plist-get (ende-tool-call 'about_thinking '(:title "No" :status "No")) :ok)))))
+          (should (equal (alist-get key before) (alist-get key after))))))))
 
-(ert-deftest ende-compact-summary-bounded-chunks-and-context-fallback ()
-  (dolist (mode '(oversized character-limit context-rejection fixed-overhead no-reduction))
-    (ert-info ((symbol-name mode))
-      (let* ((root (cons "system" (if (eq mode 'fixed-overhead) (make-string 9000 ?s) "Stable root")))
-             (messages (list root
-                             '(:role "assistant" :content "" :tool-calls
-                               ((:id "giant" :name "read_file" :arguments "{\"path\":\"large.el\"}")))
-                             (list :role "tool" :tool-call-id "giant"
-                                   :content (make-string (if (eq mode 'context-rejection) 1500 15000) ?λ))
-                             '(:role "user" :content
-                               ((:type :image :path "/missing" :data "NOT-FOR-THE-MODEL")))))
-             (original (copy-tree messages))
-             (profile '(:model "test" :tool-definitions
-                        (((:type . "function") (:function . ((:name . "read_file")))))))
-             (job (ende--make-job :state 'running :profile profile))
-             (ende--active-jobs (list job))
-             (ceiling (if (memq mode '(character-limit context-rejection)) 30000 2400))
-             (ende-max-request-chars (when (eq mode 'character-limit) 6000))
-             (count 0) requests summary failure
-             (ende-llm-function
-              (lambda (input callbacks &optional options)
-                (cl-incf count)
-                (push input requests)
-                (should (equal (car input) root))
-                (should (equal (plist-get options :tool-definitions)
-                               (plist-get profile :tool-definitions)))
-                (should (<= (ende-compact--request-size input (plist-get options :tool-definitions)) ceiling))
-                (if (and (eq mode 'context-rejection) (= count 1))
-                    (funcall (plist-get callbacks :on-error)
-                             (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
-                  (funcall (plist-get callbacks :on-done)
-                           (list :content (if (eq mode 'no-reduction)
-                                              (ende-content-body (cadr input))
-                                            "Facts retained from history.")))))))
-        (ende-compact-summarize job messages (list :trigger ceiling :target 30)
-                                (lambda (value &optional _metadata) (setq summary value))
-                                (lambda (value) (setq failure value)))
-        (should (equal messages original))
-        (should (eq (ende-job-state job) 'running))
-        (should (<= count ende-compact--max-requests))
-        (if (memq mode '(fixed-overhead no-reduction))
-            (progn
-              (should-not summary)
-              (should failure)
-              (when (eq mode 'fixed-overhead)
-                (should (= count 0))
-                (should (string-match-p "fixed system, schemas and controls"
-                                        (ende-error-display-message failure)))))
-          (should-not failure)
-          (should summary)
-          (should (> count 1))
-          (let ((sources (mapconcat (lambda (input) (ende-content-body (cadr input)))
-                                   (reverse (if (eq mode 'context-rejection) (butlast requests) requests)) "")))
-            (should (string-match-p "large.el" sources))
-            (should (string-match-p "Tool result giant" sources))
-            (should (string-match-p "contents not inspected" sources))
-            (should-not (string-match-p "NOT-FOR-THE-MODEL" sources))))))))
+(ert-deftest ende-compact-summary-sends-oversized-history-once ()
+  (let* ((messages (list '("system" . "Stable root")
+                         (list :role "assistant" :protocol-provider "openai-responses"
+                               :protocol-item-kind "opaque-reasoning" :protocol-opaque
+                               (ende-protocol-json-read-string
+                                "{\"type\":\"reasoning\",\"encrypted_content\":\"ciphertext\",\"summary\":[]}"))
+                         '(:role "assistant" :content "" :tool-calls
+                           ((:id "giant" :name "read_file" :arguments "{\"path\":\"large.el\"}")))
+                         (list :role "tool" :tool-call-id "giant" :content (make-string 15000 ?λ))
+                         '(:role "user" :content ((:type :image :path "/missing.png")))))
+         (original (copy-tree messages))
+         (job (ende--make-job :state 'running :profile '(:api openai-responses :model "test" :context-window 256)))
+         (ende--active-jobs (list job))
+         (rejection (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
+         requests summary failure
+         (ende-llm-function
+          (lambda (input callbacks _profile)
+            (push input requests)
+            (funcall (plist-get callbacks :on-error) rejection))))
+    (ende-compact-summarize job messages (lambda (value _metadata) (setq summary value))
+                            (lambda (value) (setq failure value)))
+    (should (eq failure rejection))
+    (should-not summary)
+    (should (= (length requests) 1))
+    (should (equal (butlast (car requests) 2) original))
+    (should (equal messages original))))
+
+(ert-deftest ende-compact-summary-validates-full-request-character-limit ()
+  (let* ((job (ende--make-job :state 'running))
+         (ende--active-jobs (list job))
+         (ende-max-request-chars 100)
+         (requests 0) failure
+         (ende-llm-function (lambda (&rest _) (cl-incf requests))))
+    (ende-compact-summarize job '(("user" . "Short history")) #'ignore
+                            (lambda (value) (setq failure value)))
+    (should (= requests 0))
+    (should (string-match-p "ende-max-request-chars" (ende-error-display-message failure)))))
 
 (ert-deftest ende-compact-summary-isolation-settlement-and-acceptance ()
   (dolist (outcome '((:content "Summary" :finish-reason "end_turn")
@@ -354,7 +315,7 @@
                       (openai-responses (:type "message" :status "incomplete")))
                      (:content "Refused" :protocol-items
                       (openai-responses (:type "message" :content ((:type "refusal" :refusal "No")))))
-                     service-error cancel chunk-cancel supersede))
+                     service-error cancel supersede))
     (ert-info ((format "%S" outcome))
       (let* ((transcript (ende-transcript-create))
              (job (ende--make-job :state 'running :execution-generation 1
@@ -363,7 +324,7 @@
                                  :metadata '(:model "work")))
              (ende--active-jobs (list job))
              (before (copy-tree (ende-job-metadata job)))
-             callbacks events done errors (cancelled 0) (calls 0)
+             callbacks events done errors metadata (cancelled 0) (calls 0)
              (ende-job-event-functions (list (lambda (_job event) (push event events))))
              (ende-llm-function
               (lambda (_input handlers &optional _profile)
@@ -371,11 +332,8 @@
                 (setq callbacks handlers)
                 (funcall (plist-get handlers :on-start) (lambda () (cl-incf cancelled))))))
         (ende-compact-summarize
-         job (list '("system" . "Root") (cons "user" (make-string 3000 ?x)))
-         (list :trigger (if (eq outcome 'chunk-cancel) 1500 10000) :target 10)
-         (lambda (value &optional _metadata) (push value done)) (lambda (value) (push value errors)))
-        (when (eq outcome 'chunk-cancel)
-          (funcall (plist-get callbacks :on-done) '(:content "First fragment summary")))
+         job '(("user" . "?"))
+         (lambda (value data) (push value done) (setq metadata data)) (lambda (value) (push value errors)))
         (dolist (event '((:type :delta :channel :content :text "Private summary")
                          (:type :usage :usage (:input_tokens 999))
                          (:type :metadata :metadata (:model "summary"))
@@ -383,7 +341,7 @@
                          (:type :status :status "Summarizing")))
           (funcall (plist-get callbacks :on-event) event))
         (cond
-         ((memq outcome '(cancel chunk-cancel))
+         ((eq outcome 'cancel)
           (setf (ende-job-state job) 'cancelled)
           (funcall (ende-job-cancel-function job)))
          ((eq outcome 'supersede) (cl-incf (ende-job-execution-generation job))))
@@ -393,21 +351,23 @@
         (funcall (plist-get callbacks :on-done) '(:content "Duplicate"))
         (funcall (plist-get callbacks :on-error) "Late error")
         (funcall (plist-get callbacks :on-event) '(:type :status :status "Late status"))
-        (should (= calls (if (eq outcome 'chunk-cancel) 2 1)))
+        (should (= calls 1))
         (should (cl-every (lambda (event) (eq (plist-get event :type) :status)) events))
-        (should-not (equal (plist-get (car events) :status) "Late status"))
+        (should (equal (plist-get (car events) :status) "Summarizing"))
         (should (equal (ende-job-last-usage job) '(:input_tokens 42)))
         (should (equal (ende-job-metadata job) before))
         (should (eq (ende-job-transcript job) transcript))
         (should-not (ende-transcript-entries transcript))
         (cond
-         ((memq outcome '(cancel chunk-cancel supersede))
+         ((memq outcome '(cancel supersede))
           (should-not done) (should-not errors)
-          (should (= cancelled (if (memq outcome '(cancel chunk-cancel)) 1 0))))
+          (should (= cancelled (if (eq outcome 'cancel) 1 0))))
          ((equal (plist-get (and (listp outcome) outcome) :content) "Summary")
-          (should (equal done '("Summary"))) (should-not errors))
+          (should (equal done '("Summary"))) (should-not errors)
+          (should (equal (plist-get metadata :usage) '(:input_tokens 999)))
+          (should (equal (plist-get metadata :model) "summary")))
          (t (should-not done) (should (= (length errors) 1))))
-        (unless (memq outcome '(cancel chunk-cancel))
+        (unless (eq outcome 'cancel)
           (should (eq (ende-job-state job) 'running)))))))
 
 (ert-deftest ende-compact-work-gate-failure-and-observation ()
@@ -454,7 +414,7 @@
                  (ende-compact-estimate messages nil)))
       (when recent (setq messages (append messages recent) live messages))
       (cl-letf (((symbol-function 'ende-compact-summarize)
-                 (lambda (_job input _budget done failed &optional _instructions)
+                 (lambda (_job input done failed &optional _instructions)
                    (should (eq input messages))
                    (setq pending (list done failed))))
                 ((symbol-function 'display-warning)
@@ -516,39 +476,6 @@
     (should (= (ende-compact-work-size state profile rebuilt) 70000))
     (should (= (ende-compact-work-size state profile changed) (ende-compact-estimate changed nil)))))
 
-(ert-deftest ende-compact-character-limit-overrides-token-gate ()
-  (dolist (recover '(t nil))
-    (let* ((task '("user" . "Task"))
-           (messages (list '("system" . "Root") task (cons "assistant" (make-string 6000 ?x))))
-           (exchange (list '(:role "assistant" :content "" :tool-calls
-                             ((:id "call" :name "read_file" :arguments "{\"path\":\"source.el\"}")))
-                           (list :role "tool" :tool-call-id "call" :content (make-string 430 ?r))))
-           (profile '(:api openai-responses :context-window 10000))
-           (job (ende--make-job :type 'agent :state 'running :profile profile))
-           (ende--active-jobs (list job))
-           (state (ende-compact-state-create :policy '(:tokens 1000)))
-           (ende-max-request-chars 6500)
-           (requests 0) available
-           (ende-llm-function (lambda (_input callbacks _profile)
-                                (cl-incf requests)
-                                (if available (funcall (plist-get callbacks :on-done) "Recovered facts")
-                                  (funcall (plist-get callbacks :on-error) "Unavailable")))))
-      (cl-letf (((symbol-function 'display-warning) #'ignore))
-        (should (eq (ende-compact-test--child-send job messages state task) messages)))
-      (should (= requests 1))
-      ;; The small exchange fits the retry gap.  Its printed call tips the
-      ;; request over the character limit, even with a low provider count.
-      (unless recover (ende-compact-observe state profile messages '(:input_tokens 10)))
-      (setq available recover requests 0)
-      (let ((sent (ende-compact-test--child-send job (append messages exchange) state task)))
-        (if recover
-            (progn (should (> requests 1)) ; chunk and merge, then resume
-                   (should (string-suffix-p "Recovered facts" (ende-content-body (nth 2 sent))))
-                   (should (equal (nthcdr 3 sent) exchange)))
-          (should (= requests 1))
-          (should-not sent)
-          (should (eq (ende-job-state job) 'failed)))))))
-
 (ert-deftest ende-compact-soft-retries-wait-for-material-growth ()
   (dolist (failure '(nil t))
     (let* ((task '("user" . "Task"))
@@ -559,7 +486,7 @@
            (state (ende-compact-state-create :policy '(:tokens 1000)))
            (attempts 0) (warnings 0))
       (cl-letf (((symbol-function 'ende-compact-summarize)
-                 (lambda (_job _input _budget done failed &optional _instructions)
+                 (lambda (_job _input done failed &optional _instructions)
                    (cl-incf attempts)
                    (if failure (funcall failed "Unavailable") (funcall done (make-string 3600 ?s)))))
                 ((symbol-function 'display-warning) (lambda (&rest _) (cl-incf warnings))))
@@ -590,7 +517,7 @@
            (state (ende-compact-state-create :policy '(:tokens 1000)))
            (attempts 0))
       (cl-letf (((symbol-function 'ende-compact-summarize)
-                 (lambda (_job _input _budget done failed &optional _instructions)
+                 (lambda (_job _input done failed &optional _instructions)
                    (if (= (cl-incf attempts) 1)
                        (funcall done (make-string (if (eq change 'unknown-capacity) 2150 3600) ?s))
                      (funcall failed "Unavailable")))))

@@ -2368,7 +2368,7 @@ With RETRY, first attempt a soft compaction and resume below capacity."
                                      :validate-compaction #'ende-chat--validate-compaction))
                     failed sent warnings)
                (cl-letf (((symbol-function 'ende-compact-summarize)
-                          (lambda (_job _messages _budget _done on-error &optional _instructions)
+                          (lambda (_job _messages _done on-error &optional _instructions)
                             (setq failed on-error)))
                          ((symbol-function 'display-warning)
                           (lambda (&rest _) (setq warnings t))))
@@ -2600,7 +2600,7 @@ With RETRY, first attempt a soft compaction and resume below capacity."
 					  (make-string level ?*) " Next\nContinue\n")
 				  (goto-char start)
 				  (let* ((job (ende-compact (ende-test--request-profile
-                                                          '(:name local :model "requested-model"))))
+                                                          '(:name local :model "requested-model" :context-window 128))))
 					 (question-id (plist-get (ende-job-instruction job) :question-id))
 					 (call (car ende-test--calls))
 					 (messages (plist-get call :messages)))
@@ -2630,6 +2630,8 @@ With RETRY, first attempt a soft compaction and resume below capacity."
 						       (plist-get (ende-job-instruction job)
 								  :request-id))))
 				      (should (ende-chat--context-fence-p document fence))
+                                      (should-not (ende-test--chat-headline-property
+                                                   fence ende-chat-context-tokens-before-property))
 				      (should (= (org-element-property :level fence) level))
 				      (should (equal (org-element-property :raw-value fence)
 						     "Agent: Context Fence"))

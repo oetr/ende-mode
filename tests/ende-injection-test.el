@@ -592,37 +592,25 @@
             (should (string-suffix-p "Before\n\nAttached file contents:\nPrivate file payload\nAfter\n\n"
                                      (ende-content-body (cl-find-if #'ende-content-user-task-p resolved))))))))))
 
-(ert-deftest ende-injection-compaction-rejects-stale-fragments-before-retry ()
-  (ende-injection-test--with-chat
-    (let ((file (expand-file-name "notes" dir)) (ende-llm-function (ende-test--fake-llm nil t)))
-      (with-temp-file file (insert "Private material"))
-      (insert "#+ENDE_INJECT_FILES: notes\n* Root\n" (make-string 30000 ?x) "\n** Summarize\nKeep facts\n")
-      (ende-injection-set (current-buffer) "notes" file 'include)
-      (let* ((job (ende-compact)) (initial (car ende-test--calls)))
-        (should (string-search "Private material" (ende-test--user-message (plist-get initial :messages))))
-        (goto-char 1)
-        (with-current-buffer (ende-manage-file-injections-at-point)
-          (ende-injection-test--key "s") (ende-injection-test--key "RET"))
-        (ende-test--callback initial :on-error
-                             (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
-        (should (eq (ende-job-state job) 'failed))
-        (should (string-search "review again" (ende-error-display-message (ende-job-error job))))
-        (should (= 1 (length ende-test--calls)))))))
-
-(ert-deftest ende-injection-compaction-rechecks-which-declarations-remain-selected ()
-  (ende-injection-test--with-chat
-    (let ((file (expand-file-name "notes" dir)) (ende-llm-function (ende-test--fake-llm nil t)))
-      (with-temp-file file (insert "Summary fragment fixture"))
-      (insert "* Root\n#+ENDE_INJECT_FILES: notes\n" (make-string 30000 ?x) "\n** Summarize\nKeep facts\n")
-      (ende-injection-set (current-buffer) "notes" file 'include)
-      (let* ((job (ende-compact)) (initial (car ende-test--calls)))
-        (should (string-search "Summary fragment fixture" (ende-test--user-message (plist-get initial :messages))))
-        (goto-char 1) (search-forward "#+ENDE_INJECT_FILES: notes\n") (replace-match "" t t)
-        (ende-test--callback initial :on-error
-                             (ende-error-create :kind 'provider :details '(:code "context_length_exceeded")))
-        (should (eq (ende-job-state job) 'failed))
-        (should (string-search "review again" (ende-error-display-message (ende-job-error job))))
-        (should (= 1 (length ende-test--calls)))))))
+(ert-deftest ende-injection-compaction-rechecks-consent-before-deferred-submission ()
+  (dolist (change '(revoked removed))
+    (ende-injection-test--with-chat
+      (let ((file (expand-file-name "notes" dir)) (ende-llm-function (ende-test--fake-llm nil t)))
+        (with-temp-file file (insert "Private material"))
+        (insert "#+ENDE_INJECT_FILES: notes\n* Root\nHistory\n** Summarize\nKeep facts\n")
+        (ende-injection-set (current-buffer) "notes" file 'include)
+        (let* ((job (ende-compact)) (call (car ende-test--calls)))
+          (should (string-search "Private material" (ende-test--user-message (plist-get call :messages))))
+          (goto-char (point-min))
+          (pcase change
+            ('revoked (with-current-buffer (ende-manage-file-injections-at-point)
+                        (ende-injection-test--key "s") (ende-injection-test--key "RET")))
+            ('removed (search-forward "#+ENDE_INJECT_FILES: notes\n") (replace-match "" t t)))
+          (let ((failure (should-error (ende-test--callback call :check-input) :type 'user-error)))
+            (ende-test--callback call :on-error failure)
+            (should (eq (ende-job-error job) failure))
+            (should (eq (ende-job-state job) 'failed))
+            (should (= 1 (length ende-test--calls)))))))))
 
 (ert-deftest ende-injection-compaction-reuses-only-permitted-user-files ()
   (ende-injection-test--with-chat

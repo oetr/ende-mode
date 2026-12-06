@@ -261,8 +261,9 @@ placement in the outgoing task, never attachment bytes or Org positions."
                collect (cons index body)))))
 
 (defun ende-injection-input-check (plan rows reselect)
-  "Bind immutable PLAN to its selected ROWS.  RESELECT returns the live input.
-Neither wire retries nor summary fragments can surgically remove a stale file."
+  "Return a check that RESELECT still matches the file input from PLAN and ROWS.
+Return nil if no files were admitted.  A deferred request must not send a file
+whose selection or contents have changed."
   (when-let* ((expected (ende-injection-selected-input plan rows)))
     (lambda ()
       (unless (equal expected (funcall reselect))
