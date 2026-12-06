@@ -3665,8 +3665,9 @@ Advance the pending frontier in the same transaction."
                 (set-marker marker nil)))))))))
 
 (defun ende-chat--completed-entries (job &optional prefix)
-  "Return JOB's entries, rejecting incomplete exchanges and final responses.
-With PREFIX, return only the entries before the first such response."
+  "Return JOB's entries, allowing superseded interrupted attempts.
+Reject other incomplete responses, final replies, and calls without results.
+With PREFIX, stop before the first rejected response instead of signaling."
   (let* ((transcript (ende-job-transcript job))
          (entries (and transcript (ende-transcript-entries transcript)))
          (results (cl-loop for entry in entries
@@ -3675,7 +3676,10 @@ With PREFIX, return only the entries before the first such response."
     (if-let* ((end (cl-position-if
                     (lambda (entry)
                       (and (eq (ende-transcript-entry-kind entry) 'response)
-                           (or (not (eq (ende-transcript-entry-status entry) 'complete))
+                           (or (pcase (ende-transcript-entry-status entry)
+                                 ('complete nil)
+                                 ('interrupted (eq entry (ende-transcript-response transcript)))
+                                 (_ t))
                                (plist-get (ende-transcript-entry-data entry) :final)
                                (cl-some (lambda (call) (not (memq call results)))
                                         (plist-get (ende-transcript-entry-data entry) :calls)))))
