@@ -894,7 +894,7 @@ it, execute work, prepare artifacts, or allocate transcript or execution IDs."
         (ende-work-buffer--schedule-refresh)))))
 
 (defun ende-work-buffer--raw-payload (entry)
-  "Return ENTRY's original payload, using only explicit store metadata if needed."
+  "Return ENTRY's payload or image descriptor, using its explicit store if needed."
   (let* ((data (ende-transcript-entry-data entry))
          (call (plist-get data :call))
          (file (plist-get call :store-file))
@@ -907,7 +907,8 @@ it, execute work, prepare artifacts, or allocate transcript or execution IDs."
       ('tool-result
        (or (ende-transcript-entry-content entry)
            (and file execution-id
-                (plist-get (ende-tool-store-load-execution execution-id file) :content))))
+                (when-let* ((content (plist-get (ende-tool-store-load-execution execution-id file) :content)))
+                  (ende-content-readable content)))))
       ('opaque
        (or (plist-get data :item)
            (and (plist-get data :store-file) (plist-get data :item-id)
@@ -918,7 +919,7 @@ it, execute work, prepare artifacts, or allocate transcript or execution IDs."
       (_ (ende-transcript-entry-content entry)))))
 
 (defun ende-work-buffer-inspect-raw ()
-  "Inspect the original payload of the transcript entry at point.
+  "Inspect the payload of the transcript entry at point, describing images.
 Unlike the readable viewer, string payloads are inserted verbatim.  Storage
 fallbacks use the entry's explicit filename, never the viewer's local defaults."
   (interactive)

@@ -30,6 +30,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'ende-content)
 (require 'ende-core)
 (require 'ende-protocol)
 (require 'ende-stream)
@@ -394,11 +395,12 @@ one final reply; accepting the current response again does not duplicate it."
                  :test #'eq)))))
 
 (defun ende-transcript-tool-result (transcript call content)
-  "Record exact tool CONTENT associated with prepared CALL.
-Only an explicit outer JSON boolean `ok' determines success or failure."
-  (let* ((ok (condition-case nil
-                 (ende-protocol-json-get "ok" (ende-protocol-json-read-string content))
-               (error nil)))
+  "Record tool CONTENT for CALL, displaying a descriptor for an image result.
+For string results, only an outer JSON boolean `ok' determines success."
+  (let* ((ok (if (ende-content-image-result-p content) t
+               (condition-case nil
+                   (ende-protocol-json-get "ok" (ende-protocol-json-read-string content))
+                 (error nil))))
          (response (cl-find-if
                     (lambda (entry)
                       (and entry (eq (ende-transcript-entry-kind entry) 'response)
@@ -406,7 +408,7 @@ Only an explicit outer JSON boolean `ok' determines success or failure."
                     (cons (ende-transcript-response transcript) (ende-transcript-entries transcript))))
          (call-entry (ende-transcript-tool-call-entry transcript call))
          (entry (ende-transcript-new-entry
-                 transcript 'tool-result content
+                 transcript 'tool-result (ende-content-readable content)
                  (list :call call :duration-ms
                        (and call-entry (plist-get (ende-transcript-entry-data call-entry) :duration-ms)))
                  (cond ((eq ok t) 'succeeded) ((eq ok :false) 'failed) (t 'returned)))))

@@ -2447,14 +2447,16 @@ an empty conversation."
         (ende-chat--context-messages
          document (ende-chat--headline-at-point document))))))
 
-(defun ende-chat--pretty-json-or-raw (text)
-  "Pretty-print JSON TEXT when valid, otherwise return it unchanged."
-  (condition-case nil
-      (with-temp-buffer
-        (insert text)
-        (json-pretty-print-buffer)
-        (buffer-string))
-    (error text)))
+(defun ende-chat--pretty-json-or-raw (content)
+  "Pretty-print JSON strings, describe images, and preserve other text in CONTENT."
+  (if (stringp content)
+      (condition-case nil
+          (with-temp-buffer
+            (insert content)
+            (json-pretty-print-buffer)
+            (buffer-string))
+        (error content))
+    (ende-content-readable content)))
 
 (defun ende-chat--render-context (messages)
   "Render semantic chat MESSAGES as readable plain text."
@@ -2588,7 +2590,7 @@ reference would obscure the inherited source at the reply destination."
 
 ;;;###autoload
 (defun ende-chat-inspect-tool-at-point ()
-  "Show the exact stored payload referenced by the tool section at point."
+  "Show the tool payload referenced at point, describing images without their bytes."
   (interactive)
   (let* ((document (ende-chat--build-document))
          (headline (ende-chat--headline-at-point document))

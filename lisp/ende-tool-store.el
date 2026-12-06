@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'ende-content)
 (require 'ende-file)
 (require 'ende-queue)
 (require 'json)
@@ -238,6 +239,28 @@ FILENAME defaults to the current buffer's effective store."
                  (equal (gethash "arguments" item) arguments))
       (error "Provider tool call item disagrees with its normalized call"))))
 
+(defun ende-tool-store--pack-result (content)
+  "Return exact text or a self-contained JSON image record for CONTENT."
+  (cond
+   ((stringp content) content)
+   ((ende-content-image-result-p content)
+    (let* ((part (car content)) (name (plist-get part :name))
+           (media (plist-get part :media-type)) (data (plist-get part :data)))
+      (ende-artifact-raster-part name media data)
+      `((type . "image") (name . ,name) (media_type . ,media) (data . ,(base64-encode-string data t)))))
+   (t (error "Malformed tool result content"))))
+
+(defun ende-tool-store--unpack-result (content)
+  "Restore tool result CONTENT without resolving any file references."
+  (if (stringp content) content
+    (unless (and (hash-table-p content) (equal (gethash "type" content) "image"))
+      (error "Malformed stored tool result"))
+    (let ((data (gethash "data" content)))
+      (unless (and (stringp data) (<= (length data) (* 4 (ceiling ende-artifact-snapshot-byte-limit 3))))
+        (error "Missing or oversized stored image data"))
+      (list (ende-artifact-raster-part (gethash "name" content) (gethash "media_type" content)
+                                       (base64-decode-string data))))))
+
 (defun ende-tool-store--decode-payload (payload execution-id kind)
   "Decode and validate PAYLOAD for EXECUTION-ID and KIND."
   (let* ((record
@@ -249,7 +272,7 @@ FILENAME defaults to the current buffer's effective store."
                     kind execution-id (error-message-string error-data)))))
          (fields (if (eq kind 'request)
                      '("provider_call_id" "tool_name" "arguments")
-                   '("provider_call_id" "content"))))
+                   '("provider_call_id"))))
     (unless (and (hash-table-p record)
                  (cl-every (lambda (field) (stringp (gethash field record)))
                            fields)
@@ -258,11 +281,12 @@ FILENAME defaults to the current buffer's effective store."
                      (not (string-empty-p (gethash "tool_name" record)))))
       (error "Malformed stored %s payload for execution %s"
              kind execution-id))
-    (when (eq kind 'request)
-      (ende-tool-store--validate-call-item
-       (gethash "provider_call_id" record) (gethash "tool_name" record)
-       (gethash "arguments" record) (gethash "protocol_provider" record)
-       (gethash "protocol_item" record)))
+    (if (eq kind 'request)
+        (ende-tool-store--validate-call-item
+         (gethash "provider_call_id" record) (gethash "tool_name" record)
+         (gethash "arguments" record) (gethash "protocol_provider" record)
+         (gethash "protocol_item" record))
+      (puthash "content" (ende-tool-store--unpack-result (gethash "content" record)) record))
     record))
 
 (defun ende-tool-store-create-execution
@@ -300,13 +324,12 @@ Retain optional PROTOCOL-ITEM and its PROTOCOL-PROVIDER for exact replay."
   "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME.
 Optional PUBLICATIONS are host metadata, not part of the model's content."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
-               (stringp provider-call-id) (not (string-empty-p provider-call-id))
-               (stringp content))
+               (stringp provider-call-id) (not (string-empty-p provider-call-id)))
     (error "Malformed tool result for execution %s" execution-id))
   (ende-tool-store-put
    execution-id 'result
    (apply #'ende-tool-store--encode-payload
-          "provider_call_id" provider-call-id "content" content
+          "provider_call_id" provider-call-id "content" (ende-tool-store--pack-result content)
           (when publications (list "artifacts" publications)))
    filename))
 

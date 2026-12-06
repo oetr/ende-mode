@@ -281,7 +281,8 @@ project and Org tool store.  Relative paths are resolved against
 (defun ende-recorder-finish-tool (execution content failure)
   "Record the exact returned CONTENT and optional FAILURE for EXECUTION."
   (when execution
-    (let ((now (float-time)) (bytes (ende-recorder--text content))
+    (let ((now (float-time)) (bytes (if (stringp content) (ende-recorder--text content)
+                                      (ende-recorder--snapshot content)))
           (error-bytes (and failure (ende-recorder--text failure))))
       (ende-recorder--write
        (car execution)

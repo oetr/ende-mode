@@ -185,6 +185,35 @@
         (should (string-search "eye" (alist-get 'text (aref blocks 0))))
         (should (equal (alist-get 'url (alist-get 'image_url (aref blocks 1))) url))))))
 
+(ert-deftest ende-artifact-image-tool-replay ()
+  (ende-artifact-test-with-files
+    (let ((ende-tool-store-file (expand-file-name "tools.sqlite" directory))
+          (path (expand-file-name "source.jpg" directory)))
+      (ende-file-write-new path ende-artifact-test-jpeg 'no-conversion)
+      (insert "* Topic\n** Question\nLook.\n")
+      (ende-test--stored-tool-history
+       (list (cons '(:id "look" :name "view_image" :arguments "{\"path\":\"source.jpg\"}")
+                   (list (ende-artifact-capture-image path)))))
+      (delete-file path)
+      (let ((org-text (buffer-string)))
+        (with-temp-buffer
+          (org-mode)
+          (insert org-text "** Next\nWhat did you see?\n")
+          (ende-test--chat-goto "** Next")
+          (let* ((messages (ende-chat-context-at-point))
+                 (result (cl-find "tool" messages :key #'ende-content-role :test #'equal))
+                 (preview (ende-chat--render-context messages)))
+            (should (equal (plist-get result :tool-call-id) "look"))
+            (should (equal (ende-content-image-data (car (ende-content-body result)))
+                           (cons "image/jpeg" ende-artifact-test-jpeg)))
+            (should (string-search "source.jpg, 2×3" preview))
+            (dolist (text (list org-text preview))
+              (should-not (string-search (base64-encode-string ende-artifact-test-jpeg t) text))
+              (should-not (string-search ende-artifact-test-jpeg text))))))
+      (ende-tool-store-put "untrusted" 'result
+                           "{\"provider_call_id\":\"look\",\"content\":{\"type\":\"image\",\"path\":\"/other.png\"}}")
+      (should-error (ende-tool-store-load-execution "untrusted")))))
+
 (ert-deftest ende-artifact-wire-content-is-stable ()
   (ende-artifact-test-with-files
     (let* ((base (ende-artifact-base))

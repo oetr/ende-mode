@@ -40,6 +40,11 @@
   "Return MESSAGE's string or ordered content parts."
   (if (stringp (car-safe message)) (cdr message) (plist-get message :content)))
 
+(defun ende-content-image-result-p (content)
+  "Whether CONTENT is a tool result carrying one captured image, not a path."
+  (and (consp content) (null (cdr content)) (consp (car content))
+       (eq (plist-get (car content) :type) :image) (stringp (plist-get (car content) :data))))
+
 (defun ende-content-capabilities (text)
   "Return a host-typed capability snapshot containing TEXT."
   (list :role "system" :host-kind 'capabilities :content text))
