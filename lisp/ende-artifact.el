@@ -50,6 +50,8 @@
   :type 'integer :group 'ende-artifact)
 
 (defconst ende-artifact--svg-byte-limit (* 4 1024 1024))
+(defconst ende-artifact-snapshot-byte-limit (* 4 1024 1024)
+  "Maximum source or raster bytes in a captured image input.")
 
 (define-error 'ende-artifact-validation-error "Invalid artifact")
 
@@ -102,16 +104,15 @@ Check containment even when intermediate directories are symlinks."
       (make-directory directory t))
     (file-name-as-directory directory)))
 
-(defun ende-artifact--read-bytes (path)
-  "Read PATH without character conversion."
+(defun ende-artifact--read-bytes (path &optional limit)
+  "Read PATH without character conversion, rejecting more than LIMIT bytes."
+  (when (equal (downcase (or (file-name-extension path) "")) "svg")
+    (setq limit (min (or limit ende-artifact--svg-byte-limit) ende-artifact--svg-byte-limit)))
   (with-temp-buffer
     (set-buffer-multibyte nil)
-    (if (equal (downcase (or (file-name-extension path) "")) "svg")
-        (progn
-          (insert-file-contents-literally path nil 0 (1+ ende-artifact--svg-byte-limit))
-          (when (> (buffer-size) ende-artifact--svg-byte-limit)
-            (signal 'ende-artifact-validation-error '("SVG exceeds the size limit"))))
-      (insert-file-contents-literally path))
+    (insert-file-contents-literally path nil 0 (and limit (1+ limit)))
+    (when (and limit (> (buffer-size) limit))
+      (signal 'ende-artifact-validation-error '("Image exceeds the size limit")))
     (buffer-string)))
 
 (defun ende-artifact--svg (bytes)
@@ -327,11 +328,15 @@ Check containment even when intermediate directories are symlinks."
   (or (cdr (assoc (downcase (or (file-name-extension path) "")) ende-artifact--image-media-types))
       (error "Unsupported image format: %s" path)))
 
-(defun ende-artifact--validate-image (path bytes)
-  "Validate image BYTES for PATH and return path-based metadata."
-  (let* ((media (ende-artifact--image-media path))
-         (type (cdr (assoc media '(("image/png" . png) ("image/jpeg" . jpeg)
-                                  ("image/svg+xml" . svg)))))
+(defun ende-artifact--bounded-dimensions-p (dimensions)
+  "Whether DIMENSIONS fit the rasterization and image snapshot limits."
+  (and (<= (car dimensions) 8192) (<= (cdr dimensions) 8192)
+       (<= (* (car dimensions) (cdr dimensions)) (* 16 1024 1024))))
+
+(defun ende-artifact--image-properties (media bytes &optional bounded)
+  "Validate image BYTES as MEDIA, optionally requiring BOUNDED dimensions."
+  (let* ((type (cdr (assoc media '(("image/png" . png) ("image/jpeg" . jpeg)
+                                   ("image/svg+xml" . svg)))))
          dimensions)
     (setq dimensions
           (if (eq type 'svg)
@@ -348,13 +353,16 @@ Check containment even when intermediate directories are symlinks."
               (ende-artifact--jpeg-dimensions bytes))))
     (unless (and dimensions (> (car dimensions) 0) (> (cdr dimensions) 0))
       (error "Malformed image content"))
-    (when (and (eq type 'svg)
-               (or (> (car dimensions) 8192) (> (cdr dimensions) 8192)
-                   (> (* (car dimensions) (cdr dimensions)) (* 16 1024 1024))))
-      (error "SVG exceeds the dimension limit"))
-    (list :type :image :path path :media-type media
+    (when (and (or bounded (eq type 'svg)) (not (ende-artifact--bounded-dimensions-p dimensions)))
+      (error "Image exceeds the dimension limit"))
+    (list :media-type media
           :width (car dimensions) :height (cdr dimensions)
           :bytes (length bytes))))
+
+(defun ende-artifact--validate-image (path bytes)
+  "Validate image BYTES for PATH and return path-based metadata."
+  (append (list :type :image :path path)
+          (ende-artifact--image-properties (ende-artifact--image-media path) bytes)))
 
 (defun ende-artifact--image-source (path &optional expected)
   "Capture PATH's identity and image preconditions, optionally checking EXPECTED."
@@ -410,8 +418,11 @@ Check containment even when intermediate directories are symlinks."
 
 (defun ende-artifact--image-data (path &optional expected)
   "Return validated raster bytes for PATH and EXPECTED at the provider boundary."
-  (let* ((entry (ende-artifact--image-entry path expected))
-         (info (plist-get entry :info))
+  (ende-artifact--raster-data (ende-artifact--image-entry path expected)))
+
+(defun ende-artifact--raster-data (entry)
+  "Return the raster media type and bytes of validated image ENTRY."
+  (let* ((info (plist-get entry :info))
          (path (plist-get info :path))
          (media (plist-get info :media-type))
          (original (or (plist-get entry :data) (and ende-artifact--observe-original (ende-artifact--read-bytes path)))))
@@ -449,6 +460,30 @@ Check containment even when intermediate directories are symlinks."
                       (when (eq entry (gethash path ende-artifact--cache))
                         (setf (plist-get entry :payloads) (list (cons key data)))))
                     data)))))))
+
+(defun ende-artifact-raster-part (name media data)
+  "Make a bounded image input from raster DATA of MEDIA, labelled NAME.
+NAME is display metadata only, never a path to resolve."
+  (unless (and (stringp name) (not (string-empty-p name))
+               (member media '("image/png" "image/jpeg"))
+               (stringp data) (not (multibyte-string-p data))
+               (<= (length data) ende-artifact-snapshot-byte-limit))
+    (error "Invalid or oversized raster image input"))
+  (unless (if (equal media "image/png")
+              (string-suffix-p "\0\0\0\0IEND\256B`\202" data)
+            (string-suffix-p "\377\331" data))
+    (error "Incomplete raster image input"))
+  (append (list :type :image :name name)
+          (ende-artifact--image-properties media data t) (list :data data)))
+
+(defun ende-artifact-capture-image (path)
+  "Capture an already authorized image at PATH as a self-contained raster part."
+  (let* ((media (ende-artifact--image-media path))
+         (bytes (ende-artifact--read-bytes path ende-artifact-snapshot-byte-limit))
+         (raster (if (not (equal media "image/svg+xml")) (cons media bytes)
+                   (ende-artifact--raster-data
+                    (list :info (ende-artifact--validate-image path bytes) :data bytes)))))
+    (ende-artifact-raster-part (file-name-nondirectory path) (car raster) (cdr raster))))
 
 (defun ende-artifact-resolve (base chat-id name)
   "Resolve creation-time shorthand NAME under BASE and CHAT-ID.

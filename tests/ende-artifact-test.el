@@ -118,6 +118,31 @@
         (should-not (string-match-p "base64" (ende-transport-safe-error-text url)))
         (should-not (string-match-p "base64" (error-message-string failure)))))))
 
+(ert-deftest ende-artifact-snapshot-is-bounded-and-independent-of-source ()
+  (ende-artifact-test-with-files
+    (let ((path (expand-file-name "input.png" directory)))
+      (ende-file-write-new path ende-artifact-test-png 'no-conversion)
+      (let ((part (ende-artifact-capture-image path)))
+        (delete-file path)
+        (should (equal (ende-content-image-data part) (cons "image/png" ende-artifact-test-png)))
+        (should (string-match-p "input.png, 2×3" (ende-content-readable (list part))))
+        (should (equal (alist-get :sha256 (ende-content-redact part))
+                       (secure-hash 'sha256 ende-artifact-test-png))))
+      (dolist (bytes (list (substring ende-artifact-test-png 0 33)
+                           (concat (substring ende-artifact-test-png 0 16) "\0\1\0\0"
+                                   (substring ende-artifact-test-png 20))
+                           (make-string (1+ ende-artifact-snapshot-byte-limit) ?x)))
+        (ende-file-write-new path bytes 'no-conversion)
+        (should-error (ende-artifact-capture-image path))
+        (delete-file path)))
+    (when (or (executable-find "rsvg-convert") (executable-find "convert"))
+      (let ((path (expand-file-name "drawing.svg" directory)))
+        (ende-file-write-new path ende-artifact-test-svg 'utf-8-unix)
+        (let ((part (ende-artifact-capture-image path)))
+          (delete-file path)
+          (should (equal (plist-get part :media-type) "image/png"))
+          (should (equal (ende-artifact--png-dimensions (cdr (ende-content-image-data part))) '(80 . 40))))))))
+
 (ert-deftest ende-artifact-wire-content-is-stable ()
   (ende-artifact-test-with-files
     (let* ((base (ende-artifact-base))

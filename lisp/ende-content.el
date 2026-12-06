@@ -99,7 +99,7 @@ Return MESSAGES itself if BLOCK is nil or there is no user task."
          (:text (plist-get part :text))
          (:image (format "\n[%s: %s, %s×%s, %.1f KB]\n"
                          (plist-get part :media-type)
-                         (file-name-nondirectory (plist-get part :path))
+                         (or (plist-get part :name) (file-name-nondirectory (plist-get part :path)))
                          (plist-get part :width) (plist-get part :height)
                          (/ (or (plist-get part :bytes) 0) 1024.0)))
          (:source
@@ -146,11 +146,13 @@ Return MESSAGES itself when no sources need resolution."
 
 (defun ende-content-image-data (part)
   "Return validated PART as raster bytes and its actual media type."
-  (let ((path (plist-get part :path))
-        (signature (plist-get part :signature)))
-    (when signature (ende-artifact--check-signature path signature))
-    (prog1 (ende-artifact--image-data path (plist-get part :media-type))
-      (when signature (ende-artifact--check-signature path signature)))))
+  (if-let* ((data (plist-get part :data)))
+      (cons (plist-get part :media-type) data)
+    (let ((path (plist-get part :path))
+          (signature (plist-get part :signature)))
+      (when signature (ende-artifact--check-signature path signature))
+      (prog1 (ende-artifact--image-data path (plist-get part :media-type))
+        (when signature (ende-artifact--check-signature path signature))))))
 
 (defun ende-content-data-url (part)
   "Encode PART only at the provider boundary."
@@ -272,7 +274,8 @@ This is for diagnostics only; never use the result for protocol replay."
     (ende-content-image-descriptor (plist-get value :media-type) (plist-get value :bytes)))
    ((and (listp value) (eq (car value) :type) (eq (plist-get value :type) :image))
     (ende-content-image-descriptor (plist-get value :media-type)
-                                   (ende-artifact--read-bytes (plist-get value :path))))
+                                   (or (plist-get value :data)
+                                       (ende-artifact--read-bytes (plist-get value :path)))))
    ((or (and (hash-table-p value) (equal (gethash "type" value) "base64")
              (gethash "data" value))
         (and (consp value) (consp (car value))
