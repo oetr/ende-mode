@@ -3166,9 +3166,79 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
               (plist-put instruction :recovery-file file))))
     file))
 
+(defun ende-chat--entry-fence (job entry index)
+  "Render the durable fence at transcript INDEX from JOB's ENTRY."
+  (let* ((instruction (ende-job-instruction job)) (request (plist-get instruction :request-id))
+         (data (ende-transcript-entry-data entry))
+         (id (format "%s-fence-%d" request (ende-transcript-entry-id entry))))
+    (list :fence id :beforeTask (plist-get (plist-get data :context-sources) :before-task)
+          :fenceText (ende-chat--render-context-fence
+                      (plist-get instruction :response-level) (plist-get instruction :question-id) request
+                      (ende-transcript-entry-content entry) (plist-get data :context-sources)
+                      (concat (ende-chat--response-property ende-chat-id-property id)
+                              (ende-chat--transcript-range-properties index index)
+                              (ende-chat--context-tokens-before-property (plist-get data :tokens-before)))))))
+
+(defun ende-chat--append-archive (job)
+  "Append only newly accepted protocol boundaries in JOB's frozen store.
+Advance the in-memory list cursor only after its complete batch commits."
+  (when-let* ((transcript (ende-job-transcript job)))
+    (let* ((instruction (ende-job-instruction job)) (tail (plist-get instruction :archive-tail))
+           (rest (if tail (cdr tail) (ende-transcript-entries transcript)))
+           (index (or (plist-get instruction :archive-through) 0))
+           (count (or (plist-get instruction :archive-count) 0))
+           (level (plist-get instruction :response-level))
+           (request (plist-get instruction :request-id)) (question (plist-get instruction :question-id))
+           (cap (plist-get instruction :archive-capabilities)) (fences (plist-get instruction :archive-fences))
+           (reply (plist-get instruction :archive-reply)) rows)
+      (while rest
+        (let* ((entry (car rest)) (kind (ende-transcript-entry-kind entry))
+               (data (progn (cl-incf index)
+                            (pcase kind
+                              ('context-fence (ende-chat--entry-fence job entry index))
+                              ((or 'capabilities 'skills 'response 'tool-result 'progress 'summary)
+                               (ende-chat--render-entry job entry))))))
+          (when data
+            (when (eq kind 'capabilities) (setq cap (plist-get (ende-transcript-entry-data entry) :item-id)))
+            (when-let* ((text (plist-get data :reply)))
+              (setq reply (ende-chat--annotate-transcript-section text (ende-chat--transcript-range-properties index index))
+                    data (plist-put (copy-sequence data) :reply reply)))
+            (when-let* ((text (plist-get data :fenceText))) (push text fences))
+            (push (list (symbol-name kind) (json-serialize (append (list :index index :level level) data)
+                                                           :null-object nil)) rows)))
+        (setq tail rest rest (cdr rest)))
+      (when rows
+        (setq count (ende-tool-store-append-events request question count (nreverse rows)
+                                                   (plist-get instruction :tool-store-file))))
+      (setf (plist-get (ende-job-instruction job) :archive-tail) tail
+            (plist-get (ende-job-instruction job) :archive-through) index
+            (plist-get (ende-job-instruction job) :archive-count) count
+            (plist-get (ende-job-instruction job) :archive-capabilities) cap
+            (plist-get (ende-job-instruction job) :archive-fences) fences
+            (plist-get (ende-job-instruction job) :archive-reply) reply)
+      count)))
+
+(defun ende-chat--archive-reply (text count cap)
+  "Mark editable reply TEXT as the witness to COUNT events, with optional CAP."
+  (ende-chat--annotate-transcript-section
+   text (concat (ende-chat--response-property ende-chat-archive-property count)
+                (when cap (ende-chat--response-property ende-chat-archive-capabilities-property cap)))))
+
+(defun ende-chat--public-transcript (job)
+  "Return JOB's durable Org representation without exposing archived Work."
+  (let ((instruction (ende-job-instruction job)))
+    (if (not (plist-get instruction :reply-only)) (ende-chat--render-transcript job)
+      (when-let* ((count (ende-chat--append-archive job)) ((> count 0)))
+        (setq instruction (ende-job-instruction job))
+        (concat (apply #'concat (reverse (plist-get instruction :archive-fences)))
+                (when-let* ((reply (plist-get instruction :archive-reply)))
+                  (ende-chat--archive-reply reply count (plist-get instruction :archive-capabilities))))))))
+
 (defun ende-chat--checkpoint-transcript (job)
-  "Atomically checkpoint JOB's completed records as a rendered transcript."
-  (let ((transcript (ende-chat--render-transcript job)))
+  "Atomically checkpoint JOB's rendered transcript or incremental archive pointer."
+  (let* ((archive (plist-get (ende-job-instruction job) :reply-only))
+         (count (and archive (ende-chat--append-archive job)))
+         (transcript (if archive (and count (> count 0) "") (ende-chat--render-transcript job))))
     (when transcript
       (let* ((file (ende-chat--recovery-file job))
              (temporary (make-temp-file (concat file ".tmp-")))
@@ -3186,7 +3256,11 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
             (progn
               (with-temp-buffer
                 (insert "# ENDE_CHAT_RECOVERY: "
-                        (prin1-to-string metadata) "\n")
+                        (prin1-to-string
+                         (append metadata (when archive
+                                            (list :reply-only t :archive-count count
+                                                  :archive-capabilities (plist-get instruction :archive-capabilities)
+                                                  :tool-store-file (plist-get instruction :tool-store-file))))) "\n")
                 (insert transcript)
                 (write-region (point-min) (point-max) temporary nil 'silent))
               (set-file-modes temporary #o600)
@@ -3221,7 +3295,9 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                       (ende-chat--response-property ende-chat-state-property
                                                     "failed")
                       ":END:\n\n"
-                      (ende-chat--failure-text error))))
+                      (ende-chat--failure-text error)))
+             (reply (if-let* ((count (plist-get instruction :archive-count)) ((> count 0)))
+                        (ende-chat--archive-reply reply count (plist-get instruction :archive-capabilities)) reply)))
         (ende-chat--commit-transcript
          job (concat transcript reply)
          'snapshot)))))
@@ -3245,7 +3321,16 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                (prog1 (read (buffer-substring start (point)))
                  (forward-line 1)))))
           (transcript nil))
-      (setq transcript (buffer-substring-no-properties (point) (point-max)))
+      (setq transcript
+            (if (not (plist-get metadata :reply-only)) (buffer-substring-no-properties (point) (point-max))
+              (let* ((ende-tool-store--local-file (plist-get metadata :tool-store-file))
+                     (count (plist-get metadata :archive-count))
+                     (groups (ende-chat--archive-groups (plist-get metadata :request-id)
+                                                        (plist-get metadata :question-id) count))
+                     (reply (plist-get (car (last groups)) :reply)))
+                (concat (mapconcat (lambda (group) (or (plist-get group :fence-text) "")) groups "")
+                        (when reply
+                          (ende-chat--archive-reply reply count (plist-get metadata :archive-capabilities)))))))
       (list metadata transcript))))
 
 (defun ende-chat--recovery-inspection-buffer (request-id transcript)
@@ -3285,15 +3370,18 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                  (level (org-element-property :level pending))
                  (job (ende--make-job
                        :type 'chat :target target
-                       :instruction (list :request-id request-id
+                       :instruction (append metadata (list :request-id request-id
                                           :question-id question-id
                                           :response-level level
-                                          :question-marker question-marker)))
+                                          :question-marker question-marker))))
                  (recovered nil))
             (unwind-protect
                 (progn
                   (unless question
                     (error "Recovery request's question no longer exists"))
+                  (when (and (plist-get metadata :reply-only)
+                             (not (equal (plist-get metadata :tool-store-file) (ende-tool-store--filename))))
+                    (error "The recovery archive is not the document's tool store"))
                   (setq recovered
                         (ende-chat--materialize-failure job nil transcript))
                   recovered)
@@ -3380,7 +3468,8 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
         (save-restriction
           (widen)
           (goto-char (marker-position reply-marker))
-          (org-entry-delete nil ende-chat-state-property)
+          (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
+            (org-entry-delete nil ende-chat-state-property))
           (ende-chat--hide-control-drawers-in-region
            start-marker end-marker))))))
 
@@ -3447,7 +3536,8 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                                 (and reasoning
                                      (copy-marker (org-element-property :begin reasoning)))))
                         (goto-char reply-marker)
-                        (org-entry-put nil ende-chat-state-property "pending"))
+                        (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
+                          (org-entry-put nil ende-chat-state-property "pending")))
                       (ende-chat--hide-control-drawers-in-region
                        inserted-start inserted-end)
                       (setq insertion-info
@@ -4592,17 +4682,7 @@ The value `preview' renders only completed exchanges, without caching."
             (if (eq kind 'context-fence)
                 (progn
                   (flush (1- index))
-                  (push (ende-chat--render-context-fence
-                         level question-id request-id (ende-transcript-entry-content entry)
-                         (plist-get (ende-transcript-entry-data entry) :context-sources)
-                         (concat
-                          (ende-chat--response-property
-                           ende-chat-id-property
-                           (format "%s-fence-%d" request-id (ende-transcript-entry-id entry)))
-                          (ende-chat--transcript-range-properties index index)
-                          (ende-chat--context-tokens-before-property
-                           (plist-get (ende-transcript-entry-data entry) :tokens-before))))
-                        sections)
+                  (push (plist-get (ende-chat--entry-fence job entry index) :fenceText) sections)
                   (setq start (1+ index)))
               (when (memq kind '(capabilities skills summary progress tool-result response))
                 (let ((rendered (ende-chat--render-entry job entry (eq completed 'preview))))
@@ -4971,7 +5051,7 @@ FINAL includes retained tool images and trims compaction output."
               (error "Chat completion was empty"))
             (ende-chat--record-response job result nil prepared t)
             (ende-transcript-finish transcript 'completed)
-            (ende-chat--commit-transcript job (ende-chat--render-transcript job))
+            (ende-chat--commit-transcript job (ende-chat--public-transcript job))
             (ende-job-finish job result))
         ((error quit) (ende-job-fail job (ende--application-error failure)))))))
 
@@ -5339,7 +5419,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
     (pcase (plist-get event :type)
       ((or :error :cancelled :skipped)
        (if-let* (((eq (ende-job-type job) 'chat))
-                 (transcript (ende-chat--render-transcript job)))
+                 (transcript (ende-chat--public-transcript job)))
            (ende-chat--materialize-failure job (plist-get event :error) transcript)
          (ende-chat--mark-failed job (plist-get event :error))))
       (:settled
