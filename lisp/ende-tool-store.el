@@ -203,10 +203,12 @@ FILENAME defaults to the current buffer's effective store."
      frontier)
     (_ (error "Missing chat archive: %s" request))))
 
-(defun ende-tool-store-append-events (request question after events &optional filename)
+(defun ende-tool-store-append-events (request question after events &optional filename verify)
   "Commit ordered (KIND PAYLOAD) string pairs for REQUEST and QUESTION.
 AFTER is the number of preceding events.  An identical retry is harmless;
-a conflict or a gap rejects the whole batch.  Return the new batch end."
+a conflict or a gap rejects the whole batch.  If supplied, call VERIFY
+with the new batch end in a replay scope inside the transaction; an error
+rolls back the append.  Return the new batch end."
   (unless (and (stringp request) (not (string-empty-p request)) (stringp question) (not (string-empty-p question))
                (natnump after) (consp events))
     (error "Invalid chat archive batch"))
@@ -228,8 +230,11 @@ a conflict or a gap rejects the whole batch.  Return the new batch end."
                                 (list kind payload digest))
                    (error "Conflicting chat archive event %s/%d" request seq)))))
            (when (> seq frontier)
-             (sqlite-execute db "UPDATE chat_turns SET frontier = ? WHERE request = ?" (vector seq request)))))
-       (+ after (length events))) filename))
+             (sqlite-execute db "UPDATE chat_turns SET frontier = ? WHERE request = ?" (vector seq request)))
+           (when verify
+             (let ((ende-tool-store--replay (list (expand-file-name (or filename (ende-tool-store--filename))) t db)))
+               (funcall verify seq)))
+           seq))) filename))
 
 (defun ende-tool-store-read-events (request question end &optional filename)
   "Read and verify REQUEST's ordered (KIND PAYLOAD) events through END.

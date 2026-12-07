@@ -1774,7 +1774,7 @@ edited role boundary does not own a second copy of its native reasoning."
 Return Work segments and their original fence or reply.  The Work text in
 each event is the canonical presentation of that single protocol boundary;
 execution payloads and native items remain references into the same store."
-  (let (groups work reasoning reply work-id (start 1))
+  (let (groups work sections reasoning reply (start 1))
     (cl-labels ((finish (event)
                   (let ((level (plist-get event :level)))
                     (push (list :body (concat
@@ -1782,12 +1782,13 @@ execution payloads and native items remain references into the same store."
                                          (concat (ende-chat--work-text
                                                   level question request
                                                   (ende-chat--response-property
-                                                   ende-chat-id-property (or work-id (format "%s-work-%d" request start))))
-                                                 (apply #'concat (nreverse work)))) reasoning)
+                                                   ende-chat-id-property (format "%s-work-%d" request start)))
+                                                 (apply #'concat (nreverse work))))
+                                       (apply #'concat (nreverse sections)) reasoning)
                                 :reply reply :fence (plist-get event :fence) :before-task (plist-get event :beforeTask)
                                 :fence-text (plist-get event :fenceText) :level level)
                           groups))
-                  (setq work nil reasoning nil reply nil work-id nil start (1+ (plist-get event :index)))))
+                  (setq work nil sections nil reasoning nil reply nil start (1+ (plist-get event :index)))))
       (let (last)
         (catch 'through
          (pcase-dolist (`(,kind ,payload) (ende-tool-store-read-events request question frontier))
@@ -1799,7 +1800,7 @@ execution payloads and native items remain references into the same store."
               (error "Malformed chat archive event for %s" request))
             (when (and through (> (plist-get event :index) through)) (throw 'through nil))
             (when-let* ((part (plist-get event :work))) (push part work))
-            (when-let* ((id (plist-get event :workId))) (setq work-id id))
+            (when-let* ((part (plist-get event :section))) (push part sections))
             (when-let* ((part (plist-get event :reasoning))) (setq reasoning part))
             (when-let* ((part (plist-get event :reply)))
               (when reply (error "Duplicate final reply in archive %s" request))
@@ -1808,6 +1809,10 @@ execution payloads and native items remain references into the same store."
             (setq last event))))
         (when last (finish (list :index (plist-get last :index) :level (plist-get last :level))))))
     (nreverse groups)))
+
+(defun ende-chat--archive-original (group)
+  "Return GROUP's original Work, reply and fence presentation."
+  (concat (plist-get group :body) (plist-get group :reply) (plist-get group :fence-text)))
 
 (defun ende-chat--archive-count (document reply)
   "Validate REPLY's archive witness and return its event count."
@@ -2833,8 +2838,7 @@ The read-only Org view uses the same tool references as expanded Work."
         (let ((inhibit-read-only t))
           (erase-buffer)
           (dolist (group groups)
-            (insert (plist-get group :body) (or (plist-get group :reply) "")
-                    (or (plist-get group :fence-text) "")))
+            (insert (ende-chat--archive-original group)))
           (ende-chat-archive-mode)
           (setq-local ende-tool-store--local-file store default-directory directory)
           (goto-char (point-min))
