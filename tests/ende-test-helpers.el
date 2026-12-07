@@ -63,10 +63,10 @@ Operations in BODY must cancel their own workers before returning."
          (when (file-directory-p ,root)
            (delete-directory ,root t))))))
 
-(cl-defmacro ende-test--with-capture-job ((job) &body body)
-  "Run BODY in a published, active tool execution owned by JOB."
-  (declare (indent 1) (debug ((symbolp) body)))
-  `(let* ((,job (ende--make-job :id 42 :type 'agent :state 'running :transcript (ende-transcript-create)))
+(cl-defmacro ende-test--with-capture-job ((job &optional id) &body body)
+  "Run BODY in a published, active tool execution owned by JOB with ID."
+  (declare (indent 1) (debug ((symbolp &optional form) body)))
+  `(let* ((,job (ende--make-job :id ,(or id 42) :type 'agent :state 'running :transcript (ende-transcript-create)))
           (ende--active-jobs (list ,job)) (ende--retained-jobs (make-hash-table))
           (ende-tools--execution-owner (ende-job-id ,job)))
      (puthash ende-tools--execution-owner ,job ende--retained-jobs)

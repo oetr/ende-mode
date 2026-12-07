@@ -1376,6 +1376,20 @@
         (progn
           (ende-test--sandbox-make-project root)
           (let ((configuration (ende-test--sandbox-config root image)))
+            (ende-test--with-capture-job (job owner-one)
+              (let* ((result (ende-test--sandbox-run
+                              '(:command "printf 'done\\n'; (yes x | head -c 70100; printf 'sandbox-tail%d' 37; yes x | head -c 12000) >&2; exit 9"
+                                :destination (:type "evidence" :max_chars 80000))
+                              root configuration owner-one))
+                     (evidence (plist-get result :evidence))
+                     (streams (plist-get evidence :streams)))
+                (should (= (plist-get result :exit_code) 9))
+                (should (equal (aref streams 0) '(:name "stdout" :length 5 :clipped nil)))
+                (should (equal (aref streams 1) '(:name "stderr" :length 80000 :clipped t)))
+                (should-not (plist-member result :stderr))
+                (should (equal (plist-get (ende-test--read-capture job (plist-get evidence :id) :stream "stderr"
+                                                                  :start 70000 :query "sandbox-tail37" :count 14) :content)
+                               "sandbox-tail37"))))
             (let ((result
                    (ende-test--sandbox-run
                     '(("command" . "printf 'out'; printf 'err' >&2; exit 7"))

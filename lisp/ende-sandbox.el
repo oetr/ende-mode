@@ -33,6 +33,10 @@
 (require 'ende-project)
 (require 'ende-worker)
 (declare-function ende-job-id "ende-queue" (job))
+(declare-function ende-stream-capture-create "ende-stream" (limit))
+(declare-function ende-stream-capture-clipped "ende-stream" (capture))
+(declare-function ende-stream-capture-append "ende-stream" (capture chunk))
+(declare-function ende-stream-text-string "ende-stream" (text))
 
 (cl-defstruct (ende-sandbox (:constructor ende-sandbox--create))
   owner root base workspace hooks container image process started
@@ -40,7 +44,7 @@
 
 (cl-defstruct (ende-sandbox--operation
                (:constructor ende-sandbox--operation-create))
-  sandbox callback register-cancellation finished worker-cancel)
+  sandbox callback register-cancellation finished worker-cancel exec-output-limit)
 
 (defconst ende-sandbox--root "/dev/shm")
 (defconst ende-sandbox--output-limit 65536)
@@ -359,27 +363,15 @@ SANDBOX if inspecting, pausing, workspace access, or resuming fails."
       (lambda (value error)
         (ende-sandbox--complete-operation operation value error))))))
 
-(defun ende-sandbox--capture (value chunk)
-  "Append CHUNK to capture VALUE, keeping at most `ende-sandbox--output-limit'."
-  (let ((remaining (- ende-sandbox--output-limit (length (car value)))))
-    (when (> remaining 0)
-      (setcar value (concat (car value) (substring chunk 0 (min remaining
-								(length chunk))))))
-    (when (> (length chunk) remaining)
-      (setcdr value t))))
-
-(defun ende-sandbox--spawn (sandbox command timeout callback)
+(defun ende-sandbox--spawn (sandbox command timeout callback &optional output-limit)
   "Run argv COMMAND asynchronously for SANDBOX.
 TIMEOUT is in seconds.  CALLBACK receives exit code, output, and truncation
-flags.  A nil TIMEOUT preserves an indefinite management wait."
-  (let ((stdout (list ""))
-        (stderr (list ""))
-        (stderr-process nil)
-        (process nil)
-        (timer nil)
-        (finished nil)
-        (timed-out nil)
-        (environment (ende-sandbox--environment)))
+flags.  A nil TIMEOUT preserves an indefinite management wait.  OUTPUT-LIMIT
+defaults to the inline character limit for each stream."
+  (require 'ende-stream)
+  (let* ((limit (or output-limit ende-sandbox--output-limit))
+         (stdout (ende-stream-capture-create limit)) (stderr (ende-stream-capture-create limit))
+         (environment (ende-sandbox--environment)) stderr-process process timer finished timed-out)
     (cl-labels
         ((finish (code)
            (unless finished
@@ -391,8 +383,10 @@ flags.  A nil TIMEOUT preserves an indefinite management wait."
              (when (and stderr-process (process-live-p stderr-process))
                (ignore-errors (accept-process-output stderr-process 0))
                (ignore-errors (delete-process stderr-process)))
-             (funcall callback code (car stdout) (car stderr)
-                      (cdr stdout) (cdr stderr) timed-out)))
+             (let ((out stdout) (err stderr))
+               (setq stdout nil stderr nil)
+               (funcall callback code (ende-stream-text-string out) (ende-stream-text-string err)
+                        (ende-stream-capture-clipped out) (ende-stream-capture-clipped err) timed-out))))
          (on-timeout ()
            (unless finished
              (setq timed-out t)
@@ -413,7 +407,7 @@ flags.  A nil TIMEOUT preserves an indefinite management wait."
                    :name (generate-new-buffer-name "ende-sandbox-stderr")
                    :buffer nil :noquery t :coding 'utf-8-unix
                    :filter (lambda (_proc chunk)
-                             (ende-sandbox--capture stderr chunk)))
+                             (when stderr (ende-stream-capture-append stderr chunk))))
                   process
                   (let ((process-environment environment))
                     (make-process
@@ -421,7 +415,7 @@ flags.  A nil TIMEOUT preserves an indefinite management wait."
                      :command command :buffer nil :stderr stderr-process
                      :connection-type 'pipe :coding 'utf-8-unix :noquery t
                      :filter (lambda (_proc chunk)
-                               (ende-sandbox--capture stdout chunk))
+                               (when stdout (ende-stream-capture-append stdout chunk)))
                      :sentinel #'on-sentinel))
                   timer (and timeout (run-at-time timeout nil #'on-timeout)))
             (process-put process 'ende-sandbox-timer timer)
@@ -689,7 +683,8 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
 
 (defun ende-sandbox--exec (sandbox command cwd timeout callback)
   "Execute COMMAND in SANDBOX at CWD and call CALLBACK with its result."
-  (let ((container (ende-sandbox-container sandbox))
+  (let ((operation (gethash sandbox ende-sandbox--operations))
+        (container (ende-sandbox-container sandbox))
         (container-cwd (ende-sandbox--cwd sandbox cwd)))
     (ende-sandbox--spawn
      sandbox
@@ -714,7 +709,8 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
            (funcall callback
                     (ende-sandbox--result code stdout stderr
                                           stdout-truncated stderr-truncated)
-                    nil)))))))
+                    nil))))
+     (and operation (ende-sandbox--operation-exec-output-limit operation)))))
 
 (defun ende-sandbox--startup-error
     (code stdout stderr stdout-truncated stderr-truncated timed-out)
@@ -789,11 +785,12 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
     (ende-sandbox--start-container sandbox command cwd timeout callback))))
 
 (defun ende-sandbox-run-command
-    (sandbox command cwd timeout callback register-cancellation &optional prepare)
+    (sandbox command cwd timeout callback register-cancellation &optional prepare output-limit)
   "Run COMMAND in SANDBOX asynchronously.
 CALLBACK receives a result and error.  REGISTER-CANCELLATION associates the
 job-scoped cancellation function supplied by Ende's tool dispatcher.
-Optional PREPARE receives an operation and continuation before first use."
+Optional PREPARE receives an operation and continuation before first use.
+OUTPUT-LIMIT bounds only the executed command's streams, not Podman setup."
   (unless (and (stringp command) (not (string-match-p (string 0) command)))
     (error "command must be a string without NUL characters"))
   (unless (and (integerp timeout) (<= 1 timeout 3600))
@@ -801,6 +798,7 @@ Optional PREPARE receives an operation and continuation before first use."
   (ende-sandbox--operate
    sandbox callback register-cancellation
    (lambda (operation)
+     (setf (ende-sandbox--operation-exec-output-limit operation) output-limit)
      (cl-labels
          ((run ()
             (when (ende-sandbox--operation-current-p operation)

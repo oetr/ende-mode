@@ -2856,12 +2856,14 @@ Return trimmed plain text without text properties."
 (defun ende-tools--run-sandbox-command (arguments root callback)
   "Execute an authorized command asynchronously in the current job sandbox."
   (ende-tools--assert-properties
-   arguments '("command" "cwd" "timeout") "run_sandbox_command")
+   arguments '("command" "cwd" "timeout" "destination") "run_sandbox_command")
   (let* ((owner ende-tools--execution-owner)
          (command (ende-tools--required-string arguments "command"))
          (cwd (or (ende-tools--argument arguments "cwd") "."))
          (timeout (ende-tools--bounded-integer
                    arguments "timeout" 300 3600))
+         (dest (ende-tools--capture-destination arguments))
+         (deliver (ende-tools--command-callback dest callback))
          (sandbox (and owner (ende-sandbox-for-owner owner)))
          (reservation (list nil))
          (prepare nil))
@@ -2882,12 +2884,12 @@ Return trimmed plain text without text properties."
                  (lambda (value error)
                    (ende-tools--release-mutation-roots reservation)
                    (funcall done value error)))))))
-    (ende-sandbox-run-command
+    (apply #'ende-sandbox-run-command
      sandbox command cwd timeout
      (lambda (value error)
        (ende-tools--release-mutation-roots reservation)
-       (funcall callback value error))
-     ende-tools--register-cancellation-function prepare)))
+       (funcall deliver value error))
+     ende-tools--register-cancellation-function prepare (when dest (list (car dest))))))
 
 (defconst ende-tools--host-command-output-limit 65536
   "Maximum characters returned inline per host command output stream.")
@@ -3215,16 +3217,6 @@ defaults to the inline character limit for each stream."
     (:required . ("url"))
     (:additionalProperties . :json-false)))
 
-(defconst ende-tools--run-sandbox-command-schema
-  '((:type . "object")
-    (:properties
-     . ((:command . ((:type . "string") (:minLength . 1)))
-        (:cwd . ((:type . "string") (:minLength . 1)
-                 (:description . "Optional workspace-relative working directory constrained to the current private workspace; defaults to \".\".")))
-        (:timeout . ((:type . "integer") (:minimum . 1) (:maximum . 3600)))))
-    (:required . ("command"))
-    (:additionalProperties . :json-false)))
-
 (defconst ende-tools--capture-property
   `(:destination . ((:type . "object")
                     (:description . "Omit for inline text. An evidence destination freezes bounded text at completion and returns only metadata. Pass evidence.id in spawn_agent.evidence_ids to share it.")
@@ -3234,6 +3226,17 @@ defaults to the inline character limit for each stream."
                                     (:max_chars . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-tools--capture-max-chars)
                                                    (:description . ,(format "Maximum retained characters per stream (default %d)." ende-tools--capture-default-chars))))))
                     (:required . ["type"]) (:additionalProperties . :json-false))))
+
+(defconst ende-tools--run-sandbox-command-schema
+  `((:type . "object")
+    (:properties
+     . ((:command . ((:type . "string") (:minLength . 1)))
+        (:cwd . ((:type . "string") (:minLength . 1)
+                 (:description . "Optional workspace-relative working directory constrained to the current private workspace; defaults to \".\".")))
+        (:timeout . ((:type . "integer") (:minimum . 1) (:maximum . 3600)))
+        ,ende-tools--capture-property))
+    (:required . ("command"))
+    (:additionalProperties . :json-false)))
 
 (defconst ende-tools--run-host-command-schema
   `((:type . "object")
