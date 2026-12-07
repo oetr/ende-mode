@@ -546,7 +546,7 @@
                                       properties)
                              keys)
                            #'string<)
-                     '("command" "cwd" "timeout")))
+                     '("command" "cwd" "destination" "timeout")))
       (should (eq (gethash "additionalProperties" schema) :false)))
     (let* ((definition
             (cl-find-if
