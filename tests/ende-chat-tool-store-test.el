@@ -97,7 +97,7 @@
         (ende-test--chat-goto "** Next")
         (should (string-match-p "does not reach the final reply" (error-message-string (should-error (ende-chat-context-at-point)))))
         (ende-test--chat-goto "** Agent: Reply")
-        (should (string-match-p "does not reach the final reply" (error-message-string (should-error (ende-show-reply-details)))))))))
+        (should (string-match-p "does not reach the final reply" (error-message-string (should-error (ende-inspect-reply-at-point)))))))))
 
 (ert-deftest ende-test/chat-archive-refuses-to-replay-unknown-events ()
   (ende-test--with-project (root)
@@ -181,7 +181,7 @@
             (should (string-match-p "invalid local tool store" (error-message-string (should-error (ende-chat--recover-one-file pointer)))))
             (should (file-exists-p pointer))))))))
 
-(ert-deftest ende-test/chat-show-reply-details-opens-original-answer-and-local-tool-result ()
+(ert-deftest ende-test/chat-inspect-reply-at-point-opens-original-answer-and-local-tool-result ()
   (ende-test--with-project (root)
     (let ((file (expand-file-name "inspect.sqlite" root)) roadmap viewer)
       (with-temp-buffer
@@ -199,7 +199,7 @@
             (org-mode) (setq-local ende-tool-store--local-file file)
             (insert roadmap) (ende-test--chat-goto "** Agent: Reply")
             (save-window-excursion
-              (setq viewer (call-interactively #'ende-show-reply-details))
+              (setq viewer (call-interactively #'ende-inspect-reply-at-point))
               (with-current-buffer viewer
                 (should buffer-read-only)
                 (should (string-search "Original final" (buffer-string)))

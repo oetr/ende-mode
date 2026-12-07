@@ -330,7 +330,7 @@
            (should (string-match-p "Final answer" (buffer-string)))
            (ende-test--chat-goto "** Agent: Reply")
            (save-window-excursion
-             (setq viewer (ende-show-reply-details))
+             (setq viewer (ende-inspect-reply-at-point))
              (with-current-buffer viewer
                (should (string-match-p "Recorded work" (buffer-string)))
                (should-not (string-match-p "Corrupted viewer" (buffer-string)))))))

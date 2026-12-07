@@ -2848,7 +2848,7 @@ reference would obscure the inherited source at the reply destination."
     (current-buffer)))
 
 ;;;###autoload
-(defun ende-show-reply-details ()
+(defun ende-inspect-reply-at-point ()
   "Show the work and original answer behind the Agent: Reply at point.
 In the read-only Org view, press r on a tool call or result to see its contents."
   (interactive)
@@ -5725,8 +5725,8 @@ The selected headline is marked `ENDE_ROLE: user'.  Hidden ancestry prevents
 asking; reasoning context is included when the question is inside a reasoning
 subtree.  Context is serialized when the job starts.
 By default, work is stored separately from the editable Agent: Reply.
-Use `ende-show-reply-details' to see it, or put #+ENDE_CHAT_STORAGE: expanded
-in the document preamble to write work into the outline instead.
+Use `ende-inspect-reply-at-point' to view stored work.  To write work into
+the outline instead, put #+ENDE_CHAT_STORAGE: expanded in the preamble.
 The progress tool `about_thinking' is always available, even without configured
 project tools.  Agent chat requires an interactive, tool-capable transport."
   (let* ((document (ende-chat--conversation-document t))
