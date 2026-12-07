@@ -66,7 +66,6 @@
 (require 'ende-tools)
 (require 'ende-operations)
 (require 'ende-chat)
-(require 'ende-chat-convert)
 (require 'ende-commands)
 (require 'ende-rubber-duck)
 (require 'ende-history)

@@ -1789,7 +1789,7 @@ edited role boundary does not own a second copy of its native reasoning."
 Return Work segments and their original fence or reply.  The Work text in
 each event is the canonical presentation of that single protocol boundary;
 execution payloads and native items remain references into the same store."
-  (let (groups work sections reasoning reply (start 1))
+  (let (groups work reasoning reply (start 1))
     (cl-labels ((finish (event)
                   (let ((level (plist-get event :level)))
                     (push (list :body (concat
@@ -1799,23 +1799,22 @@ execution payloads and native items remain references into the same store."
                                                   (ende-chat--response-property
                                                    ende-chat-id-property (format "%s-work-%d" request start)))
                                                  (apply #'concat (nreverse work))))
-                                       (apply #'concat (nreverse sections)) reasoning)
+                                       reasoning)
                                 :reply reply :fence (plist-get event :fence) :before-task (plist-get event :beforeTask)
                                 :fence-text (plist-get event :fenceText) :level level)
                           groups))
-                  (setq work nil sections nil reasoning nil reply nil start (1+ (plist-get event :index)))))
+                  (setq work nil reasoning nil reply nil start (1+ (plist-get event :index)))))
       (let (last)
         (catch 'through
          (pcase-dolist (`(,kind ,payload) (ende-tool-store-read-events request question frontier))
           (let ((event (json-parse-string payload :object-type 'plist :null-object nil :false-object nil)))
+            (unless (member kind '("response" "tool-result" "summary" "progress" "skills" "capabilities" "context-fence"))
+              (error "Unsupported chat archive event %S for %s" kind request))
             (unless (and (natnump (plist-get event :index)) (> (plist-get event :index) 0)
-                         (natnump (plist-get event :level)) (> (plist-get event :level) 0)
-                         (member kind '("response" "tool-result" "summary" "progress" "skills" "capabilities"
-                                        "context-fence" "section")))
+                         (natnump (plist-get event :level)) (> (plist-get event :level) 0))
               (error "Malformed chat archive event for %s" request))
             (when (and through (> (plist-get event :index) through)) (throw 'through nil))
             (when-let* ((part (plist-get event :work))) (push part work))
-            (when-let* ((part (plist-get event :section))) (push part sections))
             (when-let* ((part (plist-get event :reasoning))) (setq reasoning part))
             (when-let* ((part (plist-get event :reply)))
               (when reply (error "Duplicate final reply in archive %s" request))
