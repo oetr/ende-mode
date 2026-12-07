@@ -2840,6 +2840,7 @@ reference would obscure the inherited source at the reply destination."
   (with-current-buffer (get-buffer-create name)
     (let ((inhibit-read-only t))
       (erase-buffer)
+      (insert "#+COLUMNS: " ende-org-columns-format "\n\n")
       (dolist (group groups) (insert (ende-chat--archive-original group)))
       (ende-chat-archive-mode)
       (setq-local ende-tool-store--local-file store default-directory directory)
@@ -2850,7 +2851,8 @@ reference would obscure the inherited source at the reply destination."
 ;;;###autoload
 (defun ende-inspect-reply-at-point ()
   "Show the work and original answer behind the Agent: Reply at point.
-In the read-only Org view, press r on a tool call or result to see its contents."
+Use `org-columns' in the read-only view to inspect usage and timing.
+Press r on a tool call or result to see its contents."
   (interactive)
   (let* ((document (ende-chat--build-document))
          (reply (ende-chat--generated-section-owner document (ende-chat--headline-at-point document))))

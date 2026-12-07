@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'org-colview)
 (require 'ende)
 (require 'ende-test-helpers)
 (require 'ende-chat-test-helpers)
@@ -189,7 +190,8 @@
         (setq-local ende-tool-store--local-file file)
         (let* ((call (ende-chat--prepare-tool-call '(:id "one" :name "read_file" :arguments "{}") file))
                (reply (ende-chat--assistant-text 2 "q" "r" nil '(:content "Original final")))
-               (work (concat (ende-chat--tool-call-text 3 "r" call) (ende-chat--tool-result-text 3 "r" call))))
+               (work (concat (ende-chat--tool-call-text 3 "r" call ":ENDE_CACHED_TOKENS: 192\n")
+                             (ende-chat--tool-result-text 3 "r" call))))
           (ende-tool-store-store-result (plist-get call :execution-id) "one" "Exact original result" file)
           (ende-tool-store-append-events "r" "q" 0
                                          (list (list "response" (json-serialize (list :index 1 :level 2 :work work :reply reply)))))
@@ -204,6 +206,17 @@
                 (should buffer-read-only)
                 (should (string-search "Original final" (buffer-string)))
                 (should-not (string-search "Edited final" (buffer-string)))
+                (should (equal (cdar (org-collect-keywords '("COLUMNS")))
+                               (list ende-org-columns-format)))
+                (should-not org-columns-overlays)
+                (let* (cached-values
+                       (org-columns-modify-value-for-display-function
+                        (lambda (title value)
+                          (when (equal title "Cached") (push value cached-values))
+                          nil)))
+                  (org-columns)
+                  (org-columns-quit)
+                  (should (member "192" cached-values)))
                 (search-forward (concat ":" ende-chat-tool-kind-property ": result"))
                 (call-interactively (key-binding (kbd "r")))
                 (with-current-buffer "*ende tool payload*"
