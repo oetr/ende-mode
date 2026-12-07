@@ -157,7 +157,8 @@
          (size (ende-recall--entry-length e field)))
     (if (not size)
         (if (and (equal field "result") (plist-get h :media_type))
-            (list :id id :field field :media_type (plist-get h :media_type) :bytes (plist-get h :bytes))
+            (ende-recall--fit 'read_history 0 0
+                              (lambda (_) (list :id id :field field :media_type (plist-get h :media_type) :bytes (plist-get h :bytes))))
           (error "No such text field in this history entry"))
       (let* ((at (ende-tools--bounded-integer args "start" 0 size 0))
              (n (min (- size at) (ende-tools--bounded-integer args "count" 2048 ende-recall--max-read)))

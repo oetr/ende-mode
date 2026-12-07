@@ -209,6 +209,20 @@
        (list (cons '(:id "look" :name "view_image" :arguments "{\"path\":\"source.jpg\"}")
                    (list (ende-artifact-capture-image path)))))
       (delete-file path)
+      (let ((id (org-entry-get (org-find-property ende-chat-tool-kind-property "result") ende-chat-tool-execution-id-property)))
+        (cl-letf (((symbol-function 'ende-tool-store--unpack-result) (lambda (&rest _) (ert-fail "Browsing decoded an image"))))
+          ;; Old databases have the same exact image but no small header.
+          (dolist (legacy '(nil t))
+            (when legacy
+              (ende-tool-store--call-with-database t (lambda (db) (sqlite-execute db "DROP TABLE tool_headers"))))
+            (let* ((row (list :id id :kind "tool" :header (ende-tool-store-history-header id)))
+                   (rows (list row)) (header (aref (plist-get (ende-recall-list rows nil) :items) 0))
+                   (result (ende-recall-read rows (list :id id))))
+              (should-not (plist-member header :result_chars)) (should-not (plist-member header :samples))
+              (should (equal (plist-get header :media_type) "image/jpeg"))
+              (should (= (plist-get header :bytes) (length ende-artifact-test-jpeg)))
+              (should (equal result (list :id id :field "result" :media_type "image/jpeg" :bytes (length ende-artifact-test-jpeg))))
+              (let ((ende-tools-max-browse-output-bytes 24)) (should-error (ende-recall-read rows (list :id id))))))))
       (let ((org-text (buffer-string)))
         (with-temp-buffer
           (org-mode)
