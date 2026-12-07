@@ -841,6 +841,8 @@ validated REASONING section, if supplied."
             (if tags (concat ":" (mapconcat #'identity tags ":") ":") ""))))
 
 (defvar ende-chat--defer-attachments nil)
+(defvar ende-chat--content-source nil
+  "Roadmap supplying the file and artifact base for private history projections.")
 
 (defun ende-chat--injection-lines (document headline)
   "Return the file declaration lines owned by HEADLINE, or by the preamble."
@@ -923,10 +925,11 @@ Manage choices from the task or a follow-up, not from generated agent output."
 
 (defun ende-chat--content (text)
   "Reconstruct stored images and retain any source-marked file slots in TEXT."
-  (if (and ende-injection--collecting
-           (text-property-not-all 0 (length text) 'ende-injection nil text))
-      (ende-injection-content text ende-chat--defer-attachments)
-    (ende-artifact-content text ende-chat--defer-attachments)))
+  (with-current-buffer (or ende-chat--content-source (current-buffer))
+    (if (and ende-injection--collecting
+             (text-property-not-all 0 (length text) 'ende-injection nil text))
+        (ende-injection-content text ende-chat--defer-attachments)
+      (ende-artifact-content text ende-chat--defer-attachments))))
 
 (defun ende-chat--section-messages
     (document root start end &optional include-p selected-headlines omit-p)
@@ -1846,6 +1849,7 @@ execution payloads and native items remain references into the same store."
   (declare (indent 1) (debug (form body)))
   (let ((source (make-symbol "source")))
     `(let* ((,source ,buffer)
+            (ende-chat--content-source (or ende-chat--content-source ,source))
             (ende-chat-context-policy (buffer-local-value 'ende-chat-context-policy ,source))
             (ende-chat-include-reasoning (buffer-local-value 'ende-chat-include-reasoning ,source))
             (ende-chat-replay-opaque-reasoning (buffer-local-value 'ende-chat-replay-opaque-reasoning ,source)))
@@ -1873,13 +1877,13 @@ Org reader as an expanded turn (including a native item after the reply)."
   (let* ((groups (ende-chat--reply-archive-groups document reply))
          (work (cdar (ende-chat--archive-insertions document reply groups)))
          (source (current-buffer)) (store (ende-tool-store--filename))
-         (file buffer-file-name) (directory default-directory)
+         (file (buffer-file-name (buffer-base-buffer))) (directory default-directory)
          (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply))))
     (when ende-chat--selected-archives (cl-pushnew reply (car ende-chat--selected-archives)))
     (with-temp-buffer
       (ende-chat--projection-org-mode source)
       (setq-local ende-tool-store--local-file store)
-      (let ((buffer-file-name file) (default-directory directory) (ende-chat--strict-archive t))
+      (let ((buffer-file-name file) (default-directory directory) (create-lockfiles nil) (ende-chat--strict-archive t))
         (ende-chat--with-context-from source
           (insert "* Archive\n")
           (let ((start (point)))
@@ -1909,7 +1913,7 @@ Org reader as an expanded turn (including a native item after the reply)."
   "Call FUNCTION in a private projection at AT with archive OWNERS expanded.
 LIVE, when supplied, contains already selected groups for the pending AT.
 Only insert archived Work; never restore a deleted fence or the original reply."
-  (let* ((source (current-buffer)) (store (ende-tool-store--filename)) (file buffer-file-name)
+  (let* ((source (current-buffer)) (store (ende-tool-store--filename)) (file (buffer-file-name (buffer-base-buffer)))
          (directory default-directory) (text (buffer-substring-no-properties (point-min) (point-max)))
          (insertions (and live (ende-chat--archive-insertions document at live)))
          (removals (and live (ende-chat--property document at :archive) (list (org-element-begin at)))))
@@ -1920,7 +1924,7 @@ Only insert archived Work; never restore a deleted fence or the original reply."
     (with-temp-buffer
       (ende-chat--projection-org-mode source)
       (setq-local ende-tool-store--local-file store)
-      (let ((buffer-file-name file) (default-directory directory))
+      (let ((buffer-file-name file) (default-directory directory) (create-lockfiles nil))
         (ende-chat--with-context-from source
           (insert text)
           (let ((marker (copy-marker (org-element-begin at) t))

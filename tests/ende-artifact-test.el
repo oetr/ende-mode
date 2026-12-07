@@ -619,6 +619,27 @@
       (should (equal path (plist-get (car (ende-artifact-content
                                          (ende-artifact-render base "figures" name buffer-file-name))) :path))))))
 
+(ert-deftest ende-artifact-archived-reply-in-a-clone-uses-the-roadmaps-image-storage ()
+  (ende-artifact-test-with-files
+    (setq-local ende-tool-store--local-file (expand-file-name "events.sqlite" directory))
+    (insert "#+ENDE_ARTIFACTS_BASE_PATH: diagrams/\n* Topic\n** Task\n:PROPERTIES:\n:ENDE_CHAT_ID: q\n:END:\n")
+    (let* ((base (ende-artifact-base)) (name (ende-artifact-store base "q" ende-artifact-test-png "image/png"))
+           (block (ende-artifact-render base "q" name buffer-file-name "Edited diagram"))
+           (reply (ende-chat--assistant-text 2 "q" "r" nil '(:content "Original final"))))
+      (ende-tool-store-append-events "r" "q" 0 (list (list "response" (json-serialize (list :index 1 :level 2 :reply reply)))))
+      (insert (ende-chat--archive-reply (string-replace "Original final" block reply) 1 nil) "** Next\nContinue\n")
+      (let ((clone (clone-indirect-buffer nil nil)))
+        (unwind-protect
+            (with-current-buffer clone
+              (should-not buffer-file-name)
+              (setq default-directory temporary-file-directory)
+              (ende-test--chat-goto "** Next")
+              (let* ((reply (cl-find "assistant" (ende-chat-context-at-point) :key #'ende-content-role :test #'equal))
+                     (parts (ende-content-body reply)) (image (cl-find :image parts :key (lambda (p) (plist-get p :type)))))
+                (should (string-search "Edited diagram" (ende-content-readable parts)))
+                (should (equal (ende-content-image-data image) (cons "image/png" ende-artifact-test-png)))))
+          (kill-buffer clone))))))
+
 (ert-deftest ende-artifact-custom-provider-reads-only-after-send-review ()
   (unwind-protect
       (save-window-excursion
