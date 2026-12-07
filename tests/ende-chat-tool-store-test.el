@@ -1406,11 +1406,10 @@
             (ende-test--chat-goto "** Question")
             (let ((job (ende-ask)))
               (cl-letf (((symbol-function 'ende-tool-store-put)
-                         (lambda (execution-id kind payload &optional filename)
+                         (lambda (execution-id kind payload &rest options)
                            (if (eq kind failure-kind)
                                (error "%s-store-failed" kind)
-                             (funcall original-put execution-id kind payload
-                                      filename)))))
+                             (apply original-put execution-id kind payload options)))))
                 (ende-test--complete-call (car ende-test--calls)))
               (should (eq (ende-job-state job) 'failed))
               (should (string-match-p
