@@ -348,6 +348,17 @@ Check containment even when intermediate directories are symlinks."
   (and (<= (car dimensions) 8192) (<= (cdr dimensions) 8192)
        (<= (* (car dimensions) (cdr dimensions)) (* 16 1024 1024))))
 
+(defun ende-artifact--svg-extent (length reference bounded)
+  "Read SVG LENGTH relative to REFERENCE; for BOUNDED captures return CSS pixels."
+  (let* ((text (string-trim (or length reference))) (value (string-to-number text)))
+    (if (not bounded) value
+      (ceiling
+       (* value (pcase (and (string-match "[[:alpha:]%]+\\'" text) (downcase (match-string 0 text)))
+                  ((or 'nil "px") 1) ("%" (/ (string-to-number reference) 100.0))
+                  ("in" 96) ("cm" (/ 96 2.54)) ("mm" (/ 96 25.4)) ("q" (/ 96 101.6))
+                  ("pt" (/ 96.0 72)) ("pc" 16)
+                  (_ (error "Unsupported SVG viewport length unit"))))))))
+
 (defun ende-artifact--image-properties (media bytes &optional bounded)
   "Validate image BYTES as MEDIA, optionally requiring BOUNDED dimensions."
   (let* ((type (cdr (assoc media '(("image/png" . png) ("image/jpeg" . jpeg)
@@ -358,10 +369,8 @@ Check containment even when intermediate directories are symlinks."
               (let* ((attributes (cadr (ende-artifact--svg bytes)))
                      (view (split-string (or (cdr (assq 'viewBox attributes))
                                              "0 0 300 150") "[, \t\n]+" t)))
-                (cons (string-to-number (or (cdr (assq 'width attributes))
-                                            (nth 2 view) "300"))
-                      (string-to-number (or (cdr (assq 'height attributes))
-                                            (nth 3 view) "150"))))
+                (cons (ende-artifact--svg-extent (cdr (assq 'width attributes)) (or (nth 2 view) "300") bounded)
+                      (ende-artifact--svg-extent (cdr (assq 'height attributes)) (or (nth 3 view) "150") bounded)))
             (unless (eq (image-type-from-data bytes) type)
               (error "Image content does not match its format"))
             (if (eq type 'png) (ende-artifact--png-dimensions bytes bounded)
@@ -374,10 +383,10 @@ Check containment even when intermediate directories are symlinks."
           :width (car dimensions) :height (cdr dimensions)
           :bytes (length bytes))))
 
-(defun ende-artifact--validate-image (path bytes)
-  "Validate image BYTES for PATH and return path-based metadata."
+(defun ende-artifact--validate-image (path bytes &optional bounded)
+  "Validate image BYTES for PATH, optionally requiring BOUNDED raster dimensions."
   (append (list :type :image :path path)
-          (ende-artifact--image-properties (ende-artifact--image-media path) bytes)))
+          (ende-artifact--image-properties (ende-artifact--image-media path) bytes bounded)))
 
 (defun ende-artifact--image-source (path &optional expected)
   "Capture PATH's identity and image preconditions, optionally checking EXPECTED."
@@ -435,8 +444,36 @@ Check containment even when intermediate directories are symlinks."
   "Return validated raster bytes for PATH and EXPECTED at the provider boundary."
   (ende-artifact--raster-data (ende-artifact--image-entry path expected)))
 
-(defun ende-artifact--raster-data (entry)
-  "Return the raster media type and bytes of validated image ENTRY."
+(defun ende-artifact--convert-svg (program arguments svg limit)
+  "Rasterize SVG with PROGRAM and ARGUMENTS, retaining at most LIMIT bytes if set."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (let ((out (current-buffer))
+          (stderr (make-pipe-process :name "ende-svg-stderr" :noquery t :filter #'ignore))
+          process oversized)
+      (unwind-protect
+          (progn
+            (setq process
+                  (make-process
+                   :name "ende-svg" :command (cons program arguments) :connection-type 'pipe
+                   :coding 'binary :noquery t :stderr stderr :sentinel #'ignore
+                   :filter (lambda (proc chunk)
+                             (with-current-buffer out
+                               (if (and limit (> (+ (buffer-size) (length chunk)) limit))
+                                   (progn (setq oversized t) (delete-process proc))
+                                 (insert chunk))))))
+            (process-send-string process svg)
+            (process-send-eof process)
+            (while (accept-process-output process))
+            (when oversized (error "Rasterized image exceeds the size limit"))
+            (unless (and (eq (process-status process) 'exit) (zerop (process-exit-status process)))
+              (error "SVG to PNG conversion failed"))
+            (let ((data (buffer-string))) (ende-artifact--png-dimensions data) data))
+        (when (process-live-p process) (delete-process process))
+        (when (process-live-p stderr) (delete-process stderr))))))
+
+(defun ende-artifact--raster-data (entry &optional limit)
+  "Return raster media and bytes for validated ENTRY, bounding conversion at LIMIT."
   (let* ((info (plist-get entry :info))
          (path (plist-get info :path))
          (media (plist-get info :media-type))
@@ -448,25 +485,17 @@ Check containment even when intermediate directories are symlinks."
              (_available
               (unless program
                 (error "Cannot send SVG image input: install rsvg-convert (preferred) or ImageMagick convert to rasterize it")))
+             (width (and limit (number-to-string (plist-get info :width))))
+             (height (and limit (number-to-string (plist-get info :height))))
              (arguments (if (equal (file-name-nondirectory program) "rsvg-convert")
-                            '("--format=png") '("svg:-" "-strip" "png:-")))
+                            (append (when limit (list "--width" width "--height" height)) '("--format=png"))
+                          (append (when limit (list "-limit" "width" width "-limit" "height" height))
+                                  '("svg:-" "-strip" "png:-"))))
              (key (list program (ende-artifact--file-signature program) arguments))
              (cached (assoc key (plist-get entry :payloads))))
         (cons "image/png"
               (or (cdr cached)
-                  (let ((data
-                         (with-temp-buffer
-                           (set-buffer-multibyte nil)
-                           (insert (or original (ende-artifact--read-bytes path)))
-                           (let* ((coding-system-for-read 'no-conversion)
-                                  (coding-system-for-write 'no-conversion)
-                                  (status (apply #'call-process-region
-                                                 (point-min) (point-max) program t (list t nil) nil arguments)))
-                             (unless (and (integerp status) (zerop status)
-                                          (eq (image-type-from-data (buffer-string)) 'png))
-                               (error "SVG to PNG conversion failed: %s" path))
-                             (ende-artifact--png-dimensions (buffer-string))
-                             (buffer-string)))))
+                  (let ((data (ende-artifact--convert-svg program arguments (or original (ende-artifact--read-bytes path)) limit)))
                     ;; One derived payload per entry; converter changes replace it.
                     (when (and (eq entry (gethash path ende-artifact--cache))
                                (<= (length data) ende-artifact--cache-payload-limit))
@@ -493,7 +522,7 @@ NAME is display metadata only, never a path to resolve."
          (bytes (ende-artifact--read-bytes path ende-artifact-snapshot-byte-limit))
          (raster (if (not (equal media "image/svg+xml")) (cons media bytes)
                    (ende-artifact--raster-data
-                    (list :info (ende-artifact--validate-image path bytes) :data bytes)))))
+                    (list :info (ende-artifact--validate-image path bytes t) :data bytes) ende-artifact-snapshot-byte-limit))))
     (ende-artifact-raster-part (file-name-nondirectory path) (car raster) (cdr raster))))
 
 (defun ende-artifact-resolve (base chat-id name)
