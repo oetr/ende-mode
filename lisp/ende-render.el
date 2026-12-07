@@ -332,7 +332,7 @@ Only buffer listings include live buffer identity and modification state."
       ('command
        (let ((command (ende-render--command name args)))
          (setq summary command
-               body (ende-render--fields args '("cwd" "timeout")))))
+               body (ende-render--fields args '("cwd" "timeout" "destination")))))
       ('web
        (setq summary (ende-render--get args "url")
              body (ende-render--fields args '("url" "max_chars"))))
@@ -454,6 +454,22 @@ Only buffer listings include live buffer identity and modification state."
                    (concat " · " (ende-render--count (ende-render--get result "edit_count") "edit")) ""))
        (ende-render--fields result '("operation" "path" "status" "edit_count"))))))
 
+(defun ende-render--capture-result (result)
+  "Present RESULT's evidence receipt without looking up its contents."
+  (let* ((evidence (ende-render--get result "evidence"))
+         (streams (ende-render--items (ende-render--get evidence "streams")))
+         (code (ende-render--get result "exit_code"))
+         (clipped (cl-some (lambda (stream) (eq (ende-render--get stream "clipped") t)) streams)))
+    (ende-render--presentation
+     (concat "Captured " (ende-render--get evidence "id") " · " (ende-render--get evidence "label")
+             (when code (format " · exit %d" code)) (when clipped " · clipped"))
+     (mapconcat (lambda (stream)
+                  (format "%s: %s (%s)" (ende-render--get stream "name")
+                          (ende-render--count (ende-render--get stream "length") "character")
+                          (if (eq (ende-render--get stream "clipped") t) "clipped" "complete")))
+                streams "\n")
+     (cond ((and code (/= code 0)) 'error) (clipped 'warning) (t 'success)))))
+
 (defun ende-render--command-result (result)
   "Present the process outcome in RESULT, with useful output first."
   (let ((failed (or (ende-render--false-p (ende-render--get result "process_ok"))
@@ -566,6 +582,8 @@ Only buffer listings include live buffer identity and modification state."
                   (ende-render--join
                    (ende-render--readable (ende-render--get value "error"))
                    (when recovery (concat "Recovery:\n" (ende-render--readable recovery)))) 'error))
+                ((and (equal name "run_host_command") (ende-render--has result "evidence"))
+                 (ende-render--capture-result result))
                 ((or (ende-render--object-p result) (equal name "spawn_agent"))
                  (ende-render--response name result args))
                 (t (ende-render--presentation "Response returned"

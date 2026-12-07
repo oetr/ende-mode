@@ -80,6 +80,19 @@
     (should (string-search "3:60 (partial line from offset 58)" body))
     (should (string-search "Context omitted" body))))
 
+(ert-deftest ende-render-capture-receipt-identifies-the-frozen-streams ()
+  (let* ((result (ende-render-tool-response
+                  "run_host_command" '(:ok t :result (:exit_code 7 :process_ok :false
+                                                      :evidence (:id "e7.1" :label "Build" :streams
+                                                                    [(:name "stdout" :length 90 :clipped t)
+                                                                     (:name "stderr" :length 12 :clipped :false)])))))
+         (body (plist-get result :body)))
+    (should (eq (plist-get result :state) 'error))
+    (should (string-search "e7.1" (plist-get result :summary)))
+    (should (string-search "exit 7" (plist-get result :summary)))
+    (should (string-search "stdout: 90 characters (clipped)" body))
+    (should (string-search "stderr: 12 characters (complete)" body))))
+
 (ert-deftest ende-render-stored-search-locations-distinguish-display-columns ()
   (let* ((stored "{\"ok\":true,\"result\":{\"files\":[{\"path\":\"old.txt\",\"matches\":[{\"line\":1,\"char_offset\":0,\"column\":8,\"match\":\"new\"},{\"line\":2,\"column\":12,\"match\":\"old\"},{\"line\":3,\"match\":\"unknown\"}]}]}}")
          (body (plist-get (ende-render-tool-response "search_project" stored) :body)))

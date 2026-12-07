@@ -48,6 +48,11 @@
 (require 'ende-patch)
 (require 'ende-web-fetch)
 (require 'ende-sandbox)
+(declare-function ende-stream-capture-create "ende-stream" (limit))
+(declare-function ende-stream-capture-clipped "ende-stream" (capture))
+(declare-function ende-stream-capture-append "ende-stream" (capture chunk))
+(declare-function ende-stream-text-string "ende-stream" (text))
+(declare-function ende-evidence-capture-writer "ende-evidence" (label))
 
 (defcustom ende-tools-max-listed-files 200
   "Maximum records returned by a file or visiting-buffer listing."
@@ -2885,32 +2890,60 @@ Return trimmed plain text without text properties."
      ende-tools--register-cancellation-function prepare)))
 
 (defconst ende-tools--host-command-output-limit 65536
-  "Maximum characters captured from each host command output stream.")
+  "Maximum characters returned inline per host command output stream.")
+
+(defconst ende-tools--capture-default-chars (* 256 1024))
+(defconst ende-tools--capture-max-chars (* 1024 1024)
+  "Hard character limit per explicitly captured stream.")
+
+(defun ende-tools--capture-destination (arguments)
+  "Return (LIMIT . WRITER) for ARGUMENTS' evidence destination, or nil."
+  (when-let* ((dest (ende-tools--argument arguments "destination")))
+    (ende-tools--assert-properties dest '("type" "label" "max_chars") "destination")
+    (unless (equal (ende-tools--argument dest "type") "evidence")
+      (error "Expected destination type evidence"))
+    (let ((limit (ende-tools--bounded-integer dest "max_chars" ende-tools--capture-default-chars
+                                              ende-tools--capture-max-chars))
+          (label (if (ende-tools--argument dest "label")
+                     (ende-tools--activity-text dest "label" 120 t)
+                   (symbol-name ende-tools--access-tool))))
+      (require 'ende-evidence)
+      (cons limit (ende-evidence-capture-writer label)))))
+
+(defun ende-tools--command-callback (destination callback)
+  "Deliver ordinary output to CALLBACK, or just a receipt for DESTINATION."
+  (if (not destination) callback
+    (let ((writer (cdr destination)))
+      (lambda (value error)
+        (when writer
+          (let ((publish writer))
+            (setq writer nil)
+            (unless error
+              (condition-case caught
+                  (setq value
+                        (funcall publish
+                                 (list (list "stdout" (ende-browse-unicode-text (plist-get value :stdout))
+                                             (eq (plist-get value :stdout_truncated) t))
+                                       (list "stderr" (ende-browse-unicode-text (plist-get value :stderr))
+                                             (eq (plist-get value :stderr_truncated) t)))
+                                 (list :exit_code (plist-get value :exit_code)
+                                       :process_ok (ende-tools--json-boolean-value (plist-get value :process_ok)))))
+                ((error quit) (setq error (error-message-string caught)))))
+            (funcall callback (unless error value) error)))))))
 
 (defun ende-tools--run-host-command-process
-    (argv cwd timeout callback register-cancellation)
+    (argv cwd timeout callback register-cancellation &optional output-limit)
   "Run host ARGV in CWD, timing out after TIMEOUT seconds.
 CALLBACK receives a result and error.  REGISTER-CANCELLATION associates the
-process-group cancellation function with the active Ende job."
-  (let ((stdout (list ""))
-        (stderr (list ""))
-        (stderr-process nil)
-        (process nil)
-        (timer nil)
-        (registered nil)
-        (finished nil))
+process-group cancellation function with the active Ende job.  OUTPUT-LIMIT
+defaults to the inline character limit for each stream."
+  (require 'ende-stream)
+  (let* ((limit (or output-limit ende-tools--host-command-output-limit))
+         (stdout (ende-stream-capture-create limit))
+         (stderr (ende-stream-capture-create limit))
+         stderr-process process timer registered finished)
     (cl-labels
-        ((capture (output chunk)
-           (let ((remaining
-                  (- ende-tools--host-command-output-limit
-                     (length (car output)))))
-             (when (> remaining 0)
-               (setcar output
-                       (concat (car output)
-                               (substring chunk 0 (min remaining (length chunk))))))
-             (when (> (length chunk) remaining)
-               (setcdr output t))))
-         (kill-group ()
+        ((kill-group ()
            (when (processp process)
              (ignore-errors
                (signal-process (- (process-id process)) 'sigkill))))
@@ -2930,16 +2963,13 @@ process-group cancellation function with the active Ende job."
                (cancel-timer timer))
              (clean-stderr)
              (unregister-cancellation)
-             (funcall
-              callback
-              (unless error
-                (list :exit_code code
-                      :process_ok (= code 0)
-                      :stdout (car stdout)
-                      :stderr (car stderr)
-                      :stdout_truncated (if (cdr stdout) t :json-false)
-                      :stderr_truncated (if (cdr stderr) t :json-false)))
-              error)))
+             (let ((value (unless error
+                            (list :exit_code code :process_ok (= code 0)
+                                  :stdout (ende-stream-text-string stdout) :stderr (ende-stream-text-string stderr)
+                                  :stdout_truncated (if (ende-stream-capture-clipped stdout) t :json-false)
+                                  :stderr_truncated (if (ende-stream-capture-clipped stderr) t :json-false)))))
+               (setq stdout nil stderr nil)
+               (funcall callback value error))))
          (cancel ()
            (unless finished
              (kill-group)
@@ -2960,7 +2990,7 @@ process-group cancellation function with the active Ende job."
                   (make-pipe-process
                    :name (generate-new-buffer-name "ende-host-command-stderr")
                    :buffer nil :noquery t :coding 'utf-8-unix
-                   :filter (lambda (_proc chunk) (capture stderr chunk)))
+                   :filter (lambda (_proc chunk) (when stderr (ende-stream-capture-append stderr chunk))))
                   process
                   (let ((default-directory cwd))
                     (make-process
@@ -2968,7 +2998,7 @@ process-group cancellation function with the active Ende job."
                      :command argv
                      :buffer nil :stderr stderr-process
                      :connection-type 'pipe :coding 'utf-8-unix :noquery t
-                     :filter (lambda (_proc chunk) (capture stdout chunk))
+                     :filter (lambda (_proc chunk) (when stdout (ende-stream-capture-append stdout chunk)))
                      :sentinel #'on-sentinel)))
             (ignore-errors (process-send-eof process))
             (setq timer (run-at-time timeout nil #'on-timeout))
@@ -3004,7 +3034,7 @@ process-group cancellation function with the active Ende job."
   (let* ((policy (plist-get ende-tools--access-config :host-command-policy))
          (restricted (and (listp policy) (plist-get policy :restricted))))
     (ende-tools--assert-properties
-     arguments '("command" "cwd" "timeout") "run_host_command")
+     arguments '("command" "cwd" "timeout" "destination") "run_host_command")
     (let* ((command (ende-tools--argument arguments "command"))
            (_ (unless (hash-table-p command)
                 (error "command must be an object with program and args")))
@@ -3026,9 +3056,11 @@ process-group cancellation function with the active Ende job."
         (error "host command is not allowed by restrict-host-commands"))
       (when (cl-some (lambda (part) (string-match-p (string 0) part)) argv)
         (error "command must not contain NUL characters"))
-      (ende-tools--run-host-command-process
-       argv (ende-tools--host-command-cwd cwd root) timeout callback
-       ende-tools--register-cancellation-function))))
+      (let ((directory (ende-tools--host-command-cwd cwd root))
+            (dest (ende-tools--capture-destination arguments)))
+        (apply #'ende-tools--run-host-command-process argv directory timeout
+               (ende-tools--command-callback dest callback) ende-tools--register-cancellation-function
+               (when dest (list (car dest))))))))
 
 (defun ende-tools--copy-from-sandbox (arguments root callback)
   "Copy one sandbox regular file to an independently authorized host path."
@@ -3193,8 +3225,18 @@ process-group cancellation function with the active Ende job."
     (:required . ("command"))
     (:additionalProperties . :json-false)))
 
+(defconst ende-tools--capture-property
+  `(:destination . ((:type . "object")
+                    (:description . "Omit for inline text. An evidence destination freezes bounded text at completion and returns only metadata. Pass evidence.id in spawn_agent.evidence_ids to share it.")
+                    (:properties . ((:type . ((:type . "string") (:enum . ["evidence"])))
+                                    (:label . ((:type . "string") (:minLength . 1) (:maxLength . 120)
+                                               (:description . "Optional single-line label; defaults to the tool name.")))
+                                    (:max_chars . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-tools--capture-max-chars)
+                                                   (:description . ,(format "Maximum retained characters per stream (default %d)." ende-tools--capture-default-chars))))))
+                    (:required . ["type"]) (:additionalProperties . :json-false))))
+
 (defconst ende-tools--run-host-command-schema
-  '((:type . "object")
+  `((:type . "object")
     (:properties
      . ((:command . ((:type . "object")
                      (:properties
@@ -3206,7 +3248,8 @@ process-group cancellation function with the active Ende job."
         (:cwd . ((:type . "string") (:minLength . 1)
                  (:description
                   . "Optional local working directory; relative values are resolved from the project root, absolute local directories are accepted, and the default is \".\".")))
-        (:timeout . ((:type . "integer") (:minimum . 1) (:maximum . 3600)))))
+        (:timeout . ((:type . "integer") (:minimum . 1) (:maximum . 3600)))
+        ,ende-tools--capture-property))
     (:required . ("command"))
     (:additionalProperties . :json-false)))
 

@@ -63,6 +63,27 @@ Operations in BODY must cancel their own workers before returning."
          (when (file-directory-p ,root)
            (delete-directory ,root t))))))
 
+(cl-defmacro ende-test--with-capture-job ((job) &body body)
+  "Run BODY in a published, active tool execution owned by JOB."
+  (declare (indent 1) (debug ((symbolp) body)))
+  `(let* ((,job (ende--make-job :id 42 :type 'agent :state 'running :transcript (ende-transcript-create)))
+          (ende--active-jobs (list ,job)) (ende--retained-jobs (make-hash-table))
+          (ende-tools--execution-owner (ende-job-id ,job)))
+     (puthash ende-tools--execution-owner ,job ende--retained-jobs)
+     ,@body))
+
+(defun ende-test--read-capture (owner id &rest fields)
+  "Read OWNER's capture ID in a reader-only job, with optional range FIELDS."
+  (let* ((policy '(:active-tools (read_evidence)))
+         (reader (ende--make-job :id 43 :type 'agent :state 'running :access-policy policy
+                                 :instruction (list :assigned-evidence (ende-evidence-resolve owner (list id)))))
+         (ende--active-jobs (list reader)) (ende--retained-jobs (make-hash-table))
+         (ende-tools--execution-owner (ende-job-id reader)))
+    (puthash ende-tools--execution-owner reader ende--retained-jobs)
+    (let ((call (ende-tool-call 'read_evidence (append (list :id id) fields) nil policy)))
+      (should (plist-get call :ok))
+      (plist-get call :result))))
+
 (defun ende-test--custom-profile (name &rest settings)
   "Return an explicit custom provider table for NAME with SETTINGS."
   (list (cons name (ende-plist-merge

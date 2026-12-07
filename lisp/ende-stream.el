@@ -73,6 +73,19 @@
   "Return at most LIMIT characters of TEXT without joining its remainder."
   (ende-stream-text-substring text 0 (min limit (ende-stream-text-length text))))
 
+(cl-defstruct (ende-stream-capture (:include ende-stream-text)
+                                   (:constructor ende-stream-capture-create (limit)))
+  "A bounded prefix of one decoded process stream."
+  limit clipped)
+
+(defun ende-stream-capture-append (capture chunk)
+  "Retain as much of CHUNK as fits in CAPTURE, remembering any omission."
+  (let ((room (- (ende-stream-capture-limit capture) (ende-stream-text-length capture))))
+    (if (<= (length chunk) room)
+        (ende-stream-text-append capture chunk)
+      (setf (ende-stream-capture-clipped capture) t)
+      (when (> room 0) (ende-stream-text-append capture (substring chunk 0 room))))))
+
 (cl-defstruct (ende-stream-session
                (:constructor ende-stream--make-session))
   "Protocol-independent state for one SSE response stream."

@@ -123,12 +123,16 @@ Neither conveys authority.  Registration does not grant another job access."
     (let ((items (ende-evidence--index-items (ende-evidence--owned-index job))))
       (mapcar (lambda (id) (or (gethash id items) (error "No such evidence in this job"))) ids))))
 
+(defun ende-evidence--summary (id label streams)
+  "Describe ID, LABEL and retained STREAMS without including body text."
+  (append (list :id id) (when label (list :label label))
+          (list :streams (vconcat (cl-loop for (name text clipped) in streams
+                                           collect (list :name name :length (length text) :clipped clipped))))))
+
 (defun ende-evidence--describe (item)
   "Describe ITEM's public metadata without including body text."
-  (append (list :id (ende-evidence-item-id item))
-          (when-let* ((label (ende-evidence-item-label item))) (list :label label))
-          (list :streams (vconcat (cl-loop for (name text clipped) in (ende-evidence-item-streams item)
-                                           collect (list :name name :length (length text) :clipped clipped))))
+  (append (ende-evidence--summary (ende-evidence-item-id item) (ende-evidence-item-label item)
+                                  (ende-evidence-item-streams item))
           (when-let* ((metadata (ende-evidence-item-metadata item))) (list :metadata metadata))))
 
 (defun ende-evidence-catalog (items)
@@ -144,6 +148,19 @@ Neither conveys authority.  Registration does not grant another job access."
     (unless (and job (ende-job-current-p job) (memq (ende-job-type job) '(chat agent)))
       (error "Evidence tools require an active Ende job"))
     job))
+
+(defun ende-evidence-capture-writer (label)
+  "Bind LABEL and its owner now; return a writer for a completed capture.
+The writer accepts STREAMS and public METADATA and returns only a receipt."
+  (let* ((job (ende-evidence--caller))
+         (generation (or (ende-job-execution-generation job) 0))
+         (tool (symbol-name ende-tools--access-tool))
+         (label (ende-evidence--short-label label)))
+    (lambda (streams metadata)
+      (unless (ende-job-execution-current-p job generation)
+        (error "Evidence capture no longer belongs to a current job execution"))
+      (let ((id (ende-evidence-register job streams label (cons :tool (cons tool metadata)))))
+        (append (list :evidence (ende-evidence--summary id label streams)) metadata)))))
 
 (defun ende-evidence--list-tool (arguments _root)
   "List a bounded page of the calling job's item metadata for ARGUMENTS."
