@@ -1893,7 +1893,8 @@
       (with-temp-file (expand-file-name "sample.txt" root) (insert "Completed exchange.\n"))
       (with-temp-buffer
         (org-mode)
-        (insert (ende-test--chat-config-block
+        (insert "#+ENDE_CHAT_STORAGE: expanded\n"
+                (ende-test--chat-config-block
                  `((root ,root) (skills t) (tools list_project_files read_file)
                    (resource project (include "*"))
                    (set-tool-resources list_project_files read_file :resources project)))

@@ -237,7 +237,7 @@
                        :protocol-items (list 'openai-responses item answer-item))))))
     (unwind-protect
         (ende-test--with-buffer
-         "* Chat\n** Question\nAsk.\n** Follow-up\nContinue.\n"
+         "#+ENDE_CHAT_STORAGE: expanded\n* Chat\n** Question\nAsk.\n** Follow-up\nContinue.\n"
          (org-mode)
          (setq buffer-file-name (expand-file-name "chat.org" directory))
          (setq-local ende-tool-store--local-file
@@ -720,7 +720,7 @@
            (list (list :tool-calls (list call)) "Answer after the tool") t))
          deferred-tool-completion)
     (ende-test--with-buffer
-     "* Topic\n** Question\nInspect.\n** Notes\nPreserve this note.\n"
+     "#+ENDE_CHAT_STORAGE: expanded\n* Topic\n** Question\nInspect.\n** Notes\nPreserve this note.\n"
      (org-mode)
      (ende-test--chat-goto "** Question")
      (let* ((job (ende-ask))
@@ -1262,7 +1262,7 @@
            (list (list :tool-calls (list call)) "Unused final") t)))
     (unwind-protect
         (ende-test--with-buffer
-         "** Orphan before any root\n* Root\n** Question\nAsk\n"
+         "#+ENDE_CHAT_STORAGE: expanded\n** Orphan before any root\n* Root\n** Question\nAsk\n"
          (org-mode)
          (ende-test--chat-goto "** Question")
          (let* ((job (ende-ask))
@@ -1312,7 +1312,7 @@
            (list (list :tool-calls (list call)) "Unused final") t)))
     (unwind-protect
         (ende-test--with-buffer
-         "* Root\n** Question\nAsk\n* Other\nKeep this section.\n"
+         "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nAsk\n* Other\nKeep this section.\n"
          (org-mode)
          (ende-test--chat-goto "** Question")
          (let* ((job (ende-ask))
@@ -1345,7 +1345,7 @@
            (list (list :tool-calls (list call)) "Answer") t))
          tool-completion)
     (ende-test--with-buffer
-     "* Chat\n** Question\nAsk\n"
+     "#+ENDE_CHAT_STORAGE: expanded\n* Chat\n** Question\nAsk\n"
      (org-mode)
      (ende-test--chat-goto "** Question")
      (let* ((job (ende-ask))
@@ -1455,7 +1455,7 @@
   (ende-test--reset)
   (let ((ende-llm-function (ende-test--fake-llm '("Answer") t)))
     (ende-test--with-buffer
-     "* Chat\n** Question\nAsk\n** Followup\nFollow up\n"
+     "#+ENDE_CHAT_STORAGE: expanded\n* Chat\n** Question\nAsk\n** Followup\nFollow up\n"
      (org-mode)
      (ende-test--chat-goto "** Question")
      (let* ((job (ende-ask))
@@ -1544,7 +1544,7 @@
                  "Final answer") t)))
     (unwind-protect
         (ende-test--with-buffer
-         "* Root\n** \nAsk\n"
+         "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** \nAsk\n"
          (org-mode)
          (ende-test--chat-goto "** ")
          (let* ((job (ende-ask))
@@ -1615,7 +1615,7 @@
     (unwind-protect
         (with-temp-buffer
           (org-mode)
-          (insert "* Root\n** Question\nAsk\n")
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nAsk\n")
           (ende-test--chat-goto "** Question")
           (let* ((job (ende-ask))
                  (request-id (plist-get (ende-job-instruction job) :request-id))
@@ -1725,7 +1725,7 @@
              (ende-llm-function (ende-test--fake-llm '("Final answer") t)))
         (unwind-protect
             (ende-test--with-buffer
-             (concat "* Root\n** Question\nCurrent task\n** Follow-up\nContinue\n"
+             (concat "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nCurrent task\n** Follow-up\nContinue\n"
                      "** Agent: Work\n:PROPERTIES:\n:ENDE_ROLE: user\n"
                      ":PERSONAL: handwritten\n:END:\nMy own notes\n")
              (org-mode)
@@ -1938,7 +1938,7 @@
                              :arguments "{\"title\":\"Generated title\"}"))) "Final answer") t)))
       (unwind-protect
           (ende-test--with-buffer
-           (concat "* Root\nOld context\n"
+           (concat "#+ENDE_CHAT_STORAGE: expanded\n* Root\nOld context\n"
                    (when reasoning
                      (concat "** Reasoning\n:PROPERTIES:\n:ENDE_ROLE: assistant\n"
                              ":ENDE_VISIBILITY: reasoning\n:END:\nAncestor guidance\n"
@@ -2305,7 +2305,10 @@
            `(,(ende-test--native-tool-result backend)
              (:usage ,usage :tool-calls ((:id "two" :name "about_thinking" :arguments "{}")))
              "Facts so far" "Done") t)))
-    (ende-test--with-buffer "* Root\nEarlier facts\n** Task\nKeep working\n* Other root\n"
+    (ende-test--with-buffer
+        (concat (when (and (eq edit 'reasoning) (eq backend 'deepseek))
+                  "#+ENDE_CHAT_STORAGE: expanded\n")
+                "* Root\nEarlier facts\n** Task\nKeep working\n* Other root\n")
       (org-mode)
       (ende-test--chat-goto "** Task")
       (cl-letf (((symbol-function 'ende-tools-call-async)
@@ -2445,7 +2448,7 @@
          (ende-llm-function (ende-test--fake-llm '("Final answer") t)))
     (unwind-protect
         (ende-test--with-buffer
-         "* Root\n** Question\nTask\n"
+         "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nTask\n"
          (org-mode)
          (ende-test--chat-goto "** Question")
          (let ((job (ende-ask)))
@@ -2478,7 +2481,7 @@
          (file nil))
     (unwind-protect
         (ende-test--with-buffer
-         "* Root\n** Question\nAsk\n"
+         "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nAsk\n"
          (org-mode)
          (ende-test--chat-goto "** Question")
          (let* ((job (ende-ask))
@@ -2529,7 +2532,7 @@
         (progn
           (make-directory recovery-directory t)
           (with-temp-file source-file
-            (insert "* Root\n** Question\n:PROPERTIES:\n"
+            (insert "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\n:PROPERTIES:\n"
                     ":ENDE_ROLE: user\n"
                     (ende-chat--response-property
                      ende-chat-id-property question-id)
@@ -2904,7 +2907,7 @@
          (ende-test--fake-llm
           '((:content "First answer" :thinking "First plan")
             (:content "Second answer" :thinking "Second plan")))))
-    (ende-test--with-buffer "* Root\n** Question\nAsk again\n"
+    (ende-test--with-buffer "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nAsk again\n"
 			    (org-mode)
 			    (ende-test--chat-goto "** Question")
                             (let ((first (ende-ask)) (second (ende-ask)))

@@ -1042,7 +1042,7 @@
                (prepare (symbol-function 'ende-artifact-prepare-text))
                (store (symbol-function 'ende-artifact-store))
                (preparations 0) (stores 0))
-          (insert "* Topic\n:PROPERTIES:\n:ENDE_CHAT_ID: generated\n:END:\n** Question\nDraw\n")
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n* Topic\n:PROPERTIES:\n:ENDE_CHAT_ID: generated\n:END:\n** Question\nDraw\n")
           (goto-char (point-max))
           (let ((job (ende-ask)))
             (setf (ende-job-instruction job)

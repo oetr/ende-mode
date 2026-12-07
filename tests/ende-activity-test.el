@@ -221,7 +221,8 @@
          '(:resource-kind none :requires-root nil :async t))
         (with-temp-buffer
           (org-mode)
-          (insert (ende-test--chat-config-block '((tools ende_test_activity_work)))
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n"
+                  (ende-test--chat-config-block '((tools ende_test_activity_work)))
                   "* Conversation\n** Question\nInvestigate.\n** Follow-up\nContinue.\n")
           (ende-test--chat-goto "** Question")
           (setq job (ende-ask))
@@ -328,7 +329,7 @@
     (unwind-protect
         (with-temp-buffer
           (org-mode)
-          (insert "* Conversation\n** \nInvestigate.\n")
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n* Conversation\n** \nInvestigate.\n")
           (ende-test--chat-goto "** ")
           (let* ((job (ende-ask))
                  (request-id

@@ -101,7 +101,7 @@
   (ende-test--reset)
   (let ((ende-llm-function (ende-test--fake-llm '("Answer") t)))
     (ende-test--with-buffer
-     (concat "* Root\n"
+     (concat "#+ENDE_CHAT_STORAGE: expanded\n* Root\n"
              "** Existing assistant metadata\n"
              ":PROPERTIES:\n:ENDE_ROLE: assistant\n:END:\n"
              "Existing section remains open.\n"
@@ -295,7 +295,7 @@
             "Third answer")
           t)))
     (ende-test--with-buffer
-     (concat "* Topic\n"
+     (concat "#+ENDE_CHAT_STORAGE: expanded\n* Topic\n"
 	     "** First question\nFirst request\n"
 	     "** Second question\nSecond request\n"
 	     "** Third question\nThird request\n"
@@ -378,7 +378,7 @@
            (list (list :content "Answer\n** Reply section"
                        :thinking thinking)))))
     (ende-test--with-buffer
-     (concat "* Root\n"
+     (concat "#+ENDE_CHAT_STORAGE: expanded\n* Root\n"
 	     "** Question\n"
 	     "Ask\n"
 	     "** Next\n"
@@ -540,7 +540,7 @@
                (list :usage (plist-get scenario :usage)))))
            (ende-llm-function (ende-test--fake-llm (list response))))
       (ende-test--with-buffer
-       "* Root\n** Question\nAsk\n** Next\nFollow up\n"
+       "#+ENDE_CHAT_STORAGE: expanded\n* Root\n** Question\nAsk\n** Next\nFollow up\n"
        (org-mode)
        (ende-test--chat-goto "** Question")
        (let ((job (ende-ask (ende-test--request-profile profile))))

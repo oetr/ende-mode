@@ -1220,8 +1220,8 @@
         (with-temp-buffer
           (org-mode)
           (setq buffer-file-name (expand-file-name "chat.org" directory))
-          (insert (ende-test--chat-config-block
-                   '((tools ende_test_payload_boundary)))
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n"
+                  (ende-test--chat-config-block '((tools ende_test_payload_boundary)))
                   "* Topic\n** Question\nOriginal question.\n")
           (let ((old-calls
                  (ende-test--stored-tool-history
@@ -1291,8 +1291,8 @@
       (unwind-protect
           (with-temp-buffer
             (org-mode)
-            (insert (ende-test--chat-config-block
-                     '((tools ende_test_payload_boundary)))
+            (insert "#+ENDE_CHAT_STORAGE: expanded\n"
+                    (ende-test--chat-config-block '((tools ende_test_payload_boundary)))
                     "* Topic\n** Question\nRun the test tool.\n")
             (ende-test--chat-goto "** Question")
             (let ((job (ende-ask)))
@@ -1400,8 +1400,8 @@
     (unwind-protect
         (with-temp-buffer
           (org-mode)
-          (insert (ende-test--chat-config-block
-                   '((tools ende_test_payload_boundary)))
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n"
+                  (ende-test--chat-config-block '((tools ende_test_payload_boundary)))
                   "* Topic\n** First\nRun the tool.\n"
                   "** Second\nRun it again.\n")
           (ende-test--chat-goto "** First")
@@ -1595,7 +1595,8 @@
     (unwind-protect
         (with-temp-buffer
           (org-mode)
-          (insert (ende-test--chat-config-block '((tools ende_test_payload_boundary)))
+          (insert "#+ENDE_CHAT_STORAGE: expanded\n"
+                  (ende-test--chat-config-block '((tools ende_test_payload_boundary)))
                   "* Topic\n** Question\nInspect both.\n")
           (ende-test--chat-goto "** Question")
           (let ((job (ende-ask)))

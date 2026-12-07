@@ -95,9 +95,9 @@
      ":ENDE_CHAT_STATE: pending\n" "" (ende-chat--render-transcript job))))
 
 (defun ende-chat-benchmark--transcript (section-count)
-  "Return a synthetic Org transcript with SECTION-COUNT exchanges."
+  "Return an expanded Org transcript with SECTION-COUNT exchanges."
   (concat
-   "* Synthetic conversation\nRoot context.\n"
+   "#+ENDE_CHAT_STORAGE: expanded\n* Synthetic conversation\nRoot context.\n"
    (mapconcat
     (lambda (index)
       (concat (ende-chat-benchmark--conversation-section index)
@@ -301,6 +301,8 @@ Mutating drawer and completion samples always use fresh buffers."
 (defun ende-chat-benchmark--startup-fixture (size scenario variant profile)
   "Insert SIZE historical exchanges for SCENARIO and select the final question.
 VARIANT chooses the title and whether to complete a prior request on PROFILE."
+  (when (eq scenario 'tool-heavy)
+    (insert "#+ENDE_CHAT_STORAGE: expanded\n"))
   (unless (eq scenario 'unrelated-roots)
     (insert "* Synthetic conversation\nRoot context.\n"))
   (dotimes (offset size)

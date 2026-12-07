@@ -274,7 +274,7 @@
                          ((symbol-function 'ende-tool-store--new-execution-id)
                           (lambda ()
                             (format "execution-%d" (cl-incf ende-tool-store--next-id)))))
-                 (ende-test--with-buffer "* Chat\n** Question\nInvestigate.\n"
+                 (ende-test--with-buffer "#+ENDE_CHAT_STORAGE: expanded\n* Chat\n** Question\nInvestigate.\n"
                    (rename-buffer " *ende-transcript-source*")
                    (org-mode)
                    (ende-test--chat-goto "** Question")
