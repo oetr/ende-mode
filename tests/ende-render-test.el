@@ -91,7 +91,13 @@
     (should (string-search "e7.1" (plist-get result :summary)))
     (should (string-search "exit 7" (plist-get result :summary)))
     (should (string-search "stdout: 90 characters (clipped)" body))
-    (should (string-search "stderr: 12 characters (complete)" body))))
+    (should (string-search "stderr: 12 characters (complete)" body)))
+  (let ((buffer (ende-render-tool-response
+                 "read_buffer" '(:ok t :result (:evidence (:id "e7.2" :label "Draft" :streams
+                                                              [(:name "content" :length 70 :clipped :false)]))))))
+    (should (eq (plist-get buffer :state) 'success))
+    (should (string-search "e7.2" (plist-get buffer :summary)))
+    (should (string-search "content: 70 characters (complete)" (plist-get buffer :body)))))
 
 (ert-deftest ende-render-stored-search-locations-distinguish-display-columns ()
   (let* ((stored "{\"ok\":true,\"result\":{\"files\":[{\"path\":\"old.txt\",\"matches\":[{\"line\":1,\"char_offset\":0,\"column\":8,\"match\":\"new\"},{\"line\":2,\"column\":12,\"match\":\"old\"},{\"line\":3,\"match\":\"unknown\"}]}]}}")

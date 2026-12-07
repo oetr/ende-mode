@@ -582,7 +582,8 @@ Only buffer listings include live buffer identity and modification state."
                   (ende-render--join
                    (ende-render--readable (ende-render--get value "error"))
                    (when recovery (concat "Recovery:\n" (ende-render--readable recovery)))) 'error))
-                ((and (member name '("run_host_command" "run_sandbox_command")) (ende-render--has result "evidence"))
+                ((and (member name '("run_host_command" "run_sandbox_command" "read_buffer"))
+                      (ende-render--has result "evidence"))
                  (ende-render--capture-result result))
                 ((or (ende-render--object-p result) (equal name "spawn_agent"))
                  (ende-render--response name result args))

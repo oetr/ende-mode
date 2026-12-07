@@ -55,11 +55,15 @@
   "Return the public ID for JOB's one-based item INDEX."
   (format "e%d.%d" (ende-job-id job) index))
 
+(defun ende-evidence--next-id (job index)
+  "Return the ID of the next item to be inserted in JOB's INDEX."
+  (ende-evidence--id job (1+ (hash-table-count (ende-evidence--index-items index)))))
+
 (defun ende-evidence--insert (job index streams label metadata)
   "Retain already detached STREAMS, LABEL, and METADATA in JOB's INDEX."
-  (let* ((items (ende-evidence--index-items index))
-         (id (ende-evidence--id job (1+ (hash-table-count items)))))
-    (puthash id (ende-evidence--item :id id :streams streams :label label :metadata metadata) items)
+  (let ((id (ende-evidence--next-id job index)))
+    (puthash id (ende-evidence--item :id id :streams streams :label label :metadata metadata)
+             (ende-evidence--index-items index))
     id))
 
 (defun ende-evidence--short-label (value)
@@ -154,13 +158,17 @@ Neither conveys authority.  Registration does not grant another job access."
 The writer accepts STREAMS and public METADATA and returns only a receipt."
   (let* ((job (ende-evidence--caller))
          (generation (or (ende-job-execution-generation job) 0))
-         (tool (symbol-name ende-tools--access-tool))
+         (tool ende-tools--access-tool) (name (symbol-name tool))
+         (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
          (label (ende-evidence--short-label label)))
     (lambda (streams metadata)
       (unless (ende-job-execution-current-p job generation)
         (error "Evidence capture no longer belongs to a current job execution"))
-      (let ((id (ende-evidence-register job streams label (cons :tool (cons tool metadata)))))
-        (append (list :evidence (ende-evidence--summary id label streams)) metadata)))))
+      (cl-flet ((receipt (id) (cons :evidence (cons (ende-evidence--summary id label streams) metadata))))
+        (when (and limit (> (ende-tools--browse-response-bytes
+                             tool (receipt (ende-evidence--next-id job (ende-evidence--owned-index job)))) limit))
+          (error "Browse byte limit too small for an evidence receipt"))
+        (receipt (ende-evidence-register job streams label (cons :tool (cons name metadata))))))))
 
 (defun ende-evidence--list-tool (arguments _root)
   "List a bounded page of the calling job's item metadata for ARGUMENTS."

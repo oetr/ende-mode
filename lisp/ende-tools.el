@@ -961,26 +961,33 @@ full candidate.  A newline or EOF can *remove* continuation metadata."
                 (pop starts) (cl-decf next-line))
               nil)))))))
 
-(defun ende-tools--read-at-point (tool metadata line offset lines chars)
-  "Page the source at point, identified by LINE and OFFSET, for TOOL.
+(defun ende-tools--read-at-point (tool metadata line offset lines chars &optional destination)
+  "Page the source at LINE and OFFSET for TOOL, or freeze it in DESTINATION.
 METADATA includes its version.  LINES and CHARS bound the requested window."
   (let* ((beg (point)) (eof (point-max))
          (bound (min eof (+ beg chars)))
-         (limit (or (save-excursion (search-forward "\n" bound t lines)) bound)))
-    (or (ende-tools--fit-excerpt tool metadata line offset
-                                 (ende-browse-unicode-text (buffer-substring-no-properties beg limit))
-                                 (= limit eof))
-        (error "Browse byte limit too small for a source excerpt"))))
+         (end (or (save-excursion (search-forward "\n" bound t lines)) bound))
+         (keep (if destination (min end (+ beg (car destination))) end))
+         (text (ende-browse-unicode-text (buffer-substring-no-properties beg keep))))
+    (if destination
+        (funcall (cdr destination) (list (list "content" text (< keep end)))
+                 (list :buffer_id (plist-get metadata :buffer_id) :source_version (plist-get metadata :source_version)
+                       :start_line line :char_offset offset))
+      (or (ende-tools--fit-excerpt tool metadata line offset text (= end eof))
+          (error "Browse byte limit too small for a source excerpt")))))
 
-(defun ende-tools--read-source (source arguments)
-  "Return a bounded disk or buffer excerpt from SOURCE for ARGUMENTS."
+(defun ende-tools--read-source (source arguments &optional destination)
+  "Return a bounded excerpt from SOURCE for ARGUMENTS.
+For a live buffer, an evidence DESTINATION returns a receipt instead."
   (let* ((disk (eq (plist-get source :kind) 'file))
          (tool (if disk 'read_file 'read_buffer))
          (line (ende-tools--bounded-integer arguments "start_line" 1 most-positive-fixnum))
          (offset (ende-tools--bounded-integer arguments "char_offset" 0 most-positive-fixnum 0))
          (lines (ende-tools--bounded-integer arguments "line_count" ende-tools-max-read-lines
                                              ende-tools-max-read-lines))
-         (chars (min ende-tools-max-browse-output-bytes
+         ;; A one-character lookahead distinguishes a clipped capture from
+         ;; one whose selected range ends exactly at the retention limit.
+         (chars (min (if destination (1+ (car destination)) ende-tools-max-browse-output-bytes)
                      (ende-tools--bounded-integer arguments "char_count" most-positive-fixnum
                                                   most-positive-fixnum)))
          (expected (ende-tools--argument arguments "expected_version")))
@@ -1003,7 +1010,7 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
               (widen)
               (let ((info (metadata (number-to-string (buffer-chars-modified-tick)))))
                 (ende-tools--read-position line offset)
-                (ende-tools--read-at-point tool info line offset lines chars)))))))))
+                (ende-tools--read-at-point tool info line offset lines chars destination)))))))))
 
 ;;;; Read tools
 
@@ -1369,6 +1376,8 @@ line counting uses the bounded browsing decoder with the host's CODING."
 
 (defun ende-tools--read-file (arguments root)
   "Read a bounded range from disk, regardless of visiting-buffer contents."
+  (when (ende-tools--argument arguments "destination")
+    (error "read_file does not support a capture destination"))
   (ende-tools--read-source (ende-tools--resolve-disk-source arguments root) arguments))
 
 (defun ende-tools--capture-image (path identity)
@@ -1409,9 +1418,10 @@ line counting uses the bounded browsing decoder with the host's CODING."
                :byte_count (- (position-bytes (point-max)) (position-bytes (point-min)))))))))
 
 (defun ende-tools--read-buffer (arguments root)
-  "Read a bounded range from one allowed visiting buffer."
+  "Read or freeze a bounded range from one allowed visiting buffer."
   (ende-tools--read-source (ende-tools--resolve-buffer-source
-                            (ende-tools--required-string arguments "buffer_id") root) arguments))
+                            (ende-tools--required-string arguments "buffer_id") root)
+                           arguments (ende-tools--capture-destination arguments)))
 
 (defun ende-tools--map-matching-lines (source regexp visit)
   "Call VISIT once per distinct matching line of disk SOURCE.
@@ -3477,11 +3487,11 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'read_buffer
- "Read live visiting-buffer text, including unsaved changes, by line and character offset. Merge next_position into the next call to resume."
+ "Read live visiting-buffer text, including unsaved changes, by line and character offset. Merge next_position into the next call to resume an inline page. An evidence destination freezes the requested window instead; clipped means its character cap omitted text in that window."
  `((:type . "object")
    (:properties
     . ((:buffer_id . ((:type . "string") (:minLength . 1)))
-       ,@ende-tools--read-properties))
+       ,@ende-tools--read-properties ,ende-tools--capture-property))
    (:required . ("buffer_id"))
    (:additionalProperties . :json-false))
  #'ende-tools--read-buffer)
