@@ -21,7 +21,9 @@
     (should-error (ende-recall-list rows (list :cursor cursor :status "failed")))
     (should (equal (plist-get (aref (plist-get (ende-recall-list rows '(:order "top" :anchor "a")) :items) 0) :id) "b"))
     (let ((dated (ende-recall-list rows '(:since "2025-01-01T00:00:00Z"))))
-      (should (= (plist-get dated :undated_excluded) 1)) (should (= (plist-get dated :visible_count) 1)))))
+      (should (= (plist-get dated :undated_excluded) 1)) (should (= (plist-get dated :visible_count) 1)))
+    (let ((other (ende-recall-list rows '(:tool "another_tool" :since "2025-01-01T00:00:00Z"))))
+      (should (zerop (plist-get other :undated_excluded))) (should (zerop (plist-get other :visible_count))))))
 
 (ert-deftest ende-test/recall-search-resumes-a-split-match-and-reads-exact-characters ()
   (let* ((text (concat (make-string 20 ?δ) "needle" (make-string 200 ?x)))

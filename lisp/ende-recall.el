@@ -118,15 +118,16 @@
     (when (and since until (not (string< since until))) (error "since must precede until"))
     (list kind tool status since until)))
 
-(defun ende-recall--matches (entry filters)
-  "Whether ENTRY meets FILTERS.  Undated entries never match a time window."
+(defun ende-recall--matches (entry filters &optional ignore-time)
+  "Whether ENTRY meets FILTERS, optionally checking only its non-time filters."
   (pcase-let* ((`(,kind ,tool ,status ,since ,until) filters)
                (h (plist-get entry :header)) (time (plist-get h :time)))
     (and (or (not kind) (equal kind (plist-get entry :kind)))
          (or (not tool) (equal tool (plist-get h :tool)))
          (or (not status) (equal status (plist-get h :status)))
-         (or (not since) (and time (not (string< time since))))
-         (or (not until) (and time (string< time until))))))
+         (or ignore-time
+             (and (or (not since) (and time (not (string< time since))))
+                  (or (not until) (and time (string< time until))))))))
 
 (defun ende-recall--entry-length (entry field)
   "Return the length in characters of ENTRY's text FIELD, or nil."
@@ -217,9 +218,10 @@ Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
                  (visible 0) (undated 0) (indices nil))
       (dotimes (i size)
         (let ((e (aref rows i)))
-          (when (and (or (nth 3 filters) (nth 4 filters)) (not (plist-get (plist-get e :header) :time))) (cl-incf undated))
-          (when (ende-recall--matches e filters) (cl-incf visible)
-                (when (if (> step 0) (>= i at) (<= i at)) (push i indices)))))
+          (cond ((and (or (nth 3 filters) (nth 4 filters)) (not (plist-get (plist-get e :header) :time)))
+                 (when (ende-recall--matches e filters t) (cl-incf undated)))
+                ((ende-recall--matches e filters) (cl-incf visible)
+                 (when (if (> step 0) (>= i at) (<= i at)) (push i indices))))))
       (when (> step 0) (setq indices (nreverse indices)))
       (let* ((n (min limit (length indices)))
              (headers (cl-loop for i in indices repeat n collect (ende-recall--header (aref rows i) preview))))
