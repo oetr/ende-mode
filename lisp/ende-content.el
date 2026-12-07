@@ -210,10 +210,12 @@ Tool calls remain after their assistant content and before their results."
            (when calls (push (plist-put (copy-sequence message) :content "") result))
            (nreverse result)))))) messages))
 
-(defun ende-content-check-image-input (profile)
-  "Signal if PROFILE explicitly disables image input."
-  (when (and (plist-member profile :image-input) (not (plist-get profile :image-input)))
-    (error "Selected model does not support image input")))
+(defun ende-content-check-image-input (profile &optional require-known)
+  "Signal if PROFILE disables image input, or lacks a setting when REQUIRE-KNOWN."
+  (cond ((plist-member profile :image-input)
+         (unless (eq (plist-get profile :image-input) t)
+           (error "Selected model does not support image input")))
+        (require-known (error "Image input capability unknown; configure :image-input t for a vision model"))))
 
 (defun ende-content-provider-content (role content wire &optional profile)
   "Encode CONTENT for ROLE and WIRE, respecting PROFILE image capability."

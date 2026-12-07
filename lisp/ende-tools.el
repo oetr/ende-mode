@@ -36,6 +36,7 @@
 (require 'subr-x)
 (require 'seq)
 (require 'ende-core)
+(require 'ende-content)
 (require 'ende-diagnostics)
 (require 'ende-recorder)
 (require 'ende-edit)
@@ -161,6 +162,9 @@ the shared option in new setups."
 
 (defvar ende-tools--execution-owner nil
   "Ende job ID currently dispatching a tool call.")
+
+(defvar ende-tools--model-profile nil
+  "Frozen model profile of the job receiving the current tool result.")
 
 (defvar ende-tools--recording-turn nil "Provider turn dispatching the current tools.")
 (defvar ende-tools--recording-execution nil "Distinct tool execution publishing a child.")
@@ -433,7 +437,7 @@ FITS on BUILD's results below HIGH must be monotone."
 
 (defun ende-tools-call-async (call configuration callback)
   "Execute normalized CALL under CONFIGURATION.
-Pass its JSON-encoded result to CALLBACK, synchronously when possible."
+Pass captured image parts or a JSON result string to CALLBACK."
   (let ((id (ende-tools-call-value call :id))
         (name (ende-tools-call-value call :name))
         (arguments (ende-tools-call-value call :arguments)))
@@ -464,7 +468,9 @@ Pass its JSON-encoded result to CALLBACK, synchronously when possible."
                                      :elapsed (and started (- (float-time) started))))))
            (deliver (result)
              (record (if (plist-get result :ok) 'tool-done 'tool-failed))
-             (let ((content (ende-tools--json-encode-tool-result result limit)))
+             (let* ((value (plist-get result :result))
+                    (content (if (and (plist-get result :ok) (ende-content-image-result-p value)) value
+                               (ende-tools--json-encode-tool-result result limit))))
                (ende-recorder-finish-tool execution content (plist-get result :error))
                (funcall callback content))))
         (ende-ignore-errors #'ende-diagnostics-record 'tool-started context
@@ -1351,6 +1357,24 @@ line counting uses the bounded browsing decoder with the host's CODING."
 (defun ende-tools--read-file (arguments root)
   "Read a bounded range from disk, regardless of visiting-buffer contents."
   (ende-tools--read-source (ende-tools--resolve-disk-source arguments root) arguments))
+
+(defun ende-tools--capture-image (path identity)
+  "Capture authorized PATH in a worker only if it still has IDENTITY."
+  (ende-tools--with-disk-file
+   (list :path path :expected-identity identity)
+   (lambda (checked attributes)
+     (when (> (file-attribute-size attributes) ende-artifact-snapshot-byte-limit)
+       (error "Image exceeds the size limit"))
+     (list (ende-artifact-capture-image checked)))))
+
+(defun ende-tools--view-image (arguments root callback)
+  "Return a captured image from authorized ARGUMENTS under ROOT to CALLBACK."
+  (ende-content-check-image-input ende-tools--model-profile t)
+  (unless ende-tools--access-config (error "view_image requires an explicit file resource grant"))
+  (let* ((source (ende-tools--resolve-disk-source arguments root)) (path (plist-get source :path)))
+    (ende-worker-run 'ende-tools #'ende-tools--capture-image
+                     (list path (ende-tools--file-identity (file-attributes path)))
+                     (list (cons 'exec-path exec-path)) callback ende-tools--register-cancellation-function)))
 
 (defun ende-tools--list-project-buffers (arguments root)
   "List a page of allowed live visiting buffers below ROOT."
@@ -3378,6 +3402,15 @@ process-group cancellation function with the active Ende job."
    (:required . ("path"))
    (:additionalProperties . :json-false))
  #'ende-tools--read-file)
+
+(ende-tool-register
+ 'view_image
+ "Inspect an authorized local PNG, JPEG, or static SVG with an image-capable model. SVG requires a local rasterizer. Source and raster are limited to 4 MiB, 8192 pixels per side, and 16 Mi pixels."
+ '((:type . "object")
+   (:properties . ((:path . ((:type . "string") (:minLength . 1)
+                             (:description . "Project-relative path or explicitly authorized absolute path")))))
+   (:required . ("path")) (:additionalProperties . :json-false))
+ #'ende-tools--view-image '(:async t))
 
 (ende-tool-register
  'list_project_buffers

@@ -588,6 +588,7 @@ ordered result slots only through the parent's saved scheduler continuation."
   "Execute CALL, retaining its duration before invoking CALLBACK."
   (let* ((transcript (ende-job-transcript job))
          (entry (and transcript (ende-transcript-tool-call-entry transcript call)))
+         (ende-tools--model-profile (ende-job-profile job))
          (ende-tools--recording-turn (ende-job-recording-turn job))
          (started (float-time))
          (settled nil)

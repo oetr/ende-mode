@@ -44,7 +44,9 @@ An empty list disables provider selection; it does not imply a local server."
 (defcustom ende-builtin-provider-settings nil
   "Settings for built-in services and independently named instances.
 Entries have the form (NAME KEY VALUE ...).  Named instances require
-:provider.  API keys belong in auth-source, never in these settings."
+:provider.  Set :image-input t for a vision model in :model-settings, or
+for a whole profile of vision models, to allow `view_image' when granted.
+API keys belong in auth-source, never in these settings."
   :type 'sexp
   :group 'ende)
 
@@ -53,7 +55,8 @@ Entries have the form (NAME KEY VALUE ...).  Named instances require
 Specify :api, exactly one of :base-url or :endpoints, and an explicit
 :auth-method of none or auth-source.  :models is an ordered static catalog;
 its first entry is the initial model.  Without it, select a discovered or
-manually entered model.  :model-settings refines shared model defaults."
+manually entered model.  :model-settings refines shared model defaults.
+Set :image-input t for vision models to allow `view_image' when granted."
   :type 'sexp
   :group 'ende)
 
@@ -87,7 +90,7 @@ manually entered model.  :model-settings refines shared model defaults."
 
 (defconst ende-provider-config--model-fields
   '(:context-window :max-output-tokens :output-tokens :temperature
-                    :thinking :reasoning-effort :parameters :chat-system-layout))
+                    :thinking :reasoning-effort :parameters :chat-system-layout :image-input))
 
 (defconst ende-provider-config--common-fields
   (append '(:display-name :api :models :model-settings :request-timeout
@@ -149,7 +152,7 @@ manually entered model.  :model-settings refines shared model defaults."
      (:max-concurrency
       (unless (and (integerp value) (> value 0))
         (error ":max-concurrency: supply a positive integer")))
-     ((or :parallel :source-name-disclosure)
+     ((or :parallel :source-name-disclosure :image-input)
       (unless (memq value '(nil t)) (error "%s: use t or nil" key)))
      ((or :display-name :name :base-url :models-url :auth-source-user)
       (ende-provider-config--string value key))
