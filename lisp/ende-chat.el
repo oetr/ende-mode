@@ -279,7 +279,8 @@ assistant role of its enclosing section."
 
 (defvar ende-chat--expired-history-in-request nil)
 (defvar ende-chat--reading-reply-reference nil)
-(defvar ende-chat--strict-archive nil)
+(defvar ende-chat--strict-archive nil
+  "Request IDs whose stored references are required, or t for a single-turn read.")
 (defvar ende-chat--selected-archives nil
   "Optional cell collecting archive owners selected by the normal Org walk.")
 (defvar ende-chat--capability-origin nil
@@ -1611,13 +1612,18 @@ Decoded text is never sent back to artifact discovery."
           :synthetic-newline (equal "t" (ende-chat--local-property
                                          headline ende-chat-content-synthetic-newline-property)))))
 
+(defun ende-chat--strict-reference-p (document headline)
+  "Whether a missing payload for HEADLINE must abort this history read."
+  (or (eq ende-chat--strict-archive t)
+      (and ende-chat--strict-archive (member (ende-chat--property document headline :request-id) ende-chat--strict-archive))))
+
 (defun ende-chat--reasoning-reference (document headline)
   "Return HEADLINE's (ITEM REQUEST RESPONSE FILE) reference or `disabled'."
   (when-let* ((id (ende-chat--property document headline :reasoning-id)))
     (if ende-chat-replay-opaque-reasoning
         (let ((ref (list id (ende-chat--property document headline :request-id)
                          (ende-chat--property document headline :response-id) (ende-tool-store--filename))))
-          (when (and ende-chat--strict-archive (not (apply #'ende-tool-store-load-reasoning ref)))
+          (when (and (ende-chat--strict-reference-p document headline) (not (apply #'ende-tool-store-load-reasoning ref)))
             (error "Missing archived reasoning item %s" id))
           ref)
       'disabled)))
@@ -1658,7 +1664,7 @@ edited role boundary does not own a second copy of its native reasoning."
       (if-let* ((item (ende-tool-store-load-opaque item-id provider kind)))
           (list :role "assistant" :protocol-opaque item
                 :protocol-provider provider :protocol-item-kind kind)
-        (if ende-chat--strict-archive (error "Missing archived protocol item %s" item-id)
+        (if (ende-chat--strict-reference-p document work) (error "Missing archived protocol item %s" item-id)
           (setq ende-chat--expired-history-in-request t))
         nil))))
 
@@ -1714,7 +1720,7 @@ edited role boundary does not own a second copy of its native reasoning."
                 (if (and (plist-get execution :request-present-p)
                          (plist-get execution :result-present-p))
                     (puthash execution-id execution executions)
-                  (if ende-chat--strict-archive (error "Missing archived tool execution %s" execution-id)
+                  (if (ende-chat--strict-reference-p document work) (error "Missing archived tool execution %s" execution-id)
                     (setq ende-chat--expired-history-in-request t))))))))))
     (setq response-id nil)
     (dolist (child children)
@@ -1915,6 +1921,10 @@ LIVE, when supplied, contains already selected groups for the pending AT.
 Only insert archived Work; never restore a deleted fence or the original reply."
   (let* ((source (current-buffer)) (store (ende-tool-store--filename)) (file (buffer-file-name (buffer-base-buffer)))
          (directory default-directory) (text (buffer-substring-no-properties (point-min) (point-max)))
+         (ende-chat--strict-archive
+          (if (eq ende-chat--strict-archive t) t
+            (append (mapcar (lambda (node) (ende-chat--property document node :request-id)) (if live (cons at owners) owners))
+                    ende-chat--strict-archive)))
          (insertions (and live (ende-chat--archive-insertions document at live)))
          (removals (and live (ende-chat--property document at :archive) (list (org-element-begin at)))))
     (dolist (owner owners)

@@ -311,6 +311,9 @@
                (call (ende-chat--prepare-tool-call '(:id "one" :name "read_file" :arguments "{}"))))
           (ende-chat--record-response job '(:content "Private intermediate") (list call))
           (ende-chat--record-tool-result job call "Exact result")
+          (cl-letf (((symbol-function 'ende-tool-store-load-execution) (lambda (&rest _) nil)))
+            (should (string-match-p "Missing archived tool execution"
+                                    (error-message-string (should-error (ende-chat-compaction-context job (plist-get request :messages)))))))
           (let ((ende-tool-store--local-file (expand-file-name "different.sqlite" root)))
             (should (string-match-p "archive no longer matches"
                                     (error-message-string (should-error (ende-chat-compaction-context job (plist-get request :messages))))))
