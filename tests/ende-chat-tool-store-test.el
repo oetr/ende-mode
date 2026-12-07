@@ -333,8 +333,13 @@
                '((:tool-calls ((:id "failed" :name "read_file" :arguments "{\"path\":\"only-selected-path\"}")
                                (:id "progress" :name "about_thinking" :arguments "{}")))
                  "Original answer" (:content "Facts retained" :thinking "Private provider reasoning")
-                 (:tool-calls ((:id "new" :name "about_thinking" :arguments "{}"))) "Done") t))
-             roadmap failed progress)
+                 (:tool-calls ((:id "new" :name "about_thinking" :arguments "{}"))) "Done" "Separate answer") t))
+             roadmap failed progress outside)
+        (with-temp-buffer
+          (org-mode) (insert "* Other document\n** Task\nInspect elsewhere.\n")
+          (setq outside (plist-get (car (ende-test--stored-tool-history
+                                         (list (cons '(:id "elsewhere" :name "read_file" :arguments "{}") "unrelated result"))))
+                                  :execution-id)))
         (with-temp-buffer
           (org-mode)
           (when (eq storage 'reply-only) (insert "#+ENDE_CHAT_STORAGE: reply-only\n"))
@@ -373,6 +378,8 @@
             (should (equal (plist-get (plist-get (funcall read-id fence) :result) :text) "Facts retained"))
             (should (equal (plist-get (aref (plist-get (funcall list-page :status "failed") :items) 0) :id) failed))
             (should-not (plist-get (funcall read-id progress) :ok))
+            (should (ende-tool-store-history-header outside))
+            (should-not (plist-get (funcall read-id outside) :ok))
             (should (length= (plist-get (plist-get (ende-tool-call 'search_history '(:query "only-selected-path")) :result) :hits) 1))
             (should (equal (plist-get (plist-get (ende-tool-call 'search_history '(:query "Private provider")) :result) :hits) []))
             (let* ((position (org-find-property ende-chat-context-fence-property "t"))
@@ -398,7 +405,16 @@
                    (defs (ende-test--tool-definition-names (plist-get (plist-get next :options) :tool-definitions)))
                    (cap (cl-find-if #'ende-content-capabilities-p (plist-get next :messages) :from-end t)))
               (should-not (member "list_history" defs)) (should-not (string-search "list_history" (ende-content-body cap)))
-              (ende-test--complete-call next) (should (eq (ende-job-state job) 'completed))))))))
+              (ende-test--complete-call next) (should (eq (ende-job-state job) 'completed)))))
+        (with-temp-buffer
+          (org-mode) (insert roadmap "* Separate root\n** Independent task\nContinue\n") (ende-test--chat-goto "** Independent task")
+          (let* ((job (ende-ask)) (sent (car (last ende-test--calls))) (ende-tools--execution-owner (ende-job-id job))
+                 (defs (ende-test--tool-definition-names (plist-get (plist-get sent :options) :tool-definitions)))
+                 (snapshot (cl-find-if #'ende-content-capabilities-p (plist-get sent :messages) :from-end t)))
+            (should (memq 'read_history (plist-get (ende-job-access-policy job) :active-tools)))
+            (should-not (member "read_history" defs)) (should-not (string-search "read_history" (ende-content-body snapshot)))
+            (should-not (plist-get (ende-tool-call 'read_history (list :id failed)) :ok))
+            (ende-test--complete-call sent) (should (eq (ende-job-state job) 'completed)))))))
   (ende-test--reset))
 
 (ert-deftest ende-test/chat-capabilities-follow-context-and-policy-changes ()
