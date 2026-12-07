@@ -449,38 +449,12 @@ The caller must select ID first.  Never unpack native items or image data."
     (ende-tool-store--call-with-database
      nil (lambda (db) (ende-tool-store--text-window db id kind path start count)) filename)))
 
-(defun ende-tool-store--legacy-header (db id filename)
-  "Build a bounded undated header for the selected legacy ID in DB at FILENAME."
-  (when-let* ((row (car (sqlite-select
-                         db (concat "WITH pair AS (SELECT json_extract(replace(q.payload,'\\u0000','\\u0001'),'$.arguments') a,json_extract(q.payload,'$.tool_name') tool,"
-                                    "json_extract(replace(r.payload,'\\u0000','\\u0001'),'$.content') c,json_type(r.payload,'$.content') type FROM tool_payloads q "
-                                    "JOIN tool_payloads r USING(execution_id) WHERE q.execution_id=? AND q.kind='request' AND r.kind='result' "
-                                    "AND json_extract(q.payload,'$.provider_call_id')=json_extract(r.payload,'$.provider_call_id')) "
-                                    "SELECT tool,length(a),CASE WHEN type='text' THEN length(c) END,"
-                                    "CASE WHEN type='text' AND json_valid(c) THEN json_type(c,'$.ok') END,"
-                                    "CASE WHEN type='object' THEN json_extract(c,'$.media_type') END,"
-                                    "CASE WHEN type='object' THEN length(json_extract(c,'$.data'))/4*3 - "
-                                    "(length(json_extract(c,'$.data'))-length(rtrim(json_extract(c,'$.data'),'='))) END FROM pair")
-                         (vector id)))))
-    (pcase-let ((`(,tool ,args ,size ,ok ,media ,bytes) row))
-      (when (and (stringp tool) (natnump args) (or (natnump size) (and media (natnump bytes))))
-        (append (list :tool tool :arguments_chars args :subject (ende-tool-store--text-window db id "request" "$.arguments" 0 96) :time nil
-                      :status (cond ((or media (equal ok "true")) "succeeded") ((equal ok "false") "failed") (t "returned")))
-                (if media (list :media_type media :bytes bytes)
-                  (list :result_chars size :samples (ende-tool-store-samples
-                                                     size (lambda (i n) (ende-tool-store-history-window id "result" i n filename))))))))))
-
 (defun ende-tool-store-history-header (id &optional filename)
-  "Read only the small completion header for selected ID from FILENAME.
-Old stores have no index or timestamps.  Never create or upgrade them on read."
-  (ende-tool-store-call-with-replay
-   (lambda ()
-     (ende-tool-store--call-with-database
-      nil (lambda (db)
-            (if-let* ((_ (sqlite-select db "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_headers'"))
-                      (header (caar (sqlite-select db "SELECT header FROM tool_headers WHERE execution_id=?" (vector id)))))
-                (json-parse-string header :object-type 'plist :null-object nil)
-              (ende-tool-store--legacy-header db id filename))) filename)) filename))
+  "Read the indexed completion header for selected ID from FILENAME, if any."
+  (ende-tool-store--call-with-database
+   nil (lambda (db)
+         (when-let* ((header (caar (sqlite-select db "SELECT header FROM tool_headers WHERE execution_id=?" (vector id)))))
+           (json-parse-string header :object-type 'plist :null-object nil))) filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)
   "Load and validate EXECUTION-ID from FILENAME as a semantic execution plist.
