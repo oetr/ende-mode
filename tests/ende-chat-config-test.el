@@ -766,6 +766,17 @@
           (car (ende-chat--document-headlines document)))
          :type 'error)))))
 
+(ert-deftest ende-test/evidence-tools-cannot-be-granted-by-configuration ()
+  (dolist (forms '(((tools list_evidence))
+                   ((agent-config reader (tools read_evidence)) (spawn-agent-config reader))))
+    (with-temp-buffer
+      (org-mode)
+      (insert (ende-test--chat-config-block forms) "* Question\n")
+      (let ((document (ende-chat--build-document)))
+        (should-error (ende-chat-config-resolve-environment
+                       (ende-chat--document-tree document) (ende-chat--document-parent document)
+                       (car (ende-chat--document-headlines document))))))))
+
 (ert-deftest ende-test/agent-config-body-matches-ordinary-policy ()
   (let* ((ende-providers '(local remote))
          (ende-custom-providers ende-test--custom-providers)

@@ -409,7 +409,7 @@ For string results, only an outer JSON boolean `ok' determines success."
          (call-entry (ende-transcript-tool-call-entry transcript call))
          (entry (ende-transcript-new-entry
                  transcript 'tool-result (ende-content-readable content)
-                 (list :call call :duration-ms
+                 (list :call call :text-result (stringp content) :duration-ms
                        (and call-entry (plist-get (ende-transcript-entry-data call-entry) :duration-ms)))
                  (cond ((eq ok t) 'succeeded) ((eq ok :false) 'failed) (t 'returned)))))
     (when response

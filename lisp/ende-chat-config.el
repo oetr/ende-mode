@@ -179,6 +179,8 @@ PARENT identifies the importing form, if any."
       (ende-chat-config--error "unknown tool: %s" name))
     (when (ende-tool-internal-only tool)
       (ende-chat-config--error "internal tool cannot be configured: %s" name))
+    (when (eq (ende-tool-resource-kind tool) 'job-evidence)
+      (ende-chat-config--error "job-evidence tool cannot be configured: %s" name))
     name))
 
 (defun ende-chat-config--provider-name (value)
@@ -940,7 +942,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :podman-image (plist-get configuration :podman-image)
           :groups (plist-get configuration :groups)
           :resources (plist-get configuration :resources)
-          :active-tools active-tools
+          :active-tools (if (memq 'spawn_agent active-tools) (cons 'list_evidence active-tools) active-tools)
           :host-command-policy
           (or configured-policy
               (if (memq 'run_host_command active-tools) :unrestricted :inactive))
@@ -1093,6 +1095,8 @@ With INFERENCE, include explicit provider and effort settings in model choices."
             (push (list names tool) groups))
           (setq referenced (append names referenced)))))
     `((tools ,@tools)
+      ,@(when-let* ((ids (plist-get policy :evidence-ids)))
+          `((evidence-ids ,@(ende-chat-config--capability-set ids))))
       ,@(ende-chat-config--capability-description policy t)
       ,@(when (plist-get policy :root)
           `((root ,(plist-get policy :root))))

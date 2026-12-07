@@ -74,7 +74,7 @@
   (and (integerp value) (>= value 12)))
 
 (defcustom ende-tools-max-browse-output-bytes 16384
-  "Maximum serialized bytes per project browsing response, including its envelope.
+  "Maximum serialized bytes per browsing response, including its envelope.
 Allow room for the tool and source metadata and at least one item or character.
 An invalid setting allows only the smallest failure response (12 bytes)."
   :type '(restricted-sexp :match-alternatives (ende-tools--valid-browse-limit-p))
@@ -224,12 +224,13 @@ and provider API and returning a schema.  HANDLER receives arguments and the
 canonical project root or nil; async handlers also receive a callback.
 NAME is exposed to model transports as a string.
 
-OPTIONS is a plist.  `:resource-kind' is `file' (the default), `url', or
-`none'.  `:requires-resources' defaults to t for file and URL tools and nil
-for resource-free tools.  `:requires-root' defaults to t independently of
-resource kind.  `:mutates-local', `:async', `:internal-only', and
-`:always-available' default to nil.  Set `:mutates-local' to t for tools
-that mutate local files.
+OPTIONS is a plist.  `:resource-kind' is `file' (the default), `url',
+`none', or `job-evidence'.  `:requires-resources' defaults to t for file
+and URL tools and nil otherwise.  `:requires-root' defaults to t.
+Job-evidence tools are read-only and rootless and are granted by the host,
+not by chat configuration.  `:mutates-local', `:async', `:internal-only',
+and `:always-available' default to nil.  Set `:mutates-local' to t for
+tools that mutate local files.
 Always-available tools must be resource-free, rootless, and non-mutating;
 chat configuration cannot disable them."
   (unless (and (symbolp name) (functionp handler))
@@ -241,7 +242,7 @@ chat configuration cannot disable them."
          (requires-resources
           (if (plist-member options :requires-resources)
               (plist-get options :requires-resources)
-            (not (eq kind 'none))))
+            (not (memq kind '(none job-evidence)))))
          (requires-root (if (plist-member options :requires-root)
                             (plist-get options :requires-root)
                           t))
@@ -256,10 +257,14 @@ chat configuration cannot disable them."
                 :mutates-local mutates-local)))
     (unless (booleanp mutates-local)
       (error "invalid :mutates-local for %s (expected nil or t): %S" name mutates-local))
-    (unless (memq kind '(file url none))
+    (unless (memq kind '(file url none job-evidence))
       (error "invalid ende tool resource kind: %s" kind))
     (unless (memq requires-resources '(nil t))
       (error "invalid ende tool resource requirement: %s" requires-resources))
+    (when (and (eq kind 'job-evidence)
+               (or requires-root requires-resources mutates-local
+                   (ende-tool-always-available tool) (ende-tool-internal-only tool)))
+      (error "Job-evidence tools must be rootless, read-only, and host-granted: %s" name))
     (when (and (eq kind 'none) requires-resources)
       (error "resource-free tool cannot require assigned resources: %s" name))
     (when (and (ende-tool-always-available tool)
@@ -329,9 +334,10 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
                (null (plist-get access-config :root)))
       (error "chat tool configuration has no explicit root"))
     (let ((root-value
-           ;; Mandatory activity tools must not depend on a configured project.
+           ;; Activity, title, and job-local evidence do not access the project.
            (unless (or (ende-tool-always-available tool)
-                       (ende-tool-internal-only tool))
+                       (ende-tool-internal-only tool)
+                       (eq (ende-tool-resource-kind tool) 'job-evidence))
              (or root
                  (and access-config root-required
                       (plist-get access-config :root))))))
@@ -342,7 +348,7 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
 
 (defconst ende-tools--json-boolean-fields
   '(:ok :accepted :truncated :visiting_buffer :buffer_modified :process_ok
-    :stdout_truncated :stderr_truncated)
+    :stdout_truncated :stderr_truncated :clipped :found)
   "Tool-result fields whose values are semantically booleans.")
 
 (defun ende-tools--json-boolean-value (value)
@@ -383,7 +389,7 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
 
 (defconst ende-tools--browse-names
   '("project_info" "list_project_files" "file_info" "read_file"
-    "list_project_buffers" "read_buffer" "search_project"))
+    "list_project_buffers" "read_buffer" "search_project" "list_evidence" "read_evidence"))
 
 (defun ende-tool--success-result (name result)
   "Wrap RESULT for a successful tool NAME."
