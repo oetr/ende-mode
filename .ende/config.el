@@ -1,13 +1,13 @@
 (root ".")
 (skills t)
 
-(group read-only project_info file_info list_project_files read_file search_project)
+(group read-only project_info file_info list_project_files read_file search_project view_image)
 (group write-only edit_file create_file apply_patch)
 
 (resource project 
 	  (include "*.el")
 	  (include "*.c")
-	  (include "websocket.txt")
+	  (include "*.svg")
 	  (include "add-header.sh")
 	  (include "Makefile")
 	  (include "Containerfile")
