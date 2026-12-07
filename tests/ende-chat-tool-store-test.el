@@ -140,7 +140,7 @@
               (should (equal (cadr partial) ""))
               (should (= (plist-get (car partial) :archive-count) 3))
               (ende-transcript-begin-response (ende-job-transcript job))
-              (ende-chat--record-response job '(:content "Final") nil nil t)
+              (ende-chat--record-response job '(:content "Réponse finale ✓") nil nil t)
               (should (equal (nreverse writes) '((0 "capabilities") (1 "response") (2 "tool-result") (3 "response"))))
               (with-temp-buffer (insert-file-contents pointer) (should (= (count-lines (point-min) (point-max)) 1)))
               (pcase-let ((`(,metadata ,output ,_) (ende-chat--read-recovery-file pointer)))
@@ -148,7 +148,7 @@
                 (should (ende-chat--recover-into-buffer (current-buffer) metadata output))
                 (should (equal (mapcar (lambda (node) (org-element-property :raw-value node))
                                        (ende-chat--document-headlines (ende-chat--build-document))) '("Task" "Agent: Reply")))
-                (should (string-search "Final" (buffer-string)))))))))))
+                (should (string-search "Réponse finale ✓" (buffer-string)))))))))))
 
 (ert-deftest ende-test/chat-archive-recovery-inspects-a-partial-turn-without-modifying-its-source ()
   (ende-test--with-project (root)

@@ -3357,8 +3357,9 @@ Advance the in-memory list cursor only after its complete batch commits."
               (setq reply (ende-chat--annotate-transcript-section text (ende-chat--transcript-range-properties index index))
                     data (plist-put (copy-sequence data) :reply reply)))
             (when-let* ((text (plist-get data :fenceText))) (push text fences))
-            (push (list (symbol-name kind) (json-serialize (append (list :index index :level level) data)
-                                                           :null-object nil)) rows)))
+            (push (list (symbol-name kind)
+                        (decode-coding-string (json-serialize (append (list :index index :level level) data)
+                                                             :null-object nil) 'utf-8-unix)) rows)))
         (setq tail rest rest (cdr rest)))
       (when rows
         (setq count (ende-tool-store-append-events request question count (nreverse rows)
