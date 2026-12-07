@@ -280,8 +280,10 @@ assistant role of its enclosing section."
 (defvar ende-chat--expired-history-in-request nil)
 (defvar ende-chat--reading-reply-reference nil)
 (defvar ende-chat--strict-archive nil)
+(defvar ende-chat--selected-archives nil
+  "Optional cell collecting archive owners selected by the normal Org walk.")
 (defvar ende-chat--capability-origin nil
-  "Optional cell for the last capability reference read from selected history.")
+  "Optional cell for the last capability item ID read from selected history.")
 
 (cl-defstruct (ende-chat--document (:constructor ende-chat--make-document))
   "Parsed Org document and its headline relationships."
@@ -348,6 +350,16 @@ assistant role of its enclosing section."
      (when (> end (point-min))
        (narrow-to-region (point-min) end)
        (org-element-parse-buffer 'element)))))
+
+(defun ende-chat--reply-only-p ()
+  "Read #+ENDE_CHAT_STORAGE from the preamble: expanded (default) or reply-only."
+  (let ((values (org-element-map (ende-chat--preamble-tree) 'keyword
+                  (lambda (node) (when (equal (org-element-property :key node) "ENDE_CHAT_STORAGE")
+                                   (downcase (string-trim (org-element-property :value node))))))))
+    (pcase values
+      ((or 'nil '("expanded")) nil)
+      ('("reply-only") t)
+      (_ (user-error "Declare ENDE_CHAT_STORAGE once as expanded or reply-only in the preamble")))))
 
 (defun ende-chat--conversation-document (&optional outline)
   "Parse the conversation at point, including document configuration.
@@ -796,7 +808,7 @@ validated REASONING section, if supplied."
      tree 'keyword
      (lambda (element)
        (when (member (upcase (org-element-property :key element))
-                     '("ENDE_TOOL_STORE_FILE" "ENDE_ARTIFACTS_BASE_PATH"))
+                     '("ENDE_TOOL_STORE_FILE" "ENDE_CHAT_STORAGE" "ENDE_ARTIFACTS_BASE_PATH"))
          (ende-chat--add-section-exclusion
           exclusions (ende-chat--lineage-headline element)
           (org-element-property :begin element)
@@ -1152,7 +1164,8 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
                 (ende-chat--property document work :request-id)
                 (ende-chat--property document work :reply-to))))
     (if (equal kind "skills") (ende-content-skills text)
-      (when ende-chat--capability-origin (setcar ende-chat--capability-origin headline))
+      (when ende-chat--capability-origin
+        (setcar ende-chat--capability-origin (ende-chat--property document headline :protocol-item-id)))
       (ende-content-capabilities text))))
 
 (defun ende-chat--validate-opaque-reference (document work headline)
@@ -1756,7 +1769,7 @@ edited role boundary does not own a second copy of its native reasoning."
   "Compare canonical message trees, including native JSON objects."
   (ende-protocol-json-equal-p left right))
 
-(defun ende-chat--archive-groups (request question frontier)
+(defun ende-chat--archive-groups (request question frontier &optional through)
   "Read REQUEST's event batches through FRONTIER for QUESTION.
 Return Work segments and their original fence or reply.  The Work text in
 each event is the canonical presentation of that single protocol boundary;
@@ -1776,13 +1789,15 @@ execution payloads and native items remain references into the same store."
                           groups))
                   (setq work nil reasoning nil reply nil work-id nil start (1+ (plist-get event :index)))))
       (let (last)
-        (pcase-dolist (`(,kind ,payload) (ende-tool-store-read-events request question frontier))
+        (catch 'through
+         (pcase-dolist (`(,kind ,payload) (ende-tool-store-read-events request question frontier))
           (let ((event (json-parse-string payload :object-type 'plist :null-object nil :false-object nil)))
             (unless (and (natnump (plist-get event :index)) (> (plist-get event :index) 0)
                          (natnump (plist-get event :level)) (> (plist-get event :level) 0)
                          (member kind '("response" "tool-result" "summary" "progress" "skills" "capabilities"
                                         "context-fence" "section")))
               (error "Malformed chat archive event for %s" request))
+            (when (and through (> (plist-get event :index) through)) (throw 'through nil))
             (when-let* ((part (plist-get event :work))) (push part work))
             (when-let* ((id (plist-get event :workId))) (setq work-id id))
             (when-let* ((part (plist-get event :reasoning))) (setq reasoning part))
@@ -1790,8 +1805,8 @@ execution payloads and native items remain references into the same store."
               (when reply (error "Duplicate final reply in archive %s" request))
               (setq reply part))
             (when (equal kind "context-fence") (finish event))
-            (setq last event)))
-        (finish (list :index (plist-get last :index) :level (plist-get last :level)))))
+            (setq last event))))
+        (when last (finish (list :index (plist-get last :index) :level (plist-get last :level))))))
     (nreverse groups)))
 
 (defun ende-chat--archive-count (document reply)
@@ -1840,8 +1855,8 @@ Org reader as an expanded turn (including a native item after the reply)."
          (level (org-element-property :level reply))
          (source (current-buffer)) (store (ende-tool-store--filename))
          (file buffer-file-name) (directory default-directory)
-         (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply)))
-         (origin (and ende-chat--capability-origin (list nil))) parts)
+         (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply))) parts)
+    (when ende-chat--selected-archives (cl-pushnew reply (car ende-chat--selected-archives)))
     (dolist (group groups)
       (push (ende-chat--archive-move-body (plist-get group :body) (plist-get group :level) level) parts)
       (when-let* ((id (plist-get group :fence))
@@ -1851,12 +1866,11 @@ Org reader as an expanded turn (including a native item after the reply)."
                         (eq (ende-chat--parent document reply) (ende-chat--parent document fence))
                         (< (org-element-begin fence) (org-element-begin reply)))))
         (setq parts nil)))
-    (prog1
-        (with-temp-buffer
+    (with-temp-buffer
           (ende-chat--projection-org-mode source)
           (setq-local ende-tool-store--local-file store)
           (let ((buffer-file-name file) (default-directory directory)
-                (ende-chat--strict-archive t) (ende-chat--capability-origin origin))
+                (ende-chat--strict-archive t))
             (ende-chat--with-context-from source
               (insert "* Archive\n")
               (let ((start (point)))
@@ -1866,8 +1880,51 @@ Org reader as an expanded turn (including a native item after the reply)."
                   (goto-char position)
                   (org-entry-delete nil ende-chat-archive-property))
                 (let ((doc (ende-chat--build-document)))
-                  (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))
-      (when (car origin) (setcar ende-chat--capability-origin reply)))))
+                  (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
+
+(defun ende-chat--archive-insertions (document owner groups)
+  "Locate the private insertions for GROUPS at OWNER and its surviving fences."
+  (let ((level (org-element-property :level owner)) parts insertions)
+    (dolist (group groups)
+      (push (ende-chat--archive-move-body (plist-get group :body) (plist-get group :level) level) parts)
+      (when-let* ((id (plist-get group :fence)) ((not (plist-get group :before-task)))
+                  (fence (ende-chat--find-by-property document :id id))
+                  ((and (ende-chat--context-fence-p document fence)
+                        (eq (ende-chat--parent document fence) (ende-chat--parent document owner))
+                        (< (org-element-begin fence) (org-element-begin owner)))))
+        (push (cons (org-element-begin fence) (apply #'concat (nreverse parts))) insertions)
+        (setq parts nil)))
+    (cons (cons (org-element-begin owner) (apply #'concat (nreverse parts))) insertions)))
+
+(defun ende-chat--expanded-projection (document owners at function &optional live)
+  "Call FUNCTION in a private projection at AT with archive OWNERS expanded.
+LIVE, when supplied, contains already selected groups for the pending AT.
+Only insert archived Work; never restore a deleted fence or the original reply."
+  (let* ((source (current-buffer)) (store (ende-tool-store--filename)) (file buffer-file-name)
+         (directory default-directory) (text (buffer-substring-no-properties (point-min) (point-max)))
+         (insertions (and live (ende-chat--archive-insertions document at live)))
+         (removals (and live (ende-chat--property document at :archive) (list (org-element-begin at)))))
+    (dolist (owner owners)
+      (push (org-element-begin owner) removals)
+      (setq insertions
+            (nconc (ende-chat--archive-insertions
+                    document owner (ende-chat--archive-groups (ende-chat--property document owner :request-id)
+                                                              (ende-chat--property document owner :reply-to)
+                                                              (ende-chat--archive-count document owner))) insertions)))
+    (with-temp-buffer
+      (ende-chat--projection-org-mode source)
+      (setq-local ende-tool-store--local-file store)
+      (let ((buffer-file-name file) (default-directory directory))
+        (ende-chat--with-context-from source
+          (insert text)
+          (let ((marker (copy-marker (org-element-begin at) t))
+                (removals (mapcar (lambda (pos) (copy-marker pos t)) removals)))
+            (dolist (edit (sort insertions (lambda (a b) (> (car a) (car b)))))
+              (goto-char (car edit)) (insert (cdr edit)))
+            (dolist (pos removals) (goto-char pos) (org-entry-delete nil ende-chat-archive-property))
+            (goto-char marker)
+            (let ((projected (ende-chat--build-document)))
+              (funcall function projected (ende-chat--headline-at-point projected)))))))))
 
 (defun ende-chat--context-source (document fence property value &optional following)
   "Resolve one in-scope PROPERTY VALUE preceding FENCE.
@@ -1980,8 +2037,10 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
                   (and (<= start (org-element-property :begin node)) (< (org-element-property :begin node) end)
                        (not (ende-chat--other-answer-p document node task request-id))
                        (ende-chat--eligible-p document node)
-                       (if validate (ende-chat--host-reference-p document node "capabilities")
-                         (equal (ende-chat--property document node :protocol-item-kind) "capabilities"))))
+                       (or (and (ende-chat--property document node :archive)
+                                (ende-chat--property document node :archive-capabilities))
+                           (if validate (ende-chat--host-reference-p document node "capabilities")
+                             (equal (ende-chat--property document node :protocol-item-kind) "capabilities")))))
                 (ende-chat--document-headlines document) :from-end t)))
 
 (defun ende-chat--retained-fence-messages (document fence)
@@ -1989,7 +2048,28 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
   (let* ((sources (json-parse-string (ende-chat--property document fence :context-sources)
                                     :object-type 'plist :array-type 'list
                                     :null-object nil :false-object nil))
-         (before (plist-get sources :before-task))
+         (owners (cl-remove-if-not
+                  (lambda (node)
+                    (and (ende-chat--property document node :archive)
+                         (or (ende-chat--eligible-p document node)
+                             (and (equal (ende-chat--property document node :state) "pending")
+                                  (equal (ende-chat--property document node :request-id) (ende-chat--property document fence :request-id))))
+                         (eq (ende-chat--root document node) (ende-chat--root document fence))
+                         (let ((request (ende-chat--property document node :request-id)))
+                           (or (and (plist-get sources :cap)
+                                    (equal (plist-get sources :cap) (ende-chat--property document node :archive-capabilities)))
+                               (and (plist-get sources :work) (string-prefix-p (concat request "-work-") (plist-get sources :work)))
+                               (and (plist-get sources :skills) (equal request (ende-chat--property document fence :request-id)))))))
+                  (ende-chat--document-headlines document))))
+    (if (not owners) (ende-chat--read-retained-fence document fence sources)
+      (when ende-chat--selected-archives
+        (dolist (owner owners) (cl-pushnew owner (car ende-chat--selected-archives))))
+      (ende-chat--expanded-projection document owners fence
+                                      (lambda (doc at) (ende-chat--read-retained-fence doc at sources))))))
+
+(defun ende-chat--read-retained-fence (document fence sources)
+  "Resolve FENCE's selected SOURCES in DOCUMENT."
+  (let* ((before (plist-get sources :before-task))
          (task (ende-chat--context-source document fence :id (plist-get sources :task) before))
          (ende-chat--continuation-task (plist-get sources :task))
          (cap-id (plist-get sources :cap))
@@ -2107,12 +2187,19 @@ when all completed entries are already materialized."
   (with-current-buffer (ende-target-buffer (ende-job-target job))
     (org-with-wide-buffer
      (pcase-let* ((`(,document ,pending) (ende-chat--resolve-request-destination job 'snapshot))
+                  (instruction (ende-job-instruction job)) (archive (plist-get instruction :reply-only))
                   (frontier (ende-chat--materialized-through document pending))
-                  (suffix (ende-chat--transcript-suffix
-                           job (or (ende-chat--render-transcript job (if preview 'preview t)) "") frontier)))
-       (if (and read-only (string-empty-p suffix))
-           (funcall function document pending)
-         (let ((position (org-element-begin pending))
+                  (suffix (unless archive (ende-chat--transcript-suffix
+                                           job (or (ende-chat--render-transcript job (if preview 'preview t)) "") frontier))))
+       (cond
+        (archive
+         (ende-chat--expanded-projection
+          document nil pending function
+          (when-let* ((count (plist-get instruction :archive-count)) ((> count 0)))
+            (ende-chat--archive-groups (plist-get instruction :request-id) (plist-get instruction :question-id)
+                                       count (and preview (length (ende-chat--completed-entries job t)))))))
+        ((and read-only (string-empty-p suffix)) (funcall function document pending))
+        (t (let ((position (org-element-begin pending))
                (text (buffer-substring-no-properties (point-min) (point-max)))
                (file (buffer-file-name (buffer-base-buffer)))
                (directory default-directory)
@@ -2130,7 +2217,7 @@ when all completed entries are already materialized."
                  (let* ((id (plist-get (ende-job-instruction job) :request-id))
                         (projected (ende-chat--snapshot-document id (point)))
                         (destination (ende-chat--request-state-headline projected id "pending")))
-                   (funcall function projected destination)))))))))))
+                   (funcall function projected destination))))))))))))
 
 (defun ende-chat--selected-task-messages (document task)
   "Read TASK and its reasoning ancestry with the original selection rules."
@@ -2226,6 +2313,14 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
 
 (defun ende-chat--compaction-snapshot (job messages document pending)
   "Read JOB's compaction inputs from DOCUMENT at PENDING using MESSAGES."
+  (let* ((selected (list nil))
+         (context (let ((ende-chat--selected-archives selected)) (ende-chat--pending-context job document pending))))
+    (if (not (car selected)) (ende-chat--compaction-sources job messages document pending context)
+      (ende-chat--expanded-projection
+       document (car selected) pending (lambda (doc at) (ende-chat--compaction-sources job messages doc at context))))))
+
+(defun ende-chat--compaction-sources (job messages document pending context)
+  "Resolve JOB's retained CONTEXT against concrete sources in DOCUMENT at PENDING."
   (unless (and (eq (ende-job-type job) 'chat) (ende-job-current-p job)
                (equal (ende-content-role (car messages)) "system"))
     (error "Compaction requires a running chat and its system prompt"))
@@ -2234,7 +2329,6 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
          (ende-chat--continuation-task question-id)
          (task (ende-chat--context-source document pending :id question-id))
          (system (car messages))
-         (context (ende-chat--pending-context job document pending))
          (caps (cl-find-if #'ende-content-capabilities-p context :from-end t))
          (live-caps (cl-find-if #'ende-content-capabilities-p messages :from-end t))
          (skills-id (when-let* ((entry (ende-chat--skills-entry job)))
@@ -2614,10 +2708,12 @@ reference would obscure the inherited source at the reply destination."
     (unless (and (equal text (and previous (ende-content-body previous)))
                  (or (not task)
                      (when-let* ((origin (car ende-chat--capability-origin)))
-                       (eq origin (ende-chat--latest-capability-reference
-                                   document task (if-let* ((id (ende-chat--property document task :id)))
-                                                     (ende-chat--insertion-position document task id)
-                                                   (org-element-property :end task)))))))
+                       (let ((latest (ende-chat--latest-capability-reference
+                                      document task (if-let* ((id (ende-chat--property document task :id)))
+                                                        (ende-chat--insertion-position document task id)
+                                                      (org-element-property :end task)))))
+                         (equal origin (or (ende-chat--property document latest :protocol-item-id)
+                                           (ende-chat--property document latest :archive-capabilities)))))))
       (ende-content-capabilities text))))
 
 (defun ende-chat--capture-skills (document question policy)
@@ -2641,7 +2737,11 @@ reference would obscure the inherited source at the reply destination."
                         (if (eq root question) (ende-chat--children document question)
                           (cdr (memq question (ende-chat--children document (ende-chat--parent document question)))))
                         :from-end t))))
-      (if (null owner) (ende-chat--capture-skills document question policy)
+      (cond ((null owner) (ende-chat--capture-skills document question policy))
+            ((ende-chat--property document owner :archive)
+             (ende-chat--expanded-projection document (list owner) question
+                                             (lambda (doc at) (ende-chat--preview-skills doc at policy))))
+            (t
         (let* ((request-id (ende-chat--property document owner :request-id))
                (refs (cl-remove-if-not
                       (lambda (node) (and (eq root (ende-chat--root document node))
@@ -2651,7 +2751,7 @@ reference would obscure the inherited source at the reply destination."
           (if refs (ende-chat--owned-skills-message document owner (car refs))
             (when-let* ((job (ende-chat--live-request document owner))
                         (entry (ende-chat--skills-entry job)))
-              (ende-content-skills (ende-transcript-entry-content entry)))))))))
+              (ende-content-skills (ende-transcript-entry-content entry))))))))))
 
 (defun ende-chat--environment (document headline)
   "Resolve the ordinary chat environment for HEADLINE in DOCUMENT."
@@ -3382,6 +3482,8 @@ Advance the in-memory list cursor only after its complete batch commits."
                   (when (and (plist-get metadata :reply-only)
                              (not (equal (plist-get metadata :tool-store-file) (ende-tool-store--filename))))
                     (error "The recovery archive is not the document's tool store"))
+                  (when (and (not (plist-get metadata :reply-only)) (ende-chat--reply-only-p))
+                    (error "Inspect the expanded recovery file separately from this reply-only document"))
                   (setq recovered
                         (ende-chat--materialize-failure job nil transcript))
                   recovered)
@@ -3854,6 +3956,11 @@ Advance the pending frontier in the same transaction."
                     (goto-char begin)
                     (insert suffix)
                     (goto-char marker)
+                    (when-let* ((instruction (ende-job-instruction job)) ((plist-get instruction :reply-only))
+                                (count (plist-get instruction :archive-count)))
+                      (org-entry-put nil ende-chat-archive-property (number-to-string count))
+                      (when-let* ((cap (plist-get instruction :archive-capabilities)))
+                        (org-entry-put nil ende-chat-archive-capabilities-property cap)))
                     ;; Undoing a fence removes its text, not the committed frontier.
                     (let ((buffer-undo-list t))
                       (org-entry-put nil ende-chat-materialized-through-property
@@ -3908,7 +4015,8 @@ Return its committed entry count.  Do not materialize an active response."
         (unwind-protect
             (progn
               (setf (plist-get (ende-transcript-entry-data last) :chat-segment-end) t)
-              (ende-chat--append-transcript job (ende-chat--render-transcript job t) (length entries))
+              (unless (plist-get (ende-job-instruction job) :reply-only)
+                (ende-chat--append-transcript job (ende-chat--render-transcript job t) (length entries)))
               (setq committed t))
           (unless committed
             (setf (plist-get (ende-transcript-entry-data last) :chat-segment-end) old)))))
@@ -3933,11 +4041,16 @@ work request's input usage.  This writer does not change the live context."
         (progn
           (when sources
             (setf (plist-get (ende-transcript-entry-data entry) :context-sources) sources))
+          (when (plist-get (ende-job-instruction job) :reply-only)
+            (ende-chat--checkpoint-transcript job)
+            (setq committed t))
           (ende-chat--append-transcript
-           job (ende-chat--render-transcript job t) (length (ende-transcript-entries transcript))
+           job (if (plist-get (ende-job-instruction job) :reply-only)
+                   (plist-get (ende-chat--entry-fence job entry (length (ende-transcript-entries transcript))) :fenceText)
+                 (ende-chat--render-transcript job t)) (length (ende-transcript-entries transcript))
            (plist-get sources :before-task))
           (setq committed t)
-          (ende-chat--checkpoint-transcript job)
+          (unless (plist-get (ende-job-instruction job) :reply-only) (ende-chat--checkpoint-transcript job))
           entry)
       (unless committed
         (if tail (setcdr tail nil) (setf (ende-transcript-entries transcript) nil))
@@ -3998,6 +4111,10 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
              (headline (cadr pending))
              (frontier (and headline (ende-chat--materialized-through document headline)))
              (transcript (if frontier (ende-chat--transcript-suffix job transcript frontier) transcript)))
+        (when (plist-get (ende-job-instruction job) :reply-only)
+          (with-current-buffer (ende-target-buffer (ende-job-target job))
+            (unless (equal (ende-tool-store--filename) (plist-get (ende-job-instruction job) :tool-store-file))
+              (error "Reply archive no longer matches the document's tool store"))))
         (when (and frontier (> frontier 0))
           (setq document (car (ende-chat--resolve-request-destination job 'snapshot))))
         (prog1
@@ -5475,6 +5592,7 @@ COMPACT requests a context fence and archives the instruction section."
                 (plist-put copy :codex-session-account (plist-get copy :account)))
             selected-profile))
          (source-fence (plist-get data :source-fence))
+         (reply-only (and (not compact) (ende-chat--reply-only-p)))
          (type (if compact 'chat-compact 'chat))
          (request-id (ende-chat--new-id "request"))
          (response-level
@@ -5530,7 +5648,7 @@ COMPACT requests a context fence and archives the instruction section."
                        (list type :target target :overlay overlay
                              :profile selected-profile
                              :instruction
-                             (list :question-id question-id :request-id request-id
+                             (list :question-id question-id :request-id request-id :reply-only reply-only
                                    :source-fence source-fence :question-marker question-marker
                                    :response-level response-level)))))))
           (setq committed t)
