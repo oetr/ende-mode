@@ -2590,7 +2590,7 @@ reference would obscure the inherited source at the reply destination."
 
 ;;;###autoload
 (defun ende-chat-inspect-tool-at-point ()
-  "Show the tool payload referenced at point, describing images without their bytes."
+  "Inspect the tool result or request at point without displaying image bytes."
   (interactive)
   (let* ((document (ende-chat--build-document))
          (headline (ende-chat--headline-at-point document))
