@@ -1825,6 +1825,16 @@ execution payloads and native items remain references into the same store."
       (error "Malformed or ambiguous archived reply: %s" request))
     (string-to-number count)))
 
+(defun ende-chat--reply-archive-groups (document reply)
+  "Read REPLY's witnessed events; only interrupted or pending turns may be partial."
+  (let* ((request (ende-chat--property document reply :request-id))
+         (groups (ende-chat--archive-groups request (ende-chat--property document reply :reply-to)
+                                            (ende-chat--archive-count document reply))))
+    (unless (or (member (ende-chat--property document reply :state) '("pending" "failed"))
+                (plist-get (car (last groups)) :reply))
+      (error "Archive witness does not reach the final reply for %s" request))
+    groups))
+
 (defmacro ende-chat--with-context-from (buffer &rest body)
   "Run BODY with BUFFER's effective choices for serializing chat history."
   (declare (indent 1) (debug (form body)))
@@ -1854,41 +1864,29 @@ execution payloads and native items remain references into the same store."
   "Replay only the selected archived REPLY at its current outline position.
 Read the visible reply, not the original archived text, through the same
 Org reader as an expanded turn (including a native item after the reply)."
-  (let* ((request (ende-chat--property document reply :request-id))
-         (groups (ende-chat--archive-groups request (ende-chat--property document reply :reply-to)
-                                            (ende-chat--archive-count document reply)))
-         (level (org-element-property :level reply))
+  (let* ((groups (ende-chat--reply-archive-groups document reply))
+         (work (cdar (ende-chat--archive-insertions document reply groups)))
          (source (current-buffer)) (store (ende-tool-store--filename))
          (file buffer-file-name) (directory default-directory)
-         (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply))) parts)
+         (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply))))
     (when ende-chat--selected-archives (cl-pushnew reply (car ende-chat--selected-archives)))
-    (dolist (group groups)
-      (push (ende-chat--archive-move-body (plist-get group :body) (plist-get group :level) level) parts)
-      (when-let* ((id (plist-get group :fence))
-                  ((not (plist-get group :before-task)))
-                  (fence (ende-chat--find-by-property document :id id))
-                  ((and (ende-chat--context-fence-p document fence)
-                        (eq (ende-chat--parent document reply) (ende-chat--parent document fence))
-                        (< (org-element-begin fence) (org-element-begin reply)))))
-        (setq parts nil)))
     (with-temp-buffer
-          (ende-chat--projection-org-mode source)
-          (setq-local ende-tool-store--local-file store)
-          (let ((buffer-file-name file) (default-directory directory)
-                (ende-chat--strict-archive t))
-            (ende-chat--with-context-from source
-              (insert "* Archive\n")
-              (let ((start (point)))
-                (dolist (part (nreverse parts)) (insert part))
-                (let ((position (point)))
-                  (insert visible)
-                  (goto-char position)
-                  (org-entry-delete nil ende-chat-archive-property))
-                (let ((doc (ende-chat--build-document)))
-                  (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
+      (ende-chat--projection-org-mode source)
+      (setq-local ende-tool-store--local-file store)
+      (let ((buffer-file-name file) (default-directory directory) (ende-chat--strict-archive t))
+        (ende-chat--with-context-from source
+          (insert "* Archive\n")
+          (let ((start (point)))
+            (insert work)
+            (let ((position (point)))
+              (insert visible)
+              (goto-char position)
+              (org-entry-delete nil ende-chat-archive-property))
+            (let ((doc (ende-chat--build-document)))
+              (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
 
 (defun ende-chat--archive-insertions (document owner groups)
-  "Locate the private insertions for GROUPS at OWNER and its surviving fences."
+  "Return (POSITION . WORK) for OWNER first, then its surviving fences in GROUPS."
   (let ((level (org-element-property :level owner)) parts insertions)
     (dolist (group groups)
       (push (ende-chat--archive-move-body (plist-get group :body) (plist-get group :level) level) parts)
@@ -1911,11 +1909,8 @@ Only insert archived Work; never restore a deleted fence or the original reply."
          (removals (and live (ende-chat--property document at :archive) (list (org-element-begin at)))))
     (dolist (owner owners)
       (push (org-element-begin owner) removals)
-      (setq insertions
-            (nconc (ende-chat--archive-insertions
-                    document owner (ende-chat--archive-groups (ende-chat--property document owner :request-id)
-                                                              (ende-chat--property document owner :reply-to)
-                                                              (ende-chat--archive-count document owner))) insertions)))
+      (setq insertions (nconc (ende-chat--archive-insertions document owner (ende-chat--reply-archive-groups document owner))
+                              insertions)))
     (with-temp-buffer
       (ende-chat--projection-org-mode source)
       (setq-local ende-tool-store--local-file store)
@@ -2841,9 +2836,7 @@ The read-only Org view uses the same tool references as expanded Work."
          (reply (ende-chat--generated-section-owner document (ende-chat--headline-at-point document))))
     (unless (and reply (ende-chat--property document reply :archive))
       (user-error "Point is not in an archived reply"))
-    (let ((groups (ende-chat--archive-groups (ende-chat--property document reply :request-id)
-                                             (ende-chat--property document reply :reply-to)
-                                             (ende-chat--archive-count document reply))))
+    (let ((groups (ende-chat--reply-archive-groups document reply)))
       (pop-to-buffer (ende-chat--archive-view "*ende archived turn*" groups (ende-tool-store--filename) default-directory)))))
 
 ;;;###autoload

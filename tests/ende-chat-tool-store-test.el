@@ -85,6 +85,20 @@
       (ende-test--chat-goto "** Follow-up")
       (should-error (ende-chat-context-at-point)))))
 
+(ert-deftest ende-test/chat-archive-completed-reply-rejects-a-shortened-witness ()
+  (ende-test--with-project (root)
+    (with-temp-buffer
+      (org-mode) (setq-local ende-tool-store--local-file (expand-file-name "events.sqlite" root))
+      (let ((reply (ende-chat--assistant-text 2 "q" "r" nil '(:content "Original final"))))
+        (ende-tool-store-append-events "r" "q" 0
+                                       (list '("progress" "{\"index\":1,\"level\":2}")
+                                             (list "response" (json-serialize (list :index 2 :level 2 :reply reply)))))
+        (insert "* Task\n" (ende-chat--archive-reply reply 1 nil) "** Next\nContinue\n")
+        (ende-test--chat-goto "** Next")
+        (should (string-match-p "does not reach the final reply" (error-message-string (should-error (ende-chat-context-at-point)))))
+        (ende-test--chat-goto "** Agent: Reply")
+        (should (string-match-p "does not reach the final reply" (error-message-string (should-error (ende-chat-inspect-turn-at-point)))))))))
+
 (ert-deftest ende-test/chat-archive-checkpoints-append-only-new-batches-and-recover ()
   (ende-test--with-project (root)
     (let ((user-emacs-directory root))
