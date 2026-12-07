@@ -2872,7 +2872,7 @@ For TASK in DOCUMENT, also record it if a later, unselected capability
 reference would obscure the inherited source at the reply destination."
   (let ((text (ende-chat-config-capabilities
                environment nil
-               (and task (cl-intersection ende-tools-history-names (plist-get (plist-get environment :access-policy) :active-tools))
+               (and task (ende-tools-history-configured-p (plist-get environment :access-policy))
                     (cl-some (lambda (node) (ende-chat--history-fence-id document node))
                              (ende-chat--history-nodes document task nil)))))
         (previous (cl-find-if #'ende-content-capabilities-p messages :from-end t)))

@@ -2304,6 +2304,8 @@
                     (should-not (string-search "Old history" (prin1-to-string input)))
                     (should (equal (mapcar #'ende-content-body (last input 2)) (make-list 2 (make-string 18000 ?t)))))
                    (5
+                    (let ((previous (plist-get (nth 4 ende-test--calls) :messages)))
+                      (should (equal (seq-take input (length previous)) previous)))
                     (should (string-match-p "Ende rejected an artifact" (prin1-to-string input)))
                     (should (string-match-p "Rejected response" (prin1-to-string input)))
                     (should (string-match-p "Original task" (prin1-to-string input))))))

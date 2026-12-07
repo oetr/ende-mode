@@ -723,13 +723,15 @@ scheduler when asynchronous children have settled."
     (job messages configuration callbacks rounds base-messages)
   "Check pending MESSAGES for JOB, then send using loop CALLBACKS.
 BASE-MESSAGES is the immutable context preceding any title-phase prompt."
-  (ende-agent--set-tool-definitions job configuration)
-  (let ((state (plist-get callbacks :compaction-state)))
+  (let ((fenced (ende-agent--set-tool-definitions job configuration))
+        (state (plist-get callbacks :compaction-state)))
     (if (and state (not (eq (ende-job-request-phase job) 'title)))
         (ende-compact-before-send
          job messages state callbacks
          (lambda (input)
-           (ende-agent--send-work job input configuration callbacks rounds base-messages)))
+           (ende-agent--send-work job input configuration callbacks rounds base-messages))
+         (when (ende-tools-history-configured-p configuration)
+           (lambda (input) (ende-agent--work-capabilities job input fenced))))
       (unless (eq (ende-job-request-phase job) 'title)
         (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)))
       (ende-agent--send-work job messages configuration callbacks rounds base-messages))))
@@ -737,7 +739,7 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
 (defun ende-agent--set-tool-definitions (job configuration)
   "Build JOB's request schemas from CONFIGURATION and return its fence gate."
   (let ((fenced (and (eq (ende-job-request-phase job) 'work)
-                     (cl-intersection ende-tools-history-names (plist-get configuration :active-tools))
+                     (ende-tools-history-configured-p configuration)
                      (ende-recall-scope job))))
     (setf (ende-job-profile job)
           (plist-put (copy-sequence (ende-job-profile job)) :tool-definitions
@@ -747,11 +749,12 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
 (defun ende-agent--work-capabilities (job messages fenced)
   "Present JOB's current FENCED availability without rewriting stored MESSAGES.
 Keep an updated snapshot beside its source so later exchanges share the prefix."
-  (let* ((current (ende-content-capabilities (ende-chat-config-capabilities (ende-agent--capability-environment job)
-                                                                           (ende-job-parent job) fenced)))
+  (let* ((current (ende-content-capabilities
+                   (ende-chat-config-capabilities (ende-agent--capability-environment job) (ende-job-parent job) fenced)))
          (last (cl-position-if #'ende-content-capabilities-p messages :from-end t)))
-    (cond ((null last) (append messages (list current))) ((equal current (nth last messages)) messages)
-          (t (append (seq-take messages (1+ last)) (list current) (nthcdr (1+ last) messages))))))
+    (if (and last (equal current (nth last messages))) messages
+      (let ((at (1+ (or last (cl-position-if #'ende-content-user-task-p messages) -1))))
+        (append (seq-take messages at) (list current) (nthcdr at messages))))))
 
 (defun ende-agent--send-work
     (job messages configuration callbacks rounds base-messages)
@@ -759,7 +762,7 @@ Keep an updated snapshot beside its source so later exchanges share the prefix."
   (unless (eq (ende-job-request-phase job) 'title)
     (ende-transcript-begin-response (ende-job-ensure-transcript job)))
   (let* ((input (if (and (eq (ende-job-request-phase job) 'work)
-                         (cl-intersection ende-tools-history-names (plist-get configuration :active-tools)))
+                         (ende-tools-history-configured-p configuration))
                     (ende-agent--work-capabilities job messages (ende-agent--set-tool-definitions job configuration))
                   messages))
          (state (and (not (eq (ende-job-request-phase job) 'title))
@@ -773,7 +776,7 @@ Keep an updated snapshot beside its source so later exchanges share the prefix."
           job
           (lambda ()
             (when state
-              (ende-compact-observe state profile messages
+              (ende-compact-observe state profile input
                                     (or (plist-get result :usage)
                                         (ende-transcript-usage (ende-job-transcript job)))))
             (ende-agent--handle-result

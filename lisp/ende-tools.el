@@ -303,6 +303,10 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
 (defconst ende-tools-history-names '(list_history search_history read_history)
   "Opt-in tools whose schemas also require a selected, committed fence.")
 
+(defun ende-tools-history-configured-p (policy)
+  "Whether POLICY opts in to any fence-gated history tool."
+  (cl-some (lambda (name) (memq name (plist-get policy :active-tools))) ende-tools-history-names))
+
 (defun ende-tool-definitions (&optional access-config omit-internal api fenced)
   "Return registered tool definitions for ACCESS-CONFIG and provider API.
 Omit host-only tools when OMIT-INTERNAL is non-nil.  FENCED enables only

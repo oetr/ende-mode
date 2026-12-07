@@ -339,27 +339,29 @@ between questions while the main model receives the same input."
             (throw 'changed nil)))))
     t))
 
-(defun ende-compact-before-send (job messages state callbacks send)
+(defun ende-compact-before-send (job messages state callbacks send &optional present)
   "Gate one pending work send with STATE and context CALLBACKS.
 Call SEND with the original input unless matching reported work usage exceeds
 the threshold.  In that case summarize the full input once, apply the fence,
-and send its replacement.  A failed summary never resumes work."
+and send its replacement.  A failed summary never resumes work.  PRESENT
+adds work-time capabilities to the wire input, not to the stored sources."
   (let* ((refresh (plist-get callbacks :refresh-context))
          (messages (if refresh (funcall refresh job messages) messages))
+         (input (if present (funcall present messages) messages))
          (record (ende-compact--take-observation state))
          (profile (ende-job-profile job))
          (tokens (plist-get record :tokens))
          (threshold (and tokens (ende-compact-threshold profile (ende-compact-state-policy state)))))
     (if (not (and threshold (> tokens threshold)
                   (ende-protocol-json-equal-p (ende-compact--work-profile profile) (plist-get record :profile))
-                  (ende-compact--work-prefix-p (plist-get record :messages) messages profile)))
+                  (ende-compact--work-prefix-p (plist-get record :messages) input profile)))
         (funcall send messages)
       (let ((generation (or (ende-job-execution-generation job) 0))
             (profile (ende-provider-config-copy profile))
             (snapshot (funcall (plist-get callbacks :compaction-context) job messages)))
         (setf (plist-get snapshot :tokens-before) tokens)
         (ende-compact-summarize
-         job messages
+         job input
          (lambda (summary _metadata)
            (when (ende-job-execution-current-p job generation)
              (ende--call-with-job-error
