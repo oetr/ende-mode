@@ -413,17 +413,19 @@
            (path (expand-file-name "note.txt" directory))
            (_ (with-temp-file path
                 (insert (make-string ende-request--worker-threshold ?λ) "\nFinal line.\n")))
-           (messages (list (cons "user" (concat "Before " (plist-get (ende-artifact-file-part path) :text) " after.\n"))
-                           (list :role "assistant" :content (list image))
-                           (cons "user" "Continue")))
+           (tool-round (list '(:role "assistant" :content "" :tool-calls ((:id "eye" :name "view_image" :arguments "{}")))
+                             (list :role "tool" :tool-call-id "eye" :content
+                                   (list (ende-artifact-raster-part "capture.jpg" "image/jpeg" ende-artifact-test-jpeg)))
+                             (cons "user" "Continue")))
+           (messages (append (list (cons "user" (concat "Before " (plist-get (ende-artifact-file-part path) :text) " after.\n"))
+                                   (list :role "assistant" :content (list image))) tool-round))
            (pending (cl-letf (((symbol-function 'ende-artifact--read-bytes)
                               (lambda (_) (ert-fail "Request source was read on the main thread"))))
-                      (list (cons "user" (ende-content-concat
-                                          (list "Before " (list (ende-artifact-file-part path ende-request--worker-threshold))
-                                                " after.\n")))
-                            (list :role "assistant" :content
-                                  (list (ende-artifact--image-source (plist-get image :path))))
-                            (cons "user" "Continue"))))
+                      (append (list (cons "user" (ende-content-concat
+                                                  (list "Before " (list (ende-artifact-file-part path ende-request--worker-threshold))
+                                                        " after.\n")))
+                                    (list :role "assistant" :content (list (ende-artifact--image-source (plist-get image :path)))))
+                              tool-round)))
            (profile '(:name fixture :model "vision" :api openai-responses
                       :auth-method none :job-id 17 :url "https://example.test/responses"))
            (debug '("openai-responses" "https://example.test/responses"))
@@ -457,6 +459,11 @@
                 (clrhash ende-debug--baselines)
                 (ende-test--wait-for (lambda () done))
                 (should (equal (car expected) actual))
+                (let ((data (base64-encode-string ende-artifact-test-jpeg t))
+                      (stem (expand-file-name (plist-get record :stem) directory)))
+                  (should (string-search data actual))
+                  (dolist (suffix '("-messages.el" "-request.json" "-meta.json"))
+                    (should-not (string-search data (ende-artifact--read-bytes (concat stem suffix))))))
                 (dolist (key '("input_fingerprints" "input_reasoning_items" "comparison_response_id"
                                "comparison_source" "comparison_request_sequence"))
                   (should (equal (alist-get key (plist-get (nth 2 expected) :metadata) nil nil #'equal)

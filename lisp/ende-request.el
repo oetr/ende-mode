@@ -223,7 +223,8 @@ Finalized data retains :full-body or :full-file separately for recovery.
 FILE-BACKED forces worker preparation.  RETAINED reuses a logical source;
 BASELINE protects the predecessor source while finalization reads it.
 CURRENT-P optionally checks that an asynchronous result still owns its attempt.
-Only source descriptors and serializable finalization data enter the worker."
+File attachments enter the worker as source descriptors; image tool results
+carry the already captured raster, never a path to reopen."
   (unless (ende-transport-session-input-valid-p lifecycle) (cl-return-from ende-request-prepare nil))
   (let* ((replay (and retained t))
          (turn (ende-transport-recording lifecycle))

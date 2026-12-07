@@ -639,7 +639,7 @@ The :callbacks argument initializes the composed transport lifecycle."
     (dolist (message messages)
       (if (equal (ende-content-role message) "tool")
           (let ((content (ende-content-body message)))
-            (when (consp content)
+            (when (ende-content-image-result-p content)
               (push (list :role "user" :content
                           (cons (list :type :text :text
                                       (format "Image returned by tool call %s:" (plist-get message :tool-call-id)))
