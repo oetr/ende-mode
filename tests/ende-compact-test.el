@@ -392,5 +392,57 @@
       (should (= (cl-count 'tool-result (ende-transcript-entries (ende-job-transcript job))
                           :key #'ende-transcript-entry-kind) 2)))))
 
+(ert-deftest ende-compact-child-history-is-private-and-available-only-after-commit ()
+  (let* ((ende-agent-auto-compact '(:tokens 1000))
+         (family (ende--make-job-family))
+         (policy '(:active-tools (about_thinking read_history search_history)))
+         (parent (ende--make-job :id 6 :family family :type 'agent :state 'running :access-policy policy))
+         (child (ende--make-job :id 7 :family family :parent parent :type 'agent :state 'running :request-phase 'work
+                                :access-policy policy :profile '(:api openai-chat-completions :model "test" :context-window 20000)))
+         (sibling (ende--make-job :id 8 :family family :parent parent :type 'agent :state 'running :access-policy policy))
+         (ende--active-jobs (list parent child sibling)) (ende--retained-jobs (make-hash-table :test #'eql))
+         (ende-test--calls nil) (ende-test--fake-responses nil)
+         (ende-llm-function (ende-test--fake-llm
+                             '((:usage (:prompt_tokens 1001) :tool-calls
+                                ((:id "private" :name "read_file" :arguments "{\"path\":\"only-child-path\"}")
+                                 (:id "progress" :name "about_thinking" :arguments "{}"))) "Child summary" "Done") t)))
+    (dolist (job ende--active-jobs) (puthash (ende-job-id job) job ende--retained-jobs))
+    (dolist (other (list parent sibling))
+      (let ((transcript (ende-job-ensure-transcript other)))
+        (ende-transcript-tool-result transcript (list :name "read_file" :execution-id (format "other-%s" (ende-job-id other))
+                                                      :arguments "{}") "other transcript")
+        (ende-transcript-record-context-fence transcript "Other recalled summary")))
+    (ende-agent-run child (list '("user" . "Verbatim task") (cons "assistant" (make-string 6000 ?x))) policy
+                    (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
+                          :tool-name (lambda (c) (plist-get c :name)) :execute-tool #'ende-tools-call-async
+                          :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
+                          :on-final #'ignore))
+    (let ((ende-tools--execution-owner 7))
+      (dotimes (index 3)
+        (let* ((call (ende-test--wait-for (lambda () (nth index ende-test--calls))))
+               (options (plist-get call :options))
+               (names (mapcar (lambda (d) (alist-get :name (alist-get :function d))) (plist-get options :tool-definitions)))
+               (snapshot (ende-content-body (cl-find-if #'ende-content-capabilities-p (plist-get call :messages) :from-end t)))
+               (hit (ende-tool-call 'search_history '(:query "only-child-path"))))
+          (should-not (member "list_history" names))
+          (dolist (name '("read_history" "search_history"))
+            (should (eq (not (member name names)) (< index 2)))
+            (should (eq (not (string-search name snapshot)) (< index 2))))
+          (if (< index 2) (should-not (plist-get hit :ok))
+            (let* ((hits (plist-get (plist-get hit :result) :hits)) (id (plist-get (aref hits 0) :id))
+                   (read (ende-tool-call 'read_history (list :id id)))
+                   (tape (ende-job-transcript child))
+                   (progress (cl-find-if (lambda (e) (and (eq (ende-transcript-entry-kind e) 'tool-result)
+                                                          (equal (plist-get (plist-get (ende-transcript-entry-data e) :call) :name)
+                                                                 "about_thinking"))) (ende-transcript-entries tape))))
+              (should (equal (plist-get (aref hits 0) :field) "arguments"))
+              (should (equal (gethash "ok" (json-parse-string (plist-get (plist-get read :result) :text))) :false))
+              (ende-transcript-tool-result tape '(:name "read_file" :execution-id "after-fence" :arguments "{}") "later")
+              (dolist (outside (list "other-6" "other-8" "after-fence" (plist-get (plist-get (ende-transcript-entry-data progress) :call) :execution-id)))
+                (should-not (plist-get (ende-tool-call 'read_history (list :id outside)) :ok)))
+              (should-not (plist-get (ende-tool-call 'list_history nil) :ok))
+              (should-not (plist-get (ende-tool-call 'read_evidence (list :id id)) :ok))))
+          (ende-test--complete-call call))))))
+
 (provide 'ende-compact-test)
 ;;; ende-compact-test.el ends here

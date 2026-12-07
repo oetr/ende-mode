@@ -300,11 +300,18 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
            (cl-loop for (name . tool) in ende-tools--registry
                     when (ende-tool-always-available tool) collect name))))
 
-(defun ende-tool-definitions (&optional access-config omit-internal api)
+(defconst ende-tools-history-names '(list_history search_history read_history)
+  "Opt-in tools whose schemas also require a selected, committed fence.")
+
+(defun ende-tool-definitions (&optional access-config omit-internal api fenced)
   "Return registered tool definitions for ACCESS-CONFIG and provider API.
-Omit host-only tools when OMIT-INTERNAL is non-nil."
+Omit host-only tools when OMIT-INTERNAL is non-nil.  FENCED enables only
+the history schemas explicitly granted in ACCESS-CONFIG."
   (cl-loop for (_ . tool) in ende-tools--registry
-           unless (and omit-internal (ende-tool-internal-only tool))
+           for name = (ende-tool-name tool)
+           unless (or (and omit-internal (ende-tool-internal-only tool))
+                      (and (memq name ende-tools-history-names)
+                           (not (and fenced (memq name (plist-get access-config :active-tools))))))
            collect
            (list (cons :type "function")
                  (cons :function
@@ -342,7 +349,8 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
            ;; Activity, title, and job-local evidence do not access the project.
            (unless (or (ende-tool-always-available tool)
                        (ende-tool-internal-only tool)
-                       (eq (ende-tool-resource-kind tool) 'job-evidence))
+                       (eq (ende-tool-resource-kind tool) 'job-evidence)
+                       (memq tool-name ende-tools-history-names))
              (or root
                  (and access-config root-required
                       (plist-get access-config :root))))))
@@ -394,7 +402,8 @@ Omit host-only tools when OMIT-INTERNAL is non-nil."
 
 (defconst ende-tools--browse-names
   '("project_info" "list_project_files" "file_info" "read_file"
-    "list_project_buffers" "read_buffer" "search_project" "list_evidence" "read_evidence"))
+    "list_project_buffers" "read_buffer" "search_project" "list_evidence" "read_evidence"
+    "list_history" "search_history" "read_history"))
 
 (defun ende-tool--success-result (name result)
   "Wrap RESULT for a successful tool NAME."

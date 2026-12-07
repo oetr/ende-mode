@@ -2870,7 +2870,11 @@ an empty conversation."
   "Return an authoritative snapshot when MESSAGES cannot supply ENVIRONMENT.
 For TASK in DOCUMENT, also record it if a later, unselected capability
 reference would obscure the inherited source at the reply destination."
-  (let ((text (ende-chat-config-capabilities environment))
+  (let ((text (ende-chat-config-capabilities
+               environment nil
+               (and task (cl-intersection ende-tools-history-names (plist-get (plist-get environment :access-policy) :active-tools))
+                    (cl-some (lambda (node) (ende-chat--history-fence-id document node))
+                             (ende-chat--history-nodes document task nil)))))
         (previous (cl-find-if #'ende-content-capabilities-p messages :from-end t)))
     (unless (and (equal text (and previous (ende-content-body previous)))
                  (or (not task)

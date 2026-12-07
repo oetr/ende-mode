@@ -1081,9 +1081,11 @@ With INFERENCE, include explicit provider and effort settings in model choices."
                                             for value = (plist-get choice key)
                                             when value append (list key value)))))))))
 
-(defun ende-chat-config--capability-policy (policy)
-  "Return whitelisted capability data for POLICY."
-  (let ((tools (ende-chat-config--capability-set (plist-get policy :active-tools)))
+(defun ende-chat-config--capability-policy (policy &optional fenced)
+  "Return available capabilities for POLICY, including history only if FENCED."
+  (let ((tools (ende-chat-config--capability-set
+                (if fenced (plist-get policy :active-tools)
+                  (cl-remove-if (lambda (name) (memq name ende-tools-history-names)) (plist-get policy :active-tools)))))
         (commands (plist-get policy :host-command-policy))
         groups referenced)
     (dolist (tool tools)
@@ -1129,11 +1131,12 @@ With INFERENCE, include explicit provider and effort settings in model choices."
       ,@(when-let* ((roles (ende-chat-config-spawn-roles policy)))
           `((spawn-agent-config ,@roles))))))
 
-(defun ende-chat-config-capabilities (environment &optional isolated)
+(defun ende-chat-config-capabilities (environment &optional isolated fenced)
   "Format canonical model-visible capabilities in frozen ENVIRONMENT.
 An Org scope advertises visible roles and their descriptions, but only
 reachable roles expose their effective capabilities and inference settings.
-An ISOLATED role has no view of unrelated entries in its family's registry."
+An ISOLATED role has no view of unrelated entries in its family's registry.
+FENCED applies only to self, never to prospective delegates."
   (let* ((print-length nil)
          (print-level nil)
          (print-escape-newlines t)
@@ -1146,7 +1149,7 @@ An ISOLATED role has no view of unrelated entries in its family's registry."
                                                (ende-chat-config--capability-description child))))))
     (prin1-to-string
      `(capabilities
-       (self ,@(ende-chat-config--capability-policy policy))
+       (self ,@(ende-chat-config--capability-policy policy fenced))
        (agents ,@(ende-chat-config--capability-set agents))))))
 
 (defun ende-chat-config--agent-registry (definitions visible)

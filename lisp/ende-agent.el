@@ -38,6 +38,7 @@
 (require 'ende-provider)
 (require 'ende-chat-config)
 (require 'ende-evidence)
+(require 'ende-recall)
 (require 'ende-compact)
 (require 'subr-x)
 
@@ -722,10 +723,7 @@ scheduler when asynchronous children have settled."
     (job messages configuration callbacks rounds base-messages)
   "Check pending MESSAGES for JOB, then send using loop CALLBACKS.
 BASE-MESSAGES is the immutable context preceding any title-phase prompt."
-  (setf (ende-job-profile job)
-        (plist-put (copy-sequence (ende-job-profile job)) :tool-definitions
-                   (ende-tool-definitions
-                    configuration (ende-job-parent job) (plist-get (ende-job-profile job) :api))))
+  (ende-agent--set-tool-definitions job configuration)
   (let ((state (plist-get callbacks :compaction-state)))
     (if (and state (not (eq (ende-job-request-phase job) 'title)))
         (ende-compact-before-send
@@ -736,16 +734,39 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
         (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)))
       (ende-agent--send-work job messages configuration callbacks rounds base-messages))))
 
+(defun ende-agent--set-tool-definitions (job configuration)
+  "Build JOB's request schemas from CONFIGURATION and return its fence gate."
+  (let ((fenced (and (eq (ende-job-request-phase job) 'work)
+                     (cl-intersection ende-tools-history-names (plist-get configuration :active-tools))
+                     (ende-recall-scope job))))
+    (setf (ende-job-profile job)
+          (plist-put (copy-sequence (ende-job-profile job)) :tool-definitions
+                     (ende-tool-definitions configuration (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced)))
+    fenced))
+
+(defun ende-agent--work-capabilities (job messages fenced)
+  "Present JOB's current FENCED availability without rewriting stored MESSAGES.
+Keep an updated snapshot beside its source so later exchanges share the prefix."
+  (let* ((current (ende-content-capabilities (ende-chat-config-capabilities (ende-agent--capability-environment job)
+                                                                           (ende-job-parent job) fenced)))
+         (last (cl-position-if #'ende-content-capabilities-p messages :from-end t)))
+    (cond ((null last) (append messages (list current))) ((equal current (nth last messages)) messages)
+          (t (append (seq-take messages (1+ last)) (list current) (nthcdr (1+ last) messages))))))
+
 (defun ende-agent--send-work
     (job messages configuration callbacks rounds base-messages)
   "Actually send MESSAGES once, without reentering the compaction gate."
   (unless (eq (ende-job-request-phase job) 'title)
     (ende-transcript-begin-response (ende-job-ensure-transcript job)))
-  (let* ((state (and (not (eq (ende-job-request-phase job) 'title))
+  (let* ((input (if (and (eq (ende-job-request-phase job) 'work)
+                         (cl-intersection ende-tools-history-names (plist-get configuration :active-tools)))
+                    (ende-agent--work-capabilities job messages (ende-agent--set-tool-definitions job configuration))
+                  messages))
+         (state (and (not (eq (ende-job-request-phase job) 'title))
                      (plist-get callbacks :compaction-state)))
          (profile (when state (ende-provider-config-copy (ende-job-profile job)))))
     (ende--dispatch-llm
-     job messages
+     job input
      (lambda (result)
        (when (ende-job-current-p job)
          (ende--call-with-job-error

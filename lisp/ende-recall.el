@@ -30,15 +30,69 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'ende-queue)
 (require 'ende-tool-store)
 (require 'ende-tools)
 (require 'subr-x)
+
+(declare-function ende-chat-history "ende-chat" (job &optional full))
 
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
 (defconst ende-recall--max-query 256)
 (defconst ende-recall--scan-chars 65536)
 (defconst ende-recall--scan-fields 128)
+
+(defun ende-recall--transcript-row (job entry)
+  "Describe a completed child JOB's transcript ENTRY without copying its body."
+  (let* ((data (ende-transcript-entry-data entry))
+         (size (ende-transcript-entry-length entry))
+         (reader (lambda (i n) (ende-transcript-entry-substring entry i (+ i n))))
+         (time (plist-get data :completed-at)))
+    (pcase (ende-transcript-entry-kind entry)
+      ('context-fence
+       (when (eq (ende-transcript-entry-status entry) 'complete)
+         (list :id (format "compact-%s:%s" (ende-job-id job) (ende-transcript-entry-id entry)) :kind "compaction"
+               :header (list :time time :status "complete" :subject (funcall reader 0 (min 96 size))
+                             :summary_chars size :samples (ende-tool-store-samples size reader))
+               :read (lambda (_field i n) (funcall reader i n)))))
+      ('tool-result
+       (let* ((call (plist-get data :call)) (name (plist-get call :name)) (args (plist-get call :arguments))
+              (id (plist-get call :execution-id)) (image (plist-get data :image)) (status (ende-transcript-entry-status entry)))
+         (when (and (stringp id) (stringp name) (stringp args) (memq status '(succeeded failed returned))
+                    (not (member name '("about_thinking" "user_guidance"))))
+           (list :id id :kind "tool"
+                 :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
+                                       :subject (substring args 0 (min 96 (length args))))
+                                 (or image (list :result_chars size :samples (ende-tool-store-samples size reader))))
+                 :read (lambda (field i n) (if (equal field "arguments") (substring args i (+ i n)) (funcall reader i n))))))))))
+
+(defun ende-recall-scope (job &optional full)
+  "Check JOB's own selected history for a committed fence, or return FULL rows."
+  (pcase (ende-job-type job)
+    ('chat (ende-chat-history job full))
+    ('agent
+     (when-let* ((transcript (ende-job-transcript job)) (entries (ende-transcript-entries transcript))
+                 (last (cl-find-if (lambda (e) (and (eq (ende-transcript-entry-kind e) 'context-fence)
+                                                    (eq (ende-transcript-entry-status e) 'complete))) entries :from-end t)))
+       (if (not full) t
+         (let ((seen (make-hash-table :test #'equal)) rows)
+           (catch 'done
+             (dolist (entry entries)
+               (when-let* ((row (ende-recall--transcript-row job entry)) (id (plist-get row :id)) ((not (gethash id seen))))
+                 (puthash id t seen) (push row rows))
+               (when (eq entry last) (throw 'done nil))))
+           (nreverse rows)))))))
+
+(defun ende-recall--call (name function args)
+  "Execute history tool NAME with FUNCTION and ARGS only in its owner's scope."
+  (let ((job (ende-queue-live-job-by-id ende-tools--execution-owner)))
+    (unless (and job (ende-job-current-p job) (eq (ende-job-request-phase job) 'work)
+                 (eq ende-tools--request-phase 'work) (memq name (plist-get (ende-job-access-policy job) :active-tools)))
+      (error "History tool is not available in this job or phase"))
+    (let ((rows (ende-recall-scope job t)))
+      (unless rows (error "No committed context fence in selected history"))
+      (funcall function rows args))))
 
 (defun ende-recall--enum (args key values &optional default)
   "Read KEY from ARGS, restricted to VALUES, with optional DEFAULT."
@@ -127,7 +181,7 @@ Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
             size (string-to-number (match-string 1 cursor)))
       (unless (and (> size 0) (<= size (length entries)) (< (car pos) size) (< (cadr pos) 3))
         (error "History cursor is outside this scope")))
-    (let* ((prefix (seq-take entries size))
+    (let* ((print-level nil) (print-length nil) (prefix (seq-take entries size))
            (digest (substring (secure-hash 'sha256 (prin1-to-string
                                                     (cons key (mapcar (lambda (e) (cons (plist-get e :id) (plist-get e :revision))) prefix)))) 0 32)))
       (when (and signature (not (equal signature digest))) (error "History selection or query changed; start a new page"))
@@ -212,6 +266,44 @@ Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
                              (when (or (nth 3 filters) (nth 4 filters)) (list :undated_policy "excluded"))
                              (when-let* ((next (ende-recall--cursor size sig (if (< k n) (nth (1- k) after) resume))))
                                (list :next_cursor next)))))))))
+
+(defconst ende-recall--filters-schema
+  '((:kind . ((:type . "string") (:enum . ["tool" "compaction"])))
+    (:tool . ((:type . "string") (:minLength . 1)))
+    (:status . ((:type . "string") (:enum . ["succeeded" "failed" "returned" "complete"])))
+    (:since . ((:type . "string") (:description . "Inclusive UTC time: YYYY-MM-DDTHH:MM:SSZ; undated entries excluded.")))
+    (:until . ((:type . "string") (:description . "Exclusive UTC time in the same format.")))
+    (:cursor . ((:type . "string") (:description . "Resume next_cursor with the same filters and order/query.")))
+    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . 32)))))
+
+(ende-tool-register
+ 'list_history
+ "Browse selected tools and summaries covered by your own committed context fences. Newest first (bottom), or oldest first (top). An optional exclusive anchor ID starts beside a known entry. Headers include character lengths and result samples unless preview is none. page_size is this page; visible_count includes all matching entries. Use next_cursor to continue."
+ `((:type . "object")
+   (:properties . ((:order . ((:type . "string") (:enum . ["bottom" "top"])))
+                   (:anchor . ((:type . "string") (:minLength . 1)))
+                   (:preview . ((:type . "string") (:enum . ["samples" "none"]))) ,@ende-recall--filters-schema))
+   (:additionalProperties . :json-false))
+ (lambda (args _root) (ende-recall--call 'list_history #'ende-recall-list args)) '(:resource-kind none :requires-root nil))
+
+(ende-tool-register
+ 'search_history
+ "Search your selected compacted history, newest first, for a case-sensitive literal in retained arguments, results and summaries. Hits identify a field, zero-based character offsets and a snippet. Resume next_cursor even on an empty page: each search scans bounded windows, not just listing samples."
+ `((:type . "object")
+   (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-recall--max-query))) ,@ende-recall--filters-schema))
+   (:required . ["query"]) (:additionalProperties . :json-false))
+ (lambda (args _root) (ende-recall--call 'search_history #'ende-recall-search args)) '(:resource-kind none :requires-root nil))
+
+(ende-tool-register
+ 'read_history
+ "Read exact text by ID from your selected compacted history, never rerunning a tool. Field defaults to result for tools or summary for compactions. start is a zero-based character offset (default 0); count caps the excerpt (default 2048). Resume with next_start. A nontext result returns its descriptor, not binary data."
+ `((:type . "object")
+   (:properties . ((:id . ((:type . "string") (:minLength . 1)))
+                   (:field . ((:type . "string") (:enum . ["arguments" "result" "summary"])))
+                   (:start . ((:type . "integer") (:minimum . 0)))
+                   (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-read)))))
+   (:required . ["id"]) (:additionalProperties . :json-false))
+ (lambda (args _root) (ende-recall--call 'read_history #'ende-recall-read args)) '(:resource-kind none :requires-root nil))
 
 (provide 'ende-recall)
 ;;; ende-recall.el ends here
