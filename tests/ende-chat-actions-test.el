@@ -327,9 +327,13 @@
              (should-not (buffer-live-p viewer)))
            (should (eq (ende-job-state job) 'completed))
            (should-not (ende-job-work-buffer job))
-           (should (string-match-p "Recorded work" (buffer-string)))
            (should (string-match-p "Final answer" (buffer-string)))
-           (should-not (string-match-p "Corrupted viewer" (buffer-string)))))
+           (ende-test--chat-goto "** Agent: Reply")
+           (save-window-excursion
+             (setq viewer (ende-show-reply-details))
+             (with-current-buffer viewer
+               (should (string-match-p "Recorded work" (buffer-string)))
+               (should-not (string-match-p "Corrupted viewer" (buffer-string)))))))
       (when (buffer-live-p viewer) (kill-buffer viewer)))))
 
 (ert-deftest ende-test/chat-completion-reduces-whole-transcript-parsing ()
@@ -1587,7 +1591,7 @@
        (should (= (length ende-test--calls) 2))
        (ende-test--complete-call (nth 1 ende-test--calls))
        (should (eq (ende-job-state job) 'failed))
-       (should (string-match-p "Agent: Work" (buffer-string)))
+       (should-not (string-match-p "Agent: Work" (buffer-string)))
        (should (string-match-p "Agent: Reply" (buffer-string)))
        (should (string-match-p "mock failure" (buffer-string)))
        (should (ende-job-transcript job))
@@ -1599,9 +1603,9 @@
          (should-not (ende-chat--property document reply :visibility)))
        (goto-char (point-max))
        (insert "\n** Follow up\nContinue\n")
-       (should (string-match-p "mock failure"
-                               (ende-test--chat-context-text
-                                (ende-chat-context-at-point))))))))
+       (let ((context (ende-chat-context-at-point)))
+         (should (cl-find "failed-call" context :key (lambda (message) (plist-get message :tool-call-id)) :test #'equal))
+         (should (string-match-p "mock failure" (ende-test--chat-context-text context))))))))
 
 (ert-deftest ende-test/chat-tool-boundaries-update-private-recovery-snapshot ()
   (ende-test--reset)

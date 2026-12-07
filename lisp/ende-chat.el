@@ -353,13 +353,13 @@ assistant role of its enclosing section."
        (org-element-parse-buffer 'element)))))
 
 (defun ende-chat--reply-only-p ()
-  "Read #+ENDE_CHAT_STORAGE from the preamble: expanded (default) or reply-only."
+  "Read #+ENDE_CHAT_STORAGE from the preamble, defaulting to reply-only."
   (let ((values (org-element-map (ende-chat--preamble-tree) 'keyword
                   (lambda (node) (when (equal (org-element-property :key node) "ENDE_CHAT_STORAGE")
                                    (downcase (string-trim (org-element-property :value node))))))))
     (pcase values
-      ((or 'nil '("expanded")) nil)
-      ('("reply-only") t)
+      ((or 'nil '("reply-only")) t)
+      ('("expanded") nil)
       (_ (user-error "Declare ENDE_CHAT_STORAGE once as expanded or reply-only in the preamble")))))
 
 (defun ende-chat--check-archive-store (instruction)
@@ -5724,6 +5724,9 @@ COMPACT requests a context fence and archives the instruction section."
 The selected headline is marked `ENDE_ROLE: user'.  Hidden ancestry prevents
 asking; reasoning context is included when the question is inside a reasoning
 subtree.  Context is serialized when the job starts.
+By default, work is stored separately from the editable Agent: Reply.
+Use `ende-show-reply-details' to see it, or put #+ENDE_CHAT_STORAGE: expanded
+in the document preamble to write work into the outline instead.
 The progress tool `about_thinking' is always available, even without configured
 project tools.  Agent chat requires an interactive, tool-capable transport."
   (let* ((document (ende-chat--conversation-document t))
