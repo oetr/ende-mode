@@ -123,6 +123,36 @@
                                        (ende-chat--document-headlines (ende-chat--build-document))) '("Task" "Agent: Reply")))
                 (should (string-search "Final" (buffer-string)))))))))))
 
+(ert-deftest ende-test/chat-archive-inspects-original-turn-and-its-local-tool-payload ()
+  (ende-test--with-project (root)
+    (let ((file (expand-file-name "inspect.sqlite" root)) roadmap viewer)
+      (with-temp-buffer
+        (org-mode)
+        (setq-local ende-tool-store--local-file file)
+        (let* ((call (ende-chat--prepare-tool-call '(:id "one" :name "read_file" :arguments "{}") file))
+               (reply (ende-chat--assistant-text 2 "q" "r" nil '(:content "Original final")))
+               (work (concat (ende-chat--tool-call-text 3 "r" call) (ende-chat--tool-result-text 3 "r" call))))
+          (ende-tool-store-store-result (plist-get call :execution-id) "one" "Exact original result" file)
+          (ende-tool-store-append-events "r" "q" 0
+                                         (list (list "response" (json-serialize (list :index 1 :level 2 :work work :reply reply)))))
+          (setq roadmap (concat "* Task\n" (ende-chat--archive-reply (string-replace "Original" "Edited" reply) 1 nil)))))
+      (unwind-protect
+          (with-temp-buffer
+            (org-mode) (setq-local ende-tool-store--local-file file)
+            (insert roadmap) (ende-test--chat-goto "** Agent: Reply")
+            (save-window-excursion
+              (setq viewer (ende-chat-inspect-turn-at-point))
+              (with-current-buffer viewer
+                (should buffer-read-only)
+                (should (string-search "Original final" (buffer-string)))
+                (should-not (string-search "Edited final" (buffer-string)))
+                (search-forward (concat ":" ende-chat-tool-kind-property ": result"))
+                (call-interactively (key-binding (kbd "r")))
+                (with-current-buffer "*ende tool payload*"
+                  (should (string-search "Exact original result" (buffer-string))))))
+            (should (equal (buffer-string) roadmap)))
+        (when (buffer-live-p viewer) (kill-buffer viewer))))))
+
 (ert-deftest ende-test/chat-reply-only-tool-count-does-not-grow-the-roadmap ()
   (ende-test--reset)
   (ende-test--with-project (root)

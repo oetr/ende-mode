@@ -2806,6 +2806,42 @@ reference would obscure the inherited source at the reply destination."
         (special-mode)))
     (pop-to-buffer buffer)))
 
+(define-derived-mode ende-chat-archive-mode org-mode "Ende Archive"
+  "Inspect one archived request.  Use TAB to fold, r for tool payloads, q to quit."
+  (setq-local header-line-format "Archived turn (original)   r: inspect tool   q: quit")
+  (buffer-disable-undo)
+  (read-only-mode 1))
+
+(define-key ende-chat-archive-mode-map (kbd "r") #'ende-chat-inspect-tool-at-point)
+(define-key ende-chat-archive-mode-map (kbd "q") #'quit-window)
+
+;;;###autoload
+(defun ende-chat-inspect-turn-at-point ()
+  "Open the original archived turn for the editable reply at point.
+The read-only Org view uses the same tool references as expanded Work."
+  (interactive)
+  (let* ((document (ende-chat--build-document))
+         (reply (ende-chat--generated-section-owner document (ende-chat--headline-at-point document)))
+         (store (ende-tool-store--filename)) (directory default-directory))
+    (unless (and reply (ende-chat--property document reply :archive))
+      (user-error "Point is not in an archived reply"))
+    (let ((groups (ende-chat--archive-groups (ende-chat--property document reply :request-id)
+                                             (ende-chat--property document reply :reply-to)
+                                             (ende-chat--archive-count document reply)))
+          (buffer (get-buffer-create "*ende archived turn*")))
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (dolist (group groups)
+            (insert (plist-get group :body) (or (plist-get group :reply) "")
+                    (or (plist-get group :fence-text) "")))
+          (ende-chat-archive-mode)
+          (setq-local ende-tool-store--local-file store default-directory directory)
+          (goto-char (point-min))
+          (set-buffer-modified-p nil)))
+      (pop-to-buffer buffer)
+      buffer)))
+
 ;;;###autoload
 (defun ende-chat-inspect-tool-at-point ()
   "Inspect the tool result or request at point without displaying image bytes."
