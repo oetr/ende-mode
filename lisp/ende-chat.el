@@ -2826,9 +2826,9 @@ reference would obscure the inherited source at the reply destination."
         (special-mode)))
     (pop-to-buffer buffer)))
 
-(define-derived-mode ende-chat-archive-mode org-mode "Ende Archive"
-  "Inspect one archived request.  Use TAB to fold, r for tool payloads, q to quit."
-  (setq-local header-line-format "Archived turn (original)   r: inspect tool   q: quit")
+(define-derived-mode ende-chat-archive-mode org-mode "Ende Reply Details"
+  "Browse stored work, tool calls and results, and the original reply."
+  (setq-local header-line-format "Reply details   TAB: fold   r: show tool call or result   q: quit")
   (buffer-disable-undo)
   (read-only-mode 1))
 
@@ -2848,16 +2848,16 @@ reference would obscure the inherited source at the reply destination."
     (current-buffer)))
 
 ;;;###autoload
-(defun ende-chat-inspect-turn-at-point ()
-  "Open the original archived turn for the editable reply at point.
-The read-only Org view uses the same tool references as expanded Work."
+(defun ende-show-reply-details ()
+  "Show the work and original answer behind the Agent: Reply at point.
+In the read-only Org view, press r on a tool call or result to see its contents."
   (interactive)
   (let* ((document (ende-chat--build-document))
          (reply (ende-chat--generated-section-owner document (ende-chat--headline-at-point document))))
     (unless (and reply (ende-chat--property document reply :archive))
-      (user-error "Point is not in an archived reply"))
+      (user-error "Place point in an Agent: Reply with stored details"))
     (let ((groups (ende-chat--reply-archive-groups document reply)))
-      (pop-to-buffer (ende-chat--archive-view "*ende archived turn*" groups (ende-tool-store--filename) default-directory)))))
+      (pop-to-buffer (ende-chat--archive-view "*ende reply details*" groups (ende-tool-store--filename) default-directory)))))
 
 ;;;###autoload
 (defun ende-chat-inspect-tool-at-point ()
