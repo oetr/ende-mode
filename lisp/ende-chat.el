@@ -293,6 +293,8 @@ assistant role of its enclosing section."
   "Optional metadata visitor in place of serializing selected sections.")
 (defvar ende-chat--history-boundary nil
   "Completed fence whose input, rather than its output, is being selected.")
+(defvar ende-chat--history-original nil
+  "Live (BUFFER . DOCUMENT) owning summary text during archive projection.")
 (defvar ende-chat--capability-origin nil
   "Optional cell for the last capability item ID read from selected history.")
 
@@ -2265,13 +2267,26 @@ when all completed entries are already materialized."
         (ende-chat--property doc node :id)
       (concat "compact-" (ende-chat--property doc node :request-id)))))
 
-(defun ende-chat--save-history (job id sources time)
-  "Witness JOB's fence ID and the selected SOURCES at TIME, not their payloads."
+(defun ende-chat--summary-header (text)
+  "Return a small browse header for summary TEXT."
+  (list :summary_chars (length text) :subject (substring text 0 (min 96 (length text)))
+        :samples (ende-tool-store-samples (length text) (lambda (i n) (substring text i (+ i n))))))
+
+(defun ende-chat--summary-proof (digest normalized)
+  "Bind a rendered body's DIGEST to its reversible NORMALIZED presentation."
+  (format "%s:%d:%s:%s" digest (or (plist-get normalized :headline-shift) 0)
+          (or (plist-get normalized :synthetic-end) "") (and (plist-get normalized :synthetic-newline) t)))
+
+(defun ende-chat--save-history (job id sources time normalized)
+  "Witness JOB's fence ID, selected SOURCES, TIME and NORMALIZED summary header."
   (let ((instruction (ende-job-instruction job)))
-    (ende-tool-store--save-protocol-item
-     "ende" "compaction" (list :fence id :request (plist-get instruction :request-id)
-                               :question (plist-get instruction :question-id) :sources sources :time time)
-     (plist-get instruction :tool-store-file))))
+    (let* ((body (plist-get normalized :content)) (text (ende-chat--restore-response-parts body normalized)))
+      (ende-tool-store--save-protocol-item
+       "ende" "compaction" (list :fence id :request (plist-get instruction :request-id)
+                                 :question (plist-get instruction :question-id) :sources sources :time time
+                                 :rendered (ende-chat--summary-proof (secure-hash 'sha256 body) normalized)
+                                 :revision (secure-hash 'sha256 text) :header (ende-chat--summary-header text))
+       (plist-get instruction :tool-store-file)))))
 
 (defun ende-chat--history-witness (doc fence)
   "Read FENCE's host witness, checking all ownership claims in DOC."
@@ -2284,6 +2299,11 @@ when all completed entries are already materialized."
                    (vectorp (gethash "sources" item)))
         (error "Missing or mismatched context fence witness"))
       item)))
+
+(defun ende-chat--selected-fence-id (doc fence)
+  "Check FENCE's selected identity and its host witness when one is present."
+  (when-let* ((id (ende-chat--history-fence-id doc fence)))
+    (when (or (not (ende-chat--property doc fence :history-item)) (ignore-errors (ende-chat--history-witness doc fence))) id)))
 
 (defun ende-chat--history-nodes (doc at task)
   "Select fence, Work and archive headers in DOC before AT, without payloads.
@@ -2303,6 +2323,55 @@ TASK selects an answer; nil uses the manual compaction prefix."
          (text (ende-chat--current-text doc fence))
          (body (string-remove-prefix "\n" (substring text (1+ (or (string-match "\n" text) (1- (length text))))))))
     (ende-chat--restore-response-parts (string-remove-suffix "\n\n" body) (ende-chat--protocol-transform fence))))
+
+(defun ende-chat--summary-range (doc fence)
+  "Return the contiguous rendered summary interval in DOC for FENCE, if any.
+Hidden subtrees and excluded control ranges must never supply recalled text."
+  (let* ((nodes (ende-chat--current-headlines doc fence)) (start (ende-chat--protocol-body-start fence))
+         (end (and nodes (ende-chat--headline-end doc (car (last nodes)))))
+         (drawer-start (save-excursion (goto-char (org-element-begin fence)) (forward-line 1) (point))) previous)
+    (when (and end (<= start end)
+               ;; A user-added property makes part of the top drawer visible.
+               (cl-some (lambda (r) (and (= (car r) drawer-start) (>= (cdr r) (1- start))))
+                        (gethash fence (ende-chat--document-exclusions doc)))
+               (cl-every (lambda (h)
+                           (prog1 (and (or (not previous) (= (org-element-begin h) previous))
+                                       (not (cl-some (lambda (range) (and (< (car range) end) (> (cdr range) start)))
+                                                     (gethash h (ende-chat--document-exclusions doc)))))
+                             (setq previous (ende-chat--headline-end doc h)))) nodes))
+      (cons start (if (and (<= (+ start 2) end) (equal (buffer-substring-no-properties (- end 2) end) "\n\n")) (- end 2) end)))))
+
+(defun ende-chat--summary-row (doc fence witness)
+  "Index FENCE in DOC, reusing WITNESS's bounded header for unchanged text."
+  (let ((id (ende-chat--history-fence-id doc fence)))
+    (if (and ende-chat--history-original (not (eq doc (cdr ende-chat--history-original))))
+        ;; Archive projections add Work, never a fence or archived summary body.
+        (let ((original (cdr ende-chat--history-original)) (request (ende-chat--property doc fence :request-id)))
+          (with-current-buffer (car ende-chat--history-original)
+            (let ((matches (cl-remove-if-not (lambda (h) (equal (ende-chat--history-fence-id original h) id))
+                                             (ende-chat--request-headlines original request))))
+              (unless (length= matches 1) (error "Missing or ambiguous source for compacted summary"))
+              (ende-chat--summary-row original (car matches) witness))))
+      (let* ((buffer (current-buffer)) (tick (buffer-chars-modified-tick))
+             (range (and witness (gethash "header" witness) (ende-chat--summary-range doc fence)))
+             (digest (and range (secure-hash 'sha256 buffer (car range) (cdr range))))
+             (stored (and digest (equal (ende-chat--summary-proof digest (ende-chat--protocol-transform fence))
+                                        (gethash "rendered" witness)) (gethash "header" witness)))
+             (text (unless stored (ende-chat--history-summary doc fence)))
+             (revision (if stored (gethash "revision" witness) (secure-hash 'sha256 text)))
+             (header (if (not stored) (ende-chat--summary-header text)
+                       (list :summary_chars (gethash "summary_chars" stored) :subject (gethash "subject" stored)
+                             :samples (vconcat (mapcar (lambda (s) (list :start (gethash "start" s) :text (gethash "text" s)))
+                                                      (gethash "samples" stored)))))))
+        (list :id id :kind "compaction" :revision revision
+              :header (append (list :status "complete" :time (and witness (gethash "time" witness))) header)
+              :read (lambda (_field i n)
+                      (with-current-buffer buffer
+                        (org-with-wide-buffer
+                         (unless (= tick (buffer-chars-modified-tick)) (error "History selection changed"))
+                         (if (and stored (equal digest revision)) (buffer-substring-no-properties (+ (car range) i) (+ (car range) i n))
+                           (unless text (setq text (ende-chat--history-summary doc fence)))
+                           (substring text i (+ i n)))))))))))
 
 (defun ende-chat--history-fence-entries (doc fence seen emit)
   "Visit visible inputs covered by FENCE in DOC, then its summary.
@@ -2325,7 +2394,7 @@ SEEN deduplicates events across retained batches.  EMIT accepts each entry."
     (if owners
         (ende-chat--expanded-projection doc owners fence (lambda (d f) (ende-chat--history-fence-entries d f seen emit)))
       (dolist (node nodes)
-        (if-let* ((parent (ende-chat--history-fence-id doc node)))
+        (if-let* ((parent (ende-chat--selected-fence-id doc node)))
             (when (and (not (gethash parent seen)) (or (not covered) (gethash parent covered)))
               (ende-chat--history-fence-entries doc node seen emit))
           (when (ende-chat--work-section-p doc node)
@@ -2345,20 +2414,15 @@ SEEN deduplicates events across retained batches.  EMIT accepts each entry."
                      (puthash key t seen)
                      (funcall emit (list :id key :kind "tool" :header h
                                          :read (lambda (field i n) (ende-tool-store-history-window key field i n file))))))))))))
-      (let ((text (ende-chat--history-summary doc fence)))
-        (puthash id t seen)
-        (funcall emit (list :id id :kind "compaction" :revision (secure-hash 'sha256 text)
-                            :header (list :summary_chars (length text) :subject (substring text 0 (min 96 (length text)))
-                                          :time (and witness (gethash "time" witness)) :status "complete"
-                                          :samples (ende-tool-store-samples (length text) (lambda (i n) (substring text i (+ i n)))))
-                            :read (lambda (_field i n) (substring text i (+ i n)))))))))
+      (puthash id t seen)
+      (funcall emit (ende-chat--summary-row doc fence witness)))))
 
 (defun ende-chat--history-at (doc pending task full)
   "Return selected fence presence or FULL recall records before PENDING for TASK."
   (let ((nodes (ende-chat--history-nodes doc pending task)) (seen (make-hash-table :test #'equal)) entries)
-    (if (not full) (cl-some (lambda (h) (ende-chat--history-fence-id doc h)) nodes)
+    (if (not full) (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) nodes)
       (dolist (h nodes)
-        (when-let* ((id (ende-chat--history-fence-id doc h)) ((not (gethash id seen))))
+        (when-let* ((id (ende-chat--selected-fence-id doc h)) ((not (gethash id seen))))
           (ende-chat--history-fence-entries doc h seen (lambda (entry) (push entry entries)))))
       (nreverse entries))))
 
@@ -2373,6 +2437,7 @@ Unmaterialized transcript fences are not authority, including after Org undo."
             (cached (plist-get inst key)))
        (if (equal stamp (car cached)) (cdr cached)
          (pcase-let* ((`(,doc ,at) (ende-chat--resolve-request-destination job 'snapshot))
+                      (ende-chat--history-original (cons (current-buffer) doc))
                       (question (plist-get inst :question-id))
                       (select (lambda (d p) (let ((task (ende-chat--context-source d p :id question)))
                                               (when (and (ende-chat--askable-p d task) (eq (ende-chat--effective-role d task) 'user))
@@ -2873,7 +2938,7 @@ reference would obscure the inherited source at the reply destination."
   (let ((text (ende-chat-config-capabilities
                environment nil
                (and task (ende-tools-history-configured-p (plist-get environment :access-policy))
-                    (cl-some (lambda (node) (ende-chat--history-fence-id document node))
+                    (cl-some (lambda (node) (ende-chat--selected-fence-id document node))
                              (ende-chat--history-nodes document task nil)))))
         (previous (cl-find-if #'ende-content-capabilities-p messages :from-end t)))
     (unless (and (equal text (and previous (ende-content-body previous)))
@@ -4255,7 +4320,8 @@ work request's input usage.  HISTORY holds selected recall identities."
             (setf (plist-get (ende-transcript-entry-data entry) :history-item)
                   (ende-chat--save-history job (format "%s-fence-%d" (plist-get (ende-job-instruction job) :request-id)
                                                        (ende-transcript-entry-id entry))
-                                           history (plist-get (ende-transcript-entry-data entry) :completed-at))))
+                                           history (plist-get (ende-transcript-entry-data entry) :completed-at)
+                                           (ende-chat--normalize-response summary (plist-get (ende-job-instruction job) :response-level)))))
           (when sources
             (setf (plist-get (ende-transcript-entry-data entry) :context-sources) sources))
           (when (plist-get (ende-job-instruction job) :reply-only)
@@ -5251,7 +5317,7 @@ FINAL includes retained tool images and trims compaction output."
                            (ende-chat--response-property
                             ende-chat-history-item-property
                             (ende-chat--save-history job (concat "compact-" request-id)
-                                                     (or (plist-get instruction :history) []) (ende-transcript-utc-now))))
+                                                     (or (plist-get instruction :history) []) (ende-transcript-utc-now) normalized)))
                    normalized t))
                  (response (concat answer reasoning))
                  (buffer (ende-target-buffer (ende-job-target job)))
