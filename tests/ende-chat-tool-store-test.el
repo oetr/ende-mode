@@ -311,6 +311,10 @@
                (call (ende-chat--prepare-tool-call '(:id "one" :name "read_file" :arguments "{}"))))
           (ende-chat--record-response job '(:content "Private intermediate") (list call))
           (ende-chat--record-tool-result job call "Exact result")
+          (let ((ende-tool-store--local-file (expand-file-name "different.sqlite" root)))
+            (should (string-match-p "archive no longer matches"
+                                    (error-message-string (should-error (ende-chat-compaction-context job (plist-get request :messages))))))
+            (should-not (file-exists-p ende-tool-store--local-file)))
           (let* ((snapshot (ende-chat-compaction-context job (plist-get request :messages)))
                  (candidate (ende-chat-apply-compaction job snapshot "First summary")))
             (should-not (string-search "Agent: Work" (buffer-string)))

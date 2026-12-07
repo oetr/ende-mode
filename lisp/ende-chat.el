@@ -361,6 +361,12 @@ assistant role of its enclosing section."
       ('("reply-only") t)
       (_ (user-error "Declare ENDE_CHAT_STORAGE once as expanded or reply-only in the preamble")))))
 
+(defun ende-chat--check-archive-store (instruction)
+  "Require INSTRUCTION's frozen archive to match the current roadmap's store."
+  (when (and (plist-get instruction :reply-only)
+             (not (equal (plist-get instruction :tool-store-file) (ende-tool-store--filename))))
+    (error "Reply archive no longer matches the document's tool store")))
+
 (defun ende-chat--conversation-document (&optional outline)
   "Parse the conversation at point, including document configuration.
 OUTLINE reads only headlines for enqueueing, without historical bodies."
@@ -2193,6 +2199,7 @@ when all completed entries are already materialized."
                                            job (or (ende-chat--render-transcript job (if preview 'preview t)) "") frontier))))
        (cond
         (archive
+         (ende-chat--check-archive-store instruction)
          (ende-chat--expanded-projection
           document nil pending function
           (when-let* ((count (plist-get instruction :archive-count)) ((> count 0)))
@@ -3511,9 +3518,7 @@ Advance the in-memory list cursor only after its complete batch commits."
                 (progn
                   (unless question
                     (error "Recovery request's question no longer exists"))
-                  (when (and (plist-get metadata :reply-only)
-                             (not (equal (plist-get metadata :tool-store-file) (ende-tool-store--filename))))
-                    (error "The recovery archive is not the document's tool store"))
+                  (ende-chat--check-archive-store metadata)
                   (when (and (not (plist-get metadata :reply-only)) (ende-chat--reply-only-p))
                     (error "Inspect the expanded recovery file separately from this reply-only document"))
                   (setq recovered
@@ -4149,8 +4154,7 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
              (transcript (if frontier (ende-chat--transcript-suffix job transcript frontier) transcript)))
         (when (plist-get (ende-job-instruction job) :reply-only)
           (with-current-buffer (ende-target-buffer (ende-job-target job))
-            (unless (equal (ende-tool-store--filename) (plist-get (ende-job-instruction job) :tool-store-file))
-              (error "Reply archive no longer matches the document's tool store"))))
+            (ende-chat--check-archive-store (ende-job-instruction job))))
         (when (and frontier (> frontier 0))
           (setq document (car (ende-chat--resolve-request-destination job 'snapshot))))
         (prog1
@@ -5495,10 +5499,10 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
             (buffer (ende-target-buffer (ende-job-target job)))
             (question-id (plist-get instruction :question-id)))
        (with-current-buffer buffer
-         (setq instruction
-               (plist-put instruction :tool-store-file
-                          (ende-tool-store--filename)))
-         (setf (ende-job-instruction job) instruction)
+         (if (and (plist-get instruction :reply-only) (plist-get instruction :tool-store-file))
+             (ende-chat--check-archive-store instruction)
+           (setq instruction (plist-put instruction :tool-store-file (ende-tool-store--filename)))
+           (setf (ende-job-instruction job) instruction))
          (save-excursion
            (save-restriction
              (widen)

@@ -439,6 +439,21 @@
       (should (eq (ende-job-state job) 'failed))
       (should-not ende-test--calls))))
 
+(ert-deftest ende-injection-reply-only-review-cannot-switch-the-jobs-archive ()
+  (ende-injection-test--with-chat
+    (let ((original (expand-file-name "original.sqlite" dir)) (other (expand-file-name "other.sqlite" dir))
+          (ende-llm-function (ende-test--fake-llm '("Not sent"))))
+      (setq-local ende-tool-store--local-file original)
+      (insert "#+ENDE_CHAT_STORAGE: reply-only\n* Task\n#+ENDE_INJECT_FILES: notes\nQuestion\n")
+      (let ((job (ende-ask)))
+        (setq-local ende-tool-store--local-file other)
+        (with-current-buffer (ende-injection-test--review) (ende-injection-test--key "s") (ende-injection-test--key "RET"))
+        (should (eq (ende-job-state job) 'failed))
+        (should (equal (plist-get (ende-job-instruction job) :tool-store-file) original))
+        (should-not ende-test--calls)
+        (should-not (file-exists-p other))
+        (should-not (string-search "Agent: Work" (buffer-string)))))))
+
 (ert-deftest ende-injection-review-binds-resolved-symlink-target ()
   (ende-injection-test--with-chat
     (let* ((a (expand-file-name "a" dir)) (b (expand-file-name "b" dir))
