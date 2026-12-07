@@ -278,7 +278,8 @@
             (ende-test--fake-llm
              `((:tool-calls ((:id "parent-eye" :name "view_image" :arguments ,args)
                              (:id "delegate" :name "spawn_agent"
-                              :arguments "{\"role\":\"worker\",\"title\":\"Inspect\",\"task\":\"Look at source.png\"}")))
+                              :arguments ,(json-encode '(:role "worker" :title "Inspect" :task "Look at source.png"
+                                                         :startup_calls [(:name "view_image" :arguments (:path "source.png"))])))))
                (:tool-calls ((:id "child-eye" :name "view_image" :arguments ,args)
                              (:id "stat" :name "file_info" :arguments ,args)))
                "Inspected." "Done.") t)))
@@ -295,6 +296,13 @@
           (ende-test--complete-call (nth index ende-test--calls))
           (ende-test--wait-for (lambda () (nth (1+ index) ende-test--calls))))
         (delete-file path)
+        (let* ((initial (plist-get (nth 1 ende-test--calls) :messages))
+               (observation (cl-find 'startup-observation initial :key (lambda (m) (plist-get m :host-kind))))
+               (parts (ende-content-body observation)))
+          (should (equal (ende-content-role observation) "user"))
+          (should (equal (mapcar (lambda (p) (plist-get p :type)) parts) '(:text :image)))
+          (should (equal (ende-content-image-data (cadr parts)) (cons "image/png" ende-artifact-test-png)))
+          (should-not (string-search (base64-encode-string ende-artifact-test-png t) (ende-content-readable parts))))
         (cl-flet ((results (index)
                     (cl-remove-if-not (lambda (message) (equal (ende-content-role message) "tool"))
                                       (plist-get (nth index ende-test--calls) :messages))))

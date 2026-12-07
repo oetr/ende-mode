@@ -299,6 +299,41 @@
                                         "SELECT CAST(bytes AS TEXT) FROM events JOIN blobs ON hash=payload WHERE kind='progress' ORDER BY seq"))
                                (make-list 2 '("Inspecting λ" "Private child detail"))))))))))))
 
+(ert-deftest ende-recorder/child-startup-spawn-resumes-into-its-first-real-request ()
+  (ende-test--reset)
+  (ende-recorder-test--with-archive
+    (let ((ende-llm-function
+           (ende-test--fake-llm
+            (list (list :tool-calls (list (list :id "delegate" :name "spawn_agent" :arguments
+                                                (json-encode '(:title "Review" :task "Review it." :startup_calls
+                                                               [(:name "spawn_agent" :arguments (:title "Check" :task "Check it."))])))))
+                  "Fresh from checker." "Review finished." "Done.") t)))
+      (with-temp-buffer
+        (org-mode)
+        (insert (ende-test--chat-config-block '((tools spawn_agent) (spawn-agent-config reviewer)
+                                                (agent-config reviewer (tools spawn_agent) (spawn-agent-config checker))
+                                                (agent-config checker)))
+                "* Question\nDelegate.\n")
+        (ende-test--chat-goto "* Question")
+        (let ((root (ende-ask)))
+          (ende-test--complete-call (car ende-test--calls))
+          (let* ((child (car (ende-job-children root))) (checker (car (ende-job-children child))))
+            (should (eq (ende-job-state child) 'suspended))
+            (should (zerop (ende-transcript-round (ende-job-transcript child))))
+            (should (= (plist-get (plist-get (nth 1 ende-test--calls) :options) :job-id) (ende-job-id checker)))
+            (dolist (i '(1 2 3)) (ende-test--complete-call (nth i ende-test--calls)))
+            (should (eq (ende-job-state root) 'completed))
+            (should (= (ende-job-tool-call-count child) 1))
+            (should (equal (ende-recorder-test--rows
+                            "SELECT r.job,q.ordinal,m.role FROM runs r JOIN requests q ON q.run=r.id
+                             JOIN messages m ON m.request=q.id JOIN blobs b ON b.hash=m.content
+                             WHERE m.direction='input' AND instr(b.bytes,'Fresh from checker.')")
+                           (list (list (ende-job-id child) 1 "user"))))
+            (should (equal (ende-recorder-test--rows
+                            "SELECT r.job,t.provider_id FROM tools t JOIN attempts a ON a.id=t.attempt
+                             JOIN requests q ON q.id=a.request JOIN runs r ON r.id=q.run WHERE t.name='spawn_agent'")
+                           (list (list (ende-job-id root) "delegate"))))))))))
+
 (ert-deftest ende-recorder/loopback-http-application-bytes ()
   :tags '(integration)
   (ende-recorder-test--with-archive

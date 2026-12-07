@@ -383,6 +383,20 @@ one final reply; accepting the current response again does not duplicate it."
       (ende-transcript-notify transcript entry 'metadata))
     entry))
 
+(defun ende-transcript-next-execution-id (transcript job-id)
+  "Allocate a tool execution identity for JOB-ID in TRANSCRIPT."
+  (format "%s:%s" job-id (cl-incf (ende-transcript-next-id transcript))))
+
+(defun ende-transcript-startup-call (transcript job-id spec)
+  "Record host-scheduled SPEC for JOB-ID, without inventing a model response.
+Return the prepared call used for execution and result attribution."
+  (let* ((execution-id (ende-transcript-next-execution-id transcript job-id))
+         (id (concat "startup-" execution-id))
+         (call (append (list :id id :execution-id execution-id :host-kind 'startup) spec)))
+    (ende-transcript--upsert transcript (ende-transcript-sources transcript) nil
+                             (list :type 'tool-call :key id :call call) nil 'complete)
+    call))
+
 (defun ende-transcript-tool-call-entry (transcript call)
   "Return TRANSCRIPT's current entry for prepared CALL."
   (let ((entry (gethash (cons 'tool-call (or (plist-get call :key) (plist-get call :id)))

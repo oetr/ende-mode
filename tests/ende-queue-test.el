@@ -629,7 +629,7 @@
         (title (make-string 40 ?界))
         (task (make-string 100 ?x))
         root child answer settle-count)
-    (let ((properties (alist-get :properties (ende-tool-parameters (ende-tool--find 'spawn_agent)))))
+    (let ((properties (alist-get :properties (funcall (ende-tool-parameters (ende-tool--find 'spawn_agent)) nil nil))))
       (should (= (alist-get :maxLength (alist-get :title properties)) 40))
       (should (equal (alist-get :type (alist-get :role properties)) "string"))
       (should-not (alist-get :maxLength (alist-get :task properties))))
@@ -670,7 +670,16 @@
          (funcall (ende-tool-handler (ende-tool--find 'spawn_agent))
                   (json-encode `(("title" . ,(concat title "x")) ("task" . ,task)))
                   nil (lambda (&rest _) nil)))
+        (dolist (calls (append '("null" "{}" "[{}]" "[{\"name\":\"read_file\"}]"
+                                 "[{\"name\":\" \n\",\"arguments\":{}}]" "[{\"name\":\"read_file\",\"arguments\":[]}]"
+                                 "[{\"name\":\"read_file\",\"arguments\":\"{}\"}]")
+                               (mapcar (lambda (key) (format "[{\"name\":\"read_file\",\"arguments\":{},\"%s\":\"fake\"}]" key))
+                                       '("id" "role" "result"))
+                               (list (concat "[" (mapconcat #'identity (make-list 9 "{\"name\":\"project_info\",\"arguments\":{}}") ",") "]"))))
+          (should-error (ende-agent--spawn-tool (concat "{\"title\":\"Inspect\",\"task\":\"Inspect\",\"startup_calls\":" calls "}")
+                                                nil #'ignore)))
         (should-not (ende-job-children root))
+        (should (zerop (ende-job-next-child-index root)))
         (funcall (ende-tool-handler (ende-tool--find 'spawn_agent))
                  (let ((object (make-hash-table :test #'equal)))
                    (puthash "title" title object)
@@ -694,6 +703,41 @@
         (should-not (buffer-live-p (ende-job-owned-buffer child))))
       (should (buffer-live-p (current-buffer)))
       (ende--cancel-live-jobs (list root)))))
+
+(ert-deftest ende-test/child-startup-cancellation-never-sends-a-model-request ()
+  (ende-test--reset)
+  (let* ((ende-tools--registry (copy-sequence ende-tools--registry)) (ende-queue-paused t)
+         (ende-llm-function
+          (ende-test--fake-llm
+           (list (list :tool-calls
+                       (list (list :id "delegate" :name "spawn_agent" :arguments
+                                   (json-encode '(:title "Wait" :task "Wait for it." :startup_calls
+                                                  [(:name "hold" :arguments "{}")])))))) t))
+         owner settle cancelled)
+    (ende-tool-register 'hold "Wait" ende-tools--empty-object-schema
+                        (lambda (_args _root done)
+                          (setq owner ende-tools--execution-owner settle done)
+                          (funcall ende-tools--register-cancellation-function (lambda () (setq cancelled t))))
+                        '(:async t :resource-kind none :requires-root nil))
+    (unwind-protect
+        (let ((root (ende-enqueue
+                     (list 'agent :profile (plist-put (copy-sequence ende-test--dashboard-profile) :api 'openai-responses)
+                           :access-policy '(:active-tools (about_thinking spawn_agent) :spawn-roles (worker))
+                           :instruction '(:task "Delegate.") :prepare #'ende-agent-private-target))))
+          (setf (ende-job-family-registry (ende-job-family root)) '((worker :active-tools (about_thinking hold))))
+          (ende-queue-resume)
+          (ende-test--complete-call (car ende-test--calls))
+          (let ((child (car (ende-job-children root))))
+            (should (ende-test--wait-for (lambda () settle)))
+            (should (= owner (ende-job-id child)))
+            (should (= (ende-job-tool-call-count child) 1))
+            (ende--cancel-live-jobs (list root))
+            (should cancelled)
+            (funcall settle "late result" nil)
+            (should (eq (ende-job-state child) 'cancelled))
+            (should (= (length ende-test--calls) 1))
+            (should (zerop (ende-transcript-round (ende-job-transcript child))))))
+      (ende-test--reset))))
 
 (ert-deftest ende-test/spawn-agent-settles-if-child-cancels-during-publication ()
   (ende-test--reset)

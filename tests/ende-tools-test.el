@@ -241,8 +241,17 @@
     (should (equal tools (alist-get :tools (car (alist-get :tools (ende-codex--request-body nil profile))))))
     (should-not (cl-some (lambda (tool) (assq :strict tool)) tools))
     (cl-loop for before in ordinary for after in definitions
-             unless (member (alist-get :name (alist-get :function after)) '("edit_file" "search_project"))
+             unless (member (alist-get :name (alist-get :function after)) '("edit_file" "search_project" "spawn_agent"))
              do (should (equal before after)))
+    (dolist (variant (list (cons ordinary "object") (cons definitions "string")))
+      (let* ((schema (ende-test--public-tool-schema (car variant) "spawn_agent"))
+             (startup (gethash "startup_calls" (gethash "properties" schema)))
+             (item (gethash "items" startup)))
+        (should-not (member "startup_calls" (append (gethash "required" schema) nil)))
+        (should (= (gethash "maxItems" startup) 8))
+        (should (eq (gethash "additionalProperties" item) :false))
+        (should (equal (sort (append (gethash "required" item) nil) #'string<) '("arguments" "name")))
+        (should (equal (gethash "type" (gethash "arguments" (gethash "properties" item))) (cdr variant)))))
     (cl-labels
         ((check (schema)
            (dolist (key '("oneOf" "not" "allOf"))

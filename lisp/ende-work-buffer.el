@@ -429,6 +429,7 @@ so a directive completed by a later chunk can still be escaped in place."
          (request (eq (ende-transcript-entry-kind entry) 'tool-call))
          (summary (plist-get (ende-work-buffer--section-presentation section) :summary)))
     (concat (if request "> " "  ") (or (plist-get call :name) "tool")
+            (when (eq (plist-get call :host-kind) 'startup) " [startup]")
             (unless (string-empty-p (or summary ""))
               (concat (if request " " " --> ") summary)))))
 
