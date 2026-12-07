@@ -252,13 +252,12 @@
               (should (ende-content-image-result-p content))
               (should (equal (ende-content-image-data (car content))
                              (cons "image/jpeg" ende-artifact-test-jpeg))))
-            (dolist (case `(("private.png" ,vision ,policy "not authorized for view_image")
+            (dolist (case `(("private.png" nil ,policy "not authorized for view_image")
                             ("../escape.png" ,vision ,policy "outside the project")
                             ("/ssh:example:/remote.png" ,vision ,policy "remote")
                             ("document.pdf" ,vision ,policy "Unsupported image format")
                             ("invalid.png" ,vision ,policy "does not match its format")
                             (,outside (:image-input nil) ,policy "does not support image input")
-                            (,outside nil ,policy "capability unknown")
                             (,outside ,vision ,(plist-put (copy-sequence policy) :active-tools '(read_file))
                                       "not active")))
               (pcase-let* ((`(,path ,profile ,config ,reason) case)
@@ -274,7 +273,7 @@
   (ende-artifact-test-with-files
     (let* ((path (expand-file-name "source.png" directory))
            (args "{\"path\":\"source.png\"}")
-           (ende-custom-providers (ende-test--custom-profile 'local :image-input t))
+           (ende-custom-providers (ende-test--custom-profile 'local))
            (ende-llm-function
             (ende-test--fake-llm
              `((:tool-calls ((:id "parent-eye" :name "view_image" :arguments ,args)

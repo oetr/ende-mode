@@ -1369,7 +1369,7 @@ line counting uses the bounded browsing decoder with the host's CODING."
 
 (defun ende-tools--view-image (arguments root callback)
   "Return a captured image from authorized ARGUMENTS under ROOT to CALLBACK."
-  (ende-content-check-image-input ende-tools--model-profile t)
+  (ende-content-check-image-input ende-tools--model-profile)
   (unless ende-tools--access-config (error "view_image requires an explicit file resource grant"))
   (let* ((source (ende-tools--resolve-disk-source arguments root)) (path (plist-get source :path)))
     (ende-worker-run 'ende-tools #'ende-tools--capture-image

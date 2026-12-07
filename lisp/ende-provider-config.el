@@ -44,8 +44,9 @@ An empty list disables provider selection; it does not imply a local server."
 (defcustom ende-builtin-provider-settings nil
   "Settings for built-in services and independently named instances.
 Entries have the form (NAME KEY VALUE ...).  Named instances require
-:provider.  Set :image-input t for a vision model in :model-settings, or
-for a whole profile of vision models, to allow `view_image' when granted.
+:provider.  Ende tries image input by default.  Set :image-input nil for
+a profile or in :model-settings to disable it.  `view_image' requires an
+explicit file grant.
 API keys belong in auth-source, never in these settings."
   :type 'sexp
   :group 'ende)
@@ -56,7 +57,8 @@ Specify :api, exactly one of :base-url or :endpoints, and an explicit
 :auth-method of none or auth-source.  :models is an ordered static catalog;
 its first entry is the initial model.  Without it, select a discovered or
 manually entered model.  :model-settings refines shared model defaults.
-Set :image-input t for vision models to allow `view_image' when granted."
+Ende tries image input by default; set :image-input nil to disable it.
+`view_image' requires an explicit file grant."
   :type 'sexp
   :group 'ende)
 
