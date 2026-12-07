@@ -2301,9 +2301,8 @@ when all completed entries are already materialized."
       item)))
 
 (defun ende-chat--selected-fence-id (doc fence)
-  "Check FENCE's selected identity and its host witness when one is present."
-  (when-let* ((id (ende-chat--history-fence-id doc fence)))
-    (when (or (not (ende-chat--property doc fence :history-item)) (ignore-errors (ende-chat--history-witness doc fence))) id)))
+  "Return FENCE's identity only when its selected Org and host witness agree."
+  (when-let* ((id (ende-chat--history-fence-id doc fence)) ((ignore-errors (ende-chat--history-witness doc fence)))) id))
 
 (defun ende-chat--history-nodes (doc at task)
   "Select fence, Work and archive headers in DOC before AT, without payloads.
@@ -2353,7 +2352,7 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
               (unless (length= matches 1) (error "Missing or ambiguous source for compacted summary"))
               (ende-chat--summary-row original (car matches) witness))))
       (let* ((buffer (current-buffer)) (tick (buffer-chars-modified-tick))
-             (range (and witness (gethash "header" witness) (ende-chat--summary-range doc fence)))
+             (range (ende-chat--summary-range doc fence))
              (digest (and range (secure-hash 'sha256 buffer (car range) (cdr range))))
              (stored (and digest (equal (ende-chat--summary-proof digest (ende-chat--protocol-transform fence))
                                         (gethash "rendered" witness)) (gethash "header" witness)))
@@ -2364,7 +2363,7 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
                              :samples (vconcat (mapcar (lambda (s) (list :start (gethash "start" s) :text (gethash "text" s)))
                                                       (gethash "samples" stored)))))))
         (list :id id :kind "compaction" :revision revision
-              :header (append (list :status "complete" :time (and witness (gethash "time" witness))) header)
+              :header (append (list :status "complete" :time (gethash "time" witness)) header)
               :read (lambda (_field i n)
                       (with-current-buffer buffer
                         (org-with-wide-buffer
@@ -2378,14 +2377,14 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
 SEEN deduplicates events across retained batches.  EMIT accepts each entry."
   (let* ((id (ende-chat--history-fence-id doc fence)) (request (ende-chat--property doc fence :request-id))
          (witness (ende-chat--history-witness doc fence))
-         (covered (and witness (make-hash-table :test #'equal)))
+         (covered (make-hash-table :test #'equal))
          (file (ende-tool-store--filename))
          (auto (ende-chat--property doc fence :context-sources))
          (task (when auto (ende-chat--find-by-property doc :id (ende-chat--property doc fence :reply-to) (ende-chat--root doc fence))))
          (ende-chat--history-boundary fence)
          (nodes (unless (and auto (not task)) (ende-chat--history-nodes doc fence task)))
          (owners (cl-remove-if-not (lambda (h) (ende-chat--property doc h :archive)) nodes)))
-    (when covered (mapc (lambda (key) (puthash key t covered)) (gethash "sources" witness)))
+    (mapc (lambda (key) (puthash key t covered)) (gethash "sources" witness))
     ;; An archived turn's pre-fence Work is anchored to its later reply.
     (dolist (reply (ende-chat--request-final-replies doc request))
       (when (and (ende-chat--property doc reply :archive) (ende-chat--eligible-p doc reply)
@@ -2395,7 +2394,7 @@ SEEN deduplicates events across retained batches.  EMIT accepts each entry."
         (ende-chat--expanded-projection doc owners fence (lambda (d f) (ende-chat--history-fence-entries d f seen emit)))
       (dolist (node nodes)
         (if-let* ((parent (ende-chat--selected-fence-id doc node)))
-            (when (and (not (gethash parent seen)) (or (not covered) (gethash parent covered)))
+            (when (and (not (gethash parent seen)) (gethash parent covered))
               (ende-chat--history-fence-entries doc node seen emit))
           (when (ende-chat--work-section-p doc node)
             (ende-chat--map-complete-calls
@@ -2403,14 +2402,14 @@ SEEN deduplicates events across retained batches.  EMIT accepts each entry."
              (lambda (call result)
                (let ((key (ende-chat--property doc result :tool-execution-id))
                      (owner (ende-chat--property doc node :request-id)) (name (ende-chat--property doc call :tool-name)))
-                 (when (and (not (gethash key seen)) (or (not covered) (gethash key covered))
+                 (when (and (not (gethash key seen)) (gethash key covered)
                             (equal name (ende-chat--property doc result :tool-name))
                             (not (member name '("about_thinking" "user_guidance"))))
                    (ende-chat--validate-tool-reference doc node result)
                    (ende-chat--validate-tool-reference doc node call)
                    (when-let* ((h (ende-tool-store-history-header key file))
                                ((equal name (plist-get h :tool)))
-                               ((or (not (plist-get h :owner)) (equal owner (plist-get h :owner)))))
+                               ((equal owner (plist-get h :owner))))
                      (puthash key t seen)
                      (funcall emit (list :id key :kind "tool" :header h
                                          :read (lambda (field i n) (ende-tool-store-history-window key field i n file))))))))))))

@@ -386,6 +386,8 @@
                    (witness (org-entry-get position ende-chat-history-item-property)))
               (org-entry-put position ende-chat-history-item-property "not-a-committed-witness")
               (should-not (ende-recall-scope job)) (should-not (plist-get (funcall read-id failed) :ok))
+              (org-entry-delete position ende-chat-history-item-property)
+              (should-not (ende-recall-scope job)) (should-not (plist-get (funcall read-id failed) :ok))
               (org-entry-put position ende-chat-history-item-property witness))
             (goto-char (point-min)) (search-forward "Facts retained") (replace-match "Edited facts")
             (should (equal (plist-get (plist-get (funcall read-id fence) :result) :text) "Edited facts"))
