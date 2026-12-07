@@ -410,11 +410,12 @@ PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata."
    filename
    (lambda (db)
      (when-let* ((row (car (sqlite-select
-                            db (concat "SELECT json_extract(payload,'$.tool_name'),length(json_extract(payload,'$.arguments')),"
-                                       "substr(json_extract(payload,'$.arguments'),1,96) FROM tool_payloads "
+                            db (concat "SELECT json_extract(payload,'$.tool_name'),length(json_extract(replace(payload,'\\u0000','\\u0001'),'$.arguments')) "
+                                       "FROM tool_payloads "
                                        "WHERE execution_id=? AND kind='request' AND json_extract(payload,'$.provider_call_id')=?")
                             (vector execution-id provider-call-id)))))
-       (append (list :tool (car row) :arguments_chars (cadr row) :subject (nth 2 row)
+       (append (list :tool (car row) :arguments_chars (cadr row)
+                     :subject (ende-tool-store--text-window db execution-id "request" "$.arguments" 0 96)
                      :owner owner :time (or time (ende-transcript-utc-now))
                      :status (symbol-name (or status (ende-transcript-result-status content))))
                (if (stringp content)
@@ -423,33 +424,47 @@ PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata."
                  (let ((part (car content)))
                    (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data))))))))))
 
+(defun ende-tool-store--text-window (db id kind path start count)
+  "Read a bounded JSON text window from DB at ID, KIND and PATH.
+START and COUNT measure decoded characters.  SQLite string operations stop at
+NUL.  Where the raw JSON contains a possible NUL escape, compare two safe
+substitutions: a changed control character was NUL, a changed digit was the
+last zero of a literal backslash-u0000.  No complete field leaves SQLite."
+  (pcase (car (sqlite-select
+               db (concat "SELECT substr(json_extract(replace(payload,'\\u0000','\\u0001'),?1),?2,?3),"
+                          "CASE WHEN instr(payload,'\\u0000') THEN substr(json_extract(replace(payload,'\\u0000','\\u0002'),?1),?2,?3) END "
+                          "FROM tool_payloads WHERE execution_id=?4 AND kind=?5 AND json_type(payload,?1)='text'")
+               (vector path (1+ start) count id kind)))
+    (`(,text ,other)
+     (when other
+       (dotimes (i (length text))
+         (unless (= (aref text i) (aref other i)) (aset text i (if (= (aref text i) 1) 0 ?0)))))
+     text)))
+
 (defun ende-tool-store-history-window (id field start count &optional filename)
   "Read COUNT characters at START in ID's text FIELD in FILENAME.
 The caller must select ID first.  Never unpack native items or image data."
   (pcase-let ((`(,kind ,path) (pcase-exhaustive field
                                 ("arguments" '("request" "$.arguments")) ("result" '("result" "$.content")))))
     (ende-tool-store--call-with-database
-     nil (lambda (db)
-           (caar (sqlite-select db (concat "SELECT substr(json_extract(payload,?),?,?) FROM tool_payloads "
-                                           "WHERE execution_id=? AND kind=? AND json_type(payload,?)='text'")
-                                (vector path (1+ start) count id kind path)))) filename)))
+     nil (lambda (db) (ende-tool-store--text-window db id kind path start count)) filename)))
 
 (defun ende-tool-store--legacy-header (db id filename)
   "Build a bounded undated header for the selected legacy ID in DB at FILENAME."
   (when-let* ((row (car (sqlite-select
-                         db (concat "WITH pair AS (SELECT json_extract(q.payload,'$.arguments') a,json_extract(q.payload,'$.tool_name') tool,"
-                                    "json_extract(r.payload,'$.content') c,json_type(r.payload,'$.content') type FROM tool_payloads q "
+                         db (concat "WITH pair AS (SELECT json_extract(replace(q.payload,'\\u0000','\\u0001'),'$.arguments') a,json_extract(q.payload,'$.tool_name') tool,"
+                                    "json_extract(replace(r.payload,'\\u0000','\\u0001'),'$.content') c,json_type(r.payload,'$.content') type FROM tool_payloads q "
                                     "JOIN tool_payloads r USING(execution_id) WHERE q.execution_id=? AND q.kind='request' AND r.kind='result' "
                                     "AND json_extract(q.payload,'$.provider_call_id')=json_extract(r.payload,'$.provider_call_id')) "
-                                    "SELECT tool,length(a),substr(a,1,96),CASE WHEN type='text' THEN length(c) END,"
+                                    "SELECT tool,length(a),CASE WHEN type='text' THEN length(c) END,"
                                     "CASE WHEN type='text' AND json_valid(c) THEN json_type(c,'$.ok') END,"
                                     "CASE WHEN type='object' THEN json_extract(c,'$.media_type') END,"
                                     "CASE WHEN type='object' THEN length(json_extract(c,'$.data'))/4*3 - "
                                     "(length(json_extract(c,'$.data'))-length(rtrim(json_extract(c,'$.data'),'='))) END FROM pair")
                          (vector id)))))
-    (pcase-let ((`(,tool ,args ,hint ,size ,ok ,media ,bytes) row))
+    (pcase-let ((`(,tool ,args ,size ,ok ,media ,bytes) row))
       (when (and (stringp tool) (natnump args) (or (natnump size) (and media (natnump bytes))))
-        (append (list :tool tool :arguments_chars args :subject hint :time nil
+        (append (list :tool tool :arguments_chars args :subject (ende-tool-store--text-window db id "request" "$.arguments" 0 96) :time nil
                       :status (cond ((or media (equal ok "true")) "succeeded") ((equal ok "false") "failed") (t "returned")))
                 (if media (list :media_type media :bytes bytes)
                   (list :result_chars size :samples (ende-tool-store-samples
