@@ -4438,12 +4438,13 @@ COMPACT marks the completed response as a context fence."
           :publications nil
           :store-file store-file)))
 
-(defun ende-chat--store-tool-result (call content)
-  "Store CONTENT as CALL's exact result payload."
+(defun ende-chat--store-tool-result (call content &optional request time status)
+  "Store CONTENT as CALL's exact result with REQUEST, TIME and STATUS metadata."
   (let ((execution-id (ende-tools-call-value call :execution-id))
         (id (ende-tools-call-value call :id)))
     (ende-tool-store-store-result
-     execution-id id content (ende-tools-call-value call :store-file) (ende-tools-call-value call :publications))))
+     execution-id id content (ende-tools-call-value call :store-file) (ende-tools-call-value call :publications)
+     request time status)))
 
 (defun ende-chat--tool-section-properties
     (request-id execution-id tool-name kind)
@@ -4658,9 +4659,10 @@ Keep it while another queued compaction still refers to its durable identity."
 
 (defun ende-chat--record-tool-result (job call content)
   "Store and record JOB's exact tool CONTENT before updating any viewer."
-  (ende-chat--store-tool-result call content)
-  (prog1 (ende-transcript-tool-result (ende-job-ensure-transcript job) call content)
-    (ende-chat--checkpoint-transcript job)))
+  (let ((time (ende-transcript-utc-now)) (status (ende-transcript-result-status content)))
+    (ende-chat--store-tool-result call content (plist-get (ende-job-instruction job) :request-id) time status)
+    (prog1 (ende-transcript-tool-result (ende-job-ensure-transcript job) call content time status)
+      (ende-chat--checkpoint-transcript job))))
 
 (defun ende-chat--render-response-items (job entry)
   "Render accepted response ENTRY using only retained data from JOB."

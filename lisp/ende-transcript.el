@@ -179,7 +179,11 @@ TOKENS-BEFORE is the matching work request's reported input count, when known."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
   (ende-transcript-append transcript 'context-fence summary
-                          (when tokens-before (list :tokens-before tokens-before)) 'complete))
+                          (list :completed-at (ende-transcript-utc-now) :tokens-before tokens-before) 'complete))
+
+(defun ende-transcript-utc-now ()
+  "Return the UTC completion time in sortable, second-resolution form."
+  (format-time-string "%FT%TZ" nil t))
 
 (defun ende-transcript-begin-response (transcript)
   "Start a provider response boundary in TRANSCRIPT."
@@ -408,14 +412,16 @@ Return the prepared call used for execution and result attribution."
                  :key (lambda (item) (plist-get (ende-transcript-entry-data item) :call))
                  :test #'eq)))))
 
-(defun ende-transcript-tool-result (transcript call content)
+(defun ende-transcript-result-status (content)
+  "Classify CONTENT by its outer JSON boolean `ok', or its image type."
+  (if (ende-content-image-result-p content) 'succeeded
+    (pcase (ignore-errors (ende-protocol-json-get "ok" (ende-protocol-json-read-string content)))
+      ('t 'succeeded) (:false 'failed) (_ 'returned))))
+
+(defun ende-transcript-tool-result (transcript call content &optional time status)
   "Record tool CONTENT for CALL, displaying a descriptor for an image result.
-For string results, only an outer JSON boolean `ok' determines success."
-  (let* ((ok (if (ende-content-image-result-p content) t
-               (condition-case nil
-                   (ende-protocol-json-get "ok" (ende-protocol-json-read-string content))
-                 (error nil))))
-         (response (cl-find-if
+TIME and STATUS may reuse the durable record's completion metadata."
+  (let* ((response (cl-find-if
                     (lambda (entry)
                       (and entry (eq (ende-transcript-entry-kind entry) 'response)
                            (memq call (plist-get (ende-transcript-entry-data entry) :calls))))
@@ -423,9 +429,13 @@ For string results, only an outer JSON boolean `ok' determines success."
          (call-entry (ende-transcript-tool-call-entry transcript call))
          (entry (ende-transcript-new-entry
                  transcript 'tool-result (ende-content-readable content)
-                 (list :call call :text-result (stringp content) :duration-ms
+                 (list :call call :text-result (stringp content) :completed-at (or time (ende-transcript-utc-now))
+                       :image (when (ende-content-image-result-p content)
+                                (let ((part (car content)))
+                                  (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
+                       :duration-ms
                        (and call-entry (plist-get (ende-transcript-entry-data call-entry) :duration-ms)))
-                 (cond ((eq ok t) 'succeeded) ((eq ok :false) 'failed) (t 'returned)))))
+                 (or status (ende-transcript-result-status content)))))
     (when response
       (setf (ende-transcript-entry-response-id entry) (ende-transcript-entry-id response)))
     (ende-transcript--append-entry transcript entry)))

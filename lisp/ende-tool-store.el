@@ -119,6 +119,8 @@
   (sqlite-execute database
                   "CREATE TABLE IF NOT EXISTS chat_turns (request TEXT PRIMARY KEY, question TEXT NOT NULL, frontier INTEGER NOT NULL)")
   (sqlite-execute database
+                  "CREATE TABLE IF NOT EXISTS tool_headers (execution_id TEXT PRIMARY KEY, header TEXT NOT NULL)")
+  (sqlite-execute database
                   (concat "CREATE TABLE IF NOT EXISTS chat_events (request TEXT NOT NULL, seq INTEGER NOT NULL, "
                           "kind TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(request, seq))")))
 
@@ -252,8 +254,9 @@ damaged history is an error; a missing database is never created on replay."
                (nreverse events))) filename)
       (error "Missing chat archive: %s" request)))
 
-(defun ende-tool-store-put (execution-id kind payload &optional filename)
-  "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME."
+(defun ende-tool-store-put (execution-id kind payload &optional filename header)
+  "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME.
+Optional HEADER constructs a small result index in the same transaction."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (member kind '(request result))
                (stringp payload))
@@ -262,17 +265,15 @@ damaged history is an error; a missing database is never created on replay."
     (ende-tool-store--call-with-database
      t
      (lambda (database)
-       (sqlite-execute
-        database
-        "INSERT OR IGNORE INTO tool_payloads (execution_id, kind, payload) VALUES (?, ?, ?)"
-        (vector execution-id kind payload))
-       (let ((stored (caar (sqlite-select
-                            database
-                            "SELECT payload FROM tool_payloads WHERE execution_id = ? AND kind = ?"
-                            (vector execution-id kind)))))
-         (unless (equal stored payload)
-           (error "Conflicting immutable tool payload for execution %s (%s)"
-                  execution-id kind))))
+       (with-sqlite-transaction database
+         (sqlite-execute database "INSERT OR IGNORE INTO tool_payloads (execution_id, kind, payload) VALUES (?, ?, ?)"
+                         (vector execution-id kind payload))
+         (unless (sqlite-select database "SELECT 1 FROM tool_payloads WHERE execution_id=? AND kind=? AND payload=?"
+                                (vector execution-id kind payload))
+           (error "Conflicting immutable tool payload for execution %s (%s)" execution-id kind))
+         (when-let* ((header) (value (funcall header database)))
+           (sqlite-execute database "INSERT OR IGNORE INTO tool_headers VALUES (?, ?)"
+                           (vector execution-id (json-serialize value :null-object nil))))))
      filename)))
 
 (defun ende-tool-store-get (execution-id kind &optional filename)
@@ -385,10 +386,19 @@ Retain optional PROTOCOL-ITEM and its PROTOCOL-PROVIDER for exact replay."
           :result-present-p nil
           :content nil)))
 
+(defconst ende-tool-store-sample-chars 48)
+
+(defun ende-tool-store-samples (size reader)
+  "Read first, middle and last samples from SIZE characters using READER.
+READER accepts zero-based start and character count."
+  (let ((n (min size ende-tool-store-sample-chars)))
+    (vconcat (cl-loop for at in (delete-dups (list 0 (/ (- size n) 2) (- size n)))
+                      when (> n 0) collect (list :start at :text (funcall reader at n))))))
+
 (defun ende-tool-store-store-result
-    (execution-id provider-call-id content &optional filename publications)
+    (execution-id provider-call-id content &optional filename publications owner time status)
   "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME.
-Optional PUBLICATIONS are host metadata, not part of the model's content."
+PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (stringp provider-call-id) (not (string-empty-p provider-call-id)))
     (error "Malformed tool result for execution %s" execution-id))
@@ -397,7 +407,65 @@ Optional PUBLICATIONS are host metadata, not part of the model's content."
    (apply #'ende-tool-store--encode-payload
           "provider_call_id" provider-call-id "content" (ende-tool-store--pack-result content)
           (when publications (list "artifacts" publications)))
-   filename))
+   filename
+   (lambda (db)
+     (when-let* ((row (car (sqlite-select
+                            db (concat "SELECT json_extract(payload,'$.tool_name'),length(json_extract(payload,'$.arguments')),"
+                                       "substr(json_extract(payload,'$.arguments'),1,96) FROM tool_payloads "
+                                       "WHERE execution_id=? AND kind='request' AND json_extract(payload,'$.provider_call_id')=?")
+                            (vector execution-id provider-call-id)))))
+       (append (list :tool (car row) :arguments_chars (cadr row) :subject (nth 2 row)
+                     :owner owner :time (or time (ende-transcript-utc-now))
+                     :status (symbol-name (or status (ende-transcript-result-status content))))
+               (if (stringp content)
+                   (list :result_chars (length content)
+                         :samples (ende-tool-store-samples (length content) (lambda (i n) (substring content i (+ i n)))))
+                 (let ((part (car content)))
+                   (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data))))))))))
+
+(defun ende-tool-store-history-window (id field start count &optional filename)
+  "Read COUNT characters at START in ID's text FIELD in FILENAME.
+The caller must select ID first.  Never unpack native items or image data."
+  (pcase-let ((`(,kind ,path) (pcase-exhaustive field
+                                ("arguments" '("request" "$.arguments")) ("result" '("result" "$.content")))))
+    (ende-tool-store--call-with-database
+     nil (lambda (db)
+           (caar (sqlite-select db (concat "SELECT substr(json_extract(payload,?),?,?) FROM tool_payloads "
+                                           "WHERE execution_id=? AND kind=? AND json_type(payload,?)='text'")
+                                (vector path (1+ start) count id kind path)))) filename)))
+
+(defun ende-tool-store--legacy-header (db id filename)
+  "Build a bounded undated header for the selected legacy ID in DB at FILENAME."
+  (when-let* ((row (car (sqlite-select
+                         db (concat "WITH pair AS (SELECT json_extract(q.payload,'$.arguments') a,json_extract(q.payload,'$.tool_name') tool,"
+                                    "json_extract(r.payload,'$.content') c,json_type(r.payload,'$.content') type FROM tool_payloads q "
+                                    "JOIN tool_payloads r USING(execution_id) WHERE q.execution_id=? AND q.kind='request' AND r.kind='result' "
+                                    "AND json_extract(q.payload,'$.provider_call_id')=json_extract(r.payload,'$.provider_call_id')) "
+                                    "SELECT tool,length(a),substr(a,1,96),CASE WHEN type='text' THEN length(c) END,"
+                                    "CASE WHEN type='text' AND json_valid(c) THEN json_type(c,'$.ok') END,"
+                                    "CASE WHEN type='object' THEN json_extract(c,'$.media_type') END,"
+                                    "CASE WHEN type='object' THEN length(json_extract(c,'$.data'))/4*3 - "
+                                    "(length(json_extract(c,'$.data'))-length(rtrim(json_extract(c,'$.data'),'='))) END FROM pair")
+                         (vector id)))))
+    (pcase-let ((`(,tool ,args ,hint ,size ,ok ,media ,bytes) row))
+      (when (and (stringp tool) (natnump args) (or (natnump size) (and media (natnump bytes))))
+        (append (list :tool tool :arguments_chars args :subject hint :time nil
+                      :status (cond ((or media (equal ok "true")) "succeeded") ((equal ok "false") "failed") (t "returned")))
+                (if media (list :media_type media :bytes bytes)
+                  (list :result_chars size :samples (ende-tool-store-samples
+                                                     size (lambda (i n) (ende-tool-store-history-window id "result" i n filename))))))))))
+
+(defun ende-tool-store-history-header (id &optional filename)
+  "Read only the small completion header for selected ID from FILENAME.
+Old stores have no index or timestamps.  Never create or upgrade them on read."
+  (ende-tool-store-call-with-replay
+   (lambda ()
+     (ende-tool-store--call-with-database
+      nil (lambda (db)
+            (if-let* ((_ (sqlite-select db "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_headers'"))
+                      (header (caar (sqlite-select db "SELECT header FROM tool_headers WHERE execution_id=?" (vector id)))))
+                (json-parse-string header :object-type 'plist :null-object nil)
+              (ende-tool-store--legacy-header db id filename))) filename)) filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)
   "Load and validate EXECUTION-ID from FILENAME as a semantic execution plist.
