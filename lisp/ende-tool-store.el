@@ -115,7 +115,12 @@
      database (format "PRAGMA user_version = %d" ende-tool-store--schema-version)))
   (sqlite-execute database "DROP TABLE IF EXISTS assistant_protocol")
   (sqlite-execute database
-                  "CREATE TABLE IF NOT EXISTS protocol_items (id TEXT PRIMARY KEY, provider TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL)"))
+                  "CREATE TABLE IF NOT EXISTS protocol_items (id TEXT PRIMARY KEY, provider TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL)")
+  (sqlite-execute database
+                  "CREATE TABLE IF NOT EXISTS chat_turns (request TEXT PRIMARY KEY, question TEXT NOT NULL, frontier INTEGER NOT NULL)")
+  (sqlite-execute database
+                  (concat "CREATE TABLE IF NOT EXISTS chat_events (request TEXT NOT NULL, seq INTEGER NOT NULL, "
+                          "kind TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(request, seq))")))
 
 (defun ende-tool-store--open (filename create)
   "Open FILENAME for queries.  CREATE allows writing and initializing it."
@@ -185,6 +190,67 @@ FILENAME defaults to the current buffer's effective store."
             (unwind-protect
                 (sqlite-close database)
               (ende-file-protect-sqlite filename))))))))
+
+(defun ende-tool-store--event-digest (request question seq kind payload)
+  "Fingerprint the identity and content of one immutable chat event."
+  (secure-hash 'sha256 (encode-coding-string (json-serialize (vector request question seq kind payload)) 'utf-8)))
+
+(defun ende-tool-store--turn-frontier (db request question)
+  "Return the committed event count for REQUEST belonging to QUESTION in DB."
+  (pcase (car (sqlite-select db "SELECT question, frontier FROM chat_turns WHERE request = ?" (vector request)))
+    (`(,owner ,frontier)
+     (unless (and (equal owner question) (natnump frontier)) (error "Mismatched chat archive: %s" request))
+     frontier)
+    (_ (error "Missing chat archive: %s" request))))
+
+(defun ende-tool-store-append-events (request question after events &optional filename)
+  "Commit ordered (KIND PAYLOAD) string pairs for REQUEST and QUESTION.
+AFTER is the number of preceding events.  An identical retry is harmless;
+a conflict or a gap rejects the whole batch.  Return the new batch end."
+  (unless (and (stringp request) (not (string-empty-p request)) (stringp question) (not (string-empty-p question))
+               (natnump after) (consp events))
+    (error "Invalid chat archive batch"))
+  (ende-tool-store--call-with-database
+   t (lambda (db)
+       (with-sqlite-transaction db
+         (sqlite-execute db "INSERT OR IGNORE INTO chat_turns VALUES (?, ?, 0)" (vector request question))
+         (let ((frontier (ende-tool-store--turn-frontier db request question)) (seq after))
+           (when (> after frontier) (error "Gap in chat archive %s" request))
+           (pcase-dolist (`(,kind ,payload) events)
+             (unless (and (stringp kind) (stringp payload)) (error "Invalid chat archive event"))
+             (cl-incf seq)
+             (let ((digest (ende-tool-store--event-digest request question seq kind payload)))
+               (if (> seq frontier)
+                   (sqlite-execute db "INSERT INTO chat_events VALUES (?, ?, ?, ?, ?)"
+                                   (vector request seq kind payload digest))
+                 (unless (equal (car (sqlite-select db "SELECT kind, payload, digest FROM chat_events WHERE request = ? AND seq = ?"
+                                                    (vector request seq)))
+                                (list kind payload digest))
+                   (error "Conflicting chat archive event %s/%d" request seq)))))
+           (when (> seq frontier)
+             (sqlite-execute db "UPDATE chat_turns SET frontier = ? WHERE request = ?" (vector seq request)))))
+       (+ after (length events))) filename))
+
+(defun ende-tool-store-read-events (request question end &optional filename)
+  "Read and verify REQUEST's ordered (KIND PAYLOAD) events through END.
+END is a durable witness to the expected prefix, not a hint.  Missing or
+damaged history is an error; a missing database is never created on replay."
+  (unless (and (integerp end) (> end 0)) (error "Invalid chat archive frontier: %S" end))
+  (or (ende-tool-store--call-with-database
+       nil (lambda (db)
+             (when (< (ende-tool-store--turn-frontier db request question) end)
+               (error "Truncated chat archive %s" request))
+             (let ((seq 0) events)
+               (pcase-dolist (`(,index ,kind ,payload ,digest)
+                              (sqlite-select db "SELECT seq, kind, payload, digest FROM chat_events WHERE request = ? AND seq <= ? ORDER BY seq"
+                                             (vector request end)))
+                 (unless (and (= index (cl-incf seq))
+                              (equal digest (ende-tool-store--event-digest request question seq kind payload)))
+                   (error "Corrupt chat archive event %s/%d" request index))
+                 (push (list kind payload) events))
+               (unless (= seq end) (error "Missing chat archive events for %s" request))
+               (nreverse events))) filename)
+      (error "Missing chat archive: %s" request)))
 
 (defun ende-tool-store-put (execution-id kind payload &optional filename)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME."
