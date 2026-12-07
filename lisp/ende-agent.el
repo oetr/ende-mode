@@ -749,12 +749,8 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
 (defun ende-agent--work-capabilities (job messages fenced)
   "Present JOB's current FENCED availability without rewriting stored MESSAGES.
 Keep an updated snapshot beside its source so later exchanges share the prefix."
-  (let* ((current (ende-content-capabilities
-                   (ende-chat-config-capabilities (ende-agent--capability-environment job) (ende-job-parent job) fenced)))
-         (last (cl-position-if #'ende-content-capabilities-p messages :from-end t)))
-    (if (and last (equal current (nth last messages))) messages
-      (let ((at (1+ (or last (cl-position-if #'ende-content-user-task-p messages) -1))))
-        (append (seq-take messages at) (list current) (nthcdr at messages))))))
+  (ende-content-present-capabilities
+   messages (ende-chat-config-capabilities (ende-agent--capability-environment job) (ende-job-parent job) fenced)))
 
 (defun ende-agent--send-work
     (job messages configuration callbacks rounds base-messages)

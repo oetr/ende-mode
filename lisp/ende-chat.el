@@ -2935,11 +2935,8 @@ an empty conversation."
   "Return an authoritative snapshot when MESSAGES cannot supply ENVIRONMENT.
 For TASK in DOCUMENT, also record it if a later, unselected capability
 reference would obscure the inherited source at the reply destination."
-  (let ((text (ende-chat-config-capabilities
-               environment nil
-               (and task (ende-tools-history-configured-p (plist-get environment :access-policy))
-                    (cl-some (lambda (node) (ende-chat--selected-fence-id document node))
-                             (ende-chat--history-nodes document task nil)))))
+  ;; Inheritable snapshots cannot advertise transient tools after a fence is undone.
+  (let ((text (ende-chat-config-capabilities environment))
         (previous (cl-find-if #'ende-content-capabilities-p messages :from-end t)))
     (unless (and (equal text (and previous (ende-content-body previous)))
                  (or (not task)
@@ -3007,8 +3004,14 @@ reference would obscure the inherited source at the reply destination."
     (if owner messages
       (let* ((environment (ende-chat--environment document headline))
              (snapshot (ende-chat--capability-update messages environment document headline))
-             (skills (ende-chat--preview-skills document headline (plist-get environment :access-policy))))
-        (append messages (delq nil (list snapshot skills)))))))
+             (policy (plist-get environment :access-policy))
+             (skills (ende-chat--preview-skills document headline policy))
+             (input (append messages (delq nil (list snapshot skills)))))
+        (if (and headline (ende-tools-history-configured-p policy)
+                 (cl-some (lambda (node) (ende-chat--selected-fence-id document node))
+                          (ende-chat--history-nodes document headline nil)))
+            (ende-content-present-capabilities input (ende-chat-config-capabilities environment nil t))
+          input)))))
 
 ;;;###autoload
 (defun ende-inspect-context-at-point ()

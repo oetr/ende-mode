@@ -28,6 +28,7 @@
 
 ;;; Code:
 (require 'cl-lib)
+(require 'seq)
 (require 'subr-x)
 (require 'ende-artifact)
 (require 'ende-protocol)
@@ -48,6 +49,15 @@
 (defun ende-content-capabilities (text)
   "Return a host-typed capability snapshot containing TEXT."
   (list :role "system" :host-kind 'capabilities :content text))
+
+(defun ende-content-present-capabilities (messages text)
+  "Present current capability TEXT beside its source in MESSAGES.
+Do not persist request-specific availability or mutate the replayable input."
+  (let* ((current (ende-content-capabilities text))
+         (last (cl-position-if #'ende-content-capabilities-p messages :from-end t)))
+    (if (and last (equal current (nth last messages))) messages
+      (let ((at (1+ (or last (cl-position-if #'ende-content-user-task-p messages) -1))))
+        (append (seq-take messages at) (list current) (nthcdr at messages))))))
 
 (defun ende-content-skills (text)
   "Return captured project skill TEXT as user-level context, not a user task."

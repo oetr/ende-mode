@@ -403,8 +403,9 @@
             (ende-test--complete-call sent)
             (let* ((next (ende-test--wait-for (lambda () (nth 4 ende-test--calls))))
                    (defs (ende-test--tool-definition-names (plist-get (plist-get next :options) :tool-definitions)))
-                   (cap (cl-find-if #'ende-content-capabilities-p (plist-get next :messages) :from-end t)))
-              (should-not (member "list_history" defs)) (should-not (string-search "list_history" (ende-content-body cap)))
+                   (caps (cl-remove-if-not #'ende-content-capabilities-p (plist-get next :messages))))
+              (should-not (member "list_history" defs)) (should caps)
+              (should-not (cl-some (lambda (cap) (string-search "list_history" (ende-content-body cap))) caps))
               (ende-test--complete-call next) (should (eq (ende-job-state job) 'completed)))))
         (with-temp-buffer
           (org-mode) (insert roadmap "* Separate root\n** Independent task\nContinue\n") (ende-test--chat-goto "** Independent task")
