@@ -864,13 +864,15 @@ exists.  Visiting-buffer state is retained only as separate metadata."
                        (ende-tools--file-identity (file-attributes path)))
           (error "source changed while reading: %s" path))))))
 
-(defun ende-tools--with-disk-source (source function)
-  "Call FUNCTION with file attributes in a complete browsing-text buffer."
+(defun ende-tools--with-disk-source (source function &optional skip-nul)
+  "Call FUNCTION with file attributes in a complete browsing-text buffer.
+With SKIP-NUL, return :skipped without calling FUNCTION on text with a NUL."
   (ende-tools--with-disk-file
    source (lambda (path attributes)
             (ende-browse-with-file-buffer (coding path)
-              (ende-browse-insert-file path (file-attribute-size attributes) coding)
-              (funcall function attributes)))))
+              (if (ende-browse-insert-file path (file-attribute-size attributes) coding skip-nul)
+                  (funcall function attributes)
+                :skipped)))))
 
 (defun ende-tools--source-digest ()
   "Return a SHA-256 digest of the complete current source buffer."
@@ -1403,7 +1405,8 @@ line counting uses the bounded browsing decoder with the host's CODING."
 (defun ende-tools--map-matching-lines (source regexp visit)
   "Call VISIT once per distinct matching line of disk SOURCE.
 Pass the checked capture attributes, line number, line bounds and first
-match bounds.  A nil return stops scanning; return non-nil if exhausted."
+match bounds.  A nil return stops scanning.  Return non-nil if exhausted
+or if a nonliteral search skips SOURCE because of a decoded NUL."
   (ende-tools--with-disk-source
    source (lambda (attributes)
             (goto-char (point-min))
@@ -1417,7 +1420,8 @@ match bounds.  A nil return stops scanning; return non-nil if exhausted."
                   (setq previous bol more (funcall visit attributes line bol eol start end))
                   ;; Never rewind a multiline match or revisit its starting line.
                   (unless done (goto-char (max (1+ eol) end)))))
-              (or done more)))))
+              (or done more)))
+   (not (plist-get ende-tools--project-context :literal))))
 
 (defun ende-tools--search-record (line bol eol start end before after bytes)
   "Describe the first match START..END on LINE within BYTES.
@@ -3432,7 +3436,7 @@ process-group cancellation function with the active Ende job."
 
 (ende-tool-register
  'search_project
- "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE), skipping compressed or other handler-managed content. Each matching start line appears once. Pass line as read_file's start_line, char_offset, and the file's source_version as expected_version. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
+ "Search authorized files on disk by query, patterns, or Emacs regexp (not PCRE), skipping compressed or other handler-managed content. Skip files containing a decoded NUL unless glob is an exact relative filename. Each matching start line appears once. Pass line as read_file's start_line, char_offset, and the file's source_version as expected_version. A partial_line snippet starts at snippet_offset; context_truncated means requested context was omitted. Multiline matches belong to their starting line."
  #'ende-tools--search-project-parameters
  #'ende-tools--search-project-async
  '(:async t))

@@ -425,7 +425,8 @@ universal newlines rather than allowing a later block to change the rule."
                 block (and (funcall visit text) (not (cdr block)) (funcall next))))))))
 
 (defun ende-browse--map-text (path size hint visit)
-  "Decode checked PATH (SIZE bytes) with HINT, passing chunks to VISIT until nil."
+  "Decode checked PATH (SIZE bytes) with HINT, passing chunks to VISIT until nil.
+Return non-nil if VISIT accepted every chunk."
   (let* ((next (ende-browse--block-reader path size)) (block (funcall next))
          (sample (ende-browse--sample-coding (car block) (cdr block) hint))
          (coding (or (coding-system-change-eol-conversion sample 0)
@@ -444,7 +445,9 @@ universal newlines rather than allowing a later block to change the rule."
          (setq text (string-replace "\r\n" "\n" text)))
        (when (memq eol '(2 universal)) (setq text (string-replace "\r" "\n" text)))
        (setq more (funcall visit text))))
-    (when (and more pending) (funcall visit (if (eq eol 'universal) "\n" "\r")))))
+    (if (and more pending)
+        (funcall visit (if (eq eol 'universal) "\n" "\r"))
+      more)))
 
 (defun ende-browse-insert-window (path size coding line offset chars &optional lines)
   "Insert up to CHARS plus one lookahead from checked PATH, using CODING.
@@ -481,11 +484,18 @@ When LINES is given, stop after that many lines plus one character."
       (unless (zerop remaining-offset) (error "char_offset %d is beyond the end of line %d" offset line))
       (goto-char (point-min)))))
 
-(defun ende-browse-insert-file (path size coding)
-  "Insert the complete browsing text of checked PATH of SIZE bytes with CODING.
+(defun ende-browse-insert-file (path size coding &optional stop-at-nul)
+  "Insert browsing text of checked PATH of SIZE bytes with CODING.
+With STOP-AT-NUL, stop before inserting a chunk containing a decoded NUL.
+Return non-nil if the complete text was inserted.
 Whole-file Emacs autodetection can revise a coding or EOL decision based
 on later bytes.  Positions must use the same decoding as an early window."
-  (ende-browse--map-text path size coding (lambda (text) (insert (ende-browse-unicode-text text)) t)))
+  (ende-browse--map-text
+   path size coding
+   (lambda (text)
+     (unless (and stop-at-nul (string-search "\0" text))
+       (insert (ende-browse-unicode-text text))
+       t))))
 
 (defun ende-browse-count-lines (path size coding)
   "Count content lines in plain PATH of byte SIZE using browsing hint CODING.
