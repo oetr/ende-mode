@@ -124,6 +124,10 @@ assistant role of its enclosing section."
 (defconst ende-chat-work-property "ENDE_CHAT_WORK"
   "Org property marking a generated, protocol-transparent work container.")
 
+(defconst ende-chat-archive-property "ENDE_CHAT_ARCHIVE"
+  "Number of ordered archive events witnessed by this reply.")
+(defconst ende-chat-archive-capabilities-property "ENDE_CHAT_ARCHIVE_CAPABILITIES")
+
 (defconst ende-chat--compact-instructions-title "User: Context Fence Instructions"
   "Title given to untitled, nonempty compaction instructions.")
 
@@ -235,6 +239,8 @@ assistant role of its enclosing section."
         (cons ende-org-duration-property :duration-ms)
         (cons ende-chat-reply-reference-property :reply-reference)
         (cons ende-chat-work-property :work)
+        (cons ende-chat-archive-property :archive)
+        (cons ende-chat-archive-capabilities-property :archive-capabilities)
         (cons ende-chat-tool-execution-id-property :tool-execution-id)
         (cons ende-chat-tool-name-property :tool-name)
         (cons ende-chat-tool-kind-property :tool-kind)
@@ -273,6 +279,7 @@ assistant role of its enclosing section."
 
 (defvar ende-chat--expired-history-in-request nil)
 (defvar ende-chat--reading-reply-reference nil)
+(defvar ende-chat--strict-archive nil)
 (defvar ende-chat--capability-origin nil
   "Optional cell for the last capability reference read from selected history.")
 
@@ -955,6 +962,9 @@ Otherwise OMIT-P prunes subtrees before applying fences."
              (when (and selected local-role)
                (flush))
              (cond
+              ((and selected (ende-chat--property document headline :archive))
+               (flush)
+               (setq messages (append (reverse (ende-chat--archived-messages document headline)) messages)))
               ((and selected (not ende-chat--reading-reply-reference)
                     (ende-chat--referenced-reply-p
                      document headline (lambda (work) (memq work selected-work))))
@@ -1583,8 +1593,11 @@ Decoded text is never sent back to artifact discovery."
   "Return HEADLINE's (ITEM REQUEST RESPONSE FILE) reference or `disabled'."
   (when-let* ((id (ende-chat--property document headline :reasoning-id)))
     (if ende-chat-replay-opaque-reasoning
-        (list id (ende-chat--property document headline :request-id)
-              (ende-chat--property document headline :response-id) (ende-tool-store--filename))
+        (let ((ref (list id (ende-chat--property document headline :request-id)
+                         (ende-chat--property document headline :response-id) (ende-tool-store--filename))))
+          (when (and ende-chat--strict-archive (not (apply #'ende-tool-store-load-reasoning ref)))
+            (error "Missing archived reasoning item %s" id))
+          ref)
       'disabled)))
 
 (defun ende-chat--protocol-assistant-message
@@ -1623,7 +1636,8 @@ edited role boundary does not own a second copy of its native reasoning."
       (if-let* ((item (ende-tool-store-load-opaque item-id provider kind)))
           (list :role "assistant" :protocol-opaque item
                 :protocol-provider provider :protocol-item-kind kind)
-        (setq ende-chat--expired-history-in-request t)
+        (if ende-chat--strict-archive (error "Missing archived protocol item %s" item-id)
+          (setq ende-chat--expired-history-in-request t))
         nil))))
 
 (defun ende-chat--protocol-tool-result-message (execution)
@@ -1678,7 +1692,8 @@ edited role boundary does not own a second copy of its native reasoning."
                 (if (and (plist-get execution :request-present-p)
                          (plist-get execution :result-present-p))
                     (puthash execution-id execution executions)
-                  (setq ende-chat--expired-history-in-request t)))))))))
+                  (if ende-chat--strict-archive (error "Missing archived tool execution %s" execution-id)
+                    (setq ende-chat--expired-history-in-request t))))))))))
     (setq response-id nil)
     (dolist (child children)
       (when (ende-chat--eligible-p document child)
@@ -1740,6 +1755,119 @@ edited role boundary does not own a second copy of its native reasoning."
 (defun ende-chat--context-equal-p (left right)
   "Compare canonical message trees, including native JSON objects."
   (ende-protocol-json-equal-p left right))
+
+(defun ende-chat--archive-groups (request question frontier)
+  "Read REQUEST's event batches through FRONTIER for QUESTION.
+Return Work segments and their original fence or reply.  The Work text in
+each event is the canonical presentation of that single protocol boundary;
+execution payloads and native items remain references into the same store."
+  (let (groups work reasoning reply work-id (start 1))
+    (cl-labels ((finish (event)
+                  (let ((level (plist-get event :level)))
+                    (push (list :body (concat
+                                       (when work
+                                         (concat (ende-chat--work-text
+                                                  level question request
+                                                  (ende-chat--response-property
+                                                   ende-chat-id-property (or work-id (format "%s-work-%d" request start))))
+                                                 (apply #'concat (nreverse work)))) reasoning)
+                                :reply reply :fence (plist-get event :fence) :before-task (plist-get event :beforeTask)
+                                :fence-text (plist-get event :fenceText) :level level)
+                          groups))
+                  (setq work nil reasoning nil reply nil work-id nil start (1+ (plist-get event :index)))))
+      (let (last)
+        (pcase-dolist (`(,kind ,payload) (ende-tool-store-read-events request question frontier))
+          (let ((event (json-parse-string payload :object-type 'plist :null-object nil :false-object nil)))
+            (unless (and (natnump (plist-get event :index)) (> (plist-get event :index) 0)
+                         (natnump (plist-get event :level)) (> (plist-get event :level) 0)
+                         (member kind '("response" "tool-result" "summary" "progress" "skills" "capabilities"
+                                        "context-fence" "section")))
+              (error "Malformed chat archive event for %s" request))
+            (when-let* ((part (plist-get event :work))) (push part work))
+            (when-let* ((id (plist-get event :workId))) (setq work-id id))
+            (when-let* ((part (plist-get event :reasoning))) (setq reasoning part))
+            (when-let* ((part (plist-get event :reply)))
+              (when reply (error "Duplicate final reply in archive %s" request))
+              (setq reply part))
+            (when (equal kind "context-fence") (finish event))
+            (setq last event)))
+        (finish (list :index (plist-get last :index) :level (plist-get last :level)))))
+    (nreverse groups)))
+
+(defun ende-chat--archive-count (document reply)
+  "Validate REPLY's archive witness and return its event count."
+  (let ((count (ende-chat--property document reply :archive))
+        (request (ende-chat--property document reply :request-id)))
+    (unless (and count (string-match-p "\\`[1-9][0-9]*\\'" count)
+                 request (ende-chat--property document reply :reply-to)
+                 (equal (list reply) (ende-chat--request-final-replies document request))
+                 (not (ende-chat--request-work-sections document request)))
+      (error "Malformed or ambiguous archived reply: %s" request))
+    (string-to-number count)))
+
+(defmacro ende-chat--with-context-from (buffer &rest body)
+  "Run BODY with BUFFER's effective choices for serializing chat history."
+  (declare (indent 1) (debug (form body)))
+  (let ((source (make-symbol "source")))
+    `(let* ((,source ,buffer)
+            (ende-chat-context-policy (buffer-local-value 'ende-chat-context-policy ,source))
+            (ende-chat-include-reasoning (buffer-local-value 'ende-chat-include-reasoning ,source))
+            (ende-chat-replay-opaque-reasoning (buffer-local-value 'ende-chat-replay-opaque-reasoning ,source)))
+       ,@body)))
+
+(defun ende-chat--archive-move-body (text old new)
+  "Move canonical Work TEXT from OLD to NEW heading level for a private read."
+  (if (or (= old new) (string-empty-p text)) text
+    (with-temp-buffer
+      (delay-mode-hooks (org-mode))
+      (insert text)
+      (let ((shift (- new old)))
+        (dolist (node (reverse (org-element-map (org-element-parse-buffer 'headline) 'headline #'identity)))
+          (goto-char (org-element-begin node))
+          (when-let* ((value (org-entry-get nil ende-chat-content-headline-shift-property)))
+            (org-entry-put nil ende-chat-content-headline-shift-property (number-to-string (+ shift (string-to-number value)))))
+          (looking-at "\\*+")
+          (replace-match (make-string (+ shift (org-element-property :level node)) ?*) t t)))
+      (buffer-string))))
+
+(defun ende-chat--archived-messages (document reply)
+  "Replay only the selected archived REPLY at its current outline position.
+Read the visible reply, not the original archived text, through the same
+Org reader as an expanded turn (including a native item after the reply)."
+  (let* ((request (ende-chat--property document reply :request-id))
+         (groups (ende-chat--archive-groups request (ende-chat--property document reply :reply-to)
+                                            (ende-chat--archive-count document reply)))
+         (level (org-element-property :level reply))
+         (source (current-buffer)) (store (ende-tool-store--filename))
+         (file buffer-file-name) (directory default-directory)
+         (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply)))
+         (origin (and ende-chat--capability-origin (list nil))) parts)
+    (dolist (group groups)
+      (push (ende-chat--archive-move-body (plist-get group :body) (plist-get group :level) level) parts)
+      (when-let* ((id (plist-get group :fence))
+                  ((not (plist-get group :before-task)))
+                  (fence (ende-chat--find-by-property document :id id))
+                  ((and (ende-chat--context-fence-p document fence)
+                        (eq (ende-chat--parent document reply) (ende-chat--parent document fence))
+                        (< (org-element-begin fence) (org-element-begin reply)))))
+        (setq parts nil)))
+    (prog1
+        (with-temp-buffer
+          (ende-chat--projection-org-mode source)
+          (setq-local ende-tool-store--local-file store)
+          (let ((buffer-file-name file) (default-directory directory)
+                (ende-chat--strict-archive t) (ende-chat--capability-origin origin))
+            (ende-chat--with-context-from source
+              (insert "* Archive\n")
+              (let ((start (point)))
+                (dolist (part (nreverse parts)) (insert part))
+                (let ((position (point)))
+                  (insert visible)
+                  (goto-char position)
+                  (org-entry-delete nil ende-chat-archive-property))
+                (let ((doc (ende-chat--build-document)))
+                  (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))
+      (when (car origin) (setcar ende-chat--capability-origin reply)))))
 
 (defun ende-chat--context-source (document fence property value &optional following)
   "Resolve one in-scope PROPERTY VALUE preceding FENCE.
@@ -1905,16 +2033,6 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
   "Add JOB's original source metadata once to canonical MESSAGES."
   (ende-content-prepend-source-metadata
    messages (plist-get (ende-job-instruction job) :context-source-metadata)))
-
-(defmacro ende-chat--with-context-from (buffer &rest body)
-  "Run BODY with BUFFER's effective choices for serializing chat history."
-  (declare (indent 1) (debug (form body)))
-  (let ((source (make-symbol "source")))
-    `(let* ((,source ,buffer)
-            (ende-chat-context-policy (buffer-local-value 'ende-chat-context-policy ,source))
-            (ende-chat-include-reasoning (buffer-local-value 'ende-chat-include-reasoning ,source))
-            (ende-chat-replay-opaque-reasoning (buffer-local-value 'ende-chat-replay-opaque-reasoning ,source)))
-       ,@body)))
 
 (defconst ende-chat--external-identity-regexp
   (concat "^[ \t]*:" (regexp-opt (list ende-chat-id-property ende-chat-request-id-property

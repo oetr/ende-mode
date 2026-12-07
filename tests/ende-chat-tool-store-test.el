@@ -52,6 +52,39 @@
        t (lambda (db) (sqlite-execute db "UPDATE chat_events SET payload = 'wrong' WHERE seq = 2")) file)
       (should-error (ende-tool-store-read-events "r" "q" 3 file)))))
 
+(ert-deftest ende-test/chat-archive-replays-only-selected-edited-turns-in-outline-order ()
+  (ende-test--with-project (root)
+    (with-temp-buffer
+      (org-mode)
+      (setq-local ende-tool-store--local-file (expand-file-name "events.sqlite" root))
+      (insert "* Topic\n** Task\n:PROPERTIES:\n:ENDE_CHAT_ID: q\n:END:\n")
+      (dolist (request '("second" "first" "hidden"))
+        (let* ((reply (ende-chat--assistant-text 2 "q" request ":ENDE_CHAT_RESPONSE_ID: 1\n"
+                                                 (list :content (concat "original " request))))
+               (opaque (ende-protocol-json-read-string "{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}"))
+               (item (ende-tool-store-save-opaque "openai-responses" "opaque-reasoning" opaque))
+               (work (concat "*** Agent: Reply reference\n:PROPERTIES:\n:ENDE_CHAT_REPLY_REFERENCE: t\n"
+                             ":ENDE_CHAT_RESPONSE_ID: 1\n:ENDE_CHAT_REQUEST_ID: " request "\n:END:\n\n"
+                             (ende-chat--opaque-protocol-text
+                              3 request (list :provider "openai-responses" :kind "opaque-reasoning" :item-id item)
+                              ":ENDE_CHAT_RESPONSE_ID: 1\n"))))
+          (unless (equal request "hidden")
+            (ende-tool-store-append-events request "q" 0
+                                           (list (list "response" (json-serialize (list :level 2 :index 1 :work work :reply reply))))))
+          (insert (ende-chat--annotate-transcript-section
+                   (string-replace "original" "edited" reply)
+                   (concat ":ENDE_CHAT_ARCHIVE: 1\n" (when (equal request "hidden") ":ENDE_VISIBILITY: hidden\n"))))))
+      (insert "** Follow-up\n")
+      (ende-test--chat-goto "** Follow-up")
+      (let ((before (buffer-string)) (events (ende-chat-context-at-point)))
+        (should (equal (cl-loop for message in events when (equal (ende-content-role message) "assistant")
+                                collect (if (plist-get message :protocol-opaque) 'opaque (ende-content-body message)))
+                       '("edited second" opaque "edited first" opaque)))
+        (should (equal before (buffer-string))))
+      (goto-char (point-min)) (search-forward ":ENDE_VISIBILITY: hidden") (replace-match ":ENDE_VISIBILITY: normal")
+      (ende-test--chat-goto "** Follow-up")
+      (should-error (ende-chat-context-at-point)))))
+
 (ert-deftest ende-test/chat-capabilities-follow-context-and-policy-changes ()
   (ende-test--reset)
   (let* ((directory (make-temp-file "ende-chat-capabilities-" t))
