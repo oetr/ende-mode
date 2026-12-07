@@ -2820,31 +2820,31 @@ reference would obscure the inherited source at the reply destination."
 (define-key ende-chat-archive-mode-map (kbd "r") #'ende-chat-inspect-tool-at-point)
 (define-key ende-chat-archive-mode-map (kbd "q") #'quit-window)
 
+(defun ende-chat--archive-view (name groups store directory)
+  "Fill read-only buffer NAME with original GROUPS and their local STORE."
+  (with-current-buffer (get-buffer-create name)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (dolist (group groups) (insert (ende-chat--archive-original group)))
+      (ende-chat-archive-mode)
+      (setq-local ende-tool-store--local-file store default-directory directory)
+      (goto-char (point-min))
+      (set-buffer-modified-p nil))
+    (current-buffer)))
+
 ;;;###autoload
 (defun ende-chat-inspect-turn-at-point ()
   "Open the original archived turn for the editable reply at point.
 The read-only Org view uses the same tool references as expanded Work."
   (interactive)
   (let* ((document (ende-chat--build-document))
-         (reply (ende-chat--generated-section-owner document (ende-chat--headline-at-point document)))
-         (store (ende-tool-store--filename)) (directory default-directory))
+         (reply (ende-chat--generated-section-owner document (ende-chat--headline-at-point document))))
     (unless (and reply (ende-chat--property document reply :archive))
       (user-error "Point is not in an archived reply"))
     (let ((groups (ende-chat--archive-groups (ende-chat--property document reply :request-id)
                                              (ende-chat--property document reply :reply-to)
-                                             (ende-chat--archive-count document reply)))
-          (buffer (get-buffer-create "*ende archived turn*")))
-      (with-current-buffer buffer
-        (let ((inhibit-read-only t))
-          (erase-buffer)
-          (dolist (group groups)
-            (insert (ende-chat--archive-original group)))
-          (ende-chat-archive-mode)
-          (setq-local ende-tool-store--local-file store default-directory directory)
-          (goto-char (point-min))
-          (set-buffer-modified-p nil)))
-      (pop-to-buffer buffer)
-      buffer)))
+                                             (ende-chat--archive-count document reply))))
+      (pop-to-buffer (ende-chat--archive-view "*ende archived turn*" groups (ende-tool-store--filename) default-directory)))))
 
 ;;;###autoload
 (defun ende-chat-inspect-tool-at-point ()
@@ -3450,28 +3450,27 @@ Advance the in-memory list cursor only after its complete batch commits."
       (directory-files directory t "^[^.].*\\.org\\'"))))
 
 (defun ende-chat--read-recovery-file (file)
-  "Read recovery FILE and return its metadata and transcript."
+  "Read recovery FILE, returning (METADATA PUBLIC-TRANSCRIPT [ARCHIVE-GROUPS])."
   (with-temp-buffer
     (insert-file-contents file)
     (goto-char (point-min))
-    (let ((metadata
-           (when (looking-at "# ENDE_CHAT_RECOVERY: ")
-             (let ((start (match-end 0)))
-               (end-of-line)
-               (prog1 (read (buffer-substring start (point)))
-                 (forward-line 1)))))
-          (transcript nil))
-      (setq transcript
-            (if (not (plist-get metadata :reply-only)) (buffer-substring-no-properties (point) (point-max))
-              (let* ((ende-tool-store--local-file (plist-get metadata :tool-store-file))
-                     (count (plist-get metadata :archive-count))
-                     (groups (ende-chat--archive-groups (plist-get metadata :request-id)
-                                                        (plist-get metadata :question-id) count))
-                     (reply (plist-get (car (last groups)) :reply)))
-                (concat (mapconcat (lambda (group) (or (plist-get group :fence-text) "")) groups "")
-                        (when reply
-                          (ende-chat--archive-reply reply count (plist-get metadata :archive-capabilities)))))))
-      (list metadata transcript))))
+    (let ((metadata (when (looking-at "# ENDE_CHAT_RECOVERY: ")
+                      (let ((start (match-end 0)))
+                        (end-of-line)
+                        (prog1 (read (buffer-substring start (point))) (forward-line 1))))))
+      (if (not (plist-get metadata :reply-only))
+          (list metadata (buffer-substring-no-properties (point) (point-max)))
+        (let ((ende-tool-store--local-file (plist-get metadata :tool-store-file))
+              (count (plist-get metadata :archive-count)))
+          (unless (and (stringp ende-tool-store--local-file) (file-name-absolute-p ende-tool-store--local-file)
+                       (not (file-remote-p ende-tool-store--local-file)))
+            (error "Missing or invalid local tool store in chat recovery pointer: %s" file))
+          (let* ((groups (ende-chat--archive-groups (plist-get metadata :request-id) (plist-get metadata :question-id) count))
+                 (reply (plist-get (car (last groups)) :reply)))
+            (list metadata
+                  (concat (mapconcat (lambda (group) (or (plist-get group :fence-text) "")) groups "")
+                          (when reply (ende-chat--archive-reply reply count (plist-get metadata :archive-capabilities))))
+                  groups)))))))
 
 (defun ende-chat--recovery-inspection-buffer (request-id transcript)
   "Display TRANSCRIPT in a read-only Org buffer named for REQUEST-ID."
@@ -3554,7 +3553,11 @@ Advance the in-memory list cursor only after its complete batch commits."
         (progn
           (delete-file file)
           (message "ende: recovered interrupted work for %s" request-id))
-      (ende-chat--recovery-inspection-buffer request-id transcript))))
+      (if (not (plist-get metadata :reply-only)) (ende-chat--recovery-inspection-buffer request-id transcript)
+        (display-buffer (ende-chat--archive-view (format "*ende-chat-recovery:%s*" request-id) (nth 2 recovery)
+                                                 (plist-get metadata :tool-store-file)
+                                                 (if (buffer-live-p buffer) (buffer-local-value 'default-directory buffer)
+                                                   (or (and source-file (file-name-directory source-file)) default-directory))))))))
 
 (defun ende-chat-recover-work ()
   "Inspect or safely materialize a leftover interrupted agent snapshot."

@@ -116,12 +116,43 @@
               (ende-chat--record-response job '(:content "Final") nil nil t)
               (should (equal (nreverse writes) '((0 "capabilities") (1 "response") (2 "tool-result") (3 "response"))))
               (with-temp-buffer (insert-file-contents pointer) (should (= (count-lines (point-min) (point-max)) 1)))
-              (pcase-let ((`(,metadata ,output) (ende-chat--read-recovery-file pointer)))
+              (pcase-let ((`(,metadata ,output ,_) (ende-chat--read-recovery-file pointer)))
                 (should (equal output (ende-chat--public-transcript job)))
                 (should (ende-chat--recover-into-buffer (current-buffer) metadata output))
                 (should (equal (mapcar (lambda (node) (org-element-property :raw-value node))
                                        (ende-chat--document-headlines (ende-chat--build-document))) '("Task" "Agent: Reply")))
                 (should (string-search "Final" (buffer-string)))))))))))
+
+(ert-deftest ende-test/chat-archive-recovery-inspects-a-partial-turn-without-modifying-its-source ()
+  (ende-test--with-project (root)
+    (let ((user-emacs-directory root) (file (expand-file-name "original.sqlite" root))
+          (viewer "*ende-chat-recovery:orphan*") (source "* Original task\n"))
+      (with-temp-buffer
+        (org-mode) (insert source)
+        (let* ((job (ende--make-job :type 'chat :target (ende-target-create :buffer (current-buffer) :review-policy 'ignore)
+                                    :instruction (list :request-id "orphan" :question-id "q" :response-level 2
+                                                       :reply-only t :tool-store-file file)))
+               (call (ende-chat--prepare-tool-call '(:id "one" :name "read_file" :arguments "{}") file)))
+          (ende-chat--record-response job '(:content "Before interruption") (list call))
+          (ende-chat--record-tool-result job call "Recovered result")
+          (let ((pointer (ende-chat--recovery-file job)))
+            (unwind-protect
+                (save-window-excursion
+                  (ende-chat--recover-one-file pointer)
+                  (should (file-exists-p pointer))
+                  (should (equal source (buffer-string)))
+                  (with-current-buffer viewer
+                    (should buffer-read-only)
+                    (should (search-forward "Before interruption"))
+                    (search-forward (concat ":" ende-chat-tool-kind-property ": result"))
+                    (call-interactively (key-binding (kbd "r")))
+                    (with-current-buffer "*ende tool payload*"
+                      (should (string-search "Recovered result" (buffer-string))))))
+              (when (get-buffer viewer) (kill-buffer viewer)))
+            (with-temp-file pointer
+              (insert "# ENDE_CHAT_RECOVERY: (:reply-only t :request-id \"orphan\" :question-id \"q\" :archive-count 2)\n"))
+            (should (string-match-p "invalid local tool store" (error-message-string (should-error (ende-chat--recover-one-file pointer)))))
+            (should (file-exists-p pointer))))))))
 
 (ert-deftest ende-test/chat-archive-inspects-original-turn-and-its-local-tool-payload ()
   (ende-test--with-project (root)
