@@ -190,8 +190,8 @@ Check containment even when intermediate directories are symlinks."
   (logior (ash (ende-artifact--u16be bytes offset) 16)
           (ende-artifact--u16be bytes (+ offset 2))))
 
-(defun ende-artifact--png-dimensions (bytes)
-  "Return PNG dimensions from BYTES, requiring a complete, valid IHDR."
+(defun ende-artifact--png-dimensions (bytes &optional require-data)
+  "Return dimensions from PNG BYTES; with REQUIRE-DATA check its chunk framing."
   (unless (and (>= (length bytes) 33)
                (string-prefix-p "\211PNG\r\n\032\n" bytes)
                (= (ende-artifact--u32be bytes 8) 13)
@@ -207,11 +207,21 @@ Check containment even when intermediate directories are symlinks."
         (height (ende-artifact--u32be bytes 20)))
     (unless (and (<= 1 width #x7fffffff) (<= 1 height #x7fffffff))
       (error "Invalid PNG dimensions"))
+    (when require-data
+      (let ((offset 33) (end (- (length bytes) 12)) has-data)
+        (unless (string-suffix-p "\0\0\0\0IEND\256B`\202" bytes) (error "Incomplete raster image: missing PNG end"))
+        (while (< offset end)
+          (unless (<= (+ offset 12) end) (error "Truncated PNG chunk"))
+          (let ((length (ende-artifact--u32be bytes offset)))
+            (when (and (> length 0) (equal (substring bytes (+ offset 4) (+ offset 8)) "IDAT"))
+              (setq has-data t))
+            (cl-incf offset (+ length 12))))
+        (unless (and (= offset end) has-data) (error "Missing or truncated PNG image data"))))
     (cons width height)))
 
-(defun ende-artifact--jpeg-dimensions (bytes)
-  "Return JPEG dimensions by walking BYTES to a supported frame header."
-  (let ((size (length bytes)) (offset 2))
+(defun ende-artifact--jpeg-dimensions (bytes &optional require-data)
+  "Read a JPEG frame from BYTES; with REQUIRE-DATA also require a scan and end."
+  (let ((size (length bytes)) (offset 2) dimensions)
     (unless (and (>= size 4) (string-prefix-p "\377\330" bytes))
       (error "Malformed or truncated JPEG header"))
     (catch 'dimensions
@@ -224,7 +234,7 @@ Check containment even when intermediate directories are symlinks."
         (let ((marker (aref bytes offset)))
           (cl-incf offset)
           (cond
-           ((or (= marker 0) (<= #xd0 marker #xda))
+           ((or (= marker 0) (<= #xd0 marker #xd9))
             (error "JPEG has no supported frame header"))
            ((= marker #x01))
            (t
@@ -238,9 +248,14 @@ Check containment even when intermediate directories are symlinks."
                 (unless (and (>= length 8) (> (aref bytes (+ offset 7)) 0)
                              (= length (+ 8 (* 3 (aref bytes (+ offset 7))))))
                   (error "Malformed JPEG frame header"))
-                (throw 'dimensions
-                       (cons (ende-artifact--u16be bytes (+ offset 5))
-                             (ende-artifact--u16be bytes (+ offset 3)))))
+                (setq dimensions (cons (ende-artifact--u16be bytes (+ offset 5))
+                                       (ende-artifact--u16be bytes (+ offset 3))))
+                (unless require-data (throw 'dimensions dimensions)))
+              (when (= marker #xda)
+                (unless (and dimensions (>= length 8) (= length (+ 6 (* 2 (aref bytes (+ offset 2)))))
+                             (< end (- size 2)) (string-suffix-p "\377\331" bytes))
+                  (error "Incomplete JPEG image data"))
+                (throw 'dimensions dimensions))
               (setq offset end))))))
       (error "JPEG has no supported frame header"))))
 
@@ -349,8 +364,8 @@ Check containment even when intermediate directories are symlinks."
                                             (nth 3 view) "150"))))
             (unless (eq (image-type-from-data bytes) type)
               (error "Image content does not match its format"))
-            (if (eq type 'png) (ende-artifact--png-dimensions bytes)
-              (ende-artifact--jpeg-dimensions bytes))))
+            (if (eq type 'png) (ende-artifact--png-dimensions bytes bounded)
+              (ende-artifact--jpeg-dimensions bytes bounded))))
     (unless (and dimensions (> (car dimensions) 0) (> (cdr dimensions) 0))
       (error "Malformed image content"))
     (when (and (or bounded (eq type 'svg)) (not (ende-artifact--bounded-dimensions-p dimensions)))
@@ -469,10 +484,6 @@ NAME is display metadata only, never a path to resolve."
                (stringp data) (not (multibyte-string-p data))
                (<= (length data) ende-artifact-snapshot-byte-limit))
     (error "Invalid or oversized raster image input"))
-  (unless (if (equal media "image/png")
-              (string-suffix-p "\0\0\0\0IEND\256B`\202" data)
-            (string-suffix-p "\377\331" data))
-    (error "Incomplete raster image input"))
   (append (list :type :image :name name)
           (ende-artifact--image-properties media data t) (list :data data)))
 
