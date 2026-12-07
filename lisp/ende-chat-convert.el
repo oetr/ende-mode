@@ -135,10 +135,11 @@
   (let* ((reply (car (ende-chat--request-final-replies document request)))
          (task (ende-chat--answer-task document reply))
          (ende-chat--defer-attachments 0) (ende-chat-context-policy 'root-prefix))
-    (mapcar (lambda (ende-chat-include-reasoning)
-              (ende-injection-render
-               (ende-chat--injection-plan document (lambda () (ende-chat--request-context document task reply t)))
-               (lambda (slot) (list :type :injection :file (plist-get slot :file))))) '(nil t))))
+    (mapcar (lambda (include)
+              (let ((ende-chat-include-reasoning include))
+                (ende-injection-render
+                 (ende-chat--injection-plan document (lambda () (ende-chat--request-context document task reply t)))
+                 (lambda (slot) (list :type :injection :file (plist-get slot :file)))))) '(nil t))))
 
 ;;;###autoload
 (defun ende-chat-convert-turn-at-point ()
