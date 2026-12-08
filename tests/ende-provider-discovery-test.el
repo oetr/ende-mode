@@ -116,6 +116,28 @@
           (should-not (plist-member detail key)))))))
 
 
+(ert-deftest ende-test/provider-catalog-refresh-and-credential-continuity ()
+  (let* ((ende-provider--catalog-cache (make-hash-table :test #'equal))
+         (ende-provider--catalog-inflight (make-hash-table :test #'equal))
+         completions results
+         (profile (list :name 'synthetic :credential-binding (make-symbol "credential")
+                        :model-discovery-function
+                        (lambda (_profile done) (push done completions) #'ignore)))
+         (receive (lambda (ids _err) (push ids results))))
+    (ende-provider-probe-models profile receive)
+    (funcall (car completions) '("old") nil)
+    (ende-provider-probe-models profile receive)
+    (should (equal results '(("old") ("old"))))
+    (ende-provider-probe-models profile receive t)
+    (ende-provider-probe-models profile receive)
+    (should (= (length completions) 2))
+    (funcall (car completions) '("fresh") nil)
+    (should (equal results '(("fresh") ("fresh") ("old") ("old"))))
+    (let ((replacement (plist-put (copy-sequence profile) :credential-binding (make-symbol "credential"))))
+      (funcall (ende-provider-probe-models replacement receive))
+      (should (= (length completions) 3))
+      (should (= (length results) 4)))))
+
 (ert-deftest ende-test/provider-model-catalog-validation ()
   (let* ((payload (make-hash-table :test #'equal))
          (safe (make-hash-table :test #'equal))

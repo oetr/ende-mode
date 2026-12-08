@@ -34,6 +34,7 @@
 (require 'subr-x)
 (require 'ende-websocket)
 (require 'ende-speech-audio)
+(require 'ende-speech-models)
 
 (defgroup ende-speech nil
   "Microphone dictation."
@@ -181,6 +182,7 @@ Capture stops and queues the clip when its remaining allowance is used."
 
 (defvar-local ende-speech--command-point nil)
 (defvar-local ende-speech--command-tick nil)
+(defvar-local ende-speech--draft-catalog nil)
 
 
 (defvar ende-speech--active-session nil
@@ -208,6 +210,7 @@ Capture stops and queues the clip when its remaining allowance is used."
 
 (define-key ende-speech-configure-mode-map (kbd "a") #'ende-speech--configure-api-path)
 (define-key ende-speech-configure-mode-map (kbd "e") #'ende-speech--configure-encryption)
+(define-key ende-speech-configure-mode-map (kbd "g") #'ende-speech--configure-refresh-models)
 (define-key ende-speech-configure-mode-map (kbd "i") #'ende-speech--configure-input)
 (define-key ende-speech-configure-mode-map (kbd "l") #'ende-speech--configure-models-path)
 (define-key ende-speech-configure-mode-map (kbd "m") #'ende-speech--configure-mode)
@@ -264,8 +267,25 @@ Capture stops and queues the clip when its remaining allowance is used."
   "Return optional setting VALUE, treating an empty string as nil."
   (unless (equal value "") value))
 
+(defun ende-speech--forget-draft-catalog ()
+  "Retire the current speech draft's model lookup."
+  (when ende-speech--draft-catalog
+    (let ((catalog ende-speech--draft-catalog))
+      (setq ende-speech--draft-catalog nil)
+      (ende-speech-models-cancel catalog))))
+
+(defun ende-speech--draft-catalog-current-p (catalog)
+  "Return non-nil if CATALOG still belongs to the current endpoint draft."
+  (and (eq catalog ende-speech--draft-catalog) (eq ende-speech-mode 'recorded)
+       (equal (ende-speech-models-profile catalog)
+              (ignore-errors (ende-speech--request-profile (ende-speech--server-url))))))
+
 (defun ende-speech--render-configuration ()
   "Render the speech settings into the current configuration buffer."
+  (ende-speech--init-draft)
+  (when (and ende-speech--draft-catalog
+             (not (ende-speech--draft-catalog-current-p ende-speech--draft-catalog)))
+    (ende-speech--forget-draft-catalog))
   (let ((inhibit-read-only t)
         (tls (symbol-value (ende-speech--option 'tls))))
     (erase-buffer)
@@ -294,7 +314,14 @@ Capture stops and queues the clip when its remaining allowance is used."
               (format "%-8s - %-18s %s\n" "l" "Models path:"
                       (or (ende-speech--nonempty ende-speech-recorded-models-path) "Derive from API path"))
               (format "%-8s - %-18s %s\n" "u" "Auth-source login:"
-                      (or (ende-speech--nonempty ende-speech-recorded-auth-source-user) "None"))))
+                      (or (ende-speech--nonempty ende-speech-recorded-auth-source-user) "None"))
+              (format "%-8s - Refresh model list%s\n" "g"
+                      (if-let* ((catalog ende-speech--draft-catalog))
+                          (cond ((ende-speech-models-pending catalog) " (loading…; o for manual entry)")
+                                ((ende-speech-models-error catalog)
+                                 (format " — %s; o for manual entry" (ende-speech-models-error catalog)))
+                                (t (format " — %d available; o to choose" (length (ende-speech-models-ids catalog)))))
+                        " (o to discover or choose)"))))
     (insert "\n"
             (format "%-8s - Quit without saving\n" "q/Esc")
             (format "%-8s - Save and quit\n" "Enter"))
@@ -511,13 +538,34 @@ Try JSON first, then older pactl's normal text listing."
             'recorded 'realtime))
   (ende-speech--render-configuration))
 
-(defun ende-speech--configure-model ()
-  "Set the transcription model ID for Recorded mode."
-  (interactive)
+(defun ende-speech--configure-model (&optional refresh)
+  "Choose a Recorded model, Automatic, or a manual override.
+With prefix REFRESH, request a fresh catalog without changing the draft."
+  (interactive "P")
   (ende-speech--require-recorded-mode)
-  (setq ende-speech-recorded-model
-        (ende-speech--validate-model (read-string "Model ID (empty: Automatic): " ende-speech-recorded-model)))
-  (ende-speech--render-configuration))
+  (unless (and ende-speech--draft-catalog (ende-speech--draft-catalog-current-p ende-speech--draft-catalog))
+    (ende-speech--forget-draft-catalog)
+    (setq ende-speech--draft-catalog
+          (ende-speech-models-create :profile (ende-speech--request-profile (ende-speech--server-url))))
+    (add-hook 'kill-buffer-hook #'ende-speech--forget-draft-catalog nil t)
+    (add-hook 'change-major-mode-hook #'ende-speech--forget-draft-catalog nil t))
+  (let* ((buffer (current-buffer))
+         (catalog ende-speech--draft-catalog)
+         (changed (lambda ()
+                    (when (buffer-live-p buffer)
+                      (with-current-buffer buffer
+                        (when (eq catalog ende-speech--draft-catalog) (ende-speech--render-configuration))))))
+         (choice (ende-speech-models-choose catalog ende-speech-recorded-model changed refresh)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when (and (not (eq choice :unchanged)) (ende-speech--draft-catalog-current-p catalog))
+          (setq ende-speech-recorded-model (ende-speech--validate-model choice)))
+        (when (eq catalog ende-speech--draft-catalog) (ende-speech--render-configuration))))))
+
+(defun ende-speech--configure-refresh-models ()
+  "Refresh the Recorded model list without changing the draft selection."
+  (interactive)
+  (ende-speech--configure-model t))
 
 (defun ende-speech--configure-api-path ()
   "Set the selected mode's API path."
