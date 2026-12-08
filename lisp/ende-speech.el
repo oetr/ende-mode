@@ -1,4 +1,4 @@
-;;; ende-speech.el --- Local realtime speech dictation -*- lexical-binding: t; -*-
+;;; ende-speech.el --- Microphone dictation -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Peter Samarin
 ;;
@@ -25,8 +25,7 @@
 
 ;;; Commentary:
 
-;; Local microphone capture and realtime transcription, independent of Ende's
-;; job and LLM machinery.
+;; Local microphone capture and transcription, independent of Ende's job queue.
 
 ;;; Code:
 
@@ -36,8 +35,13 @@
 (require 'ende-websocket)
 
 (defgroup ende-speech nil
-  "Local realtime speech dictation."
+  "Microphone dictation."
   :group 'ende)
+
+(defcustom ende-speech-mode 'realtime
+  "How to transcribe speech: stream live audio or upload recorded clips."
+  :type '(choice (const :tag "Realtime" realtime) (const :tag "Recorded" recorded))
+  :group 'ende-speech)
 
 (defcustom ende-speech-api-path "/v1/audio/transcriptions/realtime"
   "WebSocket endpoint path for realtime speech transcription."
@@ -64,6 +68,26 @@
   :type 'integer
   :group 'ende-speech)
 
+(defcustom ende-speech-recorded-api-path "/v1/audio/transcriptions"
+  "HTTP endpoint path for recorded speech transcription."
+  :type 'string :group 'ende-speech)
+
+(defcustom ende-speech-recorded-server "127.0.0.1"
+  "Hostname or IP address of the recorded speech server."
+  :type 'string :group 'ende-speech)
+
+(defcustom ende-speech-recorded-port 8000
+  "Port of the recorded speech server."
+  :type 'integer :group 'ende-speech)
+
+(defcustom ende-speech-recorded-encryption nil
+  "Whether to use HTTPS with certificate verification for recorded speech."
+  :type 'boolean :group 'ende-speech)
+
+(defcustom ende-speech-recorded-model ""
+  "Transcription model ID served by the recorded speech endpoint."
+  :type 'string :group 'ende-speech)
+
 (defcustom ende-speech-max-transcript-bytes (* 1024 1024)
   "Maximum cumulative bytes inserted from speech in one session.
 Edits and recognition resets do not replenish this budget."
@@ -88,12 +112,23 @@ Edits and recognition resets do not replenish this budget."
 
 
 (defvar ende-speech--active-session nil
-  "The one active realtime speech session, if any.")
+  "The one active speech session, if any.")
+
+(defconst ende-speech--endpoint-settings
+  '((path ende-speech-api-path ende-speech-recorded-api-path)
+    (tls ende-speech-encryption ende-speech-recorded-encryption)
+    (port ende-speech-port ende-speech-recorded-port)
+    (host ende-speech-server ende-speech-recorded-server)))
 
 (defconst ende-speech--configuration-variables
-  '(ende-speech-api-path ende-speech-encryption ende-speech-input-device
-    ende-speech-port ende-speech-server)
+  (append '(ende-speech-mode ende-speech-input-device ende-speech-recorded-model)
+          (cl-loop for entry in ende-speech--endpoint-settings append (cdr entry)))
   "Speech settings edited in the configuration buffer.")
+
+(defun ende-speech--option (field)
+  "Return the variable for endpoint FIELD in the selected mode."
+  (nth (cl-ecase ende-speech-mode (realtime 1) (recorded 2))
+       (assq field ende-speech--endpoint-settings)))
 
 (defvar ende-speech-configure-mode-map (make-sparse-keymap)
   "Keymap for `ende-speech-configure-mode'.")
@@ -101,15 +136,23 @@ Edits and recognition resets do not replenish this budget."
 (define-key ende-speech-configure-mode-map (kbd "a") #'ende-speech--configure-api-path)
 (define-key ende-speech-configure-mode-map (kbd "e") #'ende-speech--configure-encryption)
 (define-key ende-speech-configure-mode-map (kbd "i") #'ende-speech--configure-input)
+(define-key ende-speech-configure-mode-map (kbd "m") #'ende-speech--configure-mode)
+(define-key ende-speech-configure-mode-map (kbd "o") #'ende-speech--configure-model)
 (define-key ende-speech-configure-mode-map (kbd "p") #'ende-speech--configure-port)
 (define-key ende-speech-configure-mode-map (kbd "s") #'ende-speech--configure-server)
 (define-key ende-speech-configure-mode-map (kbd "q") #'ende-speech--configure-quit)
+(define-key ende-speech-configure-mode-map [escape] #'ende-speech--configure-quit)
 (define-key ende-speech-configure-mode-map (kbd "RET") #'ende-speech--configure-save)
 
-(define-derived-mode ende-speech-configure-mode special-mode "Ende-Speech-Configure"
-  "Read-only settings view for realtime speech dictation."
+(defun ende-speech--init-draft ()
+  "Keep unapplied settings local, including new options after a reload."
   (dolist (variable ende-speech--configuration-variables)
-    (set (make-local-variable variable) (default-value variable))))
+    (unless (local-variable-p variable)
+      (set (make-local-variable variable) (default-value variable)))))
+
+(define-derived-mode ende-speech-configure-mode special-mode "Ende-Speech-Configure"
+  "Read-only settings view for speech dictation."
+  (ende-speech--init-draft))
 
 (defvar ende-speech-transcript-mode-map
   (let ((map (make-sparse-keymap)))
@@ -140,33 +183,43 @@ Edits and recognition resets do not replenish this budget."
 
 (defun ende-speech--render-configuration ()
   "Render the speech settings into the current configuration buffer."
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (tls (symbol-value (ende-speech--option 'tls))))
     (erase-buffer)
     (insert (format "%-8s - %-18s %s\n"
-                    "a" "API Path:" ende-speech-api-path))
+                    "m" "Mode:" (capitalize (symbol-name ende-speech-mode))))
+    (insert (format "%-8s - %-18s %s\n"
+                    "a" "API Path:" (symbol-value (ende-speech--option 'path))))
     (insert
      (format "%-8s - %-18s " "e" "Encryption:")
      (propertize
-      (if ende-speech-encryption
+      (if tls
           "On - TLS with certificate verification"
         "Off - voice sent unencrypted!")
-      'face (if ende-speech-encryption 'success 'error))
+      'face (if tls 'success 'error))
      "\n")
     (insert (format "%-8s - %-18s %s\n"
                     "i" "Input:" (or ende-speech-input-device
                                      "System default")))
     (insert (format "%-8s - %-18s %s\n"
-                    "p" "Port:" ende-speech-port))
+                    "p" "Port:" (symbol-value (ende-speech--option 'port))))
     (insert (format "%-8s - %-18s %s\n"
-                    "s" "Server:" ende-speech-server))
+                    "s" "Server:" (symbol-value (ende-speech--option 'host))))
+    (when (eq ende-speech-mode 'recorded)
+      (insert (format "%-8s - %-18s %s\n" "o" "Model ID:"
+                      (if (string-empty-p ende-speech-recorded-model)
+                          "Not set" ende-speech-recorded-model))))
     (insert "\n"
             (format "%-8s - Quit without saving\n" "q/Esc")
-            (format "%-8s - Save and quit\n" "Enter"))))
+            (format "%-8s - Save and quit\n" "Enter"))
+    (goto-char (point-min))))
 
 (defun ende-speech--configure-save ()
   "Apply pending speech settings for this Emacs session and close the buffer."
   (interactive)
   (ende-speech--server-url)
+  (when (eq ende-speech-mode 'recorded)
+    (ende-speech--validate-model ende-speech-recorded-model))
   (dolist (variable ende-speech--configuration-variables)
     (set-default variable (symbol-value variable)))
   (quit-window t))
@@ -332,22 +385,47 @@ Try JSON first, then older pactl's normal text listing."
     (user-error "Port must be an integer from 1 to 65535"))
   port)
 
-(defun ende-speech--configure-api-path ()
-  "Set the realtime speech API path."
+(defun ende-speech--validate-model (model)
+  "Return MODEL if it is a nonblank, single-line model ID."
+  (unless (and (stringp model) (not (string-blank-p model))
+               (not (string-match-p "[[:cntrl:]]" model)))
+    (user-error "Set a transcription model ID for Recorded mode"))
+  model)
+
+(defun ende-speech--configure-mode ()
+  "Select the speech transcription mode."
   (interactive)
-  (setq ende-speech-api-path
-        (ende-speech--validate-api-path
-         (read-string "API Path: " ende-speech-api-path)))
+  (ende-speech--init-draft)
+  (setq ende-speech-mode
+        (if (equal (completing-read "Mode: " '("Realtime" "Recorded") nil t nil nil
+                                    (capitalize (symbol-name ende-speech-mode)))
+                   "Recorded")
+            'recorded 'realtime))
+  (ende-speech--render-configuration))
+
+(defun ende-speech--configure-model ()
+  "Set the transcription model ID for Recorded mode."
+  (interactive)
+  (unless (eq ende-speech-mode 'recorded)
+    (user-error "Only Recorded mode uses a model ID"))
+  (setq ende-speech-recorded-model
+        (ende-speech--validate-model (read-string "Model ID: " ende-speech-recorded-model)))
+  (ende-speech--render-configuration))
+
+(defun ende-speech--configure-api-path ()
+  "Set the selected mode's API path."
+  (interactive)
+  (let ((var (ende-speech--option 'path)))
+    (set var (ende-speech--validate-api-path (read-string "API Path: " (symbol-value var)))))
   (ende-speech--render-configuration))
 
 (defun ende-speech--configure-encryption ()
-  "Configure encryption for speech WebSocket connections."
+  "Configure encryption for the selected mode."
   (interactive)
-  (setq ende-speech-encryption
-        (equal (completing-read
-                "Encryption: " '("Off" "On") nil t nil nil
-                (if ende-speech-encryption "On" "Off"))
-               "On"))
+  (let ((var (ende-speech--option 'tls)))
+    (set var (equal (completing-read "Encryption: " '("Off" "On") nil t nil nil
+                                     (if (symbol-value var) "On" "Off"))
+                    "On")))
   (ende-speech--render-configuration))
 
 (defun ende-speech--configure-input ()
@@ -369,19 +447,17 @@ Try JSON first, then older pactl's normal text listing."
     (ende-speech--render-configuration)))
 
 (defun ende-speech--configure-server ()
-  "Set the realtime speech server host."
+  "Set the selected mode's server host."
   (interactive)
-  (setq ende-speech-server
-        (ende-speech--validate-server
-         (read-string "Server: " ende-speech-server)))
+  (let ((var (ende-speech--option 'host)))
+    (set var (ende-speech--validate-server (read-string "Server: " (symbol-value var)))))
   (ende-speech--render-configuration))
 
 (defun ende-speech--configure-port ()
-  "Set the realtime speech server port."
+  "Set the selected mode's server port."
   (interactive)
-  (setq ende-speech-port
-        (ende-speech--validate-port
-         (read-number "Port: " ende-speech-port)))
+  (let ((var (ende-speech--option 'port)))
+    (set var (ende-speech--validate-port (read-number "Port: " (symbol-value var)))))
   (ende-speech--render-configuration))
 
 (defun ende-speech--session-active-p (session)
@@ -727,16 +803,16 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
                         (error-message-string err)))))))
 
 (defun ende-speech--server-url ()
-  "Validate the speech settings and return the WebSocket endpoint URL."
-  (let ((host (ende-speech--validate-server ende-speech-server)))
-    (ende-speech--validate-port ende-speech-port)
-    (ende-speech--validate-api-path ende-speech-api-path)
+  "Validate the selected mode's settings and return its endpoint URL."
+  (let ((host (ende-speech--validate-server (symbol-value (ende-speech--option 'host))))
+        (port (ende-speech--validate-port (symbol-value (ende-speech--option 'port))))
+        (path (ende-speech--validate-api-path (symbol-value (ende-speech--option 'path))))
+        (tls (symbol-value (ende-speech--option 'tls))))
     (when (and (string-match-p ":" host)
                (not (string-prefix-p "[" host)))
       (setq host (concat "[" host "]")))
-    (format "%s://%s:%d%s"
-            (if ende-speech-encryption "wss" "ws")
-            host ende-speech-port ende-speech-api-path)))
+    (format "%s%s://%s:%d%s" (if (eq ende-speech-mode 'recorded) "http" "ws")
+            (if tls "s" "") host port path)))
 
 (defun ende-speech-start-talking ()
   "Start a realtime speech session at the current point."
