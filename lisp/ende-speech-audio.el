@@ -70,7 +70,8 @@
     (goto-char (point-min))
     (let ((status (car (ende-curl-response-headers (process-get process :ende-headers-file)))))
       (unless (and status (<= 200 status 299))
-        (let ((detail (ende-transport-error-message (ignore-errors (json-parse-buffer)))))
+        (let* ((body (ignore-errors (json-parse-buffer)))
+               (detail (and (hash-table-p body) (ende-transport-error-message body))))
           (error "Transcription request failed (HTTP %s)%s" (or status "status missing")
                  (if detail (concat ": " detail) "")))))
     (let ((body (json-parse-buffer)))
@@ -81,7 +82,7 @@
 
 (defun ende-speech-audio-transcribe (audio profile model callback &optional current-p)
   "Upload AUDIO to PROFILE and return a local cancellation function.
-Send MODEL literally when non-nil; otherwise leave model selection to the server.
+Send MODEL literally when non-nil; otherwise omit the model field.
 Call CALLBACK once with (TEXT ERROR) unless cancelled.  The caller owns AUDIO.
 When provided, CURRENT-P must still be true immediately before starting curl."
   (let* ((file (ende-speech-audio-file audio))

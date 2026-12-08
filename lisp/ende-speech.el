@@ -126,7 +126,7 @@ Capture stops and queues the clip when its remaining allowance is used."
 
 (cl-defstruct (ende-speech--recorded (:include ende-speech--session)
                                     (:constructor ende-speech--make-recorded))
-  profile model device (number 0) clips recording flight started timer)
+  catalog model device (number 0) clips recording flight started timer)
 
 (cl-defstruct (ende-speech--clip (:constructor ende-speech--make-clip))
   number audio anchor state)
@@ -239,6 +239,7 @@ Capture stops and queues the clip when its remaining allowance is used."
 (define-key ende-speech-transcript-mode-map (kbd "C-c C-k") #'ende-speech--reject)
 (define-key ende-speech-transcript-mode-map (kbd "C-c C-r") #'ende-speech-toggle-recording)
 (define-key ende-speech-transcript-mode-map (kbd "C-c C-t") #'ende-speech-retry-failed)
+(define-key ende-speech-transcript-mode-map (kbd "C-c C-m") #'ende-speech-select-model)
 
 (define-derived-mode ende-speech-transcript-mode fundamental-mode "Ende-Speech"
   "Editable transcript buffer for speech dictation."
@@ -310,7 +311,8 @@ Capture stops and queues the clip when its remaining allowance is used."
                     "s" "Server:" (symbol-value (ende-speech--option 'host))))
     (when (eq ende-speech-mode 'recorded)
       (insert (format "%-8s - %-18s %s\n" "o" "Model ID:"
-                      (or (ende-speech--nonempty ende-speech-recorded-model) "Automatic"))
+                      (if (string-blank-p (or ende-speech-recorded-model ""))
+                          "Automatic" ende-speech-recorded-model))
               (format "%-8s - %-18s %s\n" "l" "Models path:"
                       (or (ende-speech--nonempty ende-speech-recorded-models-path) "Derive from API path"))
               (format "%-8s - %-18s %s\n" "u" "Auth-source login:"
@@ -507,6 +509,7 @@ Try JSON first, then older pactl's normal text listing."
 
 (defun ende-speech--require-recorded-mode ()
   "Signal a user error outside of Recorded speech configuration."
+  (ende-speech--init-draft)
   (unless (eq ende-speech-mode 'recorded) (user-error "This setting is for Recorded mode")))
 
 (defun ende-speech--configure-models-path ()
@@ -753,6 +756,29 @@ With prefix REFRESH, request a fresh catalog without changing the draft."
 
 ;;;; Recorded clips
 
+(defun ende-speech--resolved-model (session)
+  "Return SESSION's upload model, nil for server default, or :pending."
+  (let* ((catalog (ende-speech--recorded-catalog session))
+         (ids (and catalog (ende-speech-models-ids catalog))))
+    (cond ((null catalog) :pending)
+          ((ende-speech--recorded-model session))
+          ((ende-speech-models-error catalog) nil)
+          ((length= ids 1) (car ids))
+          (t :pending))))
+
+(defun ende-speech--model-header (session)
+  "Describe SESSION's model selection and any action needed to drain clips."
+  (let* ((catalog (ende-speech--recorded-catalog session))
+         (model (ende-speech--resolved-model session)))
+    (cond ((null catalog) "Preparing endpoint…")
+          ((ende-speech-models-pending catalog) "Loading models… | C-c C-m for manual entry")
+          ((ende-speech-models-error catalog)
+           (format "C-c C-m model: %s (%s)" (or (ende-bounded-single-line model 64) "server default")
+                   (ende-speech-models-error catalog)))
+          ((eq model :pending)
+           (format "C-c C-m choose model (%d available)" (length (ende-speech-models-ids catalog))))
+          (t (format "C-c C-m model: %s" (ende-bounded-single-line model 64))))))
+
 (defun ende-speech--recorded-header (session)
   "Describe SESSION's microphone, outstanding work and controls separately."
   (let* ((clips (ende-speech--recorded-clips session))
@@ -762,7 +788,9 @@ With prefix REFRESH, request a fresh catalog without changing the draft."
     (concat (if recording (format "Mic on %d:%02d" (/ elapsed 60) (% elapsed 60)) "Mic off")
             (format " | %d pending" (- (length clips) (if recording 1 0)))
             (if (zerop failed) "" (format " | %d failed: C-c C-t retry" failed))
-            (if (eq (ende-speech--session-state session) 'finishing) " | Finishing"
+            (if (eq (ende-speech--session-state session) 'finishing) " | Finishing" "")
+            " | " (ende-speech--model-header session)
+            (unless (eq (ende-speech--session-state session) 'finishing)
               (format " | C-c C-r %s | C-c C-c finish" (if recording "stop" "record")))
             " | C-c C-k cancel")))
 
@@ -792,8 +820,8 @@ With prefix REFRESH, request a fresh catalog without changing the draft."
     (ende-speech--set-clip-state clip 'failed failure)
     (message "ende speech: clip %d failed: %s (C-c C-t to retry)" (ende-speech--clip-number clip) failure)))
 
-(defun ende-speech--upload-clip (session clip)
-  "Start one transcription attempt for CLIP in SESSION."
+(defun ende-speech--upload-clip (session clip model)
+  "Start one transcription attempt for CLIP in SESSION using resolved MODEL."
   ;; The same clip can be retried.  Only this particular attempt may settle it.
   (let* ((flight (list clip))
          (current (lambda () (and (ende-speech--session-active-p session)
@@ -806,9 +834,10 @@ With prefix REFRESH, request a fresh catalog without changing the draft."
     (setf (ende-speech--recorded-flight session) flight)
     (ende-speech--set-clip-state clip 'transcribing)
     (condition-case err
-        (let ((cancel (ende-speech-audio-transcribe (ende-speech--clip-audio clip)
-                                                   (ende-speech--recorded-profile session)
-                                                   (ende-speech--recorded-model session) done current)))
+        (let ((cancel (ende-speech-audio-transcribe
+                       (ende-speech--clip-audio clip)
+                       (ende-speech-models-profile (ende-speech--recorded-catalog session))
+                       model done current)))
           (if (funcall current) (setcdr flight cancel) (funcall cancel)))
       ((error quit) (funcall done nil (error-message-string err))))))
 
@@ -818,7 +847,8 @@ With prefix REFRESH, request a fresh catalog without changing the draft."
     (unless (ende-speech--recorded-flight session)
       (let ((clips (ende-speech--recorded-clips session)))
         (if-let* ((clip (cl-find 'queued clips :key #'ende-speech--clip-state)))
-            (when (ende-speech--recorded-profile session) (ende-speech--upload-clip session clip))
+            (let ((model (ende-speech--resolved-model session)))
+              (unless (eq model :pending) (ende-speech--upload-clip session clip model)))
           (when (and (null clips) (eq (ende-speech--session-state session) 'finishing))
             (condition-case err (ende-speech--terminate session t nil t)
               (user-error (message "ende speech: %s" (error-message-string err))))))))
@@ -874,6 +904,7 @@ With prefix REFRESH, request a fresh catalog without changing the draft."
 
 (defun ende-speech--discard-clips (session)
   "Release all outstanding clip resources after SESSION becomes terminal."
+  (when-let* ((catalog (ende-speech--recorded-catalog session))) (ende-speech-models-cancel catalog))
   (ende-speech--stop-clock session)
   (when-let* ((cancel (cdr (ende-speech--recorded-flight session)))) (funcall cancel))
   (dolist (clip (ende-speech--recorded-clips session))
@@ -1027,6 +1058,20 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
     (when (eq (ende-speech--session-state session) 'finishing) (user-error "Finishing transcript"))
     (if (ende-speech--recorded-recording session) (ende-speech--stop-clip session)
       (ende-speech--start-clip session))))
+
+(defun ende-speech-select-model (&optional refresh)
+  "Choose a transcription model for this talk window, or enter one manually.
+With prefix REFRESH, refresh the list.  The choice applies to future uploads
+and retries, not to an upload already in flight."
+  (interactive "P")
+  (let* ((session (ende-speech--current-recorded))
+         (catalog (or (ende-speech--recorded-catalog session) (user-error "Preparing speech endpoint")))
+         (choice (ende-speech-models-choose catalog (ende-speech--recorded-model session)
+                                           (apply-partially #'ende-speech--advance session) refresh)))
+    (when (ende-speech--session-active-p session)
+      (unless (eq choice :unchanged)
+        (setf (ende-speech--recorded-model session) (ende-speech--validate-model choice)))
+      (ende-speech--advance session))))
 
 (defun ende-speech-retry-failed ()
   "Requeue failed clips without moving their placeholders."
@@ -1183,8 +1228,9 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
 
 (defun ende-speech-start-talking ()
   "Open a speech transcript for insertion at point.
-Recorded mode starts the microphone immediately.  Use C-c C-r for another
-clip, C-c C-c to finish, C-c C-k to cancel, or C-c C-t to retry failures."
+Recorded mode starts the microphone immediately, even during model discovery.
+Use C-c C-m to choose a model, C-c C-r for another clip, C-c C-c to finish,
+C-c C-k to cancel, or C-c C-t to retry failures."
   (interactive)
   (when ende-speech--active-session
     (user-error "A speech session is already active"))
@@ -1223,8 +1269,12 @@ clip, C-c C-c to finish, C-c C-k to cancel, or C-c C-t to retry failures."
             (ende-speech--start-clip session)
             ;; Unlocking auth-source may yield.  Start the mic first, but don't
             ;; dispatch any clips until the credential identity is pinned.
-            (setf (ende-speech--recorded-profile session) (ende-credentials-capture profile))
-            (ende-speech--advance session)))
+            (let ((catalog (ende-speech-models-create :profile (ende-credentials-capture profile))))
+              (when (ende-speech--session-active-p session)
+                (setf (ende-speech--recorded-catalog session) catalog)
+                (unless (ende-speech--recorded-model session)
+                  (ende-speech-models-probe catalog (apply-partially #'ende-speech--advance session)))
+                (ende-speech--advance session)))))
       ((error quit)
         (ende-speech--terminate session nil nil t)
         (signal (car err) (cdr err))))))

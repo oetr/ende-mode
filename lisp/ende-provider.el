@@ -1533,7 +1533,7 @@ Successful endpoint catalogs are cached; runtime failures are throttled for
   "Probe PROFILE's model-list endpoint and invoke CALLBACK with its models.
 CALLBACK receives (MODELS ERROR).  Return a cancellation function that removes
 this consumer; an unused shared request is cancelled.  Failures are retried.
-REFRESH discards this binding's cached success before joining or starting a probe."
+REFRESH discards the cached success for this binding before probing."
   (let ((key (ende-provider--catalog-key profile))
         (probe (plist-get profile :model-discovery-function)))
     (when (and refresh key) (remhash key ende-provider--catalog-cache))

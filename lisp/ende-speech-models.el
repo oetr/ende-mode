@@ -37,7 +37,9 @@ REFRESH bypasses a previous success, not the shared in-flight request."
                         (setf (ende-speech-models-pending catalog) nil
                               (ende-speech-models-ids catalog) ids
                               (ende-speech-models-error catalog)
-                              (cond (error (ende-bounded-single-line (ende-error-message error) 240 t))
+                              (cond (error (or (ende-bounded-single-line
+                                                (ende-transport-safe-error-text (ende-error-message error)) 240 t)
+                                               "Model discovery failed"))
                                     ((null ids) "Server returned no model IDs"))))
                       (funcall changed))))
         (condition-case err
