@@ -747,10 +747,11 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
     fenced))
 
 (defun ende-agent--work-capabilities (job messages fenced)
-  "Present JOB's current FENCED availability without rewriting stored MESSAGES.
-Keep an updated snapshot beside its source so later exchanges share the prefix."
+  "Present JOB's capabilities in MESSAGES, with resume guidance when FENCED.
+Keep the snapshot beside its source without changing the stored messages."
   (ende-content-present-capabilities
-   messages (ende-chat-config-capabilities (ende-agent--capability-environment job) (ende-job-parent job) fenced)))
+   messages (ende-chat-config-capabilities (ende-agent--capability-environment job) (ende-job-parent job) fenced)
+   (when fenced (ende-compact-resume-instruction (plist-get (ende-job-access-policy job) :active-tools)))))
 
 (defun ende-agent--send-work
     (job messages configuration callbacks rounds base-messages)
@@ -1032,11 +1033,6 @@ by the following host capability snapshot."
          (when (ende-job-current-p job)
            (ende-agent--send job input configuration callbacks 0 messages)))))))
 
-(defconst ende-agent--checkpoint-preamble
-  "Continuation checkpoint for the task above. Resume from the progress below;
-do not start over or repeat completed work.\n\n"
-  "Assistant lead-in to the summary of a child agent's prior work.")
-
 (defun ende-agent--compaction-context (job messages task)
   "Snapshot child JOB's MESSAGES, protecting its initially captured TASK."
   (let ((systems (cl-remove-if-not
@@ -1044,6 +1040,9 @@ do not start over or repeat completed work.\n\n"
                     (and (equal (ende-content-role message) "system")
                          (not (ende-content-capabilities-p message)))) messages))
         (caps (cl-find-if #'ende-content-capabilities-p messages :from-end t))
+        (preamble (if (ende-tools-history-configured-p (ende-job-access-policy job))
+                      "Continuation checkpoint:"
+                    (ende-compact-resume-instruction nil)))
         (tail messages) recent)
     (while tail
       (let* ((assistant (pop tail))
@@ -1062,7 +1061,7 @@ do not start over or repeat completed work.\n\n"
                             :test #'equal)))
             (setq recent (cons assistant (nreverse batch)))))))
     (list :job job :generation (or (ende-job-execution-generation job) 0)
-          :messages messages :retained (append systems (list task (cons "assistant" ende-agent--checkpoint-preamble))
+          :messages messages :retained (append systems (list task (cons "assistant" (concat preamble "\n\n")))
                                                (when caps (list caps)))
           :recent recent)))
 

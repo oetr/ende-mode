@@ -48,6 +48,21 @@ the log."
   :type 'string
   :group 'ende)
 
+(defun ende-compact-resume-instruction (tools)
+  "Build checkpoint guidance, including only the history lookups in TOOLS."
+  (let ((lookups (delq nil (list (when (memq 'search_history tools) "If you have a clue, use search_history.")
+                                 (when (memq 'list_history tools) "If you don’t yet know what to search for, browse with list_history.")
+                                 (when (memq 'read_history tools)
+                                   (concat "Use read_history to see what was actually asked, run, or returned in a recorded tool call, "
+                                           "or to read an earlier checkpoint."))))))
+    (concat "Continue the user’s task from the checkpoint."
+            (when lookups
+              (concat " The checkpoint tells you where you left off; the available history is your work log. "
+                      "Use it to follow a promising lead, compare earlier attempts, or recover the evidence behind a conclusion.\n\n"
+                      (string-join lookups " ")))
+            "\n\nBuild on what was verified. A past result tells you what happened then; "
+            "when your next decision depends on what is true now, check the current state.")))
+
 (defconst ende-chat--org-format
   "Respond with org-mode syntax to structure your response.
 Here is how:

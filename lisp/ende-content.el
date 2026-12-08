@@ -50,14 +50,17 @@
   "Return a host-typed capability snapshot containing TEXT."
   (list :role "system" :host-kind 'capabilities :content text))
 
-(defun ende-content-present-capabilities (messages text)
-  "Present current capability TEXT beside its source in MESSAGES.
+(defun ende-content-present-capabilities (messages text &optional instruction)
+  "Present capability TEXT in MESSAGES, followed by optional INSTRUCTION.
 Do not persist request-specific availability or mutate the replayable input."
   (let* ((current (ende-content-capabilities text))
-         (last (cl-position-if #'ende-content-capabilities-p messages :from-end t)))
-    (if (and last (equal current (nth last messages))) messages
-      (let ((at (1+ (or last (cl-position-if #'ende-content-user-task-p messages) -1))))
-        (append (seq-take messages at) (list current) (nthcdr at messages))))))
+         (last (cl-position-if #'ende-content-capabilities-p messages :from-end t))
+         (at (1+ (or last (cl-position-if #'ende-content-user-task-p messages) -1)))
+         (tail (nthcdr at messages))
+         (note (when instruction (cons "system" instruction)))
+         (additions (delq nil (list (unless (and last (equal current (nth last messages))) current)
+                                    (unless (equal note (car tail)) note)))))
+    (if additions (append (seq-take messages at) additions tail) messages)))
 
 (defun ende-content-skills (text)
   "Return captured project skill TEXT as user-level context, not a user task."
