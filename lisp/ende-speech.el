@@ -95,6 +95,11 @@ Edits and recognition resets do not replenish this budget."
   :type 'natnum
   :group 'ende-speech)
 
+(defcustom ende-speech-max-pending-audio-bytes (* 32 1024 1024)
+  "Maximum total PCM bytes retained in unfinished Recorded clips.
+Capture stops and queues the clip when its remaining allowance is used."
+  :type 'natnum :group 'ende-speech)
+
 (defconst ende-speech--websocket-limits
   '(:frame-bytes 65536 :message-bytes 65536 :input-bytes 131072)
   "Speech-specific incoming WebSocket byte limits.")
@@ -104,6 +109,10 @@ Edits and recognition resets do not replenish this budget."
   state marker buffer source-window transcript-window websocket recorder
   recorder-stderr clear-pending needs-separator status cleanup-timer
   (transcript-bytes 0))
+
+(cl-defstruct (ende-speech--recorded (:include ende-speech--session)
+                                    (:constructor ende-speech--make-recorded))
+  url model device (number 0) clips recording flight started timer)
 
 (cl-defstruct (ende-speech--clip (:constructor ende-speech--make-clip))
   number audio anchor state)
@@ -204,17 +213,19 @@ Edits and recognition resets do not replenish this budget."
   "Read-only settings view for speech dictation."
   (ende-speech--init-draft))
 
-(defvar ende-speech-transcript-mode-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "C-c C-c") #'ende-speech--accept)
-    (define-key map (kbd "C-c C-k") #'ende-speech--reject)
-    map)
+(defvar ende-speech-transcript-mode-map (make-sparse-keymap)
   "Keymap for `ende-speech-transcript-mode'.")
 
+(define-key ende-speech-transcript-mode-map (kbd "C-c C-c") #'ende-speech--accept)
+(define-key ende-speech-transcript-mode-map (kbd "C-c C-k") #'ende-speech--reject)
+(define-key ende-speech-transcript-mode-map (kbd "C-c C-r") #'ende-speech-toggle-recording)
+(define-key ende-speech-transcript-mode-map (kbd "C-c C-t") #'ende-speech-retry-failed)
+
 (define-derived-mode ende-speech-transcript-mode fundamental-mode "Ende-Speech"
-  "Editable transcript buffer for realtime speech dictation."
-  (add-hook 'pre-command-hook #'ende-speech--before-command nil t)
-  (add-hook 'post-command-hook #'ende-speech--after-command nil t)
+  "Editable transcript buffer for speech dictation."
+  (unless (ende-speech--recorded-p ende-speech--active-session)
+    (add-hook 'pre-command-hook #'ende-speech--before-command nil t)
+    (add-hook 'post-command-hook #'ende-speech--after-command nil t))
   (setq-local header-line-format '(:eval (ende-speech--header-line))))
 
 (defun ende-speech--header-line ()
@@ -223,8 +234,10 @@ Edits and recognition resets do not replenish this budget."
                       ende-speech--active-session)))
     (if (and session (eq (ende-speech--session-buffer session)
                          (current-buffer)))
-        (format "Ende speech — %s | C-c C-c accept | C-c C-k cancel"
-                (ende-speech--session-status session))
+        (if (ende-speech--recorded-p session)
+            (ende-speech--recorded-header session)
+          (format "Ende speech — %s | C-c C-c accept | C-c C-k cancel"
+                  (ende-speech--session-status session)))
       "Ende speech — closed")))
 
 (defun ende-speech--configuration-buffer ()
@@ -521,7 +534,9 @@ Try JSON first, then older pactl's normal text listing."
   (let ((buffer (ende-speech--session-buffer session)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (buffer-substring-no-properties (point-min) (point-max))))))
+        (save-restriction
+          (when (ende-speech--recorded-p session) (widen))
+          (buffer-substring-no-properties (point-min) (point-max)))))))
 
 (defun ende-speech--before-command ()
   "Remember point and the buffer modification tick before a command."
@@ -541,7 +556,7 @@ Try JSON first, then older pactl's normal text listing."
 
 (defun ende-speech--clear-recognition (session)
   "Clear SESSION's recognition context and pause audio until acknowledged."
-  (unless (ende-speech--session-clear-pending session)
+  (unless (or (ende-speech--recorded-p session) (ende-speech--session-clear-pending session))
     (setf (ende-speech--session-clear-pending session) t
           (ende-speech--session-needs-separator session) t)
     (ende-speech--set-status session "Clearing...")
@@ -589,16 +604,15 @@ Try JSON first, then older pactl's normal text listing."
   "Send OBJECT as a JSON text frame over WEBSOCKET."
   (ende-websocket-send-text websocket (json-encode object)))
 
-(defun ende-speech--start-recorder (session)
-  "Start parec for SESSION after protocol configuration is acknowledged."
-  (let* ((default-directory temporary-file-directory)
+(defun ende-speech--start-recorder (session device on-audio on-error)
+  "Capture DEVICE for SESSION, passing PCM to ON-AUDIO and failures to ON-ERROR."
+  (let* ((default-directory (ende-curl-local-directory))
          (command
           (append
            (list (or (executable-find "parec")
                      (user-error "parec is unavailable; cannot record audio"))
                  "--raw" "--format=s16le" "--channels=1" "--rate=16000")
-           (when ende-speech-input-device
-             (list (concat "--device=" ende-speech-input-device)))))
+           (when device (list (concat "--device=" device)))))
          (stderr-buffer (generate-new-buffer " *ende-speech-stderr*"))
          (coding-system-for-read 'no-conversion)
          (coding-system-for-write 'no-conversion)
@@ -615,29 +629,18 @@ Try JSON first, then older pactl's normal text listing."
                  :noquery t
                  :coding 'no-conversion
                  :filter
-                 (lambda (_process chunk)
+                 (lambda (proc chunk)
                    (when (and (ende-speech--session-active-p session)
-                              (not (ende-speech--session-clear-pending session)))
-                     (let ((websocket
-                            (ende-speech--session-websocket session)))
-                       (condition-case err
-                           (ende-websocket-send-binary
-                            websocket (encode-coding-string chunk 'binary))
-                         (error
-                          (ende-speech--fail
-                           session
-                           (format "audio forwarding failed: %s"
-                                   (error-message-string err))))))))
+                              (eq proc (ende-speech--session-recorder session)))
+                     (funcall on-audio (encode-coding-string chunk 'binary t))))
                  :sentinel
-                 (lambda (_process event)
+                 (lambda (proc event)
                    (when (and (ende-speech--session-active-p session)
+                              (eq proc (ende-speech--session-recorder session))
                               (not (string-match-p "running" event)))
-                     (ende-speech--fail
-                      session (format "recorder stopped (%s)"
-                                      (string-trim event)))))))
+                     (funcall on-error (format "recorder stopped (%s)" (string-trim event)))))))
           (setf (ende-speech--session-recorder session) process)
-          (set-process-coding-system process 'no-conversion 'no-conversion)
-          (setf (ende-speech--session-state session) 'listening))
+          (set-process-coding-system process 'no-conversion 'no-conversion))
       (unless process
         (when (buffer-live-p stderr-buffer)
           (kill-buffer stderr-buffer))))))
@@ -645,15 +648,150 @@ Try JSON first, then older pactl's normal text listing."
 (defun ende-speech--stop-recorder (session)
   "Stop SESSION's recorder if it is still running."
   (let ((process (ende-speech--session-recorder session)))
+    ;; Deletion may run the sentinel synchronously.  Retire its identity first.
+    (setf (ende-speech--session-recorder session) nil)
     (when (and process (process-live-p process))
       (condition-case nil
           (delete-process process)
         (error nil)))
-    (setf (ende-speech--session-recorder session) nil)
     (let ((stderr-buffer (ende-speech--session-recorder-stderr session)))
       (when (buffer-live-p stderr-buffer)
         (kill-buffer stderr-buffer))
       (setf (ende-speech--session-recorder-stderr session) nil))))
+
+;;;; Recorded clips
+
+(defun ende-speech--recorded-header (session)
+  "Describe SESSION's microphone, outstanding work and controls separately."
+  (let* ((clips (ende-speech--recorded-clips session))
+         (recording (ende-speech--recorded-recording session))
+         (failed (cl-count 'failed clips :key #'ende-speech--clip-state))
+         (elapsed (if recording (max 0 (floor (- (float-time) (ende-speech--recorded-started session)))) 0)))
+    (concat (if recording (format "Mic on %d:%02d" (/ elapsed 60) (% elapsed 60)) "Mic off")
+            (format " | %d pending" (- (length clips) (if recording 1 0)))
+            (if (zerop failed) "" (format " | %d failed: C-c C-t retry" failed))
+            (if (eq (ende-speech--session-state session) 'finishing) " | Finishing"
+              (format " | C-c C-r %s | C-c C-c finish" (if recording "stop" "record")))
+            " | C-c C-k cancel")))
+
+(defun ende-speech--refresh-header (session)
+  "Refresh the header in SESSION's transcript buffer."
+  (when (buffer-live-p (ende-speech--session-buffer session))
+    (with-current-buffer (ende-speech--session-buffer session) (force-mode-line-update))))
+
+(defun ende-speech--stop-clock (session)
+  "Stop SESSION's capture clock."
+  (when-let* ((timer (ende-speech--recorded-timer session))) (cancel-timer timer))
+  (setf (ende-speech--recorded-timer session) nil
+        (ende-speech--recorded-started session) nil))
+
+(defun ende-speech--clip-result (session clip text failure)
+  "Apply TEXT to CLIP in SESSION, or retain it for retry on FAILURE."
+  (unless failure
+    (condition-case err
+        (let ((bytes (+ (ende-speech--session-transcript-bytes session) (string-bytes text))))
+          (when (> bytes ende-speech-max-transcript-bytes) (error "Transcript byte limit exceeded"))
+          (ende-speech--replace-clip clip text)
+          (setf (ende-speech--session-transcript-bytes session) bytes
+                (ende-speech--recorded-clips session) (delq clip (ende-speech--recorded-clips session)))
+          (ende-speech-audio-delete (ende-speech--clip-audio clip)))
+      ((error quit) (setq failure (error-message-string err)))))
+  (when failure
+    (ende-speech--set-clip-state clip 'failed failure)
+    (message "ende speech: clip %d failed: %s (C-c C-t to retry)" (ende-speech--clip-number clip) failure)))
+
+(defun ende-speech--upload-clip (session clip)
+  "Start one transcription attempt for CLIP in SESSION."
+  ;; The same clip can be retried.  Only this particular attempt may settle it.
+  (let* ((flight (list clip))
+         (current (lambda () (and (ende-speech--session-active-p session)
+                                  (eq flight (ende-speech--recorded-flight session)))))
+         (done (lambda (text failure)
+                 (when (funcall current)
+                   (setf (ende-speech--recorded-flight session) nil)
+                   (ende-speech--clip-result session clip text failure)
+                   (ende-speech--advance session)))))
+    (setf (ende-speech--recorded-flight session) flight)
+    (ende-speech--set-clip-state clip 'transcribing)
+    (condition-case err
+        (let ((cancel (ende-speech-audio-transcribe (ende-speech--clip-audio clip)
+                                                   (ende-speech--recorded-url session)
+                                                   (ende-speech--recorded-model session) done current)))
+          (if (funcall current) (setcdr flight cancel) (funcall cancel)))
+      ((error quit) (funcall done nil (error-message-string err))))))
+
+(defun ende-speech--advance (session)
+  "Run the next queued clip or complete SESSION's pending acceptance."
+  (when (ende-speech--session-active-p session)
+    (unless (ende-speech--recorded-flight session)
+      (let ((clips (ende-speech--recorded-clips session)))
+        (if-let* ((clip (cl-find 'queued clips :key #'ende-speech--clip-state)))
+            (ende-speech--upload-clip session clip)
+          (when (and (null clips) (eq (ende-speech--session-state session) 'finishing))
+            (condition-case err (ende-speech--terminate session t nil t)
+              (user-error (message "ende speech: %s" (error-message-string err))))))))
+    (ende-speech--refresh-header session)))
+
+(defun ende-speech--stop-clip (session &optional failure)
+  "Stop SESSION's microphone and queue its clip, or report capture FAILURE."
+  (when-let* ((clip (ende-speech--recorded-recording session)))
+    (setf (ende-speech--recorded-recording session) nil)
+    (ende-speech--stop-recorder session)
+    (ende-speech--stop-clock session)
+    (cond
+     ((zerop (ende-speech-audio-bytes (ende-speech--clip-audio clip)))
+      (ende-speech--clip-result session clip "" nil)
+      (message "ende speech: no samples captured%s" (if failure (concat ": " failure) "")))
+     (failure (ende-speech--clip-result session clip nil failure))
+     (t (ende-speech--set-clip-state clip 'queued)))
+    (ende-speech--advance session)))
+
+(defun ende-speech--start-clip (session)
+  "Anchor a new clip at transcript point and start capturing immediately."
+  (let* ((clips (ende-speech--recorded-clips session))
+         (used (cl-loop for clip in clips sum (ende-speech-audio-bytes (ende-speech--clip-audio clip))))
+         (audio (ende-speech-audio-create (- ende-speech-max-pending-audio-bytes used)))
+         clip)
+    (condition-case err
+        (progn
+          (with-current-buffer (ende-speech--session-buffer session)
+            (setq clip (ende-speech--insert-clip (cl-incf (ende-speech--recorded-number session)) audio)))
+          (setf (ende-speech--recorded-clips session) (nconc clips (list clip))
+                (ende-speech--recorded-started session) (float-time)
+                (ende-speech--recorded-recording session) clip)
+          (ende-speech--start-recorder
+           session (ende-speech--recorded-device session)
+           (lambda (bytes)
+             (condition-case problem
+                 (when (ende-speech-audio-append audio bytes)
+                   (message "ende speech: audio limit reached; stopping clip %d" (ende-speech--clip-number clip))
+                   (ende-speech--stop-clip session))
+               (error (ende-speech--stop-clip session (error-message-string problem)))))
+           (lambda (reason) (ende-speech--stop-clip session reason)))
+          (setf (ende-speech--recorded-timer session)
+                (run-at-time 1 1 #'ende-speech--refresh-header session))
+          (ende-speech--refresh-header session))
+      ((error quit)
+       (ende-speech--stop-recorder session)
+       (ende-speech--stop-clock session)
+       (setf (ende-speech--recorded-recording session) nil
+             (ende-speech--recorded-clips session) (delq clip (ende-speech--recorded-clips session)))
+       (ende-speech-audio-delete audio)
+       (when clip (ende-speech--replace-clip clip ""))
+       (signal (car err) (cdr err))))))
+
+(defun ende-speech--discard-clips (session)
+  "Release all outstanding clip resources after SESSION becomes terminal."
+  (ende-speech--stop-clock session)
+  (when-let* ((cancel (cdr (ende-speech--recorded-flight session)))) (funcall cancel))
+  (dolist (clip (ende-speech--recorded-clips session))
+    (ende-speech-audio-delete (ende-speech--clip-audio clip))
+    (delete-overlay (ende-speech--clip-anchor clip)))
+  (setf (ende-speech--recorded-clips session) nil
+        (ende-speech--recorded-recording session) nil
+        (ende-speech--recorded-flight session) nil))
+
+;;;; Session lifecycle
 
 (defun ende-speech--release-websocket (session)
   "Forget SESSION's WebSocket and cancel its pending cleanup timeout."
@@ -710,7 +848,7 @@ Backpressure defers cleanup until a writable callback, bounded by a timeout."
                (not (eq transcript-window source-window))
                (eq (window-buffer transcript-window) buffer)
                (not (window-dedicated-p transcript-window)))
-      (delete-window transcript-window))
+      (condition-case nil (delete-window transcript-window) (error nil)))
     (when (and kill-buffer (buffer-live-p buffer))
       (condition-case nil (kill-buffer buffer) (error nil)))
     (when (markerp marker)
@@ -739,6 +877,8 @@ Backpressure defers cleanup until a writable callback, bounded by a timeout."
   "Terminate SESSION, accepting its transcript when ACCEPT is non-nil.
 REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing."
   (when (ende-speech--session-active-p session)
+    (when (and accept (ende-speech--recorded-p session) (ende-speech--recorded-clips session))
+      (user-error "Cannot accept a transcript with unfinished clips"))
     ;; Terminal state comes first so recording and transcript callbacks are inert.
     (setf (ende-speech--session-state session) 'terminal)
     (let ((text (and accept (ende-speech--transcript-text session)))
@@ -746,7 +886,8 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
       (unwind-protect
           (progn
             (ende-speech--stop-recorder session)
-            (ende-speech--close-websocket session)
+            (if (ende-speech--recorded-p session) (ende-speech--discard-clips session)
+              (ende-speech--close-websocket session))
             (when accept
               (condition-case err
                   (progn
@@ -781,13 +922,42 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
       (user-error "No active speech session"))
     session))
 
-(defun ende-speech--accept ()
-  "Stop recording and insert the currently visible transcript."
+(defun ende-speech--current-recorded ()
+  "Return the current Recorded session or signal a user error."
+  (let ((session (ende-speech--current-session)))
+    (unless (ende-speech--recorded-p session) (user-error "This control is for Recorded mode"))
+    session))
+
+(defun ende-speech-toggle-recording ()
+  "Stop and queue the current clip, or start a new clip at point."
   (interactive)
-  (ende-speech--terminate (ende-speech--current-session) t nil t))
+  (let ((session (ende-speech--current-recorded)))
+    (when (eq (ende-speech--session-state session) 'finishing) (user-error "Finishing transcript"))
+    (if (ende-speech--recorded-recording session) (ende-speech--stop-clip session)
+      (ende-speech--start-clip session))))
+
+(defun ende-speech-retry-failed ()
+  "Requeue failed clips without moving their placeholders."
+  (interactive)
+  (let* ((session (ende-speech--current-recorded))
+         (failed (cl-remove-if-not (lambda (clip) (eq (ende-speech--clip-state clip) 'failed))
+                                   (ende-speech--recorded-clips session))))
+    (unless failed (user-error "No failed clips to retry"))
+    (dolist (clip failed) (ende-speech--set-clip-state clip 'queued))
+    (ende-speech--advance session)))
+
+(defun ende-speech--accept ()
+  "Finish recording and accept the edited transcript after all clips succeed."
+  (interactive)
+  (let ((session (ende-speech--current-session)))
+    (if (not (ende-speech--recorded-p session)) (ende-speech--terminate session t nil t)
+      (unless (eq (ende-speech--session-state session) 'finishing)
+        (setf (ende-speech--session-state session) 'finishing)
+        (if (ende-speech--recorded-recording session) (ende-speech--stop-clip session)
+          (ende-speech--advance session))))))
 
 (defun ende-speech--reject ()
-  "Stop recording and discard the currently visible transcript."
+  "Stop recording, cancel local uploads and discard this transcript."
   (interactive)
   (ende-speech--terminate (ende-speech--current-session) nil nil t))
 
@@ -812,7 +982,16 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
         (when (eq (ende-speech--session-state session) 'configuring)
           (condition-case err
               (progn
-                (ende-speech--start-recorder session)
+                (ende-speech--start-recorder
+                 session ende-speech-input-device
+                 (lambda (bytes)
+                   (unless (ende-speech--session-clear-pending session)
+                     (condition-case err
+                         (ende-websocket-send-binary (ende-speech--session-websocket session) bytes)
+                       (error (ende-speech--fail session (format "audio forwarding failed: %s"
+                                                                (error-message-string err)))))))
+                 (lambda (reason) (ende-speech--fail session reason)))
+                (setf (ende-speech--session-state session) 'listening)
                 (ende-speech--set-status session "Listening..."))
             (error
              (ende-speech--fail
@@ -867,63 +1046,65 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
         (condition-case err (ende-curl--validated-url (list :url url))
           (error (user-error "%s" (error-message-string err))))))))
 
+(defun ende-speech--connect-realtime (session url)
+  "Connect SESSION to the realtime speech WebSocket at URL."
+  (setf (ende-speech--session-websocket session)
+        (ende-websocket-connect
+         url :limits ende-speech--websocket-limits
+         :on-message (lambda (websocket type text)
+                       (ende-speech--websocket-message session websocket type text))
+         :on-writable (lambda (websocket) (ende-speech--websocket-writable session websocket))
+         :on-close (lambda (websocket info)
+                     (when (eq websocket (ende-speech--session-websocket session))
+                       (if (ende-speech--session-cleanup-timer session)
+                           (ende-speech--cleanup-failed session "connection closed before clear was queued")
+                         (ende-speech--fail
+                          session (format "WebSocket closed (%s, code %s): %s"
+                                          (plist-get info :cause) (plist-get info :code)
+                                          (plist-get info :reason)))))))))
+
 (defun ende-speech-start-talking ()
-  "Start a realtime speech session at the current point."
+  "Open a speech transcript for insertion at point.
+Recorded mode starts the microphone immediately.  Use C-c C-r for another
+clip, C-c C-c to finish, C-c C-k to cancel, or C-c C-t to retry failures."
   (interactive)
   (when ende-speech--active-session
     (user-error "A speech session is already active"))
-  (let ((default-directory temporary-file-directory))
+  (let ((default-directory (ende-curl-local-directory)))
     (unless (executable-find "parec")
-      (user-error "parec is unavailable; cannot record audio")))
-  (let* ((source-window (selected-window))
+      (user-error "parec is unavailable; cannot record audio"))
+    (when (and (eq ende-speech-mode 'recorded) (not (executable-find "curl")))
+      (user-error "curl is unavailable; cannot upload recorded audio")))
+  (let* ((url (ende-speech--server-url))
+         (session (if (eq ende-speech-mode 'recorded)
+                      (ende-speech--make-recorded
+                       :state 'editing :url url :device ende-speech-input-device
+                       :model (ende-speech--validate-model ende-speech-recorded-model))
+                    (ende-speech--make-session :state 'connecting :status "Connecting...")))
+         (source-window (selected-window))
          (source-buffer (current-buffer))
-         (marker (copy-marker (point) t))
-         (buffer (generate-new-buffer "*ende-speech*"))
-         (session (ende-speech--make-session
-                   :state 'connecting :marker marker :buffer buffer
-                   :source-window source-window :status "Connecting...")))
+         (buffer (generate-new-buffer "*ende-speech*")))
+    (setf (ende-speech--session-marker session) (copy-marker (point) t)
+          (ende-speech--session-buffer session) buffer
+          (ende-speech--session-source-window session) source-window)
     (setq ende-speech--active-session session)
-    (with-current-buffer buffer
-      (ende-speech-transcript-mode)
-      (add-hook 'kill-buffer-hook #'ende-speech--transcript-buffer-killed nil t))
     (condition-case err
-        (setf (ende-speech--session-websocket session)
-              (ende-websocket-connect
-               (ende-speech--server-url)
-               :limits ende-speech--websocket-limits
-               :on-message
-               (lambda (websocket type text)
-                 (ende-speech--websocket-message session websocket type text))
-               :on-writable
-               (lambda (websocket)
-                 (ende-speech--websocket-writable session websocket))
-               :on-close
-               (lambda (websocket info)
-                 (when (eq websocket (ende-speech--session-websocket session))
-                   (if (ende-speech--session-cleanup-timer session)
-                       (ende-speech--cleanup-failed
-                        session "connection closed before clear was queued")
-                     (ende-speech--fail
-                      session (format "WebSocket closed (%s, code %s): %s"
-                                      (plist-get info :cause)
-                                      (plist-get info :code)
-                                      (plist-get info :reason))))))))
-      (error
-       (ende-speech--terminate
-        session nil (format "could not connect: %s" (error-message-string err)) t)
-       (signal (car err) (cdr err))))
-    (let ((window (display-buffer
-                   buffer
-                   '((display-buffer-pop-up-window)
-                     (inhibit-same-window . t)))))
-      (unless (and (window-live-p window)
-                   (not (eq window source-window)))
+        (progn
+          (with-current-buffer buffer
+            (ende-speech-transcript-mode)
+            (add-hook 'kill-buffer-hook #'ende-speech--transcript-buffer-killed nil t))
+          (let ((window (display-buffer buffer '((display-buffer-pop-up-window) (inhibit-same-window . t)))))
+            (unless (and (window-live-p window) (not (eq window source-window)))
+              (user-error "Cannot show transcript without hiding the source buffer"))
+            (setf (ende-speech--session-transcript-window session) window)
+            (select-window window)
+            (unless (eq (window-buffer source-window) source-buffer)
+              (set-window-buffer source-window source-buffer)))
+          (if (ende-speech--recorded-p session) (ende-speech--start-clip session)
+            (ende-speech--connect-realtime session url)))
+      ((error quit)
         (ende-speech--terminate session nil nil t)
-        (user-error "Cannot show transcript without hiding the source buffer"))
-      (setf (ende-speech--session-transcript-window session) window)
-      (select-window window)
-      (unless (eq (window-buffer source-window) source-buffer)
-        (set-window-buffer source-window source-buffer)))))
+        (signal (car err) (cdr err))))))
 
 (provide 'ende-speech)
 

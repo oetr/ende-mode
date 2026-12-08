@@ -77,9 +77,10 @@
         (error "Expected a transcription response with a text string"))
       (gethash "text" body))))
 
-(defun ende-speech-audio-transcribe (audio url model callback)
+(defun ende-speech-audio-transcribe (audio url model callback &optional current-p)
   "Upload AUDIO to URL using MODEL and return a local cancellation function.
-Call CALLBACK once with (TEXT ERROR) unless cancelled.  The caller owns AUDIO."
+Call CALLBACK once with (TEXT ERROR) unless cancelled.  The caller owns AUDIO.
+When provided, CURRENT-P must still be true immediately before starting curl."
   (let* ((file (ende-speech-audio-file audio))
          (profile (list :url url))
          (url (ende-curl--validated-url profile))
@@ -104,7 +105,7 @@ Call CALLBACK once with (TEXT ERROR) unless cancelled.  The caller owns AUDIO."
       (condition-case err
           (let ((resources
                  (ende-curl-start-request
-                  :profile profile :name "ende-speech-transcribe"
+                  :profile profile :name "ende-speech-transcribe" :current-p current-p
                   :buffer-name " *ende-speech-response*"
                   :command (lambda (headers _config)
                              (append (ende-curl-base-command url)
@@ -123,9 +124,10 @@ Call CALLBACK once with (TEXT ERROR) unless cancelled.  The caller owns AUDIO."
                                   (goto-char (point-max))
                                   (insert chunk)))))
                   :sentinel #'receive)))
-            (ende-transport-session-set-resources request resources)
-            (with-current-buffer (plist-get resources :response-buffer) (set-buffer-multibyte nil))
-            (set-process-coding-system (plist-get resources :process) 'binary 'binary)
+            (when resources
+              (ende-transport-session-set-resources request resources)
+              (with-current-buffer (plist-get resources :response-buffer) (set-buffer-multibyte nil))
+              (set-process-coding-system (plist-get resources :process) 'binary 'binary))
             #'release)
         ((error quit) (release) (signal (car err) (cdr err)))))))
 
