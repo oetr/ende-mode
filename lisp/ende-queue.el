@@ -56,7 +56,7 @@
   "A queued LLM operation and its asynchronous lifecycle state."
   id type state cancel-function overlay target profile inference-template instruction
   metadata metadata-rank result error structured-state diagnostics-context
-  enqueued-at started-at finished-at dispatch-order status latest-user
+  (enqueued-at (float-time)) started-at finished-at dispatch-order status latest-user
   last-usage reasoning-summary-item reasoning-summary-text
   tool-call-count activity-title activity-status activity-updated-at
   pending-guidance family parent children schedule-path next-child-index

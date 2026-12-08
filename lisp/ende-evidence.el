@@ -33,13 +33,12 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'ende-chat-config)
-(require 'ende-provider-config)
 (require 'ende-queue)
 (require 'ende-tools)
 (require 'ende-transcript)
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
-  id streams label metadata)
+  id streams heading detail)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
   (items (make-hash-table :test #'equal)) tail (delivered 0))
@@ -59,16 +58,33 @@
   "Return the ID of the next item to be inserted in JOB's INDEX."
   (ende-evidence--id job (1+ (hash-table-count (ende-evidence--index-items index)))))
 
-(defun ende-evidence--insert (job index streams label metadata)
-  "Retain already detached STREAMS, LABEL, and METADATA in JOB's INDEX."
-  (let ((id (ende-evidence--next-id job index)))
-    (puthash id (ende-evidence--item :id id :streams streams :label label :metadata metadata)
+(defun ende-evidence--offset (job completed)
+  "Format COMPLETED as an offset from JOB's creation, to the second."
+  (let* ((seconds (max 0 (floor (- completed (ende-job-enqueued-at job)))))
+         (h (/ seconds 3600)) (m (% (/ seconds 60) 60)) (s (% seconds 60)))
+    (concat "+" (when (> h 0) (format "%dh" h)) (when (> m 0) (format "%dm" m))
+            (when (or (> s 0) (= seconds 0)) (format "%ds" s)))))
+
+(defun ende-evidence--stream-note (streams)
+  "Describe only clipping and choices needed to read STREAMS."
+  (if (cdr streams)
+      (concat "streams=" (mapconcat (lambda (s) (concat (car s) (when (caddr s) "(clipped)"))) streams ","))
+    (when (caddr (car streams)) "clipped")))
+
+(defun ende-evidence--insert (job index streams name detail completed)
+  "Retain detached STREAMS with NAME and DETAIL at COMPLETED in JOB's INDEX."
+  (let* ((id (ende-evidence--next-id job index))
+         (heading (format "%s %s %s" (ende-evidence--offset job completed) id (or name "capture")))
+         (detail (string-join (delq nil (list detail (ende-evidence--stream-note streams))) "; ")))
+    (puthash id (ende-evidence--item :id id :streams streams :heading heading :detail detail)
              (ende-evidence--index-items index))
     id))
 
-(defun ende-evidence--short-label (value)
-  "Return a bounded plain label for VALUE, or nil."
-  (when (stringp value) (substring-no-properties value 0 (min (length value) 120))))
+(defun ende-evidence--field (value &optional limit)
+  "Return a detached, single-line VALUE of at most LIMIT characters, or nil."
+  (when (stringp value)
+    (let* ((limit (or limit 120)) (prefix (substring-no-properties value 0 (min (1+ limit) (length value)))))
+      (ende-bounded-single-line (replace-regexp-in-string "[\u2028\u2029]" " " prefix) limit t))))
 
 (defun ende-evidence--owned-index (job)
   "Return JOB's index, adding only newly completed transcript text results."
@@ -87,28 +103,23 @@
           ;; A completed result already owns detached text.  Do not materialize
           ;; or parse its body just to list it, or copy it again for each child.
           (ende-evidence--insert job index (list (list "result" (ende-transcript-entry-text entry)))
-                                 (ende-evidence--short-label (plist-get call :name))
-                                 (list :call_id (ende-evidence--short-label (plist-get call :id))
-                                       :round (ende-transcript-entry-round entry)
-                                       :status (symbol-name (ende-transcript-entry-status entry)))))
+                                 (ende-evidence--field (plist-get call :name))
+                                 (when (eq (ende-transcript-entry-status entry) 'failed) "failed")
+                                 (float-time (date-to-time (plist-get data :completed-at)))))
         (setf (ende-evidence--index-tail index) rest)
         (setq rest (cdr rest))))
     index))
 
-(defun ende-evidence-register (job streams &optional label metadata)
+(defun ende-evidence-register (job streams &optional label detail)
   "Freeze STREAMS owned by JOB and return a short, delegable item ID.
 Each stream is (NAME TEXT [CLIPPED]); TEXT is precisely the retained text,
 including any trailing newline.  CLIPPED is t when the producer omitted
 source text.  Lengths and read positions count characters, not bytes.
-LABEL is optional display text; METADATA is optional public JSON object
-metadata (a plist with keyword or string keys, at most 512 encoded bytes).
-Neither conveys authority.  Registration does not grant another job access."
-  (unless (and (proper-list-p streams) (<= 1 (length streams) 8) (or (null label) (stringp label)))
-    (error "Expected one to eight evidence streams and an optional text label"))
-  (when metadata
-    (setq metadata (ende-provider-config--json-object metadata nil))
-    (when (> (ende-tools--browse-json-bytes metadata) 512) (error "Evidence metadata exceeds 512 bytes")))
-  (let (names frozen)
+LABEL and DETAIL are optional display text, not grants of access."
+  (unless (and (proper-list-p streams) (<= 1 (length streams) 8)
+               (or (null label) (stringp label)) (or (null detail) (stringp detail)))
+    (error "Expected one to eight evidence streams and optional text labels"))
+  (let ((completed (float-time)) names frozen)
     (dolist (stream streams)
       (pcase-let ((`(,name ,text . ,flags) stream))
         (unless (and (proper-list-p stream) (<= 2 (length stream) 3)
@@ -118,7 +129,7 @@ Neither conveys authority.  Registration does not grant another job access."
         (push name names)
         (push (list (substring-no-properties name) (substring-no-properties text) (car flags)) frozen)))
     (copy-sequence (ende-evidence--insert job (ende-evidence--owned-index job) (nreverse frozen)
-                                          (ende-evidence--short-label label) metadata))))
+                                          (ende-evidence--field label) (ende-evidence--field detail 512) completed))))
 
 (defun ende-evidence-resolve (job ids)
   "Return JOB's immutable items for IDS in spawn order, or signal an error."
@@ -135,17 +146,16 @@ Neither conveys authority.  Registration does not grant another job access."
           (list :streams (vconcat (cl-loop for (name text clipped) in streams
                                            collect (list :name name :length (length text) :clipped clipped))))))
 
-(defun ende-evidence--describe (item)
-  "Describe ITEM's public metadata without including body text."
-  (append (ende-evidence--summary (ende-evidence-item-id item) (ende-evidence-item-label item)
-                                  (ende-evidence-item-streams item))
-          (when-let* ((metadata (ende-evidence-item-metadata item))) (list :metadata metadata))))
+(defun ende-evidence--row (item)
+  "Return ITEM's compact catalog row, without any body text."
+  (let ((heading (ende-evidence-item-heading item)) (detail (ende-evidence-item-detail item)))
+    (if (string-empty-p detail) heading (concat heading " " detail))))
 
 (defun ende-evidence-catalog (items)
   "Return a short task preamble for granted ITEMS, without any body text."
   (when items
     (concat "Assigned evidence (read_evidence; frozen text, not source access):\n"
-            (mapconcat (lambda (item) (ende-tools--browse-json (ende-evidence--describe item))) items "\n")
+            (mapconcat #'ende-evidence--row items "\n")
             "\n\n")))
 
 (defun ende-evidence--caller ()
@@ -163,7 +173,7 @@ The writer accepts STREAMS and public METADATA and returns only a receipt."
          (generation (or (ende-job-execution-generation job) 0))
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
-         (label (ende-evidence--short-label label)))
+         (label (ende-evidence--field label)))
     (when (and (eq (ende-job-type job) 'agent)
                (not (ende-chat-config-spawn-roles (ende-job-access-policy job))))
       (error "This agent cannot delegate; omit destination for inline output"))
@@ -174,7 +184,20 @@ The writer accepts STREAMS and public METADATA and returns only a receipt."
         (when (and limit (> (ende-tools--browse-response-bytes
                              tool (receipt (ende-evidence--next-id job (ende-evidence--owned-index job)))) limit))
           (error "Browse byte limit too small for an evidence receipt"))
-        (receipt (ende-evidence-register job streams label (cons :tool (cons name metadata))))))))
+        (receipt (ende-evidence-register job streams name (unless (equal label name) label)))))))
+
+(defun ende-evidence--page (items pending)
+  "Fit catalog ITEMS in one page, with `more' only if some of PENDING remain."
+  (let ((rows (mapcar #'ende-evidence--row items)) (limit (ende-tools--browse-byte-limit "list_evidence")))
+    (cl-labels ((build (lines) (append (list :items (vconcat lines)) (when (< (length lines) pending) (list :more t))))
+                (fits (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
+      (or (ende-tools--fit-window (if rows 1 0) (length rows) (lambda (n) (build (seq-take rows n))) #'fits)
+          ;; Keep the ID and tool even when a long description alone fills the budget.
+          (when-let* ((row (car rows)) (minimum (length (ende-evidence-item-heading (car items))))
+                      ((< minimum (length row))))
+            (ende-tools--fit-window minimum (1- (length row))
+                                    (lambda (n) (build (list (concat (substring row 0 n) "…")))) #'fits))
+          (error "Browse byte limit too small for an evidence listing")))))
 
 (defun ende-evidence--list-tool (arguments _root)
   "Deliver the next bounded page of this job's observations for ARGUMENTS."
@@ -184,15 +207,8 @@ The writer accepts STREAMS and public METADATA and returns only a receipt."
     (let* ((index (ende-evidence--owned-index job)) (items (ende-evidence--index-items index))
            (delivered (ende-evidence--index-delivered index)) (pending (- (hash-table-count items) delivered))
            (count (min pending (ende-tools--bounded-integer arguments "max_results" 12 ende-evidence--max-page)))
-           (records (cl-loop for i from (1+ delivered) repeat count
-                             collect (ende-evidence--describe (gethash (ende-evidence--id job i) items))))
-           (limit (ende-tools--browse-byte-limit "list_evidence"))
-           (page (or (ende-tools--fit-window
-                      (min 1 count) count
-                      (lambda (n) (append (list :items (vconcat (seq-take records n)))
-                                          (when (< n pending) (list :more t))))
-                      (lambda (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
-                     (error "Browse byte limit too small for an evidence listing"))))
+           (records (cl-loop for i from (1+ delivered) repeat count collect (gethash (ende-evidence--id job i) items)))
+           (page (ende-evidence--page records pending)))
       (cl-incf (ende-evidence--index-delivered index) (length (plist-get page :items)))
       page)))
 
@@ -239,7 +255,7 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
 
 (ende-tool-register
  'list_evidence
- "List this job's not-yet-listed observations, oldest first, without result bodies. Call again for the next page if more is true. Attach selected IDs with spawn_agent.evidence_ids. Requires delegation."
+ "List this job's new observations once, oldest first. Rows give +time since job creation, evidence ID, and description (no bodies). Call again if more is true. Pass selected IDs in spawn_agent.evidence_ids. Requires delegation."
  `((:type . "object")
    (:properties . ((:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-page)))))
    (:additionalProperties . :json-false))
