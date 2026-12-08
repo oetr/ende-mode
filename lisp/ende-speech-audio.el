@@ -66,23 +66,25 @@
     (error "%s" (ende-error-message idle)))
   (unless (zerop (process-exit-status process))
     (error "Transcription request failed (curl exit %d)" (process-exit-status process)))
-  (let ((status (car (ende-curl-response-headers (process-get process :ende-headers-file)))))
-    (unless (and status (<= 200 status 299))
-      (error "Transcription request failed (HTTP %s)" (or status "status missing"))))
   (with-current-buffer (process-buffer process)
     (goto-char (point-min))
+    (let ((status (car (ende-curl-response-headers (process-get process :ende-headers-file)))))
+      (unless (and status (<= 200 status 299))
+        (let ((detail (ende-transport-error-message (ignore-errors (json-parse-buffer)))))
+          (error "Transcription request failed (HTTP %s)%s" (or status "status missing")
+                 (if detail (concat ": " detail) "")))))
     (let ((body (json-parse-buffer)))
       (skip-chars-forward " \t\r\n")
       (unless (and (eobp) (hash-table-p body) (stringp (gethash "text" body)))
         (error "Expected a transcription response with a text string"))
       (gethash "text" body))))
 
-(defun ende-speech-audio-transcribe (audio url model callback &optional current-p)
-  "Upload AUDIO to URL using MODEL and return a local cancellation function.
+(defun ende-speech-audio-transcribe (audio profile model callback &optional current-p)
+  "Upload AUDIO to PROFILE and return a local cancellation function.
+Send MODEL literally when non-nil; otherwise leave model selection to the server.
 Call CALLBACK once with (TEXT ERROR) unless cancelled.  The caller owns AUDIO.
 When provided, CURRENT-P must still be true immediately before starting curl."
   (let* ((file (ende-speech-audio-file audio))
-         (profile (list :url url))
          (url (ende-curl--validated-url profile))
          (limit (min (* 2 1024 1024) (or ende-max-response-bytes most-positive-fixnum)))
          (request (ende-transport-session-create nil nil)))
@@ -107,12 +109,13 @@ When provided, CURRENT-P must still be true immediately before starting curl."
                  (ende-curl-start-request
                   :profile profile :name "ende-speech-transcribe" :current-p current-p
                   :buffer-name " *ende-speech-response*"
-                  :command (lambda (headers _config)
+                  :command (lambda (headers config)
                              (append (ende-curl-base-command url)
                                      (ende-curl-response-options headers)
                                      (ende-curl-timeout-options ende-request-timeout limit)
+                                     (when config (list "--config" config))
+                                     (when model (list "--form-string" (concat "model=" model)))
                                      (list "--header" "Accept: application/json"
-                                           "--form-string" (concat "model=" model)
                                            "--form" (format "file=@\"%s\";filename=clip.wav;type=audio/wav"
                                                             (ende-curl--config-escape file))
                                            "--url" url)))

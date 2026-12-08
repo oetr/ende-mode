@@ -351,7 +351,7 @@
           (call-interactively (key-binding "m"))
           (should (equal (ende-speech--server-url)
                          "http://127.0.0.1:8000/v1/audio/transcriptions"))
-          (should-error (ende-speech--configure-save) :type 'user-error)
+          (should (string-match-p "Automatic" (buffer-string)))
           (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "org/whisper")))
             (call-interactively (key-binding "o")))
           (setq ende-speech-recorded-encryption t

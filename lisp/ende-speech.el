@@ -85,9 +85,22 @@
   "Whether to use HTTPS with certificate verification for recorded speech."
   :type 'boolean :group 'ende-speech)
 
-(defcustom ende-speech-recorded-model ""
-  "Transcription model ID served by the recorded speech endpoint."
-  :type 'string :group 'ende-speech)
+(defcustom ende-speech-recorded-model nil
+  "Explicit Recorded transcription model ID, or nil or empty for Automatic."
+  :type '(choice (const :tag "Automatic" nil) string) :group 'ende-speech)
+
+(defcustom ende-speech-recorded-models-path nil
+  "Optional absolute path to the model list on the recorded speech server.
+By default, replace the endpoint's /audio/transcriptions suffix with /models,
+or use /v1/models if the endpoint has a nonstandard path."
+  :type '(choice (const :tag "Derive from transcription endpoint" nil) string)
+  :group 'ende-speech)
+
+(defcustom ende-speech-recorded-auth-source-user nil
+  "Optional auth-source login for Bearer authentication to Recorded speech.
+The entry must match the HTTPS endpoint host, numeric port and login exactly.
+Set this to a login, not a token.  Nil or empty sends no authentication."
+  :type '(choice (const :tag "No authentication" nil) string) :group 'ende-speech)
 
 (defcustom ende-speech-max-transcript-bytes (* 1024 1024)
   "Maximum cumulative bytes inserted from speech in one session.
@@ -112,7 +125,7 @@ Capture stops and queues the clip when its remaining allowance is used."
 
 (cl-defstruct (ende-speech--recorded (:include ende-speech--session)
                                     (:constructor ende-speech--make-recorded))
-  url model device (number 0) clips recording flight started timer)
+  profile model device (number 0) clips recording flight started timer)
 
 (cl-defstruct (ende-speech--clip (:constructor ende-speech--make-clip))
   number audio anchor state)
@@ -180,7 +193,8 @@ Capture stops and queues the clip when its remaining allowance is used."
     (host ende-speech-server ende-speech-recorded-server)))
 
 (defconst ende-speech--configuration-variables
-  (append '(ende-speech-mode ende-speech-input-device ende-speech-recorded-model)
+  (append '(ende-speech-mode ende-speech-input-device ende-speech-recorded-model
+            ende-speech-recorded-models-path ende-speech-recorded-auth-source-user)
           (cl-loop for entry in ende-speech--endpoint-settings append (cdr entry)))
   "Speech settings edited in the configuration buffer.")
 
@@ -195,10 +209,12 @@ Capture stops and queues the clip when its remaining allowance is used."
 (define-key ende-speech-configure-mode-map (kbd "a") #'ende-speech--configure-api-path)
 (define-key ende-speech-configure-mode-map (kbd "e") #'ende-speech--configure-encryption)
 (define-key ende-speech-configure-mode-map (kbd "i") #'ende-speech--configure-input)
+(define-key ende-speech-configure-mode-map (kbd "l") #'ende-speech--configure-models-path)
 (define-key ende-speech-configure-mode-map (kbd "m") #'ende-speech--configure-mode)
 (define-key ende-speech-configure-mode-map (kbd "o") #'ende-speech--configure-model)
 (define-key ende-speech-configure-mode-map (kbd "p") #'ende-speech--configure-port)
 (define-key ende-speech-configure-mode-map (kbd "s") #'ende-speech--configure-server)
+(define-key ende-speech-configure-mode-map (kbd "u") #'ende-speech--configure-auth-user)
 (define-key ende-speech-configure-mode-map (kbd "q") #'ende-speech--configure-quit)
 (define-key ende-speech-configure-mode-map [escape] #'ende-speech--configure-quit)
 (define-key ende-speech-configure-mode-map (kbd "RET") #'ende-speech--configure-save)
@@ -244,6 +260,10 @@ Capture stops and queues the clip when its remaining allowance is used."
   "Return the live speech configuration buffer, creating it if needed."
   (get-buffer-create "*ende-speech-configure*"))
 
+(defun ende-speech--nonempty (value)
+  "Return optional setting VALUE, treating an empty string as nil."
+  (unless (equal value "") value))
+
 (defun ende-speech--render-configuration ()
   "Render the speech settings into the current configuration buffer."
   (let ((inhibit-read-only t)
@@ -270,8 +290,11 @@ Capture stops and queues the clip when its remaining allowance is used."
                     "s" "Server:" (symbol-value (ende-speech--option 'host))))
     (when (eq ende-speech-mode 'recorded)
       (insert (format "%-8s - %-18s %s\n" "o" "Model ID:"
-                      (if (string-empty-p ende-speech-recorded-model)
-                          "Not set" ende-speech-recorded-model))))
+                      (or (ende-speech--nonempty ende-speech-recorded-model) "Automatic"))
+              (format "%-8s - %-18s %s\n" "l" "Models path:"
+                      (or (ende-speech--nonempty ende-speech-recorded-models-path) "Derive from API path"))
+              (format "%-8s - %-18s %s\n" "u" "Auth-source login:"
+                      (or (ende-speech--nonempty ende-speech-recorded-auth-source-user) "None"))))
     (insert "\n"
             (format "%-8s - Quit without saving\n" "q/Esc")
             (format "%-8s - Save and quit\n" "Enter"))
@@ -280,9 +303,10 @@ Capture stops and queues the clip when its remaining allowance is used."
 (defun ende-speech--configure-save ()
   "Apply pending speech settings for this Emacs session and close the buffer."
   (interactive)
-  (ende-speech--server-url)
-  (when (eq ende-speech-mode 'recorded)
-    (ende-speech--validate-model ende-speech-recorded-model))
+  (let ((url (ende-speech--server-url)))
+    (when (eq ende-speech-mode 'recorded)
+      (ende-speech--request-profile url)
+      (setq ende-speech-recorded-model (ende-speech--validate-model ende-speech-recorded-model))))
   (dolist (variable ende-speech--configuration-variables)
     (set-default variable (symbol-value variable)))
   (quit-window t))
@@ -449,11 +473,32 @@ Try JSON first, then older pactl's normal text listing."
   port)
 
 (defun ende-speech--validate-model (model)
-  "Return MODEL if it is a nonblank, single-line model ID."
-  (unless (and (stringp model) (not (string-blank-p model))
-               (not (string-match-p "[[:cntrl:]]" model)))
-    (user-error "Set a transcription model ID for Recorded mode"))
-  model)
+  "Return the literal MODEL override, or nil for Automatic."
+  (cond ((or (null model) (equal model "")) nil)
+        ((ende-valid-model-id-p model) (unless (string-blank-p model) model))
+        (t (user-error "Model ID must be a bounded, single-line identifier"))))
+
+(defun ende-speech--require-recorded-mode ()
+  "Signal a user error outside of Recorded speech configuration."
+  (unless (eq ende-speech-mode 'recorded) (user-error "This setting is for Recorded mode")))
+
+(defun ende-speech--configure-models-path ()
+  "Override the Recorded endpoint's model-list path, or clear the override."
+  (interactive)
+  (ende-speech--require-recorded-mode)
+  (let ((path (read-string "Models path (empty: derive): " ende-speech-recorded-models-path)))
+    (setq ende-speech-recorded-models-path
+          (unless (string-empty-p path) (ende-speech--validate-api-path path))))
+  (ende-speech--render-configuration))
+
+(defun ende-speech--configure-auth-user ()
+  "Select an exact auth-source login for Recorded HTTPS, or disable auth."
+  (interactive)
+  (ende-speech--require-recorded-mode)
+  (let ((user (read-string "Auth-source login, not API key (empty: none): "
+                           ende-speech-recorded-auth-source-user)))
+    (setq ende-speech-recorded-auth-source-user (unless (string-empty-p user) user)))
+  (ende-speech--render-configuration))
 
 (defun ende-speech--configure-mode ()
   "Select the speech transcription mode."
@@ -469,10 +514,9 @@ Try JSON first, then older pactl's normal text listing."
 (defun ende-speech--configure-model ()
   "Set the transcription model ID for Recorded mode."
   (interactive)
-  (unless (eq ende-speech-mode 'recorded)
-    (user-error "Only Recorded mode uses a model ID"))
+  (ende-speech--require-recorded-mode)
   (setq ende-speech-recorded-model
-        (ende-speech--validate-model (read-string "Model ID: " ende-speech-recorded-model)))
+        (ende-speech--validate-model (read-string "Model ID (empty: Automatic): " ende-speech-recorded-model)))
   (ende-speech--render-configuration))
 
 (defun ende-speech--configure-api-path ()
@@ -715,7 +759,7 @@ Try JSON first, then older pactl's normal text listing."
     (ende-speech--set-clip-state clip 'transcribing)
     (condition-case err
         (let ((cancel (ende-speech-audio-transcribe (ende-speech--clip-audio clip)
-                                                   (ende-speech--recorded-url session)
+                                                   (ende-speech--recorded-profile session)
                                                    (ende-speech--recorded-model session) done current)))
           (if (funcall current) (setcdr flight cancel) (funcall cancel)))
       ((error quit) (funcall done nil (error-message-string err))))))
@@ -726,7 +770,7 @@ Try JSON first, then older pactl's normal text listing."
     (unless (ende-speech--recorded-flight session)
       (let ((clips (ende-speech--recorded-clips session)))
         (if-let* ((clip (cl-find 'queued clips :key #'ende-speech--clip-state)))
-            (ende-speech--upload-clip session clip)
+            (when (ende-speech--recorded-profile session) (ende-speech--upload-clip session clip))
           (when (and (null clips) (eq (ende-speech--session-state session) 'finishing))
             (condition-case err (ende-speech--terminate session t nil t)
               (user-error (message "ende speech: %s" (error-message-string err))))))))
@@ -1046,6 +1090,32 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
         (condition-case err (ende-curl--validated-url (list :url url))
           (error (user-error "%s" (error-message-string err))))))))
 
+(defun ende-speech--request-profile (url)
+  "Build the nonsecret upload and model-list profile for recorded URL."
+  (let* ((parsed (url-generic-parse-url url))
+         (path (string-remove-suffix "/" (url-filename parsed)))
+         (override (ende-speech--nonempty ende-speech-recorded-models-path))
+         (user (ende-speech--nonempty ende-speech-recorded-auth-source-user))
+         (profile (list :name 'recorded-speech :url url :auth-method (if user 'auth-source 'none))))
+    (when user
+      (unless (and (stringp user) (string-match-p "\\`[[:alnum:]_.@+-]+\\'" user))
+        (user-error "Auth-source login must be a nonempty account alias"))
+      (setq profile (append profile (list :auth-source-user user :auth-source-host (url-host parsed)
+                                         :auth-source-port (url-port parsed) :auth-scheme 'bearer))))
+    (setf (url-filename parsed)
+          (cond (override
+                 (ende-speech--validate-api-path override)
+                 (when (string-prefix-p "//" override) (user-error "Models path must not specify a host"))
+                 override)
+                ((string-suffix-p "/audio/transcriptions" path)
+                 (concat (string-remove-suffix "/audio/transcriptions" path) "/models"))
+                (t "/v1/models")))
+    (condition-case err
+        (progn
+          (ende-curl--validated-url profile)
+          (plist-put profile :models-url (ende-curl--validated-url profile (url-recreate-url parsed))))
+      (error (user-error "%s" (error-message-string err))))))
+
 (defun ende-speech--connect-realtime (session url)
   "Connect SESSION to the realtime speech WebSocket at URL."
   (setf (ende-speech--session-websocket session)
@@ -1076,9 +1146,10 @@ clip, C-c C-c to finish, C-c C-k to cancel, or C-c C-t to retry failures."
     (when (and (eq ende-speech-mode 'recorded) (not (executable-find "curl")))
       (user-error "curl is unavailable; cannot upload recorded audio")))
   (let* ((url (ende-speech--server-url))
-         (session (if (eq ende-speech-mode 'recorded)
+         (profile (when (eq ende-speech-mode 'recorded) (ende-speech--request-profile url)))
+         (session (if profile
                       (ende-speech--make-recorded
-                       :state 'editing :url url :device ende-speech-input-device
+                       :state 'editing :device ende-speech-input-device
                        :model (ende-speech--validate-model ende-speech-recorded-model))
                     (ende-speech--make-session :state 'connecting :status "Connecting...")))
          (source-window (selected-window))
@@ -1100,8 +1171,12 @@ clip, C-c C-c to finish, C-c C-k to cancel, or C-c C-t to retry failures."
             (select-window window)
             (unless (eq (window-buffer source-window) source-buffer)
               (set-window-buffer source-window source-buffer)))
-          (if (ende-speech--recorded-p session) (ende-speech--start-clip session)
-            (ende-speech--connect-realtime session url)))
+          (if (not profile) (ende-speech--connect-realtime session url)
+            (ende-speech--start-clip session)
+            ;; Unlocking auth-source may yield.  Start the mic first, but don't
+            ;; dispatch any clips until the credential identity is pinned.
+            (setf (ende-speech--recorded-profile session) (ende-credentials-capture profile))
+            (ende-speech--advance session)))
       ((error quit)
         (ende-speech--terminate session nil nil t)
         (signal (car err) (cdr err))))))
