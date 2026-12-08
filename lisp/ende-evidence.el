@@ -42,7 +42,7 @@
   id streams label metadata)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
-  (items (make-hash-table :test #'equal)) tail)
+  (items (make-hash-table :test #'equal)) tail (delivered 0))
 
 (defconst ende-evidence-max-attachments 8
   "Maximum distinct items granted to one delegated job.")
@@ -81,7 +81,9 @@
                  (when-let* ((transcript (ende-job-transcript job))) (ende-transcript-entries transcript)))))
     (while rest
       (let* ((entry (car rest)) (data (ende-transcript-entry-data entry)) (call (plist-get data :call)))
-        (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result))
+        (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result)
+                   (not (member (plist-get call :name) '("about_thinking" "generate_title" "user_guidance" "list_evidence")))
+                   (not (plist-get call :evidence-receipt)))
           ;; A completed result already owns detached text.  Do not materialize
           ;; or parse its body just to list it, or copy it again for each child.
           (ende-evidence--insert job index (list (list "result" (ende-transcript-entry-text entry)))
@@ -175,27 +177,24 @@ The writer accepts STREAMS and public METADATA and returns only a receipt."
         (receipt (ende-evidence-register job streams label (cons :tool (cons name metadata))))))))
 
 (defun ende-evidence--list-tool (arguments _root)
-  "List a bounded page of the calling job's item metadata for ARGUMENTS."
-  (ende-tools--assert-properties arguments '("before" "max_results") "list_evidence")
+  "Deliver the next bounded page of this job's observations for ARGUMENTS."
+  (ende-tools--assert-properties arguments '("max_results") "list_evidence")
   (let ((job (ende-evidence--caller)))
     (unless (ende-chat-config-spawn-roles (ende-job-access-policy job)) (error "Delegation is not enabled"))
-    (let* ((items (ende-evidence--index-items (ende-evidence--owned-index job)))
-           (size (hash-table-count items))
-           (before (ende-tools--bounded-integer arguments "before" (1+ size) most-positive-fixnum))
-           (top (min size (1- before)))
-           (count (min top (ende-tools--bounded-integer arguments "max_results" 12 ende-evidence--max-page)))
-           (records (cl-loop for i from top downto (1+ (- top count))
+    (let* ((index (ende-evidence--owned-index job)) (items (ende-evidence--index-items index))
+           (delivered (ende-evidence--index-delivered index)) (pending (- (hash-table-count items) delivered))
+           (count (min pending (ende-tools--bounded-integer arguments "max_results" 12 ende-evidence--max-page)))
+           (records (cl-loop for i from (1+ delivered) repeat count
                              collect (ende-evidence--describe (gethash (ende-evidence--id job i) items))))
-           (limit (ende-tools--browse-byte-limit "list_evidence")))
-      (or (ende-tools--fit-window
-           (min 1 count) count
-           (lambda (n) (append (list :items (vconcat (seq-take records n)))
-                               (when (< n top) (list :next_before (1+ (- top n))))))
-           (lambda (page) (<= (ende-tools--browse-response-bytes 'list_evidence page) limit)))
-          (when (> count 0)
-            (append (list :items [] :omitted_id (ende-evidence--id job top))
-                    (when (> top 1) (list :next_before top))))
-          (error "Browse byte limit too small for an evidence listing")))))
+           (limit (ende-tools--browse-byte-limit "list_evidence"))
+           (page (or (ende-tools--fit-window
+                      (min 1 count) count
+                      (lambda (n) (append (list :items (vconcat (seq-take records n)))
+                                          (when (< n pending) (list :more t))))
+                      (lambda (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
+                     (error "Browse byte limit too small for an evidence listing"))))
+      (cl-incf (ende-evidence--index-delivered index) (length (plist-get page :items)))
+      page)))
 
 (defun ende-evidence--search (query text start)
   "Find literal QUERY in a bounded window of TEXT from START.
@@ -240,10 +239,9 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
 
 (ende-tool-register
  'list_evidence
- "List your job's completed text observations, newest first. Returns short IDs and metadata only, not result bodies or tool arguments. Pass next_before as before to resume; omitted_id marks a record that could not fit. Attach selected IDs in spawn_agent.evidence_ids. Requires delegation."
+ "List this job's not-yet-listed observations, oldest first, without result bodies. Call again for the next page if more is true. Attach selected IDs with spawn_agent.evidence_ids. Requires delegation."
  `((:type . "object")
-   (:properties . ((:before . ((:type . "integer") (:minimum . 1)))
-                   (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-page)))))
+   (:properties . ((:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-page)))))
    (:additionalProperties . :json-false))
  #'ende-evidence--list-tool '(:resource-kind job-evidence :requires-root nil))
 

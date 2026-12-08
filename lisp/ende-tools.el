@@ -495,6 +495,8 @@ Pass captured image parts or a JSON result string to CALLBACK."
              (let* ((value (plist-get result :result))
                     (content (if (and (plist-get result :ok) (ende-content-image-result-p value)) value
                                (ende-tools--json-encode-tool-result result limit))))
+               (when (and (consp call) (listp value) (plist-get value :evidence))
+                 (nconc call (list :evidence-receipt t)))
                (ende-recorder-finish-tool execution content (plist-get result :error))
                (funcall callback content))))
         (ende-ignore-errors #'ende-diagnostics-record 'tool-started context
