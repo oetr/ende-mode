@@ -94,12 +94,6 @@
       (unless rows (error "No committed context fence in selected history"))
       (funcall function rows args))))
 
-(defun ende-recall--enum (args key values &optional default)
-  "Read KEY from ARGS, restricted to VALUES, with optional DEFAULT."
-  (if-let* ((value (ende-tools--argument args key)))
-      (if (member value values) value (error "Invalid %s: expected one of %s" key values))
-    default))
-
 (defun ende-recall--utc (args key)
   "Read an optional UTC timestamp from ARGS at KEY."
   (when-let* ((value (ende-tools--argument args key)))
@@ -110,9 +104,9 @@
 
 (defun ende-recall--filters (args)
   "Validate the shared event filters in ARGS."
-  (let ((kind (ende-recall--enum args "kind" '("tool" "compaction")))
+  (let ((kind (ende-tools--enum args "kind" '("tool" "compaction")))
         (tool (ende-tools--argument args "tool"))
-        (status (ende-recall--enum args "status" '("succeeded" "failed" "returned" "complete")))
+        (status (ende-tools--enum args "status" '("succeeded" "failed" "returned" "complete")))
         (since (ende-recall--utc args "since")) (until (ende-recall--utc args "until")))
     (when tool (ende-tools--required-string args "tool"))
     (when (and since until (not (string< since until))) (error "since must precede until"))
@@ -153,7 +147,7 @@
   (let* ((id (ende-tools--required-string args "id"))
          (e (or (cl-find id entries :test #'equal :key (lambda (r) (plist-get r :id))) (error "ID is not in selected history")))
          (h (plist-get e :header))
-         (field (ende-recall--enum args "field" '("arguments" "result" "summary")
+         (field (ende-tools--enum args "field" '("arguments" "result" "summary")
                                   (if (equal (plist-get e :kind) "tool") "result" "summary")))
          (size (ende-recall--entry-length e field)))
     (if (not size)
@@ -170,29 +164,8 @@
                              (when (< (+ at k) size) (list :next_start (+ at k))))))))))
 
 (defun ende-recall--page-state (entries cursor key)
-  "Revalidate CURSOR in chronological ENTRIES against KEY and its original prefix.
-Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
-  (let ((size (length entries)) pos signature)
-    (when cursor
-      (unless (and (stringp cursor) (< (length cursor) 140)
-                   (string-match (rx string-start "h1." (group (+ digit)) "." (group (+ digit)) "."
-                                     (group (+ digit)) "." (group (+ digit)) "." (group (= 32 xdigit)) string-end) cursor))
-        (error "Malformed history cursor"))
-      (setq signature (match-string 5 cursor)
-            pos (cl-loop for i from 2 to 4 collect (string-to-number (match-string i cursor)))
-            size (string-to-number (match-string 1 cursor)))
-      (unless (and (> size 0) (<= size (length entries)) (< (car pos) size) (< (cadr pos) 3))
-        (error "History cursor is outside this scope")))
-    (let* ((print-level nil) (print-length nil) (prefix (seq-take entries size))
-           (digest (substring (secure-hash 'sha256 (prin1-to-string
-                                                    (cons key (mapcar (lambda (e) (cons (plist-get e :id) (plist-get e :revision))) prefix)))) 0 32)))
-      (when (and signature (not (equal signature digest))) (error "History selection or query changed; start a new page"))
-      (list (vconcat prefix) digest pos))))
-
-(defun ende-recall--cursor (size signature pos)
-  "Encode POS in a snapshot of SIZE with SIGNATURE."
-  (when (and pos (<= 0 (car pos)) (< (car pos) size))
-    (format "h1.%d.%d.%d.%d.%s" size (car pos) (cadr pos) (caddr pos) signature)))
+  "Select the original history prefix from ENTRIES for CURSOR and KEY."
+  (ende-tools--page-state entries cursor key (lambda (e) (cons (plist-get e :id) (plist-get e :revision))) 3))
 
 (defun ende-recall--header (e preview)
   "Return E's bounded public header with optional PREVIEW samples."
@@ -203,8 +176,8 @@ Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
 (defun ende-recall-list (entries args)
   "Browse a page of selected ENTRIES according to ARGS."
   (ende-tools--assert-properties args '("order" "anchor" "cursor" "max_results" "preview" "kind" "tool" "status" "since" "until") "list_history")
-  (let* ((order (ende-recall--enum args "order" '("top" "bottom") "bottom"))
-         (preview (equal "samples" (ende-recall--enum args "preview" '("samples" "none") "samples")))
+  (let* ((order (ende-tools--enum args "order" '("top" "bottom") "bottom"))
+         (preview (equal "samples" (ende-tools--enum args "preview" '("samples" "none") "samples")))
          (filters (ende-recall--filters args)) (cursor (ende-tools--argument args "cursor"))
          (anchor (ende-tools--argument args "anchor"))
          (limit (ende-tools--bounded-integer args "max_results" 12 ende-recall--max-page))
@@ -229,7 +202,7 @@ Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
          'list_history (min 1 n) n
          (lambda (k) (append (list :items (vconcat (seq-take headers k)) :page_size k :visible_count visible)
                              (when (or (nth 3 filters) (nth 4 filters)) (list :undated_excluded undated))
-                             (when-let* ((next (nth k indices))) (list :next_cursor (ende-recall--cursor size sig (list next 0 0)))))))))))
+                             (when-let* ((next (nth k indices))) (list :next_cursor (ende-tools--page-cursor size sig (list next 0 0)))))))))))
 
 (defun ende-recall-search (entries args)
   "Search literal text in selected ENTRIES, including beyond header previews."
@@ -267,7 +240,7 @@ Return (PREFIX SIGNATURE POSITION); appending entries cannot shift a page."
          'search_history (min 1 n) n
          (lambda (k) (append (list :hits (vconcat (seq-take hits k)) :page_size k)
                              (when (or (nth 3 filters) (nth 4 filters)) (list :undated_policy "excluded"))
-                             (when-let* ((next (ende-recall--cursor size sig (if (< k n) (nth (1- k) after) resume))))
+                             (when-let* ((next (ende-tools--page-cursor size sig (if (< k n) (nth (1- k) after) resume))))
                                (list :next_cursor next)))))))))
 
 (defconst ende-recall--filters-schema

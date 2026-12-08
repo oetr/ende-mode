@@ -442,6 +442,32 @@ FITS on BUILD's results below HIGH must be monotone."
             (setq high (1- mid)))))
       best)))
 
+(defun ende-tools--page-state (entries cursor key revision field-count)
+  "Validate CURSOR against KEY and the original ordered prefix of ENTRIES.
+REVISION maps an entry to its immutable identity and revision, never its body.
+Return (PREFIX-VECTOR SIGNATURE POSITION); POSITION is (INDEX FIELD OFFSET)
+or nil for a fresh page.  A field index must be below FIELD-COUNT."
+  (let* ((total (length entries)) (size total) pos signature)
+    (when cursor
+      (unless (and (stringp cursor) (< (length cursor) 140)
+                   (string-match (rx string-start "h1." (group (+ digit)) "." (group (+ digit)) "."
+                                     (group (+ digit)) "." (group (+ digit)) "." (group (= 32 xdigit)) string-end) cursor))
+        (error "Malformed page cursor"))
+      (setq signature (match-string 5 cursor)
+            pos (cl-loop for i from 2 to 4 collect (string-to-number (match-string i cursor)))
+            size (string-to-number (match-string 1 cursor)))
+      (unless (and (> size 0) (<= size total) (< (car pos) size) (< (cadr pos) field-count))
+        (error "Cursor is outside this scope")))
+    (let* ((print-level nil) (print-length nil) (prefix (if (= size total) entries (seq-take entries size)))
+           (digest (substring (secure-hash 'sha256 (prin1-to-string (cons key (mapcar revision prefix)))) 0 32)))
+      (when (and signature (not (equal signature digest))) (error "Selection or query changed; start a new page"))
+      (list (vconcat prefix) digest pos))))
+
+(defun ende-tools--page-cursor (size signature pos)
+  "Encode POS in a snapshot of SIZE with SIGNATURE."
+  (when (and pos (<= 0 (car pos)) (< (car pos) size))
+    (format "h1.%d.%d.%d.%d.%s" size (car pos) (cadr pos) (caddr pos) signature)))
+
 (defun ende-tools--json-encode-tool-result (result &optional limit)
   "Serialize tool RESULT, using a dispatch-time browsing LIMIT when supplied."
   (if (not (and (listp result) (member (plist-get result :tool) ende-tools--browse-names)))
@@ -791,6 +817,12 @@ When NO-FOLLOW-FINAL is non-nil, PATH's final component is not followed."
     (unless (and (stringp value) (not (string-empty-p value)))
       (error "tool argument %s must be a non-empty string" name))
     value))
+
+(defun ende-tools--enum (args key values &optional default)
+  "Read KEY from ARGS, restricted to VALUES, with optional DEFAULT."
+  (if-let* ((value (ende-tools--argument args key)))
+      (if (member value values) value (error "Invalid %s: expected one of %s" key values))
+    default))
 
 (defun ende-tools--bounded-integer
     (arguments name default maximum &optional minimum)

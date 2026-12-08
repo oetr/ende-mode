@@ -39,10 +39,10 @@
 (require 'ende-transcript)
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
-  id streams heading detail)
+  id tool elapsed description streams)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
-  items last (count 0) tail (delivered 0))
+  items last (count 0) tail)
 
 (defconst ende-evidence-max-attachments 8
   "Maximum distinct items granted to one delegated job.")
@@ -75,9 +75,8 @@
 (defun ende-evidence--insert (job index streams name detail completed)
   "Retain detached STREAMS with NAME and DETAIL at COMPLETED in JOB's INDEX."
   (let* ((id (ende-evidence--next-id job index))
-         (heading (format "%s %s %s" (ende-evidence--offset job completed) id (or name "capture")))
-         (detail (string-join (delq nil (list detail (ende-evidence--stream-note streams))) "; "))
-         (cell (list (ende-evidence--item :id id :streams streams :heading heading :detail detail))))
+         (cell (list (ende-evidence--item :id id :tool (or name "capture") :elapsed (ende-evidence--offset job completed)
+                                          :description (or detail "") :streams streams))))
     (if-let* ((last (ende-evidence--index-last index))) (setcdr last cell)
       (setf (ende-evidence--index-items index) cell))
     (setf (ende-evidence--index-last index) cell)
@@ -167,16 +166,20 @@ Attached grants do not confer ownership.  Do not modify the returned list."
     (let ((items (ende-evidence-owned-items job)))
       (mapcar (lambda (id) (or (ende-evidence--find id items) (error "No such evidence in this job"))) ids))))
 
+(defun ende-evidence--stream-headers (streams)
+  "Describe retained STREAMS without including body text."
+  (vconcat (cl-loop for (name text clipped) in streams collect (list :name name :length (length text) :clipped clipped))))
+
 (defun ende-evidence--summary (id label streams)
   "Describe ID, LABEL and retained STREAMS without including body text."
-  (append (list :id id) (when label (list :label label))
-          (list :streams (vconcat (cl-loop for (name text clipped) in streams
-                                           collect (list :name name :length (length text) :clipped clipped))))))
+  (append (list :id id) (when label (list :label label)) (list :streams (ende-evidence--stream-headers streams))))
 
 (defun ende-evidence--row (item)
-  "Return ITEM's compact catalog row, without any body text."
-  (let ((heading (ende-evidence-item-heading item)) (detail (ende-evidence-item-detail item)))
-    (if (string-empty-p detail) heading (concat heading " " detail))))
+  "Format ITEM's compact handoff line, without any body text."
+  (let ((detail (string-join (remove "" (delq nil (list (ende-evidence-item-description item)
+                                                       (ende-evidence--stream-note (ende-evidence-item-streams item))))) "; ")))
+    (string-join (remove "" (list (ende-evidence-item-elapsed item) (ende-evidence-item-id item)
+                                  (ende-evidence-item-tool item) detail)) " ")))
 
 (defun ende-evidence-catalog (items)
   "Return a short task preamble for granted ITEMS, without any body text."
@@ -214,31 +217,53 @@ The writer accepts streams, receipt metadata and an optional observed window."
         (let ((detail (ende-observation-description name invocation (or window metadata))))
           (receipt (ende-evidence-register job streams name (string-join (delq nil (list detail (unless (equal label name) label))) "; "))))))))
 
-(defun ende-evidence--page (items pending)
-  "Fit catalog ITEMS in one page, with `more' only if some of PENDING remain."
-  (let ((rows (mapcar #'ende-evidence--row items)) (limit (ende-tools--browse-byte-limit "list_evidence")))
-    (cl-labels ((build (lines) (append (list :items (vconcat lines)) (when (< (length lines) pending) (list :more t))))
+(defun ende-evidence--header (item index)
+  "Return the public header for ITEM at INDEX, with no body text."
+  (let ((streams (ende-evidence-item-streams item)))
+    (append (list :index index :id (ende-evidence-item-id item) :tool (ende-evidence-item-tool item)
+                  :elapsed (ende-evidence-item-elapsed item) :description (ende-evidence-item-description item))
+            (unless (and (not (cdr streams)) (equal (caar streams) "result") (not (caddr (car streams))))
+              (list :streams (ende-evidence--stream-headers streams))))))
+
+(defun ende-evidence--page (total signature rows resume)
+  "Fit ROWS and their continuation in the snapshot of TOTAL with SIGNATURE.
+RESUME is the position following the scanned portion, or nil if exhausted."
+  (let ((limit (ende-tools--browse-byte-limit "list_evidence")) (count (length rows)))
+    (cl-labels ((build (selected n)
+                  (let ((pos (if (< n count) (list (plist-get (nth n rows) :index) 0 0) resume)))
+                    (append (list :total total :items (vconcat selected))
+                            (when pos (list :next_cursor (ende-tools--page-cursor total signature pos))))))
                 (fits (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
-      (or (ende-tools--fit-window (if rows 1 0) (length rows) (lambda (n) (build (seq-take rows n))) #'fits)
-          ;; Keep the ID and tool even when a long description alone fills the budget.
-          (when-let* ((row (car rows)) (minimum (length (ende-evidence-item-heading (car items))))
-                      ((< minimum (length row))))
-            (ende-tools--fit-window minimum (1- (length row))
-                                    (lambda (n) (build (list (concat (substring row 0 n) "…")))) #'fits))
+      (or (ende-tools--fit-window (min 1 count) count (lambda (n) (build (seq-take rows n) n)) #'fits)
+          (when-let* ((row (car rows)) (detail (plist-get row :description)) ((not (string-empty-p detail))))
+            (ende-tools--fit-window
+             0 (1- (length detail))
+             (lambda (n) (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…"))) 1)) #'fits))
           (error "Browse byte limit too small for an evidence listing")))))
 
-(defun ende-evidence--list-tool (arguments _root)
-  "Deliver the next bounded page of this job's observations for ARGUMENTS."
-  (ende-tools--assert-properties arguments '("max_results") "list_evidence")
-  (let ((job (ende-evidence--caller)))
-    (unless (ende-chat-config-spawn-roles (ende-job-access-policy job)) (error "Delegation is not enabled"))
-    (let* ((index (ende-evidence--owned-index job)) (items (ende-evidence-owned-items job))
-           (delivered (ende-evidence--index-delivered index)) (pending (- (length items) delivered))
-           (count (min pending (ende-tools--bounded-integer arguments "max_results" 12 ende-evidence--max-page)))
-           (records (seq-take (nthcdr delivered items) count))
-           (page (ende-evidence--page records pending)))
-      (cl-incf (ende-evidence--index-delivered index) (length (plist-get page :items)))
-      page)))
+(defun ende-evidence--list-tool (args _root)
+  "Browse a repeatable, bounded page selected by ARGS from the caller's catalog."
+  (ende-tools--assert-properties args '("scope" "start_index" "end_index" "max_results" "tool" "cursor") "list_evidence")
+  (let* ((job (ende-evidence--caller)) (scope (ende-tools--enum args "scope" '("own" "attached") "own"))
+         (own (equal scope "own"))
+         (entries (if own (ende-evidence-owned-items job) (plist-get (ende-job-instruction job) :assigned-evidence)))
+         (start (ende-tools--bounded-integer args "start_index" 0 most-positive-fixnum 0))
+         (end (when (ende-tools--argument args "end_index") (ende-tools--bounded-integer args "end_index" 0 most-positive-fixnum 0)))
+         (limit (ende-tools--bounded-integer args "max_results" 10 ende-evidence--max-page))
+         (tool (when (ende-tools--argument args "tool") (ende-tools--required-string args "tool")))
+         (key (list 'evidence (ende-job-id job) scope start end tool)))
+    (when (and end (< end start)) (error "end_index must not precede start_index"))
+    (pcase-let* ((`(,items ,sig ,pos) (ende-tools--page-state entries (ende-tools--argument args "cursor") key #'ende-evidence-item-id 1))
+                 (total (length items)) (stop (min total (or end total))) (step (if own -1 1))
+                 (i (or (car pos) (if own (1- stop) start))) (visits 128) (rows nil))
+      (when (and pos (not (and (<= start i) (< i stop) (zerop (caddr pos))))) (error "Cursor is outside this range"))
+      (while (and (<= start i) (< i stop) (> visits 0) (< (length rows) limit))
+        (let ((item (aref items i)))
+          (when (or (not tool) (equal (ende-evidence-item-tool item) tool))
+            (push (ende-evidence--header item i) rows)))
+        (cl-decf visits)
+        (cl-incf i step))
+      (ende-evidence--page total sig (nreverse rows) (and (<= start i) (< i stop) (list i 0 0))))))
 
 (defun ende-evidence--search (query text start)
   "Find literal QUERY in a bounded window of TEXT from START.
@@ -283,9 +308,14 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
 
 (ende-tool-register
  'list_evidence
- "List this job's new observations once, oldest first. Rows give +time since job creation, evidence ID, and description (no bodies). Call again if more is true. Pass selected IDs in spawn_agent.evidence_ids. Requires delegation."
+ "Browse frozen observations without consuming them. Own items (default) are newest first; attached items stay in handoff order. Indices start at zero in oldest or handoff order; start_index is inclusive and end_index exclusive. Filter by exact tool. Up to 10 rows by default. Total counts the whole scope before range and filters. Resume next_cursor with the same selection, even on an empty page. Only own IDs can be attached by spawn_agent."
  `((:type . "object")
-   (:properties . ((:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-page)))))
+   (:properties . ((:scope . ((:type . "string") (:enum . ["own" "attached"])))
+                   (:start_index . ((:type . "integer") (:minimum . 0)))
+                   (:end_index . ((:type . "integer") (:minimum . 0)))
+                   (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-page)))
+                   (:tool . ((:type . "string") (:minLength . 1)))
+                   (:cursor . ((:type . "string") (:minLength . 1)))))
    (:additionalProperties . :json-false))
  #'ende-evidence--list-tool '(:resource-kind job-evidence :requires-root nil))
 
