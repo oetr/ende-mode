@@ -33,6 +33,7 @@
 (require 'json)
 (require 'subr-x)
 (require 'ende-websocket)
+(require 'ende-speech-audio)
 
 (defgroup ende-speech nil
   "Microphone dictation."
@@ -195,7 +196,7 @@ Edits and recognition resets do not replenish this budget."
      (propertize
       (if tls
           "On - TLS with certificate verification"
-        "Off - voice sent unencrypted!")
+        (if (eq ende-speech-mode 'recorded) "Off - loopback HTTP only" "Off - voice sent unencrypted!"))
       'face (if tls 'success 'error))
      "\n")
     (insert (format "%-8s - %-18s %s\n"
@@ -811,8 +812,11 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
     (when (and (string-match-p ":" host)
                (not (string-prefix-p "[" host)))
       (setq host (concat "[" host "]")))
-    (format "%s%s://%s:%d%s" (if (eq ende-speech-mode 'recorded) "http" "ws")
-            (if tls "s" "") host port path)))
+    (let ((url (format "%s%s://%s:%d%s" (if (eq ende-speech-mode 'recorded) "http" "ws")
+                       (if tls "s" "") host port path)))
+      (if (eq ende-speech-mode 'realtime) url
+        (condition-case err (ende-curl--validated-url (list :url url))
+          (error (user-error "%s" (error-message-string err))))))))
 
 (defun ende-speech-start-talking ()
   "Start a realtime speech session at the current point."

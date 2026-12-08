@@ -54,8 +54,7 @@ from remote buffers are supported, but their processes always run locally."
   "Return non-nil when HOST names an explicit loopback endpoint."
   (and (stringp host)
        (let ((name (downcase host)))
-         (or (string= name "localhost")
-             (string= name "::1")
+         (or (member name '("localhost" "::1" "[::1]"))
              (let ((parts (split-string name "\\." nil)))
                (and (= (length parts) 4)
                     (cl-every
