@@ -32,6 +32,7 @@
 (require 'json)
 (require 'org)
 (require 'subr-x)
+(require 'ende-content)
 (require 'ende-org)
 (require 'ende-provider)
 (require 'ende-render)
@@ -567,10 +568,18 @@ so a directive completed by a later chunk can still be escaped in place."
     (unless old (push entry ende-work-buffer--pending-order))
     (puthash entry (ende-work-buffer--merge-change old change) ende-work-buffer--pending)))
 
+(defun ende-work-buffer--display-task ()
+  "Return this viewer's task text, preferring a child's initial handoff."
+  (if-let* (((eq (ende-job-type ende-work-buffer--job) 'agent))
+            (handoff (cl-find-if #'ende-content-user-task-p
+                                 (ende-transcript-initial-messages ende-work-buffer--transcript))))
+      (ende-content-body handoff)
+    (ende-transcript-task ende-work-buffer--transcript)))
+
 (defun ende-work-buffer--pending-p ()
   "Return whether this viewer has runnable presentation work."
   (or ende-work-buffer--pending-order
-      (not (eq ende-work-buffer--task (ende-transcript-task ende-work-buffer--transcript)))))
+      (not (eq ende-work-buffer--task (ende-work-buffer--display-task)))))
 
 (defun ende-work-buffer--viewer-p ()
   "Return whether this buffer is still its job's registered viewer."
@@ -599,6 +608,7 @@ so a directive completed by a later chunk can still be escaped in place."
   "Consume a snapshot, leaving notifications during rendering pending."
   (let ((pending ende-work-buffer--pending)
         (order (nreverse ende-work-buffer--pending-order))
+        (task (ende-work-buffer--display-task))
         responses dependents)
     (setq ende-work-buffer--pending (make-hash-table :test #'eq)
           ende-work-buffer--pending-order nil)
@@ -609,11 +619,10 @@ so a directive completed by a later chunk can still be escaped in place."
         (push entry responses)))
     (ende-work-buffer--update
      (lambda ()
-       (unless (and (gethash 'task ende-work-buffer--sections)
-                    (eq ende-work-buffer--task (ende-transcript-task ende-work-buffer--transcript)))
-         (setq ende-work-buffer--task (ende-transcript-task ende-work-buffer--transcript))
+       (unless (and (gethash 'task ende-work-buffer--sections) (eq ende-work-buffer--task task))
+         (setq ende-work-buffer--task task)
          (ende-work-buffer--replace-example
-          (ende-work-buffer--ensure-section 'task nil) ende-work-buffer--task))
+          (ende-work-buffer--ensure-section 'task nil) task))
        (dolist (entry order)
          (ende-work-buffer--entry entry (gethash entry pending)))
        (dolist (response responses)

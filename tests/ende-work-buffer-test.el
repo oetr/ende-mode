@@ -58,6 +58,26 @@
   (goto-char (ende-work-buffer--section-start (ende-test-work--section entry)))
   (call-interactively (key-binding (kbd "TAB"))))
 
+(ert-deftest ende-test/work-task-shows-initial-child-handoff ()
+  (let* ((task "Review the patch.")
+         (handoff (concat "Role: reviewer\nPurpose: Check changes\n\n"
+                          "Assigned evidence:\n+3s e1.1 read_file patch.el\n\nTask: " task))
+         (context (list '("system" . "System prompt") (ende-content-capabilities "Available tools")
+                        (ende-content-skills "Project skills")))
+         (messages (append context (list (cons "user" handoff) '("user" . "Later guidance")))))
+    (pcase-dolist (`(,type ,initial ,expected)
+                   `((agent ,messages ,handoff) (chat ,messages ,task) (agent ,context ,task)))
+      (let* ((transcript (ende-transcript-create :task task :initial-messages initial))
+             (job (ende--make-job :id 805 :type type :transcript transcript))
+             (buffer (ende-work-buffer-open job)))
+        (unwind-protect
+            (with-current-buffer buffer
+              (ende-test-work--refresh buffer)
+              (should (equal (ende-test-work--payload (gethash 'task ende-work-buffer--sections))
+                             expected))
+              (should-not ende-work-buffer--refresh-timer))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
 (ert-deftest ende-test/work-scheduling-visibility-and-lifecycle ()
   (save-window-excursion
     (delete-other-windows)
