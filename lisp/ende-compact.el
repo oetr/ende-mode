@@ -34,11 +34,16 @@
 (require 'ende-chat-config)
 
 (defcustom ende-chat-compact-instruction
-  "Summarize the conversation for continued work. Preserve the user's goals,
-requirements and preferences, decisions and their rationale, important facts
-and identifiers, current progress, unresolved questions, and next steps.
-Merge earlier summaries with subsequent information, keeping corrections and
-discarding superseded details. Be concise but self-contained."
+  "Write a checkpoint for the agent continuing this task. State the user’s
+current goal, the constraints that still apply, and the decisions that shaped
+the work. When the user corrected an earlier instruction, preserve what
+changed and what the correction applies to.
+
+Say what was verified, what remains uncertain, and where to pick up next.
+When a finding, failed attempt, or unexplored lead is worth revisiting, leave
+a clue the agent can search for: an exact error phrase, test name, command,
+or path from the record. Explain what the evidence showed rather than copying
+the log."
   "Default compaction instructions when the instruction section has no body."
   :type 'string
   :group 'ende)
@@ -217,7 +222,8 @@ Inspect normalized fields and retained provider items, not just visible text."
   (list
    (cons "user"
          (concat ende-chat--compact-system "\n\n"
-                 (or instructions ende-chat-compact-instruction) "\n\nDo not call any tools."))
+                 (or instructions ende-chat-compact-instruction)
+                 "\n\nUse the supplied conversation; do not call tools."))
    (ende-content-capabilities
     (ende-chat-config-capabilities '(:access-policy (:active-tools nil))))))
 
