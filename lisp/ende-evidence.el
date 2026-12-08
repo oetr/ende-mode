@@ -42,7 +42,7 @@
   id streams heading detail)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
-  (items (make-hash-table :test #'equal)) tail (delivered 0))
+  items last (count 0) tail (delivered 0))
 
 (defconst ende-evidence-max-attachments 8
   "Maximum distinct items granted to one delegated job.")
@@ -57,7 +57,7 @@
 
 (defun ende-evidence--next-id (job index)
   "Return the ID of the next item to be inserted in JOB's INDEX."
-  (ende-evidence--id job (1+ (hash-table-count (ende-evidence--index-items index)))))
+  (ende-evidence--id job (1+ (ende-evidence--index-count index))))
 
 (defun ende-evidence--offset (job completed)
   "Format COMPLETED as an offset from JOB's creation, to the second."
@@ -76,14 +76,17 @@
   "Retain detached STREAMS with NAME and DETAIL at COMPLETED in JOB's INDEX."
   (let* ((id (ende-evidence--next-id job index))
          (heading (format "%s %s %s" (ende-evidence--offset job completed) id (or name "capture")))
-         (detail (string-join (delq nil (list detail (ende-evidence--stream-note streams))) "; ")))
-    (puthash id (ende-evidence--item :id id :streams streams :heading heading :detail detail)
-             (ende-evidence--index-items index))
+         (detail (string-join (delq nil (list detail (ende-evidence--stream-note streams))) "; "))
+         (cell (list (ende-evidence--item :id id :streams streams :heading heading :detail detail))))
+    (if-let* ((last (ende-evidence--index-last index))) (setcdr last cell)
+      (setf (ende-evidence--index-items index) cell))
+    (setf (ende-evidence--index-last index) cell)
+    (cl-incf (ende-evidence--index-count index))
     id))
 
 (defun ende-evidence--substantive-p (name)
   "Whether a text result from NAME can be an observation."
-  (not (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence"))))
+  (not (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"))))
 
 (defun ende-evidence-observer (entry arguments)
   "Return an observer for call ENTRY using only selected fields of ARGUMENTS."
@@ -110,6 +113,7 @@
       (let* ((entry (car rest)) (data (ende-transcript-entry-data entry)) (note (plist-get data :observation))
              (name (plist-get (plist-get data :call) :name)))
         (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result)
+                   (memq (ende-transcript-entry-status entry) '(succeeded failed returned))
                    (ende-evidence--substantive-p name) (not (eq note 'receipt)))
           (push (list (or (plist-get note :time) (float-time (date-to-time (plist-get data :completed-at))))
                       (ende-observation-field name)
@@ -145,14 +149,23 @@ LABEL and DETAIL are optional display text, not grants of access."
     (copy-sequence (ende-evidence--insert job (ende-evidence--owned-index job) (nreverse frozen)
                                           (ende-observation-field label) (ende-observation-field detail 512) completed))))
 
+(defun ende-evidence-owned-items (job)
+  "Return JOB's authorized owned catalog in observation order, oldest first.
+Attached grants do not confer ownership.  Do not modify the returned list."
+  (ende-evidence--index-items (ende-evidence--owned-index job)))
+
+(defun ende-evidence--find (id items)
+  "Find an immutable item by ID in authorized ITEMS only."
+  (cl-find id items :key #'ende-evidence-item-id :test #'equal))
+
 (defun ende-evidence-resolve (job ids)
   "Return JOB's immutable items for IDS in spawn order, or signal an error."
   (when ids
     (unless (and (proper-list-p ids) (<= (length ids) ende-evidence-max-attachments)
                  (cl-every #'stringp ids) (= (length ids) (length (delete-dups (copy-sequence ids)))))
       (error "Expected up to %d distinct evidence IDs" ende-evidence-max-attachments))
-    (let ((items (ende-evidence--index-items (ende-evidence--owned-index job))))
-      (mapcar (lambda (id) (or (gethash id items) (error "No such evidence in this job"))) ids))))
+    (let ((items (ende-evidence-owned-items job)))
+      (mapcar (lambda (id) (or (ende-evidence--find id items) (error "No such evidence in this job"))) ids))))
 
 (defun ende-evidence--summary (id label streams)
   "Describe ID, LABEL and retained STREAMS without including body text."
@@ -219,10 +232,10 @@ The writer accepts streams, receipt metadata and an optional observed window."
   (ende-tools--assert-properties arguments '("max_results") "list_evidence")
   (let ((job (ende-evidence--caller)))
     (unless (ende-chat-config-spawn-roles (ende-job-access-policy job)) (error "Delegation is not enabled"))
-    (let* ((index (ende-evidence--owned-index job)) (items (ende-evidence--index-items index))
-           (delivered (ende-evidence--index-delivered index)) (pending (- (hash-table-count items) delivered))
+    (let* ((index (ende-evidence--owned-index job)) (items (ende-evidence-owned-items job))
+           (delivered (ende-evidence--index-delivered index)) (pending (- (length items) delivered))
            (count (min pending (ende-tools--bounded-integer arguments "max_results" 12 ende-evidence--max-page)))
-           (records (cl-loop for i from (1+ delivered) repeat count collect (gethash (ende-evidence--id job i) items)))
+           (records (seq-take (nthcdr delivered items) count))
            (page (ende-evidence--page records pending)))
       (cl-incf (ende-evidence--index-delivered index) (length (plist-get page :items)))
       page)))
@@ -239,13 +252,13 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
         (if offset (cons (+ start offset) nil) (cons nil next))))))
 
 (defun ende-evidence--read-tool (arguments _root)
-  "Search or read one bounded range in an item granted to the calling job."
+  "Search or read one bounded range in the caller's owned or attached items."
   (ende-tools--assert-properties arguments '("id" "stream" "start" "count" "query") "read_evidence")
   (let* ((job (ende-evidence--caller))
          (id (ende-tools--required-string arguments "id"))
-         (item (or (cl-find id (plist-get (ende-job-instruction job) :assigned-evidence)
-                            :key #'ende-evidence-item-id :test #'equal)
-                   (error "Evidence is not assigned to this job")))
+         (item (or (ende-evidence--find id (plist-get (ende-job-instruction job) :assigned-evidence))
+                   (ende-evidence--find id (ende-evidence-owned-items job))
+                   (error "Evidence is not owned by or attached to this job")))
          (streams (ende-evidence-item-streams item))
          (name (ende-tools--argument arguments "stream"))
          (stream (or (if name (assoc name streams) (and (not (cdr streams)) (car streams)))
@@ -278,7 +291,7 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
 
 (ende-tool-register
  'read_evidence
- "Read frozen text from one assigned item only. Omit stream for a single-stream item. Read from zero-based character start (default 0). With query, search a bounded window for the first case-sensitive literal match and read from there. Count caps returned characters. Resume a search miss with query and next_start; omit query to continue reading a hit. Clipped describes the retained stream, not this page."
+ "Read frozen text from one owned or attached item. Omit stream for a single-stream item. Read from zero-based character start (default 0). With query, search a bounded window for the first case-sensitive literal match and read from there. Count caps returned characters. Resume a search miss with query and next_start; omit query to continue reading a hit. Clipped describes the retained stream, not this page."
  `((:type . "object")
    (:properties . ((:id . ((:type . "string") (:minLength . 1)))
                    (:stream . ((:type . "string") (:minLength . 1)))
