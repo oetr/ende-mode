@@ -105,6 +105,55 @@ Edits and recognition resets do not replenish this budget."
   recorder-stderr clear-pending needs-separator status cleanup-timer
   (transcript-bytes 0))
 
+(cl-defstruct (ende-speech--clip (:constructor ende-speech--make-clip))
+  number audio anchor state)
+
+(defvar ende-speech--changing-anchor nil)
+
+(defun ende-speech--protect-clip (anchor after &rest _)
+  "Prevent edits, including undo, from deleting a live clip's ANCHOR."
+  (unless (or after (eq anchor ende-speech--changing-anchor))
+    (signal 'text-read-only '("This clip is still pending"))))
+
+(defun ende-speech--set-clip-state (clip state &optional reason)
+  "Show CLIP's STATE and optional failure REASON at its anchor."
+  (setf (ende-speech--clip-state clip) state)
+  (let ((anchor (ende-speech--clip-anchor clip)))
+    (overlay-put anchor 'display
+                 (propertize (format "[Clip %d: %s]" (ende-speech--clip-number clip) state)
+                             'face (if (eq state 'failed) 'error 'shadow)))
+    (overlay-put anchor 'help-echo reason)))
+
+(defun ende-speech--insert-clip (number audio)
+  "Insert a protected recording placeholder for clip NUMBER with AUDIO at point."
+  ;; The label is display-only, so copying or undoing text cannot resurrect
+  ;; a label.  Its one-character anchor leaves an editable boundary on each side.
+  (let ((start (point)))
+    (insert " ")
+    (let* ((anchor (make-overlay start (point) nil t nil))
+           (clip (ende-speech--make-clip :number number :audio audio :anchor anchor)))
+      (overlay-put anchor 'read-only t)
+      (overlay-put anchor 'modification-hooks '(ende-speech--protect-clip))
+      (ende-speech--set-clip-state clip 'recording)
+      clip)))
+
+(defun ende-speech--replace-clip (clip text)
+  "Replace only CLIP's anchor with editable TEXT, preserving cursor affinity."
+  (let* ((anchor (ende-speech--clip-anchor clip))
+         (buffer (overlay-buffer anchor)))
+    (unless (and (buffer-live-p buffer) (= (- (overlay-end anchor) (overlay-start anchor)) 1))
+      (error "Clip %d lost its transcript anchor" (ende-speech--clip-number clip)))
+    (with-current-buffer buffer
+      (save-restriction
+        (widen)
+        (save-excursion
+          (goto-char (overlay-start anchor))
+          (let ((ende-speech--changing-anchor anchor))
+            (atomic-change-group
+              (insert text)
+              (delete-char 1)))
+          (delete-overlay anchor))))))
+
 (defconst ende-speech--cleanup-timeout 3
   "Seconds to wait for capacity to queue the final audio clear.")
 
