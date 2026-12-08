@@ -659,6 +659,9 @@ ordered result slots only through the parent's saved scheduler continuation."
   "Execute CALL, retaining its duration before invoking CALLBACK."
   (let* ((transcript (ende-job-transcript job))
          (entry (and transcript (ende-transcript-tool-call-entry transcript call)))
+         (ende-tools--observe-call-function
+          (when (and entry (ende-chat-config-spawn-roles (ende-job-access-policy job)))
+            (apply-partially #'ende-evidence-observer entry)))
          (ende-tools--model-profile (ende-job-profile job))
          (ende-tools--recording-turn (ende-job-recording-turn job))
          (started (float-time))

@@ -426,15 +426,14 @@ TIME and STATUS may reuse the durable record's completion metadata."
                       (and entry (eq (ende-transcript-entry-kind entry) 'response)
                            (memq call (plist-get (ende-transcript-entry-data entry) :calls))))
                     (cons (ende-transcript-response transcript) (ende-transcript-entries transcript))))
-         (call-entry (ende-transcript-tool-call-entry transcript call))
+         (call-data (when-let* ((e (ende-transcript-tool-call-entry transcript call))) (ende-transcript-entry-data e)))
          (entry (ende-transcript-new-entry
                  transcript 'tool-result (ende-content-readable content)
                  (list :call call :text-result (stringp content) :completed-at (or time (ende-transcript-utc-now))
                        :image (when (ende-content-image-result-p content)
                                 (let ((part (car content)))
                                   (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
-                       :duration-ms
-                       (and call-entry (plist-get (ende-transcript-entry-data call-entry) :duration-ms)))
+                       :observation (plist-get call-data :observation) :duration-ms (plist-get call-data :duration-ms))
                  (or status (ende-transcript-result-status content)))))
     (when response
       (setf (ende-transcript-entry-response-id entry) (ende-transcript-entry-id response)))

@@ -33,6 +33,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'ende-chat-config)
+(require 'ende-observation)
 (require 'ende-queue)
 (require 'ende-tools)
 (require 'ende-transcript)
@@ -80,11 +81,21 @@
              (ende-evidence--index-items index))
     id))
 
-(defun ende-evidence--field (value &optional limit)
-  "Return a detached, single-line VALUE of at most LIMIT characters, or nil."
-  (when (stringp value)
-    (let* ((limit (or limit 120)) (prefix (substring-no-properties value 0 (min (1+ limit) (length value)))))
-      (ende-bounded-single-line (replace-regexp-in-string "[\u2028\u2029]" " " prefix) limit t))))
+(defun ende-evidence--substantive-p (name)
+  "Whether a text result from NAME can be an observation."
+  (not (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence"))))
+
+(defun ende-evidence-observer (entry arguments)
+  "Return an observer for call ENTRY using only selected fields of ARGUMENTS."
+  (let ((name (plist-get (plist-get (ende-transcript-entry-data entry) :call) :name)))
+    (when (ende-evidence--substantive-p name)
+      (let ((invocation (ende-observation-invocation name arguments)))
+        (lambda (result)
+          (let ((value (plist-get result :result)))
+            (setf (plist-get (ende-transcript-entry-data entry) :observation)
+                  (if (and (listp value) (plist-get value :evidence)) 'receipt
+                    (list :time (float-time) :invocation invocation
+                          :description (when (plist-get result :ok) (ende-observation-description name invocation value)))))))))))
 
 (defun ende-evidence--owned-index (job)
   "Return JOB's index, adding only newly completed transcript text results."
@@ -94,20 +105,23 @@
                       new)))
          (tail (ende-evidence--index-tail index))
          (rest (if tail (cdr tail)
-                 (when-let* ((transcript (ende-job-transcript job))) (ende-transcript-entries transcript)))))
+                 (when-let* ((transcript (ende-job-transcript job))) (ende-transcript-entries transcript)))) pending)
     (while rest
-      (let* ((entry (car rest)) (data (ende-transcript-entry-data entry)) (call (plist-get data :call)))
+      (let* ((entry (car rest)) (data (ende-transcript-entry-data entry)) (note (plist-get data :observation))
+             (name (plist-get (plist-get data :call) :name)))
         (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result)
-                   (not (member (plist-get call :name) '("about_thinking" "generate_title" "user_guidance" "list_evidence")))
-                   (not (plist-get call :evidence-receipt)))
-          ;; A completed result already owns detached text.  Do not materialize
-          ;; or parse its body just to list it, or copy it again for each child.
-          (ende-evidence--insert job index (list (list "result" (ende-transcript-entry-text entry)))
-                                 (ende-evidence--field (plist-get call :name))
-                                 (when (eq (ende-transcript-entry-status entry) 'failed) "failed")
-                                 (float-time (date-to-time (plist-get data :completed-at)))))
+                   (ende-evidence--substantive-p name) (not (eq note 'receipt)))
+          (push (list (or (plist-get note :time) (float-time (date-to-time (plist-get data :completed-at))))
+                      (ende-observation-field name)
+                      (if (eq (ende-transcript-entry-status entry) 'failed)
+                          (string-join (delq nil (list (plist-get note :invocation) "failed")) "; ")
+                        (plist-get note :description))
+                      (ende-transcript-entry-text entry)) pending))
         (setf (ende-evidence--index-tail index) rest)
         (setq rest (cdr rest))))
+    ;; A spawn batch publishes results together in request order, not finish order.
+    (pcase-dolist (`(,time ,name ,detail ,text) (cl-stable-sort (nreverse pending) #'< :key #'car))
+      (ende-evidence--insert job index (list (list "result" text)) name detail time))
     index))
 
 (defun ende-evidence-register (job streams &optional label detail)
@@ -129,7 +143,7 @@ LABEL and DETAIL are optional display text, not grants of access."
         (push name names)
         (push (list (substring-no-properties name) (substring-no-properties text) (car flags)) frozen)))
     (copy-sequence (ende-evidence--insert job (ende-evidence--owned-index job) (nreverse frozen)
-                                          (ende-evidence--field label) (ende-evidence--field detail 512) completed))))
+                                          (ende-observation-field label) (ende-observation-field detail 512) completed))))
 
 (defun ende-evidence-resolve (job ids)
   "Return JOB's immutable items for IDS in spawn order, or signal an error."
@@ -165,26 +179,27 @@ LABEL and DETAIL are optional display text, not grants of access."
       (error "Evidence tools require an active Ende job"))
     job))
 
-(defun ende-evidence-capture-writer (label)
-  "Bind LABEL and its owner now; return a writer for a completed capture.
+(defun ende-evidence-capture-writer (label arguments)
+  "Bind LABEL, ARGUMENTS' invocation, and owner now for a completed capture.
 Spawned agents may capture only when their policy permits delegation.
-The writer accepts STREAMS and public METADATA and returns only a receipt."
+The writer accepts streams, receipt metadata and an optional observed window."
   (let* ((job (ende-evidence--caller))
          (generation (or (ende-job-execution-generation job) 0))
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
-         (label (ende-evidence--field label)))
+         (invocation (ende-observation-invocation name arguments)) (label (ende-observation-field label)))
     (when (and (eq (ende-job-type job) 'agent)
                (not (ende-chat-config-spawn-roles (ende-job-access-policy job))))
       (error "This agent cannot delegate; omit destination for inline output"))
-    (lambda (streams metadata)
+    (lambda (streams metadata &optional window)
       (unless (ende-job-execution-current-p job generation)
         (error "Evidence capture no longer belongs to a current job execution"))
       (cl-flet ((receipt (id) (cons :evidence (cons (ende-evidence--summary id label streams) metadata))))
         (when (and limit (> (ende-tools--browse-response-bytes
                              tool (receipt (ende-evidence--next-id job (ende-evidence--owned-index job)))) limit))
           (error "Browse byte limit too small for an evidence receipt"))
-        (receipt (ende-evidence-register job streams name (unless (equal label name) label)))))))
+        (let ((detail (ende-observation-description name invocation (or window metadata))))
+          (receipt (ende-evidence-register job streams name (string-join (delq nil (list detail (unless (equal label name) label))) "; "))))))))
 
 (defun ende-evidence--page (items pending)
   "Fit catalog ITEMS in one page, with `more' only if some of PENDING remain."

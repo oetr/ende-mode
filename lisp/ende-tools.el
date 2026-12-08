@@ -52,7 +52,7 @@
 (declare-function ende-stream-capture-clipped "ende-stream" (capture))
 (declare-function ende-stream-capture-append "ende-stream" (capture chunk))
 (declare-function ende-stream-text-string "ende-stream" (text))
-(declare-function ende-evidence-capture-writer "ende-evidence" (label))
+(declare-function ende-evidence-capture-writer "ende-evidence" (label arguments))
 
 (defcustom ende-tools-max-listed-files 200
   "Maximum records returned by a file or visiting-buffer listing."
@@ -167,6 +167,9 @@ the shared option in new setups."
 
 (defvar ende-tools--execution-owner nil
   "Ende job ID currently dispatching a tool call.")
+
+(defvar ende-tools--observe-call-function nil
+  "Optional function of decoded arguments returning a one-shot result observer.")
 
 (defvar ende-tools--model-profile nil
   "Frozen model profile of the job receiving the current tool result.")
@@ -481,7 +484,10 @@ Pass captured image parts or a JSON result string to CALLBACK."
            (limit (and (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
            (call-id (and context (ende-ignore-errors #'ende-diagnostics-next-call)))
            (started (and call-id (float-time)))
-           (register ende-tools--register-cancellation-function))
+           (register ende-tools--register-cancellation-function)
+           (parsed (condition-case caught (json-parse-string arguments :object-type 'hash-table)
+                     (error (list :invalid-arguments (error-message-string caught)))))
+           (observe (when ende-tools--observe-call-function (funcall ende-tools--observe-call-function parsed))))
       (cl-labels
           ((record (kind)
              (when context
@@ -495,8 +501,7 @@ Pass captured image parts or a JSON result string to CALLBACK."
              (let* ((value (plist-get result :result))
                     (content (if (and (plist-get result :ok) (ende-content-image-result-p value)) value
                                (ende-tools--json-encode-tool-result result limit))))
-               (when (and (consp call) (listp value) (plist-get value :evidence))
-                 (nconc call (list :evidence-receipt t)))
+               (when (and observe (stringp content)) (funcall observe result))
                (ende-recorder-finish-tool execution content (plist-get result :error))
                (funcall callback content))))
         (ende-ignore-errors #'ende-diagnostics-record 'tool-started context
@@ -509,12 +514,7 @@ Pass captured image parts or a JSON result string to CALLBACK."
                                 (lambda ()
                                   (record 'tool-cancelled)
                                   (funcall cancel)))))
-                 register))
-              (parsed
-               (condition-case caught
-                   (json-parse-string arguments :object-type 'hash-table)
-                 (error
-                  (list :invalid-arguments (error-message-string caught))))))
+                 register)))
           (cond ((eql limit 12) ; No success can fit.  Do not dispatch work.
                  (deliver (list :ok nil :tool name :error "Browse byte limit allows only a failure")))
                 ((hash-table-p parsed)
@@ -985,9 +985,15 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
          (keep (if destination (min end (+ beg (car destination))) end))
          (text (ende-browse-unicode-text (buffer-substring-no-properties beg keep))))
     (if destination
-        (funcall (cdr destination) (list (list "content" text (< keep end)))
-                 (list :buffer_id (plist-get metadata :buffer_id) :source_version (plist-get metadata :source_version)
-                       :start_line line :char_offset offset))
+        (save-excursion
+          (goto-char keep)
+          (let ((end-line (+ line (count-lines beg keep) -1)))
+            (funcall (cdr destination) (list (list "content" text (< keep end)))
+                     (list :buffer_id (plist-get metadata :buffer_id) :source_version (plist-get metadata :source_version)
+                           :start_line line :char_offset offset)
+                     (ende-tools--excerpt-page metadata line offset end-line ""
+                                               (if (or (= keep beg) (bolp)) (1+ end-line) end-line)
+                                               (- keep (line-beginning-position)) (< keep eof)))))
       (or (ende-tools--fit-excerpt tool metadata line offset text (= end eof))
           (error "Browse byte limit too small for a source excerpt")))))
 
@@ -2935,7 +2941,7 @@ Return trimmed plain text without text properties."
                      (ende-tools--activity-text dest "label" 120 t)
                    (symbol-name ende-tools--access-tool))))
       (require 'ende-evidence)
-      (cons limit (ende-evidence-capture-writer label)))))
+      (cons limit (ende-evidence-capture-writer label arguments)))))
 
 (defun ende-tools--command-callback (destination callback)
   "Deliver ordinary output to CALLBACK, or just a receipt for DESTINATION."
