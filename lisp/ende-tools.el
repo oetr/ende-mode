@@ -3242,7 +3242,7 @@ defaults to the inline character limit for each stream."
 
 (defconst ende-tools--capture-property
   `(:destination . ((:type . "object")
-                    (:description . "Omit for inline text. An evidence destination freezes bounded text at completion and returns only metadata. Pass evidence.id in spawn_agent.evidence_ids to share it.")
+                    (:description . "Omit for inline text. Chats and agents with spawn roles may freeze bounded text at completion. Only metadata is returned; pass evidence.id in spawn_agent.evidence_ids to share it.")
                     (:properties . ((:type . ((:type . "string") (:enum . ["evidence"])))
                                     (:label . ((:type . "string") (:minLength . 1) (:maxLength . 120)
                                                (:description . "Optional single-line label; defaults to the tool name.")))

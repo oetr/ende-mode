@@ -155,12 +155,16 @@ Neither conveys authority.  Registration does not grant another job access."
 
 (defun ende-evidence-capture-writer (label)
   "Bind LABEL and its owner now; return a writer for a completed capture.
+Spawned agents may capture only when their policy permits delegation.
 The writer accepts STREAMS and public METADATA and returns only a receipt."
   (let* ((job (ende-evidence--caller))
          (generation (or (ende-job-execution-generation job) 0))
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
          (label (ende-evidence--short-label label)))
+    (when (and (eq (ende-job-type job) 'agent)
+               (not (ende-chat-config-spawn-roles (ende-job-access-policy job))))
+      (error "This agent cannot delegate; omit destination for inline output"))
     (lambda (streams metadata)
       (unless (ende-job-execution-current-p job generation)
         (error "Evidence capture no longer belongs to a current job execution"))

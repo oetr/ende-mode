@@ -64,9 +64,10 @@ Operations in BODY must cancel their own workers before returning."
            (delete-directory ,root t))))))
 
 (cl-defmacro ende-test--with-capture-job ((job &optional id) &body body)
-  "Run BODY in a published, active tool execution owned by JOB with ID."
+  "Run BODY in an active tool execution owned by delegating agent JOB with ID."
   (declare (indent 1) (debug ((symbolp &optional form) body)))
-  `(let* ((,job (ende--make-job :id ,(or id 42) :type 'agent :state 'running :transcript (ende-transcript-create)))
+  `(let* ((,job (ende--make-job :id ,(or id 42) :type 'agent :state 'running :transcript (ende-transcript-create)
+                                :access-policy '(:active-tools (list_evidence spawn_agent) :spawn-roles (worker))))
           (ende--active-jobs (list ,job)) (ende--retained-jobs (make-hash-table))
           (ende-tools--execution-owner (ende-job-id ,job)))
      (puthash ende-tools--execution-owner ,job ende--retained-jobs)
