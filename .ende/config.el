@@ -3,6 +3,7 @@
 
 (group read-only project_info file_info list_project_files read_file search_project view_image)
 (group write-only edit_file create_file apply_patch)
+(group memory list_history search_history read_history)
 
 (resource project 
 	  (include "*.el")
@@ -17,7 +18,8 @@
 	  ;;(include "sandbox-tmp/*")
 	  (exclude ".ende/*"))
 
-(tools read-only write-only)
+
+(tools read-only write-only memory)
 (set-tool-resources read-only write-only :resources project)
 
 (tools run_host_command)
