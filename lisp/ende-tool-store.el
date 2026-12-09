@@ -34,6 +34,7 @@
 (require 'ende-queue)
 (require 'json)
 (require 'org)
+(require 'seq)
 (require 'sqlite)
 (require 'subr-x)
 
@@ -120,6 +121,9 @@
                   "CREATE TABLE IF NOT EXISTS chat_turns (request TEXT PRIMARY KEY, question TEXT NOT NULL, frontier INTEGER NOT NULL)")
   (sqlite-execute database
                   "CREATE TABLE IF NOT EXISTS tool_headers (execution_id TEXT PRIMARY KEY, header TEXT NOT NULL)")
+  (sqlite-execute database
+                  (concat "CREATE TABLE IF NOT EXISTS tool_captures (execution_id TEXT NOT NULL, name TEXT NOT NULL, "
+                          "payload TEXT NOT NULL, PRIMARY KEY(execution_id, name))"))
   (sqlite-execute database
                   (concat "CREATE TABLE IF NOT EXISTS chat_events (request TEXT NOT NULL, seq INTEGER NOT NULL, "
                           "kind TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(request, seq))")))
@@ -271,9 +275,13 @@ Optional HEADER constructs a small result index in the same transaction."
          (unless (sqlite-select database "SELECT 1 FROM tool_payloads WHERE execution_id=? AND kind=? AND payload=?"
                                 (vector execution-id kind payload))
            (error "Conflicting immutable tool payload for execution %s (%s)" execution-id kind))
-         (when-let* ((header) (value (funcall header database)))
+         (when-let* ((header) (value (funcall header database)) (encoded (json-serialize value :null-object nil)))
            (sqlite-execute database "INSERT OR IGNORE INTO tool_headers VALUES (?, ?)"
-                           (vector execution-id (json-serialize value :null-object nil))))))
+                           (vector execution-id encoded))
+           (when (and (plist-get value :evidence)
+                      (not (sqlite-select database "SELECT 1 FROM tool_headers WHERE execution_id=? AND header=?"
+                                          (vector execution-id encoded))))
+             (error "Conflicting immutable evidence header for execution %s" execution-id)))))
      filename)))
 
 (defun ende-tool-store-get (execution-id kind &optional filename)
@@ -395,10 +403,26 @@ READER accepts zero-based start and character count."
     (vconcat (cl-loop for at in (delete-dups (list 0 (/ (- size n) 2) (- size n)))
                       when (> n 0) collect (list :start at :text (funcall reader at n))))))
 
+(defun ende-tool-store--store-evidence (db id evidence)
+  "Store ID's explicit capture bodies, returning a body-free EVIDENCE header."
+  (let ((captured (plist-get evidence :capture)) streams)
+    (pcase-dolist (`(,name ,text ,clipped) captured)
+      (let ((payload (ende-tool-store--encode-payload "content" text)))
+        (sqlite-execute db "INSERT OR IGNORE INTO tool_captures VALUES (?, ?, ?)" (vector id name payload))
+        (unless (sqlite-select db "SELECT 1 FROM tool_captures WHERE execution_id=? AND name=? AND payload=?"
+                               (vector id name payload))
+          (error "Conflicting immutable evidence stream %s for execution %s" name id)))
+      (push (list :name name :length (length text) :clipped clipped) streams))
+    (append (list :completed (plist-get evidence :completed) :elapsed (plist-get evidence :elapsed)
+                  :description (plist-get evidence :description))
+            (when captured (list :streams (vconcat (nreverse streams)))))))
+
 (defun ende-tool-store-store-result
-    (execution-id provider-call-id content &optional filename publications owner time status)
+    (execution-id provider-call-id content &optional filename publications owner time status evidence)
   "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME.
-PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata."
+PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata.
+Optional EVIDENCE supplies :completed, :elapsed and :description and, for
+explicit captures only, :capture streams of the form (NAME TEXT CLIPPED)."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (stringp provider-call-id) (not (string-empty-p provider-call-id)))
     (error "Malformed tool result for execution %s" execution-id))
@@ -409,23 +433,31 @@ PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata."
           (when publications (list "artifacts" publications)))
    filename
    (lambda (db)
-     (when-let* ((row (car (sqlite-select
-                            db (concat "SELECT json_extract(payload,'$.tool_name'),length(json_extract(replace(payload,'\\u0000','\\u0001'),'$.arguments')) "
-                                       "FROM tool_payloads "
-                                       "WHERE execution_id=? AND kind='request' AND json_extract(payload,'$.provider_call_id')=?")
-                            (vector execution-id provider-call-id)))))
-       (append (list :tool (car row) :arguments_chars (cadr row)
-                     :subject (ende-tool-store--text-window db execution-id "request" "$.arguments" 0 96)
-                     :owner owner :time (or time (ende-transcript-utc-now))
-                     :status (symbol-name (or status (ende-transcript-result-status content))))
-               (if (stringp content)
-                   (list :result_chars (length content)
-                         :samples (ende-tool-store-samples (length content) (lambda (i n) (substring content i (+ i n)))))
-                 (let ((part (car content)))
-                   (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data))))))))))
+     (let ((row (car (sqlite-select
+                      db (concat "SELECT json_extract(payload,'$.tool_name'),length(json_extract(replace(payload,'\\u0000','\\u0001'),'$.arguments')) "
+                                 "FROM tool_payloads WHERE execution_id=? AND kind='request' AND json_extract(payload,'$.provider_call_id')=?")
+                      (vector execution-id provider-call-id)))))
+       (when (and evidence (not (and row (stringp content) (stringp owner) (not (string-empty-p owner))
+                                     (numberp (plist-get evidence :completed)) (stringp (plist-get evidence :elapsed))
+                                     (stringp (plist-get evidence :description)))))
+         (error "Incomplete evidence for execution %s" execution-id))
+       (when row
+         (append (list :tool (car row) :arguments_chars (cadr row)
+                       :subject (ende-tool-store--text-window db execution-id "request" "$.arguments" 0 96)
+                       :owner owner :time (or time (when evidence (format-time-string "%FT%TZ" (plist-get evidence :completed) t))
+                                              (ende-transcript-utc-now))
+                       :status (symbol-name (or status (ende-transcript-result-status content))))
+                 (if (stringp content)
+                     (list :result_chars (length content)
+                           :samples (ende-tool-store-samples (length content) (lambda (i n) (substring content i (+ i n)))))
+                   (let ((part (car content)))
+                     (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
+                 (when evidence (list :evidence (ende-tool-store--store-evidence db execution-id evidence)))))))))
 
-(defun ende-tool-store--text-window (db id kind path start count)
+(defun ende-tool-store--text-window (db id kind path start count &optional owner tool capture)
   "Read a bounded JSON text window from DB at ID, KIND and PATH.
+With OWNER and TOOL, require their completion header at read time.  For a
+CAPTURE, KIND names a separately retained stream instead of a replay payload.
 START and COUNT measure decoded characters.  SQLite string operations stop at
 NUL.  Where the raw JSON contains a possible NUL escape, compare two safe
 substitutions: a changed control character was NUL, a changed digit was the
@@ -433,8 +465,12 @@ last zero of a literal backslash-u0000.  No complete field leaves SQLite."
   (pcase (car (sqlite-select
                db (concat "SELECT substr(json_extract(replace(payload,'\\u0000','\\u0001'),?1),?2,?3),"
                           "CASE WHEN instr(payload,'\\u0000') THEN substr(json_extract(replace(payload,'\\u0000','\\u0002'),?1),?2,?3) END "
-                          "FROM tool_payloads WHERE execution_id=?4 AND kind=?5 AND json_type(payload,?1)='text'")
-               (vector path (1+ start) count id kind)))
+                          (if capture "FROM tool_captures WHERE execution_id=?4 AND name=?5 "
+                            "FROM tool_payloads WHERE execution_id=?4 AND kind=?5 ")
+                          "AND json_type(payload,?1)='text' "
+                          (when owner (concat "AND EXISTS (SELECT 1 FROM tool_headers WHERE execution_id=?4 "
+                                              "AND json_extract(header,'$.owner')=?6 AND json_extract(header,'$.tool')=?7)")))
+               (vconcat (vector path (1+ start) count id kind) (when owner (vector owner tool)))))
     (`(,text ,other)
      (when other
        (dotimes (i (length text))
@@ -453,8 +489,38 @@ The caller must select ID first.  Never unpack native items or image data."
   "Read the indexed completion header for selected ID from FILENAME, if any."
   (ende-tool-store--call-with-database
    nil (lambda (db)
-         (when-let* ((header (caar (sqlite-select db "SELECT header FROM tool_headers WHERE execution_id=?" (vector id)))))
+         (when-let* ((header (caar (sqlite-select db "SELECT json_remove(header,'$.evidence') FROM tool_headers WHERE execution_id=?" (vector id)))))
            (json-parse-string header :object-type 'plist :null-object nil))) filename))
+
+(defun ende-tool-store--evidence-reader (id owner tool filename streams captured)
+  "Return a window reader restricted to selected ID's named STREAMS."
+  (lambda (name start count)
+    (when-let* ((stream (seq-find (lambda (s) (equal (plist-get s :name) name)) streams))
+                ((natnump start)) ((natnump count)) ((<= (+ start count) (plist-get stream :length))))
+      (ende-tool-store--call-with-database
+       nil (lambda (db)
+             (ende-tool-store--text-window db id (if captured name "result") "$.content" start count owner tool captured))
+       filename))))
+
+(defun ende-tool-store-selected-evidence (id owner tool filename)
+  "Return the frozen observation for already-selected ID, OWNER and TOOL.
+FILENAME is the pinned chat store.  Return nil without a matching header.
+:streams contains only names, character lengths and clipping flags.  The
+:read function accepts a stream name, zero-based start and character count."
+  (unless (and (stringp filename) (file-name-absolute-p filename) (stringp owner) (not (string-empty-p owner)) (stringp tool))
+    (error "Expected a pinned evidence store, request owner and tool"))
+  (ende-tool-store--call-with-database
+   nil (lambda (db)
+         (when (sqlite-select db "SELECT 1 FROM sqlite_schema WHERE name='tool_headers' AND type='table'")
+           (pcase (car (sqlite-select db (concat "SELECT json_extract(header,'$.evidence'), json_extract(header,'$.result_chars') "
+                                                 "FROM tool_headers WHERE execution_id=? AND json_extract(header,'$.owner')=? "
+                                                 "AND json_extract(header,'$.tool')=?") (vector id owner tool)))
+             (`(,(and (pred stringp) encoded) ,(and (pred natnump) length))
+              (let* ((evidence (json-parse-string encoded :object-type 'plist :null-object nil))
+                     (captured (plist-get evidence :streams))
+                     (streams (or captured (vector (list :name "result" :length length :clipped nil)))))
+                (setq evidence (plist-put evidence :streams streams))
+                (plist-put evidence :read (ende-tool-store--evidence-reader id owner tool filename streams captured))))))) filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)
   "Load and validate EXECUTION-ID from FILENAME as a semantic execution plist.
