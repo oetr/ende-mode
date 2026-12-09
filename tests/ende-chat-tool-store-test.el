@@ -121,6 +121,18 @@
              (should (equal (sqlite-select db "SELECT COUNT(*) FROM tool_payloads") '((3))))
              (should-not (sqlite-select db "SELECT 1 FROM tool_captures LIMIT 1"))) file))))
 
+(ert-deftest ende-test/evidence-protects-an-active-agent-store-from-purge ()
+  (ende-test--with-project (root)
+    (let ((ende-tool-store-file (expand-file-name "private.sqlite" root)) (ende-queue nil))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
+        (ende-test--with-capture-job (child)
+          (setf (ende-job-family child) (ende--make-job-family :root (ende--make-job :type 'agent :state 'suspended)))
+          (should (equal (ende-evidence-register child '(("out" "private"))) "1"))
+          (should-error (ende-tool-store-purge) :type 'user-error)
+          (should (equal (ende-evidence-register child '(("out" "next"))) "2")))
+        (let ((ende--active-jobs nil)) (ende-tool-store-purge))
+        (should-not (file-exists-p ende-tool-store-file))))))
+
 (ert-deftest ende-test/chat-freezes-never-listed-results-and-captures-at-completion ()
   (ende-test--reset)
   (ende-test--with-project (root)
