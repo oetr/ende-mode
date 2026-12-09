@@ -768,10 +768,17 @@ it, execute work, prepare artifacts, or allocate transcript or execution IDs."
           (unless ready (kill-buffer buffer)))))))
 
 (define-derived-mode ende-work-stream-mode special-mode "Ende Stream"
-  "Read incoming text independently of the completed work history."
+  "Read incoming text independently of the completed work history.
+Use s to hide the stream or q to kill it without closing its Work viewer."
   (setq-local truncate-lines nil)
   (buffer-disable-undo))
 
+(defun ende-work-stream-quit ()
+  "Kill this stream buffer without closing its Work viewer."
+  (interactive)
+  (quit-window t))
+
+(define-key ende-work-stream-mode-map (kbd "q") #'ende-work-stream-quit)
 (define-key ende-work-stream-mode-map (kbd "r") #'ende-work-buffer-inspect-raw)
 (define-key ende-work-stream-mode-map (kbd "s") #'ende-work-buffer-toggle-stream)
 
