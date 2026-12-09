@@ -48,8 +48,7 @@
   "Maximum distinct items granted to one delegated job.")
 (defconst ende-evidence--max-page 32)
 (defconst ende-evidence--max-read 4096)
-(defconst ende-evidence--max-query 256)
-(defconst ende-evidence--search-window 65536)
+(defconst ende-evidence--max-streams 8)
 
 (defun ende-evidence--id (job index)
   "Return the public ID for JOB's one-based item INDEX."
@@ -133,7 +132,7 @@ Each stream is (NAME TEXT [CLIPPED]); TEXT is precisely the retained text,
 including any trailing newline.  CLIPPED is t when the producer omitted
 source text.  Lengths and read positions count characters, not bytes.
 LABEL and DETAIL are optional display text, not grants of access."
-  (unless (and (proper-list-p streams) (<= 1 (length streams) 8)
+  (unless (and (proper-list-p streams) (<= 1 (length streams) ende-evidence--max-streams)
                (or (null label) (stringp label)) (or (null detail) (stringp detail)))
     (error "Expected one to eight evidence streams and optional text labels"))
   (let ((completed (float-time)) names frozen)
@@ -241,9 +240,53 @@ RESUME is the position following the scanned portion, or nil if exhausted."
              (lambda (n) (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…"))) 1)) #'fits))
           (error "Browse byte limit too small for an evidence listing")))))
 
+(defun ende-evidence--search (query text start budget)
+  "Find literal QUERY in TEXT from START, testing at most BUDGET starts.
+Return (HIT NEXT SPAN): the first matching offset, the continuation on a
+bounded miss, and the number of candidate starts in the window."
+  (when (> start (length text)) (error "Search position is outside this field"))
+  (pcase-let* ((`(,span . ,window) (ende-tools--literal-window (length text) start query budget
+                                                              (lambda (i n) (substring-no-properties text i (+ i n)))))
+               (hit (and window (string-search query window))) (next (+ start span)))
+    (list (and hit (+ start hit)) (and (not hit) (<= (+ next (length query)) (length text)) next) span)))
+
+(defun ende-evidence--fields (item in)
+  "Return searchable fields of ITEM selected by IN as (KIND NAME TEXT)."
+  (append (unless (equal in "streams")
+            (list (list :field "id" (ende-evidence-item-id item)) (list :field "tool" (ende-evidence-item-tool item))
+                  (list :field "elapsed" (ende-evidence-item-elapsed item)) (list :field "description" (ende-evidence-item-description item))))
+          (unless (equal in "header")
+            (cl-loop for (name text) in (ende-evidence-item-streams item) collect (list :stream name text)))))
+
+(defun ende-evidence--scan (items signature start stop step pos tool query in limit)
+  "Scan snapshot ITEMS with SIGNATURE between START and STOP in STEP order.
+Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
+  (pcase-let ((`(,i ,f ,at) pos) (visits ende-tools--scan-fields) (budget ende-tools--scan-chars) (fields nil) (rows nil))
+    (cl-labels ((advance () (cl-incf i step) (setq f 0 at 0 fields nil))
+                (accept (item match)
+                  (push (append (ende-evidence--header item i) (when match (list :match match))) rows)
+                  (advance)))
+      (while (and (<= start i) (< i stop) (> visits 0) (> budget 0) (< (length rows) limit))
+        (cl-decf visits)
+        (let ((item (aref items i)))
+          (cond
+           ((and tool (not (equal (ende-evidence-item-tool item) tool))) (advance))
+           ((not query) (accept item nil))
+           (t
+            (unless fields
+              (setq fields (or (nthcdr f (ende-evidence--fields item in)) (error "Cursor is outside this item's fields"))))
+            (pcase-let* ((`(,kind ,name ,text) (car fields))
+                         (`(,hit ,next ,span) (ende-evidence--search query text at budget)))
+              (cl-decf budget span)
+              (cond (hit (accept item (list kind name :offset hit)))
+                    (next (setq at next))
+                    ((cdr fields) (pop fields) (cl-incf f) (setq at 0))
+                    (t (advance))))))))
+      (ende-evidence--page (length items) signature (nreverse rows) (and (<= start i) (< i stop) (list i f at))))))
+
 (defun ende-evidence--list-tool (args _root)
   "Browse a repeatable, bounded page selected by ARGS from the caller's catalog."
-  (ende-tools--assert-properties args '("scope" "start_index" "end_index" "max_results" "tool" "cursor") "list_evidence")
+  (ende-tools--assert-properties args '("scope" "start_index" "end_index" "max_results" "tool" "query" "search_in" "cursor") "list_evidence")
   (let* ((job (ende-evidence--caller)) (scope (ende-tools--enum args "scope" '("own" "attached") "own"))
          (own (equal scope "own"))
          (entries (if own (ende-evidence-owned-items job) (plist-get (ende-job-instruction job) :assigned-evidence)))
@@ -251,30 +294,15 @@ RESUME is the position following the scanned portion, or nil if exhausted."
          (end (when (ende-tools--argument args "end_index") (ende-tools--bounded-integer args "end_index" 0 most-positive-fixnum 0)))
          (limit (ende-tools--bounded-integer args "max_results" 10 ende-evidence--max-page))
          (tool (when (ende-tools--argument args "tool") (ende-tools--required-string args "tool")))
-         (key (list 'evidence (ende-job-id job) scope start end tool)))
+         (query (ende-tools--literal-query args)) (in (ende-tools--enum args "search_in" '("header" "streams" "both") "header"))
+         (key (list 'evidence (ende-job-id job) scope start end tool query in)))
     (when (and end (< end start)) (error "end_index must not precede start_index"))
-    (pcase-let* ((`(,items ,sig ,pos) (ende-tools--page-state entries (ende-tools--argument args "cursor") key #'ende-evidence-item-id 1))
-                 (total (length items)) (stop (min total (or end total))) (step (if own -1 1))
-                 (i (or (car pos) (if own (1- stop) start))) (visits 128) (rows nil))
-      (when (and pos (not (and (<= start i) (< i stop) (zerop (caddr pos))))) (error "Cursor is outside this range"))
-      (while (and (<= start i) (< i stop) (> visits 0) (< (length rows) limit))
-        (let ((item (aref items i)))
-          (when (or (not tool) (equal (ende-evidence-item-tool item) tool))
-            (push (ende-evidence--header item i) rows)))
-        (cl-decf visits)
-        (cl-incf i step))
-      (ende-evidence--page total sig (nreverse rows) (and (<= start i) (< i stop) (list i 0 0))))))
-
-(defun ende-evidence--search (query text start)
-  "Find literal QUERY in a bounded window of TEXT from START.
-Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
-  (unless (and (stringp query) (<= 1 (length query) ende-evidence--max-query))
-    (error "Expected a nonempty literal query of at most %d characters" ende-evidence--max-query))
-  (let* ((next (+ start ende-evidence--search-window))
-         (end (+ next (1- (length query)))))
-    (if (>= end (length text)) (cons (string-search query text start) nil)
-      (let ((offset (string-search query (substring-no-properties text start end))))
-        (if offset (cons (+ start offset) nil) (cons nil next))))))
+    (pcase-let* ((`(,items ,sig ,pos) (ende-tools--page-state entries (ende-tools--argument args "cursor") key #'ende-evidence-item-id
+                                                              (if query (+ 4 ende-evidence--max-streams) 1)))
+                 (total (length items)) (stop (min total (or end total))))
+      (when (and pos (not (and (<= start (car pos)) (< (car pos) stop) (or query (zerop (caddr pos))))))
+        (error "Cursor is outside this range"))
+      (ende-evidence--scan items sig start stop (if own -1 1) (or pos (list (if own (1- stop) start) 0 0)) tool query in limit))))
 
 (defun ende-evidence--read-tool (arguments _root)
   "Search or read one bounded range in the caller's owned or attached items."
@@ -291,12 +319,12 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
          (text (cadr stream)) (size (length text))
          (start (ende-tools--bounded-integer arguments "start" 0 size 0))
          (count (ende-tools--bounded-integer arguments "count" 2048 ende-evidence--max-read))
-         (query (ende-tools--argument arguments "query"))
-         (search (when query (ende-evidence--search query text start)))
+         (query (ende-tools--literal-query arguments))
+         (search (when query (ende-evidence--search query text start ende-tools--scan-chars)))
          (at (if query (car search) start))
          (base (list :id id :stream (car stream) :length size :clipped (caddr stream))))
     (if (null at)
-        (append base (list :found nil) (when (cdr search) (list :next_start (cdr search))))
+        (append base (list :found nil) (when (cadr search) (list :next_start (cadr search))))
       (let ((limit (ende-tools--browse-byte-limit "read_evidence")))
         (or (ende-tools--fit-window
              (if (< at size) 1 0) (min count (- size at))
@@ -308,13 +336,18 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
 
 (ende-tool-register
  'list_evidence
- "Browse frozen observations without consuming them. Own items (default) are newest first; attached items stay in handoff order. Indices start at zero in oldest or handoff order; start_index is inclusive and end_index exclusive. Filter by exact tool. Up to 10 rows by default. Total counts the whole scope before range and filters. Resume next_cursor with the same selection, even on an empty page. Only own IDs can be attached by spawn_agent."
+ (concat "Browse frozen observations without consuming them. Own items (default) are newest first; attached items stay in handoff order. "
+         "Use a zero-based, half-open [start_index, end_index) range in oldest or handoff order. Filter by exact tool or case-sensitive literal query. "
+         "Search the header (id, tool, elapsed, description), retained streams, or both. Each matching item gives one field or stream and character offset, not a body. "
+         "Default 10 rows; total counts the whole scope before range and filters. Resume next_cursor with the same selection, even on an empty page. Only own IDs can be attached by spawn_agent.")
  `((:type . "object")
    (:properties . ((:scope . ((:type . "string") (:enum . ["own" "attached"])))
                    (:start_index . ((:type . "integer") (:minimum . 0)))
                    (:end_index . ((:type . "integer") (:minimum . 0)))
                    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-page)))
                    (:tool . ((:type . "string") (:minLength . 1)))
+                   (:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query)))
+                   (:search_in . ((:type . "string") (:enum . ["header" "streams" "both"])))
                    (:cursor . ((:type . "string") (:minLength . 1)))))
    (:additionalProperties . :json-false))
  #'ende-evidence--list-tool '(:resource-kind job-evidence :requires-root nil))
@@ -327,7 +360,7 @@ Return (MATCH . NEXT); NEXT resumes a miss without losing split matches."
                    (:stream . ((:type . "string") (:minLength . 1)))
                    (:start . ((:type . "integer") (:minimum . 0)))
                    (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-evidence--max-read)))
-                   (:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-evidence--max-query)))))
+                   (:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query)))))
    (:required . ["id"]) (:additionalProperties . :json-false))
  #'ende-evidence--read-tool '(:resource-kind job-evidence :requires-root nil))
 

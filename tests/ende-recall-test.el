@@ -27,7 +27,7 @@
 
 (ert-deftest ende-test/recall-search-resumes-a-split-match-and-reads-exact-characters ()
   (let* ((text (concat (make-string 20 ?δ) "needle" (make-string 200 ?x)))
-         (rows (list (ende-test--recall-item "id" text))) (ende-recall--scan-chars 12)
+         (rows (list (ende-test--recall-item "id" text))) (ende-tools--scan-chars 12)
          (page (ende-recall-search rows '(:query "needle"))) (cursor (plist-get page :next_cursor)))
     (should (equal (plist-get page :hits) [])) (should cursor)
     (let* ((hit (aref (plist-get (ende-recall-search rows (list :query "needle" :cursor cursor)) :hits) 0))

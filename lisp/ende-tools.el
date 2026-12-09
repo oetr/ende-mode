@@ -442,6 +442,29 @@ FITS on BUILD's results below HIGH must be monotone."
             (setq high (1- mid)))))
       best)))
 
+(defconst ende-tools--max-literal-query 256)
+(defconst ende-tools--scan-chars 65536
+  "Maximum candidate character positions tested by one catalog search page.
+Each visited field can additionally read one query-length minus one for overlap.")
+(defconst ende-tools--scan-fields 128
+  "Maximum catalog fields or filtered items visited per search page.")
+
+(defun ende-tools--literal-query (args &optional required)
+  "Return the bounded literal query in ARGS, optionally REQUIRED."
+  (let ((query (ende-tools--argument args "query")))
+    (when (or required query)
+      (unless (and (stringp query) (<= 1 (length query) ende-tools--max-literal-query))
+        (error "Expected a nonempty literal query of at most %d characters" ende-tools--max-literal-query))
+      query)))
+
+(defun ende-tools--literal-window (size start query budget reader)
+  "Read candidate starts for QUERY in a field of SIZE using READER.
+Return (SPAN . TEXT) testing up to BUDGET starts from START.  READER takes
+an offset and character count.  Right overlap includes split matches; on a
+miss the next possible start is START + SPAN."
+  (let* ((overlap (1- (length query))) (span (min budget (max 0 (- size start overlap)))))
+    (cons span (when (> span 0) (funcall reader start (+ span overlap))))))
+
 (defun ende-tools--page-state (entries cursor key revision field-count)
   "Validate CURSOR against KEY and the original ordered prefix of ENTRIES.
 REVISION maps an entry to its immutable identity and revision, never its body.

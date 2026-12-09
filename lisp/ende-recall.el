@@ -39,9 +39,6 @@
 
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
-(defconst ende-recall--max-query 256)
-(defconst ende-recall--scan-chars 65536)
-(defconst ende-recall--scan-fields 128)
 
 (defun ende-recall--transcript-row (job entry)
   "Describe a completed child JOB's transcript ENTRY without copying its body."
@@ -207,22 +204,21 @@
 (defun ende-recall-search (entries args)
   "Search literal text in selected ENTRIES, including beyond header previews."
   (ende-tools--assert-properties args '("query" "cursor" "max_results" "kind" "tool" "status" "since" "until") "search_history")
-  (let* ((query (ende-tools--required-string args "query")) (qlen (length query))
+  (let* ((query (ende-tools--literal-query args t)) (qlen (length query))
          (limit (ende-tools--bounded-integer args "max_results" 8 ende-recall--max-page))
          (filters (ende-recall--filters args)) (cursor (ende-tools--argument args "cursor")))
-    (when (> qlen ende-recall--max-query) (error "History query is too long"))
     (pcase-let* ((`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'search filters query)))
                  (size (length rows)) (i (or (car pos) (1- size))) (f (or (cadr pos) 0)) (at (or (caddr pos) 0))
-                 (budget ende-recall--scan-chars) (visits ende-recall--scan-fields)
+                 (budget ende-tools--scan-chars) (visits ende-tools--scan-fields)
                  (hits nil) (after nil))
       (while (and (>= i 0) (> budget 0) (> visits 0) (< (length hits) limit))
         (let* ((e (aref rows i)) (field (aref ["arguments" "result" "summary"] f))
                (len (and (ende-recall--matches e filters) (ende-recall--entry-length e field)))
-               (positions (if len (max 0 (1+ (- len at qlen))) 0))
-               (span (min positions budget)))
+               (window (ende-tools--literal-window (or len 0) at query budget (lambda (i n) (ende-recall--excerpt e field i n))))
+               (span (car window)))
           (cl-decf visits)
           (when (> span 0)
-            (let* ((start at) (text (ende-recall--excerpt e field start (+ span (1- qlen)))) (p 0) hit)
+            (let* ((start at) (text (cdr window)) (p 0) hit)
               (while (and (< (length hits) limit) (setq hit (string-search query text p)))
                 (let* ((from (max 0 (- hit 40))) (end (min (length text) (+ hit qlen 40))))
                   (push (list :id (plist-get e :id) :field field :start (+ start hit) :end (+ start hit qlen)
@@ -266,7 +262,7 @@
  'search_history
  "Search your selected compacted history, newest first, for a case-sensitive literal in retained arguments, results and summaries. Hits identify a field, zero-based character offsets and a snippet. Resume next_cursor even on an empty page: each search scans bounded windows, not just listing samples."
  `((:type . "object")
-   (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-recall--max-query))) ,@ende-recall--filters-schema))
+   (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query))) ,@ende-recall--filters-schema))
    (:required . ["query"]) (:additionalProperties . :json-false))
  (lambda (args _root) (ende-recall--call 'search_history #'ende-recall-search args)) '(:resource-kind none :requires-root nil))
 
