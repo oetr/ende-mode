@@ -3532,86 +3532,58 @@
 
 (ert-deftest ende-test/project-tools-edit-file-writes-disk-and-preserves-buffers ()
   (dolist (state '(no-buffer clean-buffer modified-buffer))
-    (let* ((root (make-temp-file "ende-tools-edit-project-" t))
-           (path (expand-file-name "main.el" root))
-           (buffer nil))
-      (unwind-protect
-          (progn
-            (with-temp-file path
-              (insert "hello world\nkeep\n"))
-            (unless (eq state 'no-buffer)
-              (setq buffer (find-file-noselect path)))
-            (when buffer
+    (ende-test--with-project (root)
+      (let ((path (expand-file-name "main.el" root)) buffer)
+        (with-temp-file path (insert "hello world\nkeep\n"))
+        (unless (eq state 'no-buffer)
+          (setq buffer (find-file-noselect path))
+          (with-current-buffer buffer
+            (when (eq state 'modified-buffer)
+              (erase-buffer)
+              (insert "unsaved buffer contents\n")
+              (set-buffer-modified-p t))
+            (goto-char (+ (point-min) 3))
+            (narrow-to-region (point-min) (+ (point-min) 8))
+            (goto-char (+ (point-min) 2))))
+        (let* ((snapshot
+                (and buffer
+                     (with-current-buffer buffer
+                       (list :text (save-restriction
+                                     (widen)
+                                     (buffer-substring-no-properties (point-min) (point-max)))
+                             :modified (buffer-modified-p) :point (point)
+                             :minimum (point-min) :maximum (point-max)
+                             :undo-list buffer-undo-list))))
+               (ende-project-root-directory root)
+               (result (ende-test--tool-result
+                        "edit_file" (list :path "main.el" :edits
+                                          (list (ende-test--anchor-edit "world" "replace" "Emacs")))
+                        root)))
+          (should (equal (plist-get result :operation) "edit"))
+          (should (equal (plist-get result :status) "applied"))
+          (should (equal (plist-get result :source_kind) "file"))
+          (should (equal (plist-get result :write_target) "disk_file"))
+          (should (= (plist-get result :edit_count) 1))
+          (should (equal (ende-test--disk-text path) "hello Emacs\nkeep\n"))
+          (if buffer
               (with-current-buffer buffer
+                (should (equal (save-restriction
+                                 (widen)
+                                 (buffer-substring-no-properties (point-min) (point-max)))
+                               (plist-get snapshot :text)))
+                (should (eq (buffer-modified-p) (plist-get snapshot :modified)))
+                (should (= (point) (plist-get snapshot :point)))
+                (should (= (point-min) (plist-get snapshot :minimum)))
+                (should (= (point-max) (plist-get snapshot :maximum)))
+                (should (eq buffer-undo-list (plist-get snapshot :undo-list)))
+                (should (stringp (plist-get result :visiting_buffer_warning)))
+                (should (eq (plist-get result :visiting_buffer_modified) (eq state 'modified-buffer)))
+                (should (plist-get result :visiting_buffer))
                 (when (eq state 'modified-buffer)
-                  (erase-buffer)
-                  (insert "unsaved buffer contents\n")
-                  (set-buffer-modified-p t))
-                (goto-char (+ (point-min) 3))
-                (narrow-to-region (point-min) (+ (point-min) 8))
-                (goto-char (+ (point-min) 2))))
-            (let* ((snapshot
-                    (and buffer
-                         (with-current-buffer buffer
-                           (list :text
-                                 (save-restriction
-                                   (widen)
-                                   (buffer-substring-no-properties
-                                    (point-min) (point-max)))
-                                 :modified (buffer-modified-p)
-                                 :point (point)
-                                 :minimum (point-min)
-                                 :maximum (point-max)
-                                 :undo-list buffer-undo-list))))
-                   (ende-project-root-directory root)
-                   (result
-                    (ende-test--tool-result
-                     "edit_file"
-                     (list (cons "path" "main.el")
-                           (cons "edits"
-                                 (list (ende-test--anchor-edit
-                                        "world" "replace" "Emacs"))))
-                     root)))
-              (should (equal (plist-get result :operation) "edit"))
-              (should (equal (plist-get result :status) "applied"))
-              (should (equal (plist-get result :source_kind) "file"))
-              (should (equal (plist-get result :write_target) "disk_file"))
-              (should (= (plist-get result :edit_count) 1))
-              (should (equal (ende-test--disk-text path)
-                             "hello Emacs\nkeep\n"))
-              (if buffer
-                  (with-current-buffer buffer
-                    (should (equal
-                             (save-restriction
-                               (widen)
-                               (buffer-substring-no-properties
-                                (point-min) (point-max)))
-                             (plist-get snapshot :text)))
-                    (should (eq (buffer-modified-p)
-                                (plist-get snapshot :modified)))
-                    (should (= (point) (plist-get snapshot :point)))
-                    (should (= (point-min) (plist-get snapshot :minimum)))
-                    (should (= (point-max) (plist-get snapshot :maximum)))
-                    (should (eq buffer-undo-list
-                                (plist-get snapshot :undo-list)))
-                    (should (stringp
-                             (plist-get result :visiting_buffer_warning)))
-                    (should (eq (plist-get result :visiting_buffer_modified)
-                                (eq state 'modified-buffer)))
-                    (should (plist-get result :visiting_buffer))
-                    (when (eq state 'modified-buffer)
-                      (should (string-match-p
-                               "saving.*overwrite"
-                               (plist-get result :visiting_buffer_warning)))))
-                (progn
-                  (should-not (get-file-buffer path))
-                  (should-not (plist-get result :visiting_buffer))
-                  (should-not (plist-get result :visiting_buffer_warning))))))
-        (when (buffer-live-p buffer)
-          (set-buffer-modified-p nil)
-          (kill-buffer buffer))
-        (when (file-directory-p root)
-          (delete-directory root t))))))
+                  (should (string-match-p "saving.*overwrite" (plist-get result :visiting_buffer_warning)))))
+            (should-not (get-file-buffer path))
+            (should-not (plist-get result :visiting_buffer))
+            (should-not (plist-get result :visiting_buffer_warning))))))))
 
 (ert-deftest ende-test/project-tools-edit-file-ignores-and-preserves-reviews ()
   (ende-test--with-project (root)
@@ -4086,86 +4058,62 @@
         (delete-directory outside t)))))
 
 (ert-deftest ende-test/project-tools-delete-file-checks-digest-and-buffer-state ()
-  (let* ((root (make-temp-file "ende-tools-delete-" t))
-         (path (expand-file-name "src/main.el" root))
-         (outside (make-temp-file "ende-tools-delete-outside-"))
-         (link (expand-file-name "src/link.el" root))
-         (buffer nil))
+  (let ((outside (make-temp-file "ende-tools-delete-outside-")))
     (unwind-protect
-        (progn
-          (make-directory (file-name-directory path))
-          (let ((coding-system-for-write 'utf-8-dos))
-            (with-temp-file path (insert "disk café\n")))
-          (make-symbolic-link outside link)
-          (let* ((raw-digest (with-temp-buffer
-                               (set-buffer-multibyte nil)
-                               (insert-file-contents-literally path)
-                               (secure-hash 'sha256 (buffer-string))))
-                 ;; Hash the decoded buffer in a different coding than the disk file.
-                 (coding-system-for-write 'utf-16)
-                 (info (ende-test--tool-result
-                        "file_info" '(:path "src/main.el" :include_content_metadata t) root))
-                 (public-digest (plist-get info :digest)))
-            (should-not (equal raw-digest public-digest))
-            (let ((rejected (ende-tool-call
-                             "delete_file" (list :path "src/main.el" :expected_digest raw-digest)
-                             root)))
-              (should-not (plist-get rejected :ok))
-              (should (string-match-p "expected_digest does not match" (plist-get rejected :error))))
-            (should (file-exists-p path))
-            (should
-             (string-match-p
-              "symlink"
-              (plist-get
-               (ende-tool-call "delete_file"
-                               (list :path "src/link.el") root)
-               :error)))
-            (dolist (bad-path
-                     (list "../outside" (expand-file-name "src/main.el" root)
-                           "src/../src/main.el" "src/" "src"))
-              (should-not (plist-get
-                           (ende-tool-call "delete_file"
-                                           (list :path bad-path) root)
-                           :ok)))
-            (setq buffer (find-file-noselect path))
-            (let ((deleted
-                   (ende-tool-call
-                    "delete_file"
-                    (list :path "src/main.el" :expected_digest public-digest) root)))
-              (should (plist-get deleted :ok))
-              (let ((result (plist-get deleted :result)))
-                (should (equal (plist-get result :operation) "delete"))
-                (should (equal (plist-get result :status) "applied"))
-                (should (equal (plist-get result :path) "src/main.el"))
-                (should (plist-get result :visiting_buffer))
-                (should (= (plist-get result :visiting_buffer_count) 1))
-                (should (string-match-p "recreate"
-                                        (plist-get result
-                                                   :visiting_buffer_warning))))
-              (should-not (file-exists-p path))
-              (should (buffer-live-p buffer))
-              (with-current-buffer buffer
-                (should (equal (buffer-string) "disk café\n"))
-                (should-not (buffer-modified-p)))))
-          (with-current-buffer buffer
-            (erase-buffer)
-            (insert "unsaved text\n")
-            (set-buffer-modified-p t))
-          (with-temp-file path (insert "disk source\n"))
-          (let ((failure (ende-tool-call
-                          "delete_file" '(("path" . "src/main.el")) root)))
-            (should-not (plist-get failure :ok))
-            (should (string-match-p "unsaved visiting buffer"
-                                    (plist-get failure :error)))
-            (should (file-exists-p path))
+        (ende-test--with-project (root)
+          (let ((path (expand-file-name "src/main.el" root))
+                (link (expand-file-name "src/link.el" root)) buffer)
+            (make-directory (file-name-directory path))
+            (let ((coding-system-for-write 'utf-8-dos))
+              (with-temp-file path (insert "disk café\n")))
+            (make-symbolic-link outside link)
+            (let* ((raw-digest (with-temp-buffer
+                                 (set-buffer-multibyte nil)
+                                 (insert-file-contents-literally path)
+                                 (secure-hash 'sha256 (buffer-string))))
+                   ;; Hash the decoded buffer in a different coding than the disk file.
+                   (coding-system-for-write 'utf-16)
+                   (info (ende-test--tool-result
+                          "file_info" '(:path "src/main.el" :include_content_metadata t) root))
+                   (public-digest (plist-get info :digest)))
+              (should-not (equal raw-digest public-digest))
+              (let ((rejected (ende-tool-call
+                               "delete_file" (list :path "src/main.el" :expected_digest raw-digest) root)))
+                (should-not (plist-get rejected :ok))
+                (should (string-match-p "expected_digest does not match" (plist-get rejected :error))))
+              (should (file-exists-p path))
+              (should (string-match-p "symlink" (plist-get (ende-tool-call "delete_file" '(:path "src/link.el") root)
+                                                           :error)))
+              (dolist (bad-path (list "../outside" path "src/../src/main.el" "src/" "src"))
+                (should-not (plist-get (ende-tool-call "delete_file" (list :path bad-path) root) :ok)))
+              (setq buffer (find-file-noselect path))
+              (let ((deleted (ende-tool-call
+                              "delete_file" (list :path "src/main.el" :expected_digest public-digest) root)))
+                (should (plist-get deleted :ok))
+                (let ((result (plist-get deleted :result)))
+                  (should (equal (plist-get result :operation) "delete"))
+                  (should (equal (plist-get result :status) "applied"))
+                  (should (equal (plist-get result :path) "src/main.el"))
+                  (should (plist-get result :visiting_buffer))
+                  (should (= (plist-get result :visiting_buffer_count) 1))
+                  (should (string-match-p "recreate" (plist-get result :visiting_buffer_warning))))
+                (should-not (file-exists-p path))
+                (should (buffer-live-p buffer))
+                (with-current-buffer buffer
+                  (should (equal (buffer-string) "disk café\n"))
+                  (should-not (buffer-modified-p)))))
             (with-current-buffer buffer
-              (should (equal (buffer-string) "unsaved text\n"))
-              (should (buffer-modified-p)))))
-      (when (buffer-live-p buffer)
-        (set-buffer-modified-p nil)
-        (kill-buffer buffer))
-      (when (file-directory-p root)
-        (delete-directory root t))
+              (erase-buffer)
+              (insert "unsaved text\n")
+              (set-buffer-modified-p t))
+            (with-temp-file path (insert "disk source\n"))
+            (let ((failure (ende-tool-call "delete_file" '(("path" . "src/main.el")) root)))
+              (should-not (plist-get failure :ok))
+              (should (string-match-p "unsaved visiting buffer" (plist-get failure :error)))
+              (should (file-exists-p path))
+              (with-current-buffer buffer
+                (should (equal (buffer-string) "unsaved text\n"))
+                (should (buffer-modified-p))))))
       (when (file-exists-p outside)
         (delete-file outside)))))
 
@@ -4206,68 +4154,45 @@
         (delete-directory trash t)))))
 
 (ert-deftest ende-test/project-tools-apply-patch-commits-mixed-disk-operations ()
-  (let* ((root (make-temp-file "ende-tools-patch-project-" t))
-         (source (expand-file-name "src/main.txt" root))
-         (added (expand-file-name "src/new.txt" root))
-         (deleted (expand-file-name "tmp/old.txt" root))
-         (buffer nil)
-         (patch (concat
-                 "*** Begin Patch\n"
-                 "*** Add File: src/new.txt\n+new text\n"
-                 "*** Update File: src/main.txt\n@@\n before\n-old\n+updated\n"
-                 "*** Delete File: tmp/old.txt\n"
-                 "*** End Patch\n")))
-    (unwind-protect
-        (progn
-          (make-directory (file-name-directory source) t)
-          (make-directory (file-name-directory deleted) t)
-          (with-temp-buffer
-            (insert "before\nold\n")
-            (let ((coding-system-for-write 'utf-8-dos))
-              (write-region (point-min) (point-max) source nil 'silent)))
-          (set-file-modes source #o640)
-          (with-temp-file deleted (insert "discard\n"))
-          (setq buffer (find-file-noselect source))
-          (let ((result (ende-test--apply-patch-call patch root)))
-            (should (plist-get result :ok))
-            (let* ((payload (plist-get result :result))
-                   (files (plist-get payload :files)))
-              (should (vectorp files))
-              (should (= (length files) 3))
-              (should (equal (mapcar (lambda (file)
-                                       (plist-get file :operation))
-                                     (append files nil))
-                             '("add" "update" "delete")))
-              (should (equal (mapcar (lambda (file)
-                                       (plist-get file :status))
-                                     (append files nil))
-                             '("applied" "applied" "applied")))
-              (should (plist-get (nth 1 (append files nil))
-                                 :visiting_buffer_warning)))
-            (should (equal (with-temp-buffer
-                             (insert-file-contents added)
-                             (buffer-string))
-                           "new text\n"))
-            (should (equal (with-temp-buffer
-                             (insert-file-contents source)
-                             (buffer-string))
-                           "before\nupdated\n"))
-            (should (= (logand (file-modes source) #o777) #o640))
-            (should-not (file-exists-p deleted))
-            (with-temp-buffer
-              (set-buffer-multibyte nil)
-              (insert-file-contents-literally source)
-              (should (equal (buffer-string)
-                             (encode-coding-string
-                              "before\nupdated\n" 'utf-8-dos))))
-            (with-current-buffer buffer
-              (should (equal (buffer-string) "before\nold\n"))
-              (should-not (buffer-modified-p)))))
-      (when (buffer-live-p buffer)
-        (set-buffer-modified-p nil)
-        (kill-buffer buffer))
-      (when (file-directory-p root)
-        (delete-directory root t)))))
+  (ende-test--with-project (root)
+    (let ((source (expand-file-name "src/main.txt" root))
+          (added (expand-file-name "src/new.txt" root))
+          (deleted (expand-file-name "tmp/old.txt" root))
+          (patch (concat "*** Begin Patch\n"
+                         "*** Add File: src/new.txt\n+new text\n"
+                         "*** Update File: src/main.txt\n@@\n before\n-old\n+updated\n"
+                         "*** Delete File: tmp/old.txt\n"
+                         "*** End Patch\n")))
+      (make-directory (file-name-directory source) t)
+      (make-directory (file-name-directory deleted) t)
+      (with-temp-buffer
+        (insert "before\nold\n")
+        (let ((coding-system-for-write 'utf-8-dos))
+          (write-region (point-min) (point-max) source nil 'silent)))
+      (set-file-modes source #o640)
+      (with-temp-file deleted (insert "discard\n"))
+      (let* ((buffer (find-file-noselect source))
+             (result (ende-test--apply-patch-call patch root)))
+        (should (plist-get result :ok))
+        (let ((files (plist-get (plist-get result :result) :files)))
+          (should (vectorp files))
+          (should (= (length files) 3))
+          (should (equal (mapcar (lambda (file) (plist-get file :operation)) files)
+                         '("add" "update" "delete")))
+          (should (equal (mapcar (lambda (file) (plist-get file :status)) files)
+                         '("applied" "applied" "applied")))
+          (should (plist-get (aref files 1) :visiting_buffer_warning)))
+        (should (equal (ende-test--disk-text added) "new text\n"))
+        (should (equal (ende-test--disk-text source) "before\nupdated\n"))
+        (should (= (logand (file-modes source) #o777) #o640))
+        (should-not (file-exists-p deleted))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally source)
+          (should (equal (buffer-string) (encode-coding-string "before\nupdated\n" 'utf-8-dos))))
+        (with-current-buffer buffer
+          (should (equal (buffer-string) "before\nold\n"))
+          (should-not (buffer-modified-p)))))))
 
 (ert-deftest ende-test/file-tools-apply-patch-mixes-project-and-external-targets ()
   (let* ((root (make-temp-file "ende-tools-patch-project-root-" t))
@@ -4344,58 +4269,39 @@
         (delete-directory external-root t)))))
 
 (ert-deftest ende-test/project-tools-apply-patch-preflight-leaves-files-alone ()
-  (let* ((root (make-temp-file "ende-tools-patch-preflight-" t))
-         (path (expand-file-name "main.txt" root))
-         (buffer nil))
-    (unwind-protect
-        (progn
-          (with-temp-file path (insert "first\nsecond\n"))
-          (setq buffer (find-file-noselect path))
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "main.txt" root)))
+      (with-temp-file path (insert "first\nsecond\n"))
+      (let ((buffer (find-file-noselect path)))
+        (with-current-buffer buffer
+          (goto-char (point-max))
+          (insert "unsaved\n")
+          (set-buffer-modified-p t))
+        (let* ((dirty-patch (concat "*** Begin Patch\n"
+                                    "*** Add File: new.txt\n+never written\n"
+                                    "*** Update File: main.txt\n@@\n first\n-second\n+changed\n"
+                                    "*** End Patch\n"))
+               (failure (ende-test--apply-patch-call dirty-patch root)))
+          (should-not (plist-get failure :ok))
+          (should (string-match-p "unsaved visiting buffer" (plist-get failure :error)))
+          (should-not (file-exists-p (expand-file-name "new.txt" root)))
+          (should (equal (ende-test--disk-text path) "first\nsecond\n"))
           (with-current-buffer buffer
-            (goto-char (point-max))
-            (insert "unsaved\n")
-            (set-buffer-modified-p t))
-          (let ((dirty-patch
-                 (concat "*** Begin Patch\n"
-                         "*** Add File: new.txt\n+never written\n"
-                         "*** Update File: main.txt\n@@\n first\n-second\n+changed\n"
-                         "*** End Patch\n")))
-            (let ((failure (ende-test--apply-patch-call dirty-patch root)))
-              (should-not (plist-get failure :ok))
-              (should (string-match-p "unsaved visiting buffer"
-                                      (plist-get failure :error)))
-              (should-not (file-exists-p (expand-file-name "new.txt" root)))
-              (should (equal (ende-test--disk-text path)
-                             "first\nsecond\n"))
-              (with-current-buffer buffer
-                (should (string-suffix-p "unsaved\n" (buffer-string)))
-                (should (buffer-modified-p)))))
-          (with-current-buffer buffer
-            (set-buffer-modified-p nil))
-          (dolist (patch
-                   (list
-                    "*** Begin Patch\n*** Update File: main.txt\n@@\n -absent\n+bad\n*** End Patch"
-                    "*** Begin Patch\n*** Add File: main.txt\n+overwrite\n*** End Patch"))
-            (let ((before (ende-test--disk-text path)))
-              (should-not (plist-get (ende-test--apply-patch-call patch root)
-                                     :ok))
-              (should (equal (ende-test--disk-text path)
-                             before)))))
+            (should (string-suffix-p "unsaved\n" (buffer-string)))
+            (should (buffer-modified-p))
+            (set-buffer-modified-p nil))))
+      (dolist (patch '("*** Begin Patch\n*** Update File: main.txt\n@@\n -absent\n+bad\n*** End Patch"
+                       "*** Begin Patch\n*** Add File: main.txt\n+overwrite\n*** End Patch"))
+        (let ((before (ende-test--disk-text path)))
+          (should-not (plist-get (ende-test--apply-patch-call patch root) :ok))
+          (should (equal (ende-test--disk-text path) before))))
       (with-temp-file path (insert "first\nfirst\n"))
-      (let ((ambiguous
-             (concat "*** Begin Patch\n*** Update File: main.txt\n"
-                     "@@\n first\n+insert\n*** End Patch\n")))
-        (should-not (plist-get (ende-test--apply-patch-call ambiguous root)
-                               :ok))
-        (should (equal (with-temp-buffer
-                         (insert-file-contents path)
-                         (buffer-string))
-                       "first\nfirst\n")))
-      (when (buffer-live-p buffer)
-        (set-buffer-modified-p nil)
-        (kill-buffer buffer))
-      (when (file-directory-p root)
-        (delete-directory root t)))))
+      (let* ((ambiguous (concat "*** Begin Patch\n*** Update File: main.txt\n"
+                                "@@\n first\n+insert\n*** End Patch\n"))
+             (failure (ende-test--apply-patch-call ambiguous root)))
+        (should-not (plist-get failure :ok))
+        (should (string-match-p "ambiguous" (plist-get failure :error)))
+        (should (equal (ende-test--disk-text path) "first\nfirst\n"))))))
 
 (ert-deftest ende-test/project-tools-apply-patch-validates-elisp-atomically ()
   (let* ((root (make-temp-file "ende-tools-patch-elisp-" t))
