@@ -37,6 +37,7 @@
 (require 'ende-target)
 (require 'ende-provider)
 (require 'ende-chat-config)
+(require 'ende-mcp)
 (require 'ende-evidence)
 (require 'ende-recall)
 (require 'ende-compact)
@@ -50,11 +51,21 @@
   (or (gethash job ende-agent--project-caches)
       (puthash job (ende-project-cache-create) ende-agent--project-caches)))
 
+(defvar ende-agent--mcp-clients (make-hash-table :test #'eq)
+  "Sessions owned by individual admitted jobs, never by a chat or role name.")
+
+(defun ende-agent--close-mcp-clients (job event)
+  "Close JOB's MCP sessions when EVENT settles it."
+  (when (eq (plist-get event :type) :settled)
+    (mapc #'ende-mcp-close (gethash job ende-agent--mcp-clients))
+    (remhash job ende-agent--mcp-clients)))
+
 (defun ende-agent--release-project-cache (job event)
   "Release JOB's project policy decisions when EVENT settles it."
   (when (eq (plist-get event :type) :settled)
     (remhash job ende-agent--project-caches)))
 
+(add-hook 'ende-job-event-functions #'ende-agent--close-mcp-clients)
 (add-hook 'ende-job-event-functions #'ende-agent--release-project-cache)
 
 (defun ende-agent--tool-call-list (result)
@@ -662,6 +673,7 @@ ordered result slots only through the parent's saved scheduler continuation."
          (ende-evidence--call-entry entry)
          (ende-tools--observe-call-function (when entry (apply-partially #'ende-evidence-observer entry)))
          (ende-tools--model-profile (ende-job-profile job))
+         (ende-tools--local-tools (ende-mcp-tools (gethash job ende-agent--mcp-clients) configuration))
          (ende-tools--recording-turn (ende-job-recording-turn job))
          (started (float-time))
          (settled nil)
@@ -721,10 +733,27 @@ scheduler when asynchronous children have settled."
   (when-let* ((function (plist-get callbacks key)))
     (apply function arguments)))
 
+(defun ende-agent--with-work-tools (job configuration continue)
+  "Prepare JOB's granted MCP tools under CONFIGURATION before calling CONTINUE."
+  (let ((grants (plist-get configuration :mcp-tools)))
+    (if (not (and grants (eq (ende-job-request-phase job) 'work))) (funcall continue)
+      (let ((clients (or (gethash job ende-agent--mcp-clients)
+                         (puthash job (ende-mcp-clients grants) ende-agent--mcp-clients)))
+            (generation (or (ende-job-execution-generation job) 0)))
+        (ende-mcp-prepare
+         clients (lambda (failure)
+                   (when (ende-job-execution-current-p job generation)
+                     (ende--call-with-job-error job (lambda () (if failure (error "%s" failure) (funcall continue)))))))))))
+
 (defun ende-agent--send
     (job messages configuration callbacks rounds base-messages)
   "Check pending MESSAGES for JOB, then send using loop CALLBACKS.
 BASE-MESSAGES is the immutable context preceding any title-phase prompt."
+  (ende-agent--with-work-tools job configuration
+                              (lambda () (ende-agent--send-prepared job messages configuration callbacks rounds base-messages))))
+
+(defun ende-agent--send-prepared (job messages configuration callbacks rounds base-messages)
+  "Continue JOB's send with prepared tools and the original request arguments."
   (let ((fenced (ende-agent--set-tool-definitions job configuration))
         (state (plist-get callbacks :compaction-state)))
     (if (and state (not (eq (ende-job-request-phase job) 'title)))
@@ -744,7 +773,9 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
    (if (ende-evidence-inline-only-p job)
        (cons :inline-output-only (cons t configuration))
      configuration)
-   (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced))
+   (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced
+   (when (eq (ende-job-request-phase job) 'work)
+     (ende-mcp-tools (gethash job ende-agent--mcp-clients) configuration))))
 
 (defun ende-agent--set-tool-definitions (job configuration)
   "Build JOB's request schemas from CONFIGURATION and return its fence gate."
@@ -1164,7 +1195,8 @@ validated STARTUP-CALLS with its own tools before its first work request."
                              (plist-get configuration :active-tools))
         (ende-worker-prewarm))
       (if startup-calls
-          (ende-agent--start-with-tools job startup-calls messages configuration callbacks)
+          (ende-agent--with-work-tools job configuration
+                                      (lambda () (ende-agent--start-with-tools job startup-calls messages configuration callbacks)))
         (ende-agent--send job messages configuration callbacks 0 base-messages)))))
 
 (provide 'ende-agent)

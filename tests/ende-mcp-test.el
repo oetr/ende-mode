@@ -10,6 +10,7 @@
 (require 'ert)
 (require 'ende)
 (require 'ende-chat-test-helpers)
+(require 'ende-test-helpers)
 
 (defmacro ende-mcp-test--with-catalog (forms &rest body)
   "Run BODY with a private catalog containing data FORMS."
@@ -78,6 +79,94 @@
   (ende-mcp-test--with-catalog '((mcp-server docs (http "https://x/?token=secret")))
     (let ((failure (should-error (ende-mcp-test--environment '((tools (mcp docs "search")))))))
       (should-not (string-match-p "token\\|secret" (error-message-string failure))))))
+
+(defconst ende-mcp-test--stdio-server
+  "import sys, json, os
+assert 'ENDE_MCP_TEST_SECRET' not in os.environ
+def send(obj): print(json.dumps(dict(jsonrpc='2.0', **obj)), flush=True)
+ready = False
+for line in sys.stdin:
+    m = json.loads(line); method = m.get('method'); args = m.get('params', {})
+    if method == 'initialize':
+        assert args['capabilities'] == {} and args['clientInfo']['version']
+        send(dict(id=m['id'], result=dict(protocolVersion='2025-06-18', capabilities={'tools':{}}, serverInfo={'name':'test','version':'1'})))
+    elif method == 'notifications/initialized': ready = True
+    elif method == 'tools/list':
+        assert ready
+        if not args:
+            send(dict(id='ask', method='roots/list'))
+            send(dict(id=m['id'], result={'tools':[{'name':'hidden','description':'ungranted description','inputSchema':{'type':'object'}}], 'nextCursor':'second'}))
+        else:
+            assert args == {'cursor':'second'}
+            send(dict(id=m['id'], result={'tools':[{'name':'lookup','description':'Find a document','inputSchema':{'type':'object','properties':{'key':{'type':'string'}}, 'additionalProperties':False}}]}))
+    elif method == 'tools/call':
+        assert args['name'] == 'lookup' and args['arguments'] == {'key':'needle'}
+        send(dict(id=m['id'], result={'content':[{'type':'text','text':'found: needle','_meta':{'secret':'never-forward'}}], 'structuredContent':{'flag':False}, '_meta':{'secret':'never-forward'}}))
+    else: assert m['id'] == 'ask' and m['error']['code'] == -32601
+")
+
+(ert-deftest ende-test/mcp-stdio-schemas-and-calls-use-the-requesting-job ()
+  (skip-unless (executable-find "python3"))
+  (ende-mcp-test--with-catalog `((mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+    (let* ((process-environment (cons "ENDE_MCP_TEST_SECRET=private" process-environment))
+           (policy (plist-get (ende-mcp-test--environment '((tools (mcp docs "lookup")))) :access-policy))
+           (job (ende--make-job :id 42 :type 'agent :state 'running :access-policy policy
+                                :profile '(:api openai-chat-completions :model "test")))
+           (ende--active-jobs (list job)) (ende-agent-auto-compact nil)
+           (ende-test--calls nil) (ende-test--fake-responses nil)
+           (ende-llm-function (ende-test--fake-llm
+                               '((:tool-calls ((:id "one" :name "mcp__docs__lookup" :arguments "{\"key\":\"needle\"}")
+                                               (:id "two" :name "mcp__docs__hidden" :arguments "{}"))) "Done") t)))
+      (unwind-protect
+          (progn
+            (ende-agent-run job '(("user" . "Look it up")) policy
+                            (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
+                                  :tool-name (lambda (c) (plist-get c :name)) :execute-tool #'ende-tools-call-async
+                                  :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
+                                  :on-final #'ignore))
+            (let* ((call (ende-test--wait-for (lambda () (car ende-test--calls))))
+                   (wire (json-encode (ende-llm--request-body (plist-get call :messages) (plist-get call :options))))
+                   (tools (gethash "tools" (json-parse-string wire)))
+                   (functions (mapcar (lambda (tool) (gethash "function" tool)) tools))
+                   (lookup (cl-find "mcp__docs__lookup" functions :key (lambda (f) (gethash "name" f)) :test #'equal))
+                   (schema (gethash "parameters" lookup)))
+              (should (equal (gethash "description" lookup) "Find a document"))
+              (should (eq (gethash "additionalProperties" schema) :false))
+              (should (equal (gethash "type" (gethash "key" (gethash "properties" schema))) "string"))
+              (should-not (string-match-p "ungranted description\\|mcp__docs__hidden" wire))
+              (should-not (ende-tool--find 'mcp__docs__lookup))
+              (let ((ende-tools--local-tools (ende-mcp-tools (gethash job ende-agent--mcp-clients) policy)) denied)
+                (ende-tools-call-async '(:id "guess" :name "mcp__docs__lookup" :arguments "{}")
+                                       '(:active-tools (about_thinking)) (lambda (value) (setq denied value)))
+                (should (eq (gethash "ok" (json-parse-string denied)) :false)))
+              (ende-test--complete-call call))
+            (let* ((next (ende-test--wait-for (lambda () (cadr ende-test--calls))))
+                   (results (last (plist-get next :messages) 2))
+                   (text (ende-content-body (car results)))
+                   (reply (gethash "result" (json-parse-string text))))
+              (should (equal (gethash "text" (aref (gethash "content" reply) 0)) "found: needle"))
+              (should (eq (gethash "flag" (gethash "structuredContent" reply)) :false))
+              (should-not (string-search "never-forward" text))
+              (should (eq (gethash "ok" (json-parse-string (ende-content-body (cadr results)))) :false))))
+        (let ((server (ende-mcp-client-process (car (gethash job ende-agent--mcp-clients)))))
+          (ende-job-emit-event job '(:type :settled))
+          (should-not (gethash job ende-agent--mcp-clients))
+          (should-not (process-live-p server)))))))
+
+(ert-deftest ende-test/mcp-stalled-handshake-settles-once-and-releases-stdio ()
+  (skip-unless (executable-find "python3"))
+  (let* ((client (ende-mcp--client :transport `(stdio ,(executable-find "python3") "-c" "import time; time.sleep(60)")))
+         (ende-mcp-request-timeout 0.1) failures process)
+    (unwind-protect
+        (progn
+          (ende-mcp-prepare (list client) (lambda (failure) (push failure failures)))
+          (setq process (ende-mcp-client-process client))
+          (should (process-live-p process))
+          (ende-test--wait-for (lambda () failures))
+          (should (equal failures '("MCP request timed out")))
+          (should-not (process-live-p process))
+          (should-not (ende-mcp-client-timer client)))
+      (ende-mcp-close client))))
 
 (provide 'ende-mcp-test)
 ;;; ende-mcp-test.el ends here

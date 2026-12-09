@@ -147,6 +147,9 @@ the shared option in new setups."
 (defvar ende-tools--registry nil
   "Registered model tools, keyed by their symbolic names.")
 
+(defvar ende-tools--local-tools nil
+  "Discovered tools owned by the job currently dispatching a call.")
+
 (defvar ende-tools--access-config nil
   "Dynamically bound resolved chat access configuration for a tool call.")
 
@@ -287,13 +290,13 @@ chat configuration cannot disable them."
   "Return non-nil when TOOL does not mutate local files."
   (not (ende-tool-mutates-local tool)))
 
-(defun ende-tool--find (name)
-  "Return the registered tool called NAME, or nil."
+(defun ende-tool--find (name &optional local-tools)
+  "Find NAME in the registry, also searching job-owned LOCAL-TOOLS if supplied."
   (let ((name (if (symbolp name) (symbol-name name) (format "%s" name))))
     (cdr (cl-find-if
           (lambda (entry)
             (string= name (symbol-name (car entry))))
-	  ende-tools--registry))))
+          (append local-tools ende-tools--registry)))))
 
 (defun ende-tool-active-names (configured)
   "Return CONFIGURED names plus always-available tools, without duplicates.
@@ -310,11 +313,11 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
   "Whether POLICY opts in to any fence-gated history tool."
   (cl-some (lambda (name) (memq name (plist-get policy :active-tools))) ende-tools-history-names))
 
-(defun ende-tool-definitions (&optional access-config omit-internal api fenced)
-  "Return registered tool definitions for ACCESS-CONFIG and provider API.
+(defun ende-tool-definitions (&optional access-config omit-internal api fenced local-tools)
+  "Return tool schemas for ACCESS-CONFIG and API, including job-owned LOCAL-TOOLS.
 Omit host-only tools when OMIT-INTERNAL is non-nil.  FENCED enables only
 the history schemas explicitly granted in ACCESS-CONFIG."
-  (cl-loop for (_ . tool) in ende-tools--registry
+  (cl-loop for (_ . tool) in (append local-tools ende-tools--registry)
            for name = (ende-tool-name tool)
            unless (or (and omit-internal (ende-tool-internal-only tool))
                       (and (memq name ende-tools-history-names)
@@ -343,9 +346,10 @@ the history schemas explicitly granted in ACCESS-CONFIG."
     (when (and (ende-tool-internal-only tool)
                (not (functionp ende-tools--generate-title-function)))
       (error "internal tool requires a host-created title phase"))
-    (when (and access-config (not (ende-tool-internal-only tool)))
-      (unless (memq tool-name (ende-tool-active-names
-                               (plist-get access-config :active-tools)))
+    (when (and (or access-config (eq (ende-tool-resource-kind tool) 'mcp)) (not (ende-tool-internal-only tool)))
+      (unless (if (eq (ende-tool-resource-kind tool) 'mcp)
+                  (assq tool-name (plist-get access-config :mcp-tools))
+                (memq tool-name (ende-tool-active-names (plist-get access-config :active-tools))))
         (error "tool is not active in this chat: %s" tool-name))
       (when (and (ende-tool-requires-resources tool) (null assigned))
         (error "tool has no assigned resources: %s" tool-name)))
@@ -356,7 +360,7 @@ the history schemas explicitly granted in ACCESS-CONFIG."
            ;; Activity, title, and job-local evidence do not access the project.
            (unless (or (ende-tool-always-available tool)
                        (ende-tool-internal-only tool)
-                       (eq (ende-tool-resource-kind tool) 'job-evidence)
+                       (memq (ende-tool-resource-kind tool) '(job-evidence mcp))
                        (memq tool-name ende-tools-history-names))
              (or root
                  (and access-config root-required
@@ -606,7 +610,7 @@ Pass captured image parts or a JSON result string to CALLBACK."
          (ende-tool--failure-result tool caught))))))
 
 (defun ende-tool-call-async (name arguments root access-config callback)
-  (let ((tool (ende-tool--find name)))
+  (let ((tool (ende-tool--find name ende-tools--local-tools)))
     (if (null tool)
         (funcall callback
                  (list :ok nil :tool (format "%s" name)

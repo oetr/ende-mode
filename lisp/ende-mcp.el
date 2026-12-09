@@ -1,0 +1,275 @@
+;;; ende-mcp.el --- Job-owned MCP tool sessions -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Commentary:
+;; Tools-only MCP client.  The peer never chooses a grant, a transport,
+;; another server, or a method to execute on the host.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ende-chat-config)
+(require 'ende-stream)
+
+(defcustom ende-mcp-request-timeout 30
+  "Maximum seconds to wait for one MCP exchange."
+  :type 'natnum :group 'ende)
+
+(defcustom ende-mcp-max-message-bytes (* 1024 1024)
+  "Maximum bytes sent or received in one MCP exchange."
+  :type 'natnum :group 'ende)
+
+(defconst ende-mcp--versions '("2025-11-25" "2025-06-18" "2025-03-26"))
+(defconst ende-mcp--max-pages 32)
+
+(cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
+  name transport grants version ready tools closed
+  (sequence 0) pending timer callback (received 0)
+  process stderr input)
+
+(defun ende-mcp-clients (grants)
+  "Create independent, unstarted clients for exactly the frozen GRANTS."
+  (let ((catalog (ende-chat-config-mcp-catalog)) clients)
+    (dolist (grant grants)
+      (pcase-let* ((`(,_ ,server ,_ ,binding) grant)
+                   (entry (assq server catalog)))
+        (unless (and entry (equal binding (nth 2 entry)))
+          (error "MCP catalog binding for %s changed; resolve policy again" server))
+        (let ((client (or (alist-get server clients)
+                          (setf (alist-get server clients)
+                                (ende-mcp--client :name server :transport (cadr entry))))))
+          (push grant (ende-mcp-client-grants client)))))
+    (mapcar #'cdr (nreverse clients))))
+
+(defun ende-mcp--settle (client value failure)
+  "Settle CLIENT's current exchange once with VALUE or FAILURE."
+  (when-let* ((callback (ende-mcp-client-callback client)))
+    (when-let* ((timer (ende-mcp-client-timer client))) (cancel-timer timer))
+    (setf (ende-mcp-client-callback client) nil (ende-mcp-client-pending client) nil
+          (ende-mcp-client-timer client) nil)
+    (funcall callback value failure)))
+
+(defun ende-mcp--disconnect (client &optional failure)
+  "Release CLIENT's transport and invalidate its discovered tools.
+When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
+  (when-let* ((timer (ende-mcp-client-timer client))) (cancel-timer timer))
+  (let ((process (ende-mcp-client-process client)) (stderr (ende-mcp-client-stderr client)))
+    (setf (ende-mcp-client-process client) nil (ende-mcp-client-stderr client) nil
+          (ende-mcp-client-timer client) nil (ende-mcp-client-input client) nil
+          (ende-mcp-client-version client) nil (ende-mcp-client-tools client) nil
+          (ende-mcp-client-ready client) nil)
+    (when (and process (process-live-p process)) (ende-ignore-errors #'process-send-eof process))
+    (ende-transport-cleanup-resources nil nil (list process stderr)))
+  (if failure (ende-mcp--settle client nil failure)
+    (setf (ende-mcp-client-callback client) nil (ende-mcp-client-pending client) nil)))
+
+(defun ende-mcp-close (client)
+  "Cancel any exchange and close CLIENT permanently."
+  (setf (ende-mcp-client-closed client) t)
+  (ende-mcp--disconnect client))
+
+(defun ende-mcp--receive (client message)
+  "Process one decoded JSON-RPC MESSAGE from CLIENT's transport."
+  (unless (equal (ende-protocol-json-get "jsonrpc" message) "2.0") (error "Invalid MCP message"))
+  (let ((method (gethash "method" message)) (id (gethash "id" message))
+        (failure (gethash "error" message)) (result (gethash "result" message)))
+    (cond
+     ((stringp method)
+      (when id
+        (unless (or (integerp id) (stringp id)) (error "Invalid MCP request ID"))
+        (ende-mcp--write client
+                         (append (list :jsonrpc "2.0" :id id)
+                                 (if (equal method "ping") (list :result (make-hash-table))
+                                   (list :error '(:code -32601 :message "Method not found"))))
+                         #'ignore)))
+     ((not (and id (equal id (ende-mcp-client-pending client))
+                (not (eq (hash-table-p failure) (hash-table-p result)))))
+      (error "Invalid MCP response"))
+     (failure
+      ;; The peer's error data/message may contain headers, arguments or launch data.
+      (let ((code (gethash "code" failure)))
+        (ende-mcp--settle client nil (if (integerp code) (format "MCP request failed (%d)" code) "MCP request failed"))))
+     (t (ende-mcp--settle client result nil)))))
+
+(defun ende-mcp--stdio-input (client process chunk)
+  "Frame complete newline-delimited messages from PROCESS's CHUNK for CLIENT."
+  (when (eq process (ende-mcp-client-process client))
+    (condition-case nil
+        (progn
+          (when (> (cl-incf (ende-mcp-client-received client) (string-bytes chunk)) ende-mcp-max-message-bytes)
+            (error "MCP response too large"))
+          (let ((start 0) end)
+            (while (and (eq process (ende-mcp-client-process client))
+                        (setq end (string-search "\n" chunk start)))
+              (let ((line (ende-mcp-client-input client)))
+                (ende-stream-text-append line (substring chunk start end))
+                (setq start (1+ end))
+                (setf (ende-mcp-client-input client) (ende-stream-text-create))
+                (ende-mcp--receive client (ende-protocol-json-read-string (ende-stream-text-string line)))))
+            (when (eq process (ende-mcp-client-process client))
+              (ende-stream-text-append (ende-mcp-client-input client) (substring chunk start)))))
+      (error (ende-mcp--disconnect client "Invalid or oversized MCP stdio response")))))
+
+(defun ende-mcp--stdio-open (client)
+  "Start CLIENT's local server directly, without a shell or chat environment."
+  (let ((default-directory (ende-curl-local-directory))
+        (process-environment
+         (cl-remove-if-not (lambda (entry) (member (substring entry 0 (string-search "=" entry))
+                                                  '("HOME" "PATH" "USER" "LOGNAME" "LANG" "TMPDIR" "TMP" "TEMP"
+                                                    "APPDATA" "LOCALAPPDATA" "SystemRoot" "SYSTEMROOT" "USERPROFILE")))
+                           (default-value 'process-environment))))
+    (setf (ende-mcp-client-input client) (ende-stream-text-create)
+          (ende-mcp-client-stderr client)
+          (make-pipe-process :name "ende-mcp-stderr" :buffer nil :filter #'ignore :sentinel #'ignore :noquery t)
+          (ende-mcp-client-process client)
+          (make-process :name "ende-mcp" :buffer nil :connection-type 'pipe :coding 'utf-8-unix :noquery t
+                        :command (cdr (ende-mcp-client-transport client)) :stderr (ende-mcp-client-stderr client)
+                        :filter (apply-partially #'ende-mcp--stdio-input client)
+                        :sentinel (lambda (process _event)
+                                    (when (and (eq process (ende-mcp-client-process client)) (not (process-live-p process)))
+                                      (ende-mcp--disconnect client "MCP stdio server disconnected")))))))
+
+(defun ende-mcp--write (client object ack)
+  "Send JSON-RPC OBJECT to CLIENT.  Call ACK when a one-way write is accepted."
+  (let ((json (json-serialize object)))
+    (when (> (string-bytes json) ende-mcp-max-message-bytes) (error "MCP request too large"))
+    (pcase (car (ende-mcp-client-transport client))
+      ('stdio
+       (unless (ende-mcp-client-process client) (ende-mcp--stdio-open client))
+       (process-send-string (ende-mcp-client-process client) (concat json "\n"))
+       (when ack (funcall ack)))
+      (_ (error "Unsupported MCP transport")))))
+
+(defun ende-mcp--exchange (client method params callback &optional notify)
+  "Send METHOD with PARAMS to CLIENT and call CALLBACK with (RESULT FAILURE).
+For NOTIFY, omit the request ID and wait only for transport acceptance."
+  (cond
+   ((ende-mcp-client-closed client) (funcall callback nil "MCP session closed"))
+   ((ende-mcp-client-callback client) (funcall callback nil "MCP session busy"))
+   (t
+    (let ((id (unless notify (cl-incf (ende-mcp-client-sequence client)))))
+      (setf (ende-mcp-client-callback client) callback (ende-mcp-client-pending client) id
+            (ende-mcp-client-received client) 0)
+      (condition-case nil
+          (progn
+            (unless (and (> ende-mcp-request-timeout 0) (> ende-mcp-max-message-bytes 0))
+              (error "Invalid MCP limits"))
+            (setf (ende-mcp-client-timer client)
+                  (run-at-time ende-mcp-request-timeout nil #'ende-mcp--disconnect client "MCP request timed out"))
+            (ende-mcp--write client (append (list :jsonrpc "2.0" :method method) (when id (list :id id))
+                                            (when params (list :params params)))
+                             (when notify (lambda () (ende-mcp--settle client nil nil)))))
+        (error (ende-mcp--disconnect client "Could not send MCP request")))))))
+
+(defun ende-mcp--call (client grant arguments callback)
+  "Call GRANT's remote tool on CLIENT with ARGUMENTS and handler CALLBACK."
+  (unless (and (ende-mcp-client-ready client) (member grant (plist-get ende-tools--access-config :mcp-tools)))
+    (error "MCP tool is not available in this policy"))
+  (let ((register ende-tools--register-cancellation-function))
+    (when register (funcall register (lambda () (ende-mcp-close client))))
+    (ende-mcp--exchange
+     client "tools/call" (list :name (nth 2 grant) :arguments arguments)
+     (lambda (result failure)
+       (when register (funcall register nil))
+       (let ((content (ende-protocol-json-get "content" result)))
+         (cond
+          (failure (funcall callback nil failure))
+          ((not (and (vectorp content) (cl-every #'hash-table-p content)))
+           (funcall callback nil "Invalid MCP tool result"))
+          (t
+           ;; Only tool content is model-facing.  In particular, never forward
+           ;; the server's private result or content-block _meta fields.
+           (mapc (lambda (block) (remhash "_meta" block)) content)
+           (if (eq (gethash "isError" result) t)
+               (funcall callback nil (concat "MCP tool error: "
+                                             (mapconcat #'identity (cl-loop for block across content
+                                                                            for text = (gethash "text" block)
+                                                                            when (stringp text) collect text) "\n")))
+             (funcall callback
+                      (append (list :content (ende-protocol-json-for-request content))
+                              (when-let* ((structured (gethash "structuredContent" result)))
+                                (list :structuredContent (ende-protocol-json-for-request structured))))
+                      nil)))))))))
+
+(defun ende-mcp--selected-tool (client grant spec)
+  "Construct a transient tool from CLIENT's explicitly selected GRANT and SPEC."
+  (let ((schema (gethash "inputSchema" spec)) (description (gethash "description" spec "")))
+    (unless (and (stringp description) (equal (ende-protocol-json-get "type" schema) "object"))
+      (error "Invalid selected MCP tool schema"))
+    (cons (car grant)
+          (ende-tool--create :name (car grant) :description description
+                             :parameters (ende-protocol-json-for-request schema) :resource-kind 'mcp :async t
+                             :handler (lambda (args _root callback) (ende-mcp--call client grant args callback))))))
+
+(defun ende-mcp--collect-tools (client page tools)
+  "Add selected schemas from PAGE to CLIENT's staging list TOOLS."
+  (unless (vectorp page) (error "Invalid MCP tool list"))
+  (cl-loop for spec across page
+           for name = (ende-protocol-json-get "name" spec)
+           for grant = (cl-find name (ende-mcp-client-grants client) :key #'caddr :test #'equal)
+           when grant do
+           (when (assq (car grant) tools) (error "Duplicate MCP tool"))
+           (push (ende-mcp--selected-tool client grant spec) tools))
+  tools)
+
+(defun ende-mcp--discover (client callback)
+  "Read CLIENT's paginated tool list and publish only selected schemas, atomically."
+  (let ((grants (ende-mcp-client-grants client)) tools cursors (bytes 0))
+    (cl-labels
+        ((page (cursor)
+           (ende-mcp--exchange
+            client "tools/list" (when cursor (list :cursor cursor))
+            (lambda (result failure)
+              (if failure (funcall callback failure)
+                (let ((next (gethash "nextCursor" result)))
+                  (cond
+                   ((or (> (cl-incf bytes (ende-mcp-client-received client)) (* 4 ende-mcp-max-message-bytes))
+                        (not (condition-case nil
+                                 (progn (setq tools (ende-mcp--collect-tools client (gethash "tools" result) tools)) t)
+                               (error nil))))
+                    (funcall callback "Invalid or oversized MCP tool list"))
+                   (next (if (and (stringp next) (not (string-empty-p next))
+                                  (< (length cursors) (1- ende-mcp--max-pages)) (not (member next cursors)))
+                             (progn (push next cursors) (page next))
+                           (funcall callback "Invalid MCP pagination")))
+                   ((/= (length tools) (length grants)) (funcall callback "MCP server did not offer every selected tool"))
+                   (t (setf (ende-mcp-client-tools client) (nreverse tools) (ende-mcp-client-ready client) t)
+                      (funcall callback nil)))))))))
+      (page nil))))
+
+(defun ende-mcp--initialize (client callback)
+  "Negotiate a tools session with CLIENT and discover its grants for CALLBACK."
+  (ende-mcp--exchange
+   client "initialize" (list :protocolVersion (car ende-mcp--versions) :capabilities (make-hash-table)
+                             :clientInfo (list :name ende-client-name :version ende-client-version))
+   (lambda (result failure)
+     (let ((version (ende-protocol-json-get "protocolVersion" result)))
+       (cond
+        (failure (funcall callback failure))
+        ((not (and (member version ende-mcp--versions)
+                   (hash-table-p (ende-protocol-json-get "tools" (gethash "capabilities" result)))))
+         (funcall callback "MCP server did not negotiate a supported tools protocol"))
+        (t (setf (ende-mcp-client-version client) version)
+           (ende-mcp--exchange client "notifications/initialized" nil
+                               (lambda (_result error)
+                                 (if error (funcall callback error) (ende-mcp--discover client callback))) t)))))))
+
+(defun ende-mcp-prepare (clients callback)
+  "Discover authorized tools on CLIENTS.  Call CALLBACK with nil or a failure."
+  (let ((remaining (cl-remove-if #'ende-mcp-client-ready clients)))
+    (cl-labels ((next (failure)
+                  (if (or failure (null remaining)) (funcall callback failure)
+                    (ende-mcp--initialize (pop remaining) #'next))))
+      (next nil))))
+
+(defun ende-mcp-tools (clients policy)
+  "Return only discovered tools of CLIENTS that are explicitly granted by POLICY."
+  (cl-loop for client in clients when (ende-mcp-client-ready client) append
+           (cl-loop for grant in (ende-mcp-client-grants client)
+                    for entry = (assq (car grant) (ende-mcp-client-tools client))
+                    when (and entry (member grant (plist-get policy :mcp-tools))) collect entry)))
+
+(provide 'ende-mcp)
+;;; ende-mcp.el ends here
