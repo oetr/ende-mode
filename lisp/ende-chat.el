@@ -2372,13 +2372,35 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
                            (unless text (setq text (ende-chat--history-summary doc fence)))
                            (substring text i (+ i n)))))))))))
 
-(defun ende-chat--history-fence-entries (doc fence seen emit)
-  "Visit visible inputs covered by FENCE in DOC, then its summary.
-SEEN deduplicates events across retained batches.  EMIT accepts each entry."
+(defun ende-chat--map-history-nodes (doc nodes seen visit-tool visit-fence &optional covered)
+  "Visit selected Work and witnessed fences among NODES in DOC.
+VISIT-TOOL takes an execution ID, owner, tool and store; a non-nil return
+accepts that observation.  VISIT-FENCE, if non-nil, takes a document, fence
+and witness after visiting its inputs.  SEEN deduplicates accepted events;
+when supplied, COVERED restricts them to a compaction witness's source IDs."
+  (let ((file (ende-tool-store--filename)))
+    (cl-flet ((fresh (id) (and (not (gethash id seen)) (or (not covered) (gethash id covered)))))
+      (dolist (node nodes)
+        (if (ende-chat--work-section-p doc node)
+            (ende-chat--map-complete-calls
+             doc (ende-chat--children doc node)
+             (lambda (call result)
+               (let ((id (ende-chat--property doc result :tool-execution-id)) (name (ende-chat--property doc call :tool-name)))
+                 (when (and (fresh id) (equal name (ende-chat--property doc result :tool-name))
+                            (not (member name '("about_thinking" "user_guidance"))))
+                   (ende-chat--validate-tool-reference doc node result)
+                   (ende-chat--validate-tool-reference doc node call)
+                   (when (funcall visit-tool id (ende-chat--property doc node :request-id) name file)
+                     (puthash id t seen))))))
+          (when-let* ((id (ende-chat--selected-fence-id doc node)) ((fresh id)))
+            (ende-chat--map-fence-history doc node seen visit-tool visit-fence)))))))
+
+(defun ende-chat--map-fence-history (doc fence seen visit-tool visit-fence)
+  "Visit FENCE's still-visible witnessed inputs in DOC, then FENCE itself.
+SEEN, VISIT-TOOL and VISIT-FENCE are as in `ende-chat--map-history-nodes'."
   (let* ((id (ende-chat--history-fence-id doc fence)) (request (ende-chat--property doc fence :request-id))
          (witness (ende-chat--history-witness doc fence))
          (covered (make-hash-table :test #'equal))
-         (file (ende-tool-store--filename))
          (auto (ende-chat--property doc fence :context-sources))
          (task (when auto (ende-chat--find-by-property doc :id (ende-chat--property doc fence :reply-to) (ende-chat--root doc fence))))
          (ende-chat--history-boundary fence)
@@ -2391,38 +2413,21 @@ SEEN deduplicates events across retained batches.  EMIT accepts each entry."
                  (eq (ende-chat--parent doc reply) (ende-chat--parent doc fence)))
         (cl-pushnew reply owners)))
     (if owners
-        (ende-chat--expanded-projection doc owners fence (lambda (d f) (ende-chat--history-fence-entries d f seen emit)))
-      (dolist (node nodes)
-        (if-let* ((parent (ende-chat--selected-fence-id doc node)))
-            (when (and (not (gethash parent seen)) (gethash parent covered))
-              (ende-chat--history-fence-entries doc node seen emit))
-          (when (ende-chat--work-section-p doc node)
-            (ende-chat--map-complete-calls
-             doc (ende-chat--children doc node)
-             (lambda (call result)
-               (let ((key (ende-chat--property doc result :tool-execution-id))
-                     (owner (ende-chat--property doc node :request-id)) (name (ende-chat--property doc call :tool-name)))
-                 (when (and (not (gethash key seen)) (gethash key covered)
-                            (equal name (ende-chat--property doc result :tool-name))
-                            (not (member name '("about_thinking" "user_guidance"))))
-                   (ende-chat--validate-tool-reference doc node result)
-                   (ende-chat--validate-tool-reference doc node call)
-                   (when-let* ((h (ende-tool-store-history-header key file))
-                               ((equal name (plist-get h :tool)))
-                               ((equal owner (plist-get h :owner))))
-                     (puthash key t seen)
-                     (funcall emit (list :id key :kind "tool" :header h
-                                         :read (lambda (field i n) (ende-tool-store-history-window key field i n file))))))))))))
+        (ende-chat--expanded-projection doc owners fence (lambda (d f) (ende-chat--map-fence-history d f seen visit-tool visit-fence)))
+      (ende-chat--map-history-nodes doc nodes seen visit-tool visit-fence covered)
       (puthash id t seen)
-      (funcall emit (ende-chat--summary-row doc fence witness)))))
+      (when visit-fence (funcall visit-fence doc fence witness)))))
 
 (defun ende-chat--history-at (doc pending task full)
   "Return selected fence presence or FULL recall records before PENDING for TASK."
-  (let ((nodes (ende-chat--history-nodes doc pending task)) (seen (make-hash-table :test #'equal)) entries)
-    (if (not full) (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) nodes)
-      (dolist (h nodes)
-        (when-let* ((id (ende-chat--selected-fence-id doc h)) ((not (gethash id seen))))
-          (ende-chat--history-fence-entries doc h seen (lambda (entry) (push entry entries)))))
+  (let ((fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) (ende-chat--history-nodes doc pending task))) entries)
+    (if (not full) (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) fences)
+      (ende-chat--map-history-nodes
+       doc fences (make-hash-table :test #'equal)
+       (lambda (id owner name file)
+         (when-let* ((h (ende-tool-store-history-header id file)) ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
+           (push (list :id id :kind "tool" :header h :read (lambda (field i n) (ende-tool-store-history-window id field i n file))) entries)))
+       (lambda (d f witness) (push (ende-chat--summary-row d f witness) entries)))
       (nreverse entries))))
 
 (defun ende-chat-history (job &optional full)
