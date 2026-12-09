@@ -43,7 +43,7 @@
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
   "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes."
-  id tool elapsed description streams read completed execution-id)
+  id tool elapsed description streams read completed)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
   items last (count 0) tail)
@@ -74,7 +74,7 @@
 Return only a frozen header and its restricted stream reader, or nil."
   (when-let* (((ende-evidence--substantive-p tool))
               (h (ende-tool-store-selected-evidence execution-id owner tool filename)))
-    (ende-evidence--item :id (ende-evidence--stored-id execution-id) :execution-id execution-id
+    (ende-evidence--item :id (ende-evidence--stored-id execution-id)
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)
                          :streams (cl-loop for s across (plist-get h :streams)
