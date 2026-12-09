@@ -24,9 +24,9 @@
 
 ;;; Commentary:
 
-;; Only a producing job can designate its observations for a spawn.  The
-;; resulting grant contains item references, not authority to inspect a job,
-;; archive, project, or original source.
+;; A chat may delegate observations from its selected conversation; an agent
+;; may delegate its own observations.  Neither can forward an incoming grant.
+;; Grants confer access to frozen text, not its original sources.
 
 ;;; Code:
 
@@ -38,6 +38,8 @@
 (require 'ende-tool-store)
 (require 'ende-tools)
 (require 'ende-transcript)
+
+(declare-function ende-chat-prior-evidence "ende-chat" (job))
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
   "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes."
@@ -191,8 +193,11 @@ LABEL and DETAIL are optional display text, not grants of access."
 
 (defun ende-evidence-owned-items (job)
   "Return JOB's authorized owned catalog in observation order, oldest first.
-Attached grants do not confer ownership.  Do not modify the returned list."
-  (ende-evidence--index-items (ende-evidence--owned-index job)))
+Chats include earlier turns selected in the current Org conversation.  Attached
+grants do not confer ownership.  Do not modify the returned list."
+  (let ((local (ende-evidence--index-items (ende-evidence--owned-index job)))
+        (prior (and (eq (ende-job-type job) 'chat) (ende-chat-prior-evidence job))))
+    (if prior (cl-stable-sort (append prior local nil) #'< :key #'ende-evidence-item-completed) local)))
 
 (defun ende-evidence--find (id items)
   "Find an immutable item by ID in authorized ITEMS only."
@@ -403,7 +408,7 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
 
 (ende-tool-register
  'list_evidence
- (concat "Browse frozen observations without consuming them. Own items (default) are newest first; attached items stay in handoff order. "
+ (concat "Browse frozen observations without consuming them. Own items (default) are newest first: the current job plus earlier turns selected in a chat's Org conversation. Attached items stay in handoff order. "
          "Use a zero-based, half-open [start_index, end_index) range in oldest or handoff order. Filter by exact tool or case-sensitive literal query. "
          "Search the header (id, tool, elapsed, description), retained streams, or both. Each matching item gives one field or stream and character offset, not a body. "
          "Default 10 rows; total counts the whole scope before range and filters. Resume next_cursor with the same selection, even on an empty page. Only own IDs can be attached by spawn_agent.")

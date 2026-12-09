@@ -2403,6 +2403,7 @@ SEEN, VISIT-TOOL and VISIT-FENCE are as in `ende-chat--map-history-nodes'."
          (covered (make-hash-table :test #'equal))
          (auto (ende-chat--property doc fence :context-sources))
          (task (when auto (ende-chat--find-by-property doc :id (ende-chat--property doc fence :reply-to) (ende-chat--root doc fence))))
+         (ende-chat--continuation-task (and task (ende-chat--property doc task :id)))
          (ende-chat--history-boundary fence)
          (nodes (unless (and auto (not task)) (ende-chat--history-nodes doc fence task)))
          (owners (cl-remove-if-not (lambda (h) (ende-chat--property doc h :archive)) nodes)))
@@ -2430,32 +2431,64 @@ SEEN, VISIT-TOOL and VISIT-FENCE are as in `ende-chat--map-history-nodes'."
        (lambda (d f witness) (push (ende-chat--summary-row d f witness) entries)))
       (nreverse entries))))
 
-(defun ende-chat-history (job &optional full)
-  "Check JOB's committed Org fence selection, or return its FULL recall scope.
-Unmaterialized transcript fences are not authority, including after Org undo."
+(defun ende-chat--cached-history (job key select &optional live-archive)
+  "Cache SELECT's result for JOB's committed Org selection under KEY.
+SELECT takes a document, pending destination and eligible user task.  With
+LIVE-ARCHIVE, project JOB's own archived Work at its surviving Org anchors."
   (with-current-buffer (ende-target-buffer (ende-job-target job))
     (org-with-wide-buffer
      (let* ((inst (ende-job-instruction job)) (request (plist-get inst :request-id))
-            (key (if full :history-records :history-fenced))
             (stamp (list (buffer-chars-modified-tick) ende-chat-context-policy ende-chat-include-reasoning (ende-tool-store--filename)))
             (cached (plist-get inst key)))
        (if (equal stamp (car cached)) (cdr cached)
          (pcase-let* ((`(,doc ,at) (ende-chat--resolve-request-destination job 'snapshot))
                       (ende-chat--history-original (cons (current-buffer) doc))
                       (question (plist-get inst :question-id))
-                      (select (lambda (d p) (let ((task (ende-chat--context-source d p :id question)))
-                                              (when (and (ende-chat--askable-p d task) (eq (ende-chat--effective-role d task) 'user))
-                                                (ende-chat--history-at d p task full)))))
+                      (at-task (lambda (d p)
+                                 (let ((task (ende-chat--context-source d p :id question)))
+                                   (when (and (ende-chat--askable-p d task) (eq (ende-chat--effective-role d task) 'user))
+                                     (funcall select d p task)))))
                       (value (when at
                                (ende-tool-store-call-with-replay
                                 (lambda ()
-                                  (if (and full (plist-get inst :reply-only) (plist-get inst :archive-count))
+                                  (if (and live-archive (plist-get inst :reply-only) (plist-get inst :archive-count))
                                       (progn (ende-chat--check-archive-store inst)
                                              (ende-chat--expanded-projection
-                                              doc nil at select (ende-chat--archive-groups request question (plist-get inst :archive-count))))
-                                    (funcall select doc at)))))))
+                                              doc nil at at-task (ende-chat--archive-groups request question (plist-get inst :archive-count))))
+                                    (funcall at-task doc at)))))))
            (setf (plist-get (ende-job-instruction job) key) (cons stamp value))
            value))))))
+
+(defun ende-chat-history (job &optional full)
+  "Check JOB's committed Org fence selection, or return its FULL recall scope.
+Unmaterialized transcript fences are not authority, including after Org undo."
+  (ende-chat--cached-history job (if full :history-records :history-fenced)
+                             (lambda (doc at task) (ende-chat--history-at doc at task full)) full))
+
+(defun ende-chat--prior-evidence-at (doc pending task)
+  "Return earlier frozen observations selected before PENDING for TASK in DOC."
+  (let* ((ende-chat--continuation-task (ende-chat--property doc task :id))
+         (request (ende-chat--property doc pending :request-id))
+         (nodes (ende-chat--history-nodes doc pending task))
+         (owners (cl-remove-if-not (lambda (node) (ende-chat--property doc node :archive)) nodes)) items)
+    (if owners
+        (ende-chat--expanded-projection
+         doc owners pending
+         (lambda (d p) (ende-chat--prior-evidence-at d p (ende-chat--context-source d p :id ende-chat--continuation-task))))
+      (ende-chat--map-history-nodes
+       doc nodes (make-hash-table :test #'equal)
+       (lambda (id owner name file)
+         ;; The live index already owns this request, including unmaterialized results.
+         (unless (equal owner request)
+           (when-let* ((item (ende-evidence-stored-item id owner name file))) (push item items)))) nil)
+      (nreverse items))))
+
+(defun ende-chat-prior-evidence (job)
+  "Return earlier observations selected by chat JOB in its pinned store."
+  (when-let* ((file (plist-get (ende-job-instruction job) :tool-store-file))
+              (target (ende-job-target job)) (buffer (ende-target-buffer target)) ((buffer-live-p buffer))
+              ((equal file (with-current-buffer buffer (ende-tool-store--filename)))))
+    (ende-chat--cached-history job :prior-evidence #'ende-chat--prior-evidence-at)))
 
 (defun ende-chat--request-context (document task destination &optional through)
   "Read TASK's request history up to DESTINATION, including it if THROUGH."
