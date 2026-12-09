@@ -10,3 +10,4 @@
 {"path":"lisp/ende-chat-config.el","digest":"4d567d4b839dbc532c8b1998ebec99bfc21a77cc0912699290b9e8c1f6dbd1c5","outcome":"findings"}
 {"path":"lisp/ende-evidence.el","digest":"42814db374084dd6b25f6714585c91196539e4519f6b6f6b6eadbd49668c83cc","outcome":"findings"}
 {"path":"lisp/ende-evidence.el","digest":"56ecc0e19d33e98f47c7a76020320d3a94eecf3b4fb111cedbb9a160b557eda0","outcome":"findings"}
+{"path":"tests/ende-tools-test.el","digest":"8fbb417b85c06971ff502a1ae41443bc6b835b1ed70f5925ee4dbab84f2e7891","outcome":"findings"}
