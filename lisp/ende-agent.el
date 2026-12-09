@@ -285,7 +285,6 @@ The child executes validated STARTUP-CALLS only after scheduler admission."
          (choice (ende-agent--selected-model policy model))
          (items (ende-evidence-resolve parent ids)))
     (when items
-      (push 'read_evidence (plist-get policy :active-tools))
       (setf (plist-get policy :evidence-ids) (mapcar #'ende-evidence-item-id items)))
     (when choice
       (unless (plist-get choice :inference-profile)

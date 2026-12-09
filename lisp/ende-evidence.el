@@ -187,11 +187,13 @@ Attached grants do not confer ownership.  Do not modify the returned list."
             (mapconcat #'ende-evidence--row items "\n")
             "\n\n")))
 
-(defun ende-evidence--caller ()
-  "Return only the current tool execution's actual job."
+(defun ende-evidence--caller (&optional tool)
+  "Return the current work-phase chat or agent, requiring its grant for TOOL."
   (let ((job (ende-queue-live-job-by-id ende-tools--execution-owner)))
-    (unless (and job (ende-job-current-p job) (memq (ende-job-type job) '(chat agent)))
-      (error "Evidence tools require an active Ende job"))
+    (unless (and job (ende-job-current-p job) (memq (ende-job-type job) '(chat agent))
+                 (eq (ende-job-request-phase job) 'work) (eq ende-tools--request-phase 'work)
+                 (or (not tool) (memq tool (plist-get (ende-job-access-policy job) :active-tools))))
+      (error "Evidence is not available in this job or phase"))
     job))
 
 (defun ende-evidence-capture-writer (label arguments)
@@ -287,7 +289,7 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
 (defun ende-evidence--list-tool (args _root)
   "Browse a repeatable, bounded page selected by ARGS from the caller's catalog."
   (ende-tools--assert-properties args '("scope" "start_index" "end_index" "max_results" "tool" "query" "search_in" "cursor") "list_evidence")
-  (let* ((job (ende-evidence--caller)) (scope (ende-tools--enum args "scope" '("own" "attached") "own"))
+  (let* ((job (ende-evidence--caller 'list_evidence)) (scope (ende-tools--enum args "scope" '("own" "attached") "own"))
          (own (equal scope "own"))
          (entries (if own (ende-evidence-owned-items job) (plist-get (ende-job-instruction job) :assigned-evidence)))
          (start (ende-tools--bounded-integer args "start_index" 0 most-positive-fixnum 0))
@@ -307,7 +309,7 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
 (defun ende-evidence--read-tool (arguments _root)
   "Search or read one bounded range in the caller's owned or attached items."
   (ende-tools--assert-properties arguments '("id" "stream" "start" "count" "query") "read_evidence")
-  (let* ((job (ende-evidence--caller))
+  (let* ((job (ende-evidence--caller 'read_evidence))
          (id (ende-tools--required-string arguments "id"))
          (item (or (ende-evidence--find id (plist-get (ende-job-instruction job) :assigned-evidence))
                    (ende-evidence--find id (ende-evidence-owned-items job))

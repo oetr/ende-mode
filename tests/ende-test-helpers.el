@@ -63,11 +63,16 @@ Operations in BODY must cancel their own workers before returning."
          (when (file-directory-p ,root)
            (delete-directory ,root t))))))
 
+(defun ende-test--work-tools (&optional configured)
+  "Return the expected tools in a work policy with CONFIGURED tools."
+  (append configured '(about_thinking list_evidence read_evidence)))
+
 (cl-defmacro ende-test--with-capture-job ((job &optional id) &body body)
   "Run BODY in an active tool execution owned by delegating agent JOB with ID."
   (declare (indent 1) (debug ((symbolp &optional form) body)))
-  `(let* ((,job (ende--make-job :id ,(or id 42) :type 'agent :state 'running :transcript (ende-transcript-create)
-                                :access-policy '(:active-tools (list_evidence spawn_agent) :spawn-roles (worker))))
+  `(let* ((,job (ende--make-job :id ,(or id 42) :type 'agent :state 'running :request-phase 'work
+                                :transcript (ende-transcript-create)
+                                :access-policy '(:active-tools (list_evidence read_evidence spawn_agent) :spawn-roles (worker))))
           (ende--active-jobs (list ,job)) (ende--retained-jobs (make-hash-table))
           (ende-tools--execution-owner (ende-job-id ,job)))
      (puthash ende-tools--execution-owner ,job ende--retained-jobs)
@@ -76,7 +81,7 @@ Operations in BODY must cancel their own workers before returning."
 (defun ende-test--read-capture (owner id &rest fields)
   "Read OWNER's capture ID in a reader-only job, with optional range FIELDS."
   (let* ((policy '(:active-tools (read_evidence)))
-         (reader (ende--make-job :id 43 :type 'agent :state 'running :access-policy policy
+         (reader (ende--make-job :id 43 :type 'agent :state 'running :request-phase 'work :access-policy policy
                                  :instruction (list :assigned-evidence (ende-evidence-resolve owner (list id)))))
          (ende--active-jobs (list reader)) (ende--retained-jobs (make-hash-table))
          (ende-tools--execution-owner (ende-job-id reader)))

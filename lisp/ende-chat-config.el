@@ -942,7 +942,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :podman-image (plist-get configuration :podman-image)
           :groups (plist-get configuration :groups)
           :resources (plist-get configuration :resources)
-          :active-tools (if (memq 'spawn_agent active-tools) (cons 'list_evidence active-tools) active-tools)
+          :active-tools (append active-tools (cl-remove-if-not #'ende-tool--find '(list_evidence read_evidence)))
           :host-command-policy
           (or configured-policy
               (if (memq 'run_host_command active-tools) :unrestricted :inactive))

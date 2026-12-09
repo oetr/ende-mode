@@ -1047,7 +1047,7 @@
                                  (ende-test--chat-config-at
                                   (ende-chat--build-document) "Question")))
                   (should (equal (plist-get before :active-tools)
-                                 '(web_fetch about_thinking))))
+                                 (ende-test--work-tools '(web_fetch)))))
                 (ende-test--complete-call (cadr ende-test--calls))
                 (should (eq (ende-job-state job) 'completed))
                 (should (string-match-p (regexp-quote reply)

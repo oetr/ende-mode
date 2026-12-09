@@ -65,9 +65,9 @@
 
 (ert-deftest ende-test/evidence-pages-owned-text-and-searches-only-frozen-streams ()
   (let* ((transcript (ende-transcript-create))
-         (owner (ende--make-job :id 12 :type 'agent :state 'running :transcript transcript :enqueued-at 3600.0
+         (owner (ende--make-job :id 12 :type 'agent :state 'running :request-phase 'work :transcript transcript :enqueued-at 3600.0
                                 :access-policy '(:active-tools (spawn_agent list_evidence read_evidence) :spawn-roles (worker))))
-         (reader (ende--make-job :id 14 :type 'agent :state 'running :access-policy '(:active-tools (read_evidence))))
+         (reader (ende--make-job :id 14 :type 'agent :state 'running :request-phase 'work :access-policy '(:active-tools (read_evidence))))
          (ende--active-jobs (list owner reader)) (ende--retained-jobs (make-hash-table))
          (label (copy-sequence "Build"))
          (out (concat "   雪.*\n" (make-string (- ende-tools--scan-chars 8) ?界) "split.next"))
@@ -138,6 +138,23 @@
              (resume (list :stream "stdout" :start (plist-get miss :next_start) :query "next")))
         (should (eq (plist-get miss :found) :false))
         (should (equal (plist-get (excerpt resume) :content) "next"))))))
+
+(ert-deftest ende-test/evidence-requires-a-work-request-and-the-actual-job-grant ()
+  (ende-test--with-capture-job (owner)
+    (let ((id (ende-evidence-register owner '(("result" "private"))))
+          (policy (ende-job-access-policy owner)))
+      (dolist (tool '(list_evidence read_evidence))
+        (let ((args (and (eq tool 'read_evidence) (list :id id))))
+          (setf (ende-job-request-phase owner) 'work
+                (ende-job-access-policy owner) policy)
+          (should (plist-get (ende-tool-call tool args) :ok))
+          (let ((ende-tools--request-phase 'compact))
+            (should-not (plist-get (ende-tool-call tool args) :ok)))
+          (setf (ende-job-request-phase owner) 'compact)
+          (should-not (plist-get (ende-tool-call tool args) :ok))
+          (setf (ende-job-request-phase owner) 'work
+                (ende-job-access-policy owner) (list :active-tools (remq tool (plist-get policy :active-tools))))
+          (should-not (plist-get (ende-tool-call tool args nil policy) :ok)))))))
 
 (ert-deftest ende-test/evidence-default-page-and-empty-ranges ()
   (ende-test--with-capture-job (owner)
@@ -864,7 +881,7 @@
                 (should-not (memq 'read_file (plist-get cleared :active-tools)))
                 (should (memq 'edit_file (plist-get cleared :active-tools)))
                 (should (equal (plist-get all-cleared :active-tools)
-                               '(about_thinking)))))))
+                               (ende-test--work-tools)))))))
       (delete-directory root t))))
 
 (ert-deftest ende-test/chat-host-command-restrictions-replace-by-block ()
@@ -1261,7 +1278,13 @@
             (should-not (plist-get (plist-get reply :result) :evidence))
             (should (eq (plist-get reply :ok) :false))
             (should-not (plist-get (ende-job-instruction leaf) :evidence-index))
-            (should (equal (ende-test--disk-text (expand-file-name "runs" root)) "x"))))))))
+            (should (equal (ende-test--disk-text (expand-file-name "runs" root)) "x")))
+          (let* ((listing (ende-tool-call 'list_evidence '(:end_index 1) nil policy))
+                 (row (aref (plist-get (plist-get listing :result) :items) 0))
+                 (read (ende-tool-call 'read_evidence (list :id (plist-get row :id)) nil policy))
+                 (record (json-parse-string (plist-get (plist-get read :result) :content) :object-type 'plist)))
+            (should (equal (plist-get row :tool) "run_host_command"))
+            (should (equal (plist-get (plist-get record :result) :stdout) "x"))))))))
 
 (ert-deftest ende-test/evidence-describes-search-results-and-redacts-command-payloads ()
   (ende-test--with-project (root)
