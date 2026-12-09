@@ -910,12 +910,14 @@ Use COMMAND for the process, or a silent sleep process by default."
         (progn
           (with-temp-file file
             (insert "HTTP/1.1 200 Connection established\r\n"
+                    "Mcp-Session-Id: proxy-session\r\n"
                     "x-request-id: proxy-request\r\n\r\n"
                     "HTTP/2 103 Early Hints\r\nLink: </model>\r\n"
                     "x-request-id: hint-request\r\n\r\n"
                     "HTTP/2 200\r\n"
                     "CoNtEnT-TyPe: text/event-stream; charset=utf-8\r\n"
                     "X-ReQuEsT-Id: final-request\r\n"
+                    "Mcp-Session-Id: final-session\r\n"
                     "Set-Cookie: private-cookie\r\n"
                     "Authorization: Bearer private-auth\r\n\r\n"))
           (should (equal (ende-curl-response-headers file)
@@ -923,6 +925,8 @@ Use COMMAND for the process, or a silent sleep process by default."
           (should (equal (ende-curl-response-request-id file) "final-request"))
           (should (equal (ende-curl--final-response-headers file)
                          '(200 "text/event-stream; charset=utf-8" "final-request")))
+          (should (equal (ende-curl--final-response-headers file "Mcp-Session-Id")
+                         '(200 "text/event-stream; charset=utf-8" "final-request" "final-session")))
           (let ((ende-max-response-header-bytes 1))
             (should-error (ende-curl-response-headers file))
             (should-error (ende-curl-response-request-id file)))

@@ -11,6 +11,7 @@
 (require 'ende)
 (require 'ende-chat-test-helpers)
 (require 'ende-test-helpers)
+(require 'ende-test-http)
 
 (defmacro ende-mcp-test--with-catalog (forms &rest body)
   "Run BODY with a private catalog containing data FORMS."
@@ -167,6 +168,117 @@ for line in sys.stdin:
           (should-not (process-live-p process))
           (should-not (ende-mcp-client-timer client)))
       (ende-mcp-close client))))
+
+(defun ende-mcp-test--http-reply (connection status headers body)
+  "Send a complete HTTP response to CONNECTION."
+  (process-send-string connection (format "HTTP/1.1 %s\r\n%sContent-Length: %d\r\n\r\n%s"
+                                          status headers (string-bytes body) body))
+  (process-send-eof connection))
+
+(defun ende-mcp-test--http-route ()
+  "Return a stateful MCP endpoint with a streamed reply and a session expiry."
+  (let ((sessions 0) (calls 0) stream stream-id)
+    (lambda (connection raw)
+      (let* ((body (substring raw (+ 4 (string-search "\r\n\r\n" raw))))
+             (message (unless (string-empty-p body) (json-parse-string body)))
+             (method (ende-protocol-json-get "method" message)) (id (ende-protocol-json-get "id" message)))
+        (cl-flet ((reply (result &optional headers)
+                    (ende-mcp-test--http-reply connection "200 OK" (concat "Content-Type: application/json\r\n" headers)
+                                               (json-serialize (list :jsonrpc "2.0" :id id :result result)))))
+          (pcase method
+            ("initialize"
+             (cl-incf sessions)
+             (reply '(:protocolVersion "2025-03-26" :capabilities (:tools ()) :serverInfo (:name "issue" :version "1"))
+                    (format "Mcp-Session-Id: private-%d\r\n" sessions)))
+            ("notifications/initialized" (ende-mcp-test--http-reply connection "202 Accepted" "" ""))
+            ("tools/list"
+             (reply (list :tools (vector (list :name "lookup" :description (format "Catalog %d" sessions)
+                                               :inputSchema '(:type "object"))
+                                         '(:name "not-granted" :description "unused schema" :inputSchema (:type "object"))))))
+            ("tools/call"
+             (pcase (cl-incf calls)
+               (1 (setq stream connection stream-id id)
+                  (process-send-string stream (concat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n"
+                                                      ": heartbeat\r\n\r\nevent: message\r\n"
+                                                      "data: {\"jsonrpc\":\"2.0\",\"id\":\"ask\",\"method\":\"ping\"}\r\n\r\n")))
+               (2 (ende-mcp-test--http-reply connection "404 Not Found" "" "private failure body"))
+               (_ (reply '(:content [(:type "text" :text "new session")])))))
+            (_ (if (not message) (ende-mcp-test--http-reply connection "204 No Content" "" "")
+                 (ende-mcp-test--http-reply connection "202 Accepted" "" "")
+                 ;; Neither EOF nor [DONE] follows.  Completing this call
+                 ;; requires reading the response while the POST is open.
+                 (process-send-string stream
+                                      (concat "data: " (json-serialize (list :jsonrpc "2.0" :id stream-id
+                                                                             :result '(:content [(:type "text" :text "streamed")]))) "\r\n\r\n"))))))))))
+
+(defun ende-mcp-test--call-lookup (clients policy)
+  "Call the configured HTTP tool using CLIENTS and POLICY and await its reply."
+  (let ((ende-tools--local-tools (ende-mcp-tools clients policy)) output)
+    (ende-tools-call-async '(:name "mcp__issues__lookup" :id "x" :arguments "{}") policy
+                           (lambda (value) (setq output value)))
+    (json-parse-string (ende-test--wait-for (lambda () output)))))
+
+(defun ende-mcp-test--check-http-requests (server)
+  "Check the complete HTTP exchange subsequently captured by SERVER."
+  (let ((generation 0) (case-fold-search t) methods)
+    (dolist (entry (funcall (plist-get server :requests)))
+      (let* ((raw (cdr entry)) (body (substring raw (+ 4 (string-search "\r\n\r\n" raw))))
+             (message (unless (string-empty-p body) (json-parse-string body)))
+             (method (or (ende-protocol-json-get "method" message) (if message "pong" "delete"))))
+        (push method methods)
+        (if (equal method "delete") (should (string-prefix-p "DELETE /mcp " raw))
+          (should (string-prefix-p "POST /mcp " raw))
+          (should (string-match-p "Accept: application/json, text/event-stream" raw)))
+        (if (equal method "initialize")
+            (progn (cl-incf generation) (should-not (string-match-p "Mcp-Session-Id:\\|MCP-Protocol-Version:" raw)))
+          (should (string-match-p (format "Mcp-Session-Id: private-%s\r\n" generation) raw))
+          (should (string-match-p "MCP-Protocol-Version: 2025-03-26\r\n" raw)))))
+    (should (equal (nreverse methods) '("initialize" "notifications/initialized" "tools/list" "tools/call" "pong" "tools/call"
+                                        "initialize" "notifications/initialized" "tools/list" "tools/call" "delete")))))
+
+(ert-deftest ende-test/mcp-http-json-stream-and-expired-session ()
+  (skip-unless (executable-find "curl"))
+  (let ((server (ende-test--web-http-server (list (cons "/mcp" (ende-mcp-test--http-route))) nil nil t)) clients)
+    (unwind-protect
+        (ende-mcp-test--with-catalog `((mcp-server issues (http ,(format "http://127.0.0.1:%s/mcp" (plist-get server :port)))))
+          (let ((policy (plist-get (ende-mcp-test--environment '((tools (mcp issues "lookup")))) :access-policy)) response)
+            (setq clients (ende-mcp-clients (plist-get policy :mcp-tools)))
+            (ende-mcp-prepare clients (lambda (failure) (setq response (or failure :ready))))
+            (should (eq (ende-test--wait-for (lambda () response)) :ready))
+            (should (equal (mapcar #'car (ende-mcp-tools clients policy)) '(mcp__issues__lookup)))
+            (cl-flet ((text () (gethash "text" (aref (gethash "content" (gethash "result" (ende-mcp-test--call-lookup clients policy))) 0))))
+              (should (equal (text) "streamed"))
+              (let ((failed (ende-mcp-test--call-lookup clients policy)))
+                (should (eq (gethash "ok" failed) :false))
+                (should (equal (gethash "error" failed) "MCP session expired; reconnected; tool was not retried")))
+              (should (equal (ende-tool-description (cdar (ende-mcp-tools clients policy))) "Catalog 2"))
+              (should (equal (text) "new session")))
+            (mapc #'ende-mcp-close clients)
+            (ende-test--wait-for (lambda () (cl-find-if (lambda (entry) (string-prefix-p "DELETE " (cdr entry)))
+                                                        (funcall (plist-get server :requests)))))
+            (ende-mcp-test--check-http-requests server)))
+      (mapc #'ende-mcp-close clients)
+      (funcall (plist-get server :stop)))))
+
+(ert-deftest ende-test/mcp-http-cancel-releases-private-request-resources ()
+  (skip-unless (executable-find "curl"))
+  (let ((server (ende-test--web-http-server '(("/mcp" . :hold)))) request completed)
+    (unwind-protect
+        (progn
+          (setq request (ende-mcp-http-start (format "http://127.0.0.1:%s/mcp" (plist-get server :port))
+                                             :session "private-session" :version "2025-11-25" :body "private-body" :id 42
+                                             :timeout 5 :limit 4096 :on-end (lambda (&rest _) (setq completed t))))
+          (ende-test--wait-for (plist-get server :requests))
+          (let* ((life (ende-mcp-http-lifecycle request)) (process (ende-transport-session-process life))
+                 (files (list (ende-transport-session-config-file life) (ende-transport-session-headers-file life)))
+                 (buffers (list (ende-transport-session-process-buffer life) (ende-transport-session-stderr-buffer life))))
+            (should-not (string-match-p "private-session\\|private-body" (prin1-to-string (process-command process))))
+            (should (cl-every (lambda (file) (= (file-modes file) #o600)) files))
+            (ende-mcp-http-cancel request)
+            (should-not (or (process-live-p process) (cl-some #'buffer-live-p buffers) (cl-some #'file-exists-p files)))
+            (should-not completed)))
+      (when request (ende-mcp-http-cancel request))
+      (funcall (plist-get server :stop)))))
 
 (provide 'ende-mcp-test)
 ;;; ende-mcp-test.el ends here

@@ -422,8 +422,9 @@ being re-signaled to the caller."
        "\\`[ \t]*text/event-stream\\(?:[ \t]*;\\|[ \t]*\\'\\)"
        content-type))))
 
-(defun ende-curl--final-response-headers (file)
-  "Return final (STATUS CONTENT-TYPE REQUEST-ID) from curl header FILE."
+(defun ende-curl--final-response-headers (file &optional extra-header)
+  "Return final (STATUS CONTENT-TYPE REQUEST-ID) from curl header FILE.
+When EXTRA-HEADER is given, append only that header's value."
   (when (file-readable-p file)
     (let ((size (file-attribute-size (file-attributes file))))
       (when (and ende-max-response-header-bytes
@@ -431,30 +432,17 @@ being re-signaled to the caller."
         (error "Response headers exceed ende-max-response-header-bytes")))
     (with-temp-buffer
       (insert-file-contents file)
-      (goto-char (point-min))
-      (let ((case-fold-search t)
-            (status nil)
-            (content-type nil)
-            (request-id nil))
-        (while (re-search-forward
-                "^HTTP/[0-9]+\\(?:\\.[0-9]+\\)?[ \t]+\\([0-9]+\\)" nil t)
-          (let ((response-status (string-to-number (match-string 1)))
-                (block-end (or (save-excursion
-                                 (when (re-search-forward "^\r?$" nil t)
-                                   (line-beginning-position)))
-                               (point-max))))
-            (setq status response-status
-                  content-type nil
-                  request-id nil)
-            (save-excursion
-              (when (re-search-forward
-                     "^content-type:[ \t]*\\([^\r\n]+\\)" block-end t)
-                (setq content-type (string-trim (match-string 1)))))
-            (save-excursion
-              (when (re-search-forward
-                     "^x-request-id:[ \t]*\\([^\r\n]+\\)" block-end t)
-                (setq request-id (string-trim (match-string 1)))))))
-        (list status content-type request-id)))))
+      (goto-char (point-max))
+      (let* ((case-fold-search t)
+             (status (when (re-search-backward "^HTTP/[0-9]+\\(?:\\.[0-9]+\\)?[ \t]+\\([0-9]+\\)" nil t)
+                       (string-to-number (match-string 1))))
+             (end (save-excursion (if (re-search-forward "^\r?$" nil t) (line-beginning-position) (point-max)))))
+        (cons status
+              (mapcar (lambda (name)
+                        (save-excursion
+                          (when (and status (re-search-forward (concat "^" (regexp-quote name) ":[ \t]*\\([^\r\n]*\\)") end t))
+                            (string-trim (match-string 1)))))
+                      (append '("content-type" "x-request-id") (when extra-header (list extra-header)))))))))
 
 (defun ende-curl-response-headers (file)
   "Return final (STATUS . CONTENT-TYPE) from curl header FILE."

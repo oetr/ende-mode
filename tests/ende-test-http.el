@@ -29,7 +29,8 @@
 (defun ende-test--web-http-server (routes &optional host family binary)
   "Return a local HTTP server fixture for ROUTES on HOST and FAMILY.
 When BINARY is non-nil, transfer raw bytes in both directions.  Capture
-complete requests in arrival order as (PATH . REQUEST)."
+complete requests in arrival order as (PATH . REQUEST).  A function as
+the route response receives the connection and the complete request."
   (let (requests clients timers server)
     (setq server
           (make-network-process
@@ -53,6 +54,7 @@ complete requests in arrival order as (PATH . REQUEST)."
                              (response (cdr (assoc path routes))))
                         (push (cons path request) requests)
                         (cond
+                         ((functionp response) (funcall response connection request))
                          ((eq response :hold) nil)
                          ((eq (car-safe response) :chunks)
                           (ende-test--web-send-chunks connection (cdr response)
