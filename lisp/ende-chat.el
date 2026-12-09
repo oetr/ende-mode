@@ -4701,6 +4701,7 @@ COMPACT marks the completed response as a context fence."
           :protocol-provider (plist-get execution :protocol-provider)
           :protocol-item (plist-get execution :protocol-item)
           :execution-id (plist-get execution :execution-id)
+          :evidence-id (plist-get execution :evidence-id)
           :publications nil
           :store-file store-file)))
 

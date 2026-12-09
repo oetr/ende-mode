@@ -122,6 +122,8 @@
   (sqlite-execute database
                   "CREATE TABLE IF NOT EXISTS tool_headers (execution_id TEXT PRIMARY KEY, header TEXT NOT NULL)")
   (sqlite-execute database
+                  "CREATE TABLE IF NOT EXISTS evidence_numbers (number INTEGER PRIMARY KEY, execution_id TEXT UNIQUE NOT NULL)")
+  (sqlite-execute database
                   (concat "CREATE TABLE IF NOT EXISTS tool_captures (execution_id TEXT NOT NULL, name TEXT NOT NULL, "
                           "payload TEXT NOT NULL, PRIMARY KEY(execution_id, name))"))
   (sqlite-execute database
@@ -258,9 +260,14 @@ damaged history is an error; a missing database is never created on replay."
                (nreverse events))) filename)
       (error "Missing chat archive: %s" request)))
 
+(defun ende-tool-store--evidence-id (db execution-id)
+  "Return the decimal ID registered for EXECUTION-ID in DB, or nil."
+  (caar (sqlite-select db "SELECT CAST(number AS TEXT) FROM evidence_numbers WHERE execution_id=?" (vector execution-id))))
+
 (defun ende-tool-store-put (execution-id kind payload &optional filename header)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME.
-Optional HEADER constructs a small result index in the same transaction."
+Optional HEADER constructs a small result index in the same transaction.
+For requests, return the evidence ID allocated at registration, if any."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (member kind '(request result))
                (stringp payload))
@@ -270,18 +277,21 @@ Optional HEADER constructs a small result index in the same transaction."
      t
      (lambda (database)
        (with-sqlite-transaction database
-         (sqlite-execute database "INSERT OR IGNORE INTO tool_payloads (execution_id, kind, payload) VALUES (?, ?, ?)"
-                         (vector execution-id kind payload))
-         (unless (sqlite-select database "SELECT 1 FROM tool_payloads WHERE execution_id=? AND kind=? AND payload=?"
-                                (vector execution-id kind payload))
-           (error "Conflicting immutable tool payload for execution %s (%s)" execution-id kind))
+         (if (zerop (sqlite-execute database "INSERT OR IGNORE INTO tool_payloads (execution_id, kind, payload) VALUES (?, ?, ?)"
+                                    (vector execution-id kind payload)))
+             (unless (sqlite-select database "SELECT 1 FROM tool_payloads WHERE execution_id=? AND kind=? AND payload=?"
+                                    (vector execution-id kind payload))
+               (error "Conflicting immutable tool payload for execution %s (%s)" execution-id kind))
+           (when (equal kind "request")
+             (sqlite-execute database "INSERT INTO evidence_numbers(execution_id) VALUES (?)" (vector execution-id))))
          (when-let* ((header) (value (funcall header database)) (encoded (json-serialize value :null-object nil)))
            (sqlite-execute database "INSERT OR IGNORE INTO tool_headers VALUES (?, ?)"
                            (vector execution-id encoded))
            (when (and (plist-get value :evidence)
                       (not (sqlite-select database "SELECT 1 FROM tool_headers WHERE execution_id=? AND header=?"
                                           (vector execution-id encoded))))
-             (error "Conflicting immutable evidence header for execution %s" execution-id)))))
+             (error "Conflicting immutable evidence header for execution %s" execution-id)))
+         (when (equal kind "request") (ende-tool-store--evidence-id database execution-id))))
      filename)))
 
 (defun ende-tool-store-get (execution-id kind &optional filename)
@@ -374,17 +384,11 @@ Retain optional PROTOCOL-ITEM and its PROTOCOL-PROVIDER for exact replay."
     (error "Malformed provider tool call"))
   (ende-tool-store--validate-call-item
    provider-call-id name arguments protocol-provider protocol-item)
-  (let ((execution-id (ende-tool-store--new-execution-id)))
-    (ende-tool-store-put
-     execution-id 'request
-     (apply #'ende-tool-store--encode-payload
-            (append (list "provider_call_id" provider-call-id "tool_name" name
-                          "arguments" arguments)
-                    (when protocol-item
-                      (list "protocol_provider" protocol-provider
-                            "protocol_item" protocol-item))))
-     filename)
-    (list :execution-id execution-id
+  (let* ((execution-id (ende-tool-store--new-execution-id))
+         (payload (apply #'ende-tool-store--encode-payload
+                         (append (list "provider_call_id" provider-call-id "tool_name" name "arguments" arguments)
+                                 (when protocol-item (list "protocol_provider" protocol-provider "protocol_item" protocol-item))))))
+    (list :execution-id execution-id :evidence-id (ende-tool-store-put execution-id 'request payload filename)
           :provider-call-id provider-call-id
           :name name
           :arguments arguments
@@ -413,7 +417,8 @@ READER accepts zero-based start and character count."
                                (vector id name payload))
           (error "Conflicting immutable evidence stream %s for execution %s" name id)))
       (push (list :name name :length (length text) :clipped clipped) streams))
-    (append (list :completed (plist-get evidence :completed) :elapsed (plist-get evidence :elapsed)
+    (append (when-let* ((number (ende-tool-store--evidence-id db id))) (list :id number))
+            (list :completed (plist-get evidence :completed) :elapsed (plist-get evidence :elapsed)
                   :description (plist-get evidence :description))
             (when captured (list :streams (vconcat (nreverse streams)))))))
 

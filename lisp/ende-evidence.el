@@ -65,8 +65,8 @@
   "Return the ID of the next item to be inserted in JOB's INDEX."
   (ende-evidence--id job (1+ (ende-evidence--index-count index))))
 
-(defun ende-evidence--stored-id (execution-id)
-  "Encode the globally unique chat EXECUTION-ID as a compact public ID."
+(defun ende-evidence--legacy-id (execution-id)
+  "Return the originally issued ID for an unnumbered stored EXECUTION-ID."
   (concat "e-" (base64url-encode-string (secure-hash 'sha256 execution-id nil nil t) t)))
 
 (defun ende-evidence-stored-item (execution-id owner tool filename)
@@ -74,7 +74,7 @@
 Return only a frozen header and its restricted stream reader, or nil."
   (when-let* (((ende-evidence--substantive-p tool))
               (h (ende-tool-store-selected-evidence execution-id owner tool filename)))
-    (ende-evidence--item :id (ende-evidence--stored-id execution-id)
+    (ende-evidence--item :id (or (plist-get h :id) (ende-evidence--legacy-id execution-id))
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)
                          :streams (cl-loop for s across (plist-get h :streams)
@@ -256,7 +256,7 @@ The writer accepts streams, receipt metadata and an optional observed window."
          (generation (or (ende-job-execution-generation job) 0))
          (entry ende-evidence--call-entry) (call (and entry (plist-get (ende-transcript-entry-data entry) :call)))
          (stored-id (and (eq (ende-job-type job) 'chat) (plist-get call :store-file)
-                         (ende-evidence--stored-id (plist-get call :execution-id))))
+                         (or (plist-get call :evidence-id) (error "Missing registered evidence ID"))))
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
          (invocation (ende-observation-invocation name arguments)) (label (ende-observation-field label)))
