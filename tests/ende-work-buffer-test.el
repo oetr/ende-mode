@@ -33,6 +33,7 @@
 (require 'cl-lib)
 (require 'org-colview)
 (require 'ende-work-buffer)
+(require 'ende-queue-ui)
 
 (defun ende-test-work--refresh (buffer &optional hidden)
   "Cancel BUFFER's timer and refresh deterministically, displaying unless HIDDEN."
@@ -431,9 +432,10 @@
 (ert-deftest ende-test/work-live-pane-is-independent-and-disposable ()
   (save-window-excursion
     (delete-other-windows)
-    (let* ((job (ende--make-job :id 803 :instruction '(:task "Observe stream")))
+    (let* ((job (ende--make-job :id 803 :state 'running :instruction '(:task "Observe stream")))
            (transcript (ende-job-ensure-transcript job))
-           (buffer (ende-work-buffer-open job)) live text)
+           (buffer (ende-work-buffer-open job))
+           (ende-queue-ui--buffer (generate-new-buffer " *test work queue*")) live text)
       (unwind-protect
           (progn
             (set-window-buffer (selected-window) buffer)
@@ -508,11 +510,23 @@
                 (should (< (window-start (get-buffer-window live)) (point-max)))
                 (should-not (string-search "plain appended" (buffer-string)))
                 (should-not (string-search "tool output" (buffer-string)))))
-            (kill-buffer buffer)
+            (select-window (get-buffer-window buffer))
+            (execute-kbd-macro (kbd "s"))
+            (should-not (get-buffer-window live))
+            (should (buffer-live-p live))
+            (execute-kbd-macro (kbd "q"))
+            (should-not (buffer-live-p buffer))
             (should-not (buffer-live-p live))
+            (should-not (ende-job-work-buffer job))
+            (should (eq (window-buffer) ende-queue-ui--buffer))
+            (setq buffer (ende-work-buffer-open job))
+            (ende-test-work--refresh buffer)
+            (should (string-search "next reply" (with-current-buffer buffer (buffer-string))))
+            (should (eq (ende-job-state job) 'running))
+            (should (eq (ende-job-transcript job) transcript))
             (should (equal (ende-transcript-entry-content text) "first\n* plain appended")))
-        (when (buffer-live-p buffer) (kill-buffer buffer))
-        (when (buffer-live-p live) (kill-buffer live))))))
+        (dolist (item (list buffer live ende-queue-ui--buffer))
+          (when (buffer-live-p item) (kill-buffer item)))))))
 
 (provide 'ende-work-buffer-test)
 ;;; ende-work-buffer-test.el ends here

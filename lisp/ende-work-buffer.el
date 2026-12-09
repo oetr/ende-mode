@@ -74,7 +74,8 @@
 
 (define-minor-mode ende-work-buffer-mode
   "Inspect a job transcript with ordinary, read-only Org navigation.
-Use TAB to fold, r to inspect original data, and s to toggle live streaming."
+Use TAB to fold, r to inspect original data, and s to toggle live streaming.
+Use q to kill the viewer and return to the queue dashboard."
   :lighter " Work"
   :keymap (make-sparse-keymap)
   (when ende-work-buffer-mode
@@ -953,9 +954,9 @@ fallbacks use the entry's explicit filename, never the viewer's local defaults."
       buffer)))
 
 (defun ende-work-buffer-quit ()
-  "Quit the current inspection window and return to the queue dashboard."
+  "Kill this Work viewer and its stream pane, then return to the queue dashboard."
   (interactive)
-  (quit-window)
+  (quit-window t)
   (require 'ende-queue-ui)
   (ende-queue-open))
 
