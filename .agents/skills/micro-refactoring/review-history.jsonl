@@ -8,3 +8,5 @@
 {"path":"lisp/ende-tools.el","digest":"db1ced82f36fd2d81d0c4002eb36b0dad6e7792dd3e28618a53314fe820b8e8c","outcome":"findings"}
 {"path":"lisp/ende-tools.el","digest":"db1ced82f36fd2d81d0c4002eb36b0dad6e7792dd3e28618a53314fe820b8e8c","outcome":"findings"}
 {"path":"lisp/ende-chat-config.el","digest":"4d567d4b839dbc532c8b1998ebec99bfc21a77cc0912699290b9e8c1f6dbd1c5","outcome":"findings"}
+{"path":"lisp/ende-evidence.el","digest":"42814db374084dd6b25f6714585c91196539e4519f6b6f6b6eadbd49668c83cc","outcome":"findings"}
+{"path":"lisp/ende-evidence.el","digest":"56ecc0e19d33e98f47c7a76020320d3a94eecf3b4fb111cedbb9a160b557eda0","outcome":"findings"}
