@@ -264,6 +264,15 @@ damaged history is an error; a missing database is never created on replay."
   "Return the decimal ID registered for EXECUTION-ID in DB, or nil."
   (caar (sqlite-select db "SELECT CAST(number AS TEXT) FROM evidence_numbers WHERE execution_id=?" (vector execution-id))))
 
+(defun ende-tool-store-reserve-private-id (filename)
+  "Reserve an evidence ID in FILENAME without archiving a private call."
+  (ende-tool-store--call-with-database
+   t (lambda (db)
+       ;; The empty key is not an execution ID.  Move just this high-water mark.
+       (sqlite-execute db (concat "INSERT OR REPLACE INTO evidence_numbers(number, execution_id) "
+                                 "SELECT COALESCE(MAX(number), 0) + 1, '' FROM evidence_numbers"))
+       (number-to-string (caar (sqlite-select db "SELECT last_insert_rowid()")))) filename))
+
 (defun ende-tool-store-put (execution-id kind payload &optional filename header)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME.
 Optional HEADER constructs a small result index in the same transaction.

@@ -483,15 +483,16 @@ clarification; do not proceed with the disputed change.\n\n"
         (protocol (plist-get result :protocol-items)))
     (mapcar
      (lambda (call)
-       (let* ((id (ende-tools-call-value call :id))
+       (let* ((id (ende-tools-call-value call :id)) (name (ende-tools-call-value call :name))
               (item (and (eq (car-safe protocol) 'openai-responses)
                          (cl-find id (cdr protocol)
                                   :key (lambda (item) (ende-protocol-json-get "call_id" item))
                                   :test #'equal))))
          (list :key (ende-tools-call-value call :key)
-               :id id :name (ende-tools-call-value call :name)
+               :id id :name name
                :arguments (ende-tools-call-value call :arguments)
                :execution-id (ende-transcript-next-execution-id transcript (ende-job-id job))
+               :evidence-id (ende-evidence-reserve-private-id job name)
                :protocol-provider (when item "openai-responses") :protocol-item item)))
      calls)))
 
@@ -1029,11 +1030,15 @@ by the following host capability snapshot."
                      (next))))))))
       (next))))
 
+(defun ende-agent--startup-call (job spec)
+  "Register private startup SPEC in JOB's transcript."
+  (ende-transcript-startup-call (ende-job-ensure-transcript job) (ende-job-id job)
+                                (plist-put (copy-sequence spec) :evidence-id (ende-evidence-reserve-private-id job (plist-get spec :name)))))
+
 (defun ende-agent--start-with-tools (job specs messages configuration callbacks)
   "Run JOB's startup SPECS before sending its first work MESSAGES."
-  (let* ((transcript (ende-job-ensure-transcript job))
-         (task (cl-position-if #'ende-content-user-task-p messages))
-         (calls (mapcar (lambda (spec) (ende-transcript-startup-call transcript (ende-job-id job) spec)) specs)))
+  (let* ((task (cl-position-if #'ende-content-user-task-p messages))
+         (calls (mapcar (apply-partially #'ende-agent--startup-call job) specs)))
     (ende-agent--run-tools
      job calls configuration (plist-put (copy-sequence callbacks) :tool-result-message #'ende-agent--startup-observation)
      (lambda (observations)

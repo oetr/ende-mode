@@ -60,8 +60,7 @@
 
 (defun ende-test--observation-call (job name args)
   "Prepare a transcript call to NAME with ARGS as JOB would for a startup call."
-  (ende-transcript-startup-call (ende-job-transcript job) (ende-job-id job)
-                                (list :name name :arguments (json-encode args))))
+  (ende-agent--startup-call job (list :name name :arguments (json-encode args))))
 
 (ert-deftest ende-test/evidence-pages-owned-text-and-searches-only-frozen-streams ()
   (let* ((transcript (ende-transcript-create))
@@ -81,7 +80,7 @@
                     (json-parse-string response :object-type 'plist :array-type 'list)))
                 (page (args) (plist-get (invoke owner "list_evidence" args) :result))
                 (excerpt (args) (plist-get (invoke reader "read_evidence" (append (list :id id) args)) :result)))
-      (ende-transcript-tool-result transcript '(:id "one" :name "check") "  {\"ok\":false}\n" "1970-01-01T01:00:01Z")
+      (ende-transcript-tool-result transcript (ende-test--observation-call owner "check" nil) "  {\"ok\":false}\n" "1970-01-01T01:00:01Z")
       (ende-agent--tool-result-message owner '(:id "image" :name "view_image")
                                        '((:type :image :media-type "image/png" :name "pic" :width 1 :height 1 :data "ABC")))
       (ende-transcript-append transcript 'tool-call "incomplete" nil 'streaming)
@@ -1208,7 +1207,8 @@
             (args '(:command (:program "sh" :args ["-c" "printf x >> runs; cat runs"]))))
         (setf (ende-job-access-policy leaf) policy)
         (cl-flet ((run (id &optional destination)
-                    (let* ((call (list :id id :name "run_host_command" :arguments (json-encode (append args destination))))
+                    (let* ((call (car (ende-agent--prepare-calls leaf (list (list :id id :name "run_host_command"
+                                                                                 :arguments (json-encode (append args destination)))) nil)))
                            (wire (ende-test--tool-response call policy)))
                       (ende-agent--tool-result-message leaf call wire)
                       (json-parse-string wire :object-type 'plist))))
