@@ -1604,6 +1604,21 @@ When APPEND is non-nil, append the argument delta to the stored value."
             (ende-protocol-json-get "output_index" json))
         (or (ende-protocol-json-get "summary_index" json) 0)))
 
+(defun ende-responses-worker-profile (builder profile)
+  "Prepare BUILDER's non-input settings in the host for one worker request.
+A fresh worker can load a newer adapter from disk than the running chat.
+Send the resulting wire schema, not a second copy of the raw definitions."
+  (let ((template (funcall builder nil profile))
+        (copy (copy-sequence profile)))
+    (cl-remf copy :tool-definitions)
+    (plist-put copy :responses-template template)))
+
+(defun ende-responses-worker-body (messages profile)
+  "Fill the host-built Responses template in PROFILE with resolved MESSAGES."
+  (let ((body (copy-alist (plist-get profile :responses-template))))
+    (setf (alist-get :input body) (ende-codex--request-messages messages profile))
+    body))
+
 (defun ende-responses--tool-definitions (definitions)
   "Convert Chat Completions DEFINITIONS to flat Responses API tools."
   (mapcar
@@ -1612,6 +1627,10 @@ When APPEND is non-nil, append the argument delta to the stored value."
        (list (cons :type "function")
              (cons :name (alist-get :name function))
              (cons :description (alist-get :description function))
+             ;; Unlike Chat Completions, Responses may make every property
+             ;; required when strict is omitted.  Omission means inline output
+             ;; for commands and the first page for history, among other things.
+             (cons :strict (alist-get :strict function :json-false))
              (cons :parameters (alist-get :parameters function)))))
    definitions))
 

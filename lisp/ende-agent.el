@@ -737,6 +737,14 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
         (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)))
       (ende-agent--send-work job messages configuration callbacks rounds base-messages))))
 
+(defun ende-agent-tool-definitions (job configuration &optional fenced)
+  "Build JOB's request schemas under CONFIGURATION, with history if FENCED."
+  (ende-tool-definitions
+   (if (ende-evidence-inline-only-p job)
+       (cons :inline-output-only (cons t configuration))
+     configuration)
+   (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced))
+
 (defun ende-agent--set-tool-definitions (job configuration)
   "Build JOB's request schemas from CONFIGURATION and return its fence gate."
   (let ((fenced (and (eq (ende-job-request-phase job) 'work)
@@ -744,7 +752,7 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
                      (ende-recall-scope job))))
     (setf (ende-job-profile job)
           (plist-put (copy-sequence (ende-job-profile job)) :tool-definitions
-                     (ende-tool-definitions configuration (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced)))
+                     (ende-agent-tool-definitions job configuration fenced)))
     fenced))
 
 (defun ende-agent--work-capabilities (job messages fenced)
@@ -1098,8 +1106,7 @@ validated STARTUP-CALLS with its own tools before its first work request."
   (let* ((image-profile (when (memq 'generate_image (plist-get configuration :active-tools))
                           (ende-image--profile)))
          (policy (ende-compact-policy (ende-job-type job)))
-         (definitions (ende-tool-definitions configuration (ende-job-parent job)
-                                            (plist-get (ende-job-profile job) :api)))
+         (definitions (ende-agent-tool-definitions job configuration))
          (profile (ende-plist-merge (copy-tree (ende-job-profile job))
                                     (list :tool-definitions definitions
                                           :image-profile image-profile))))

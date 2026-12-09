@@ -179,7 +179,7 @@
          (anchor (ende-tools--argument args "anchor"))
          (limit (ende-tools--bounded-integer args "max_results" 12 ende-recall--max-page))
          (step (if (equal order "top") 1 -1)))
-    (when (and anchor cursor) (error "Choose either anchor or cursor"))
+    (when (and anchor cursor) (error "Choose either anchor or cursor, or omit both for the first page"))
     (pcase-let* ((`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'list filters order)))
                  (size (length rows))
                  (at (cond (pos (car pos)) (anchor (+ step (or (cl-position anchor rows :test #'equal :key (lambda (e) (plist-get e :id)))
@@ -250,7 +250,11 @@
 
 (ende-tool-register
  'list_history
- "Browse selected tools and summaries covered by your own committed context fences. Newest first (bottom), or oldest first (top). An optional exclusive anchor ID starts beside a known entry. Headers include character lengths and result samples unless preview is none. page_size is this page; visible_count includes all matching entries. Use next_cursor to continue."
+ (concat "Browse selected tools and summaries covered by your own committed context fences. "
+         "Omit anchor and cursor for the first page. Use anchor to start beside a known entry ID, "
+         "or pass next_cursor as cursor to continue; never send both. Newest first (bottom), or oldest first (top). "
+         "Headers include character lengths and result samples unless preview is none. "
+         "page_size is this page; visible_count includes all matching entries.")
  `((:type . "object")
    (:properties . ((:order . ((:type . "string") (:enum . ["bottom" "top"])))
                    (:anchor . ((:type . "string") (:minLength . 1)))

@@ -3313,6 +3313,14 @@ defaults to the inline character limit for each stream."
                                                    (:description . ,(format "Maximum retained characters per stream (default %d)." ende-tools--capture-default-chars))))))
                     (:required . ["type"]) (:additionalProperties . :json-false))))
 
+(defun ende-tools--capture-parameters (schema configuration _api)
+  "Remove the evidence destination from SCHEMA for inline-only callers."
+  (if (not (plist-get configuration :inline-output-only)) schema
+    (let ((inline (copy-tree schema)))
+      (setf (alist-get :properties inline)
+            (assq-delete-all :destination (alist-get :properties inline)))
+      inline)))
+
 (defconst ende-tools--run-sandbox-command-schema
   `((:type . "object")
     (:properties
@@ -3563,13 +3571,14 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'read_buffer
- "Read live visiting-buffer text, including unsaved changes, by line and character offset. Merge next_position into the next call to resume an inline page. An evidence destination freezes the requested window instead; clipped means its character cap omitted text in that window."
- `((:type . "object")
-   (:properties
-    . ((:buffer_id . ((:type . "string") (:minLength . 1)))
-       ,@ende-tools--read-properties ,ende-tools--capture-property))
-   (:required . ("buffer_id"))
-   (:additionalProperties . :json-false))
+ "Read live visiting-buffer text, including unsaved changes, by line and character offset. Merge next_position into the next call to resume an inline page."
+ (apply-partially #'ende-tools--capture-parameters
+                  `((:type . "object")
+                    (:properties
+                     . ((:buffer_id . ((:type . "string") (:minLength . 1)))
+                        ,@ende-tools--read-properties ,ende-tools--capture-property))
+                    (:required . ("buffer_id"))
+                    (:additionalProperties . :json-false)))
  #'ende-tools--read-buffer)
 
 (ende-tool-register
@@ -3617,7 +3626,7 @@ defaults to the inline character limit for each stream."
          "inspection, temporary diagnostics, and changes intended to stay "
          "in that workspace; use dedicated project mutation tools for desired "
          "host-project edits.")
- ende-tools--run-sandbox-command-schema
+ (apply-partially #'ende-tools--capture-parameters ende-tools--run-sandbox-command-schema)
  #'ende-tools--run-sandbox-command
  '(:resource-kind file :requires-resources nil :async t))
 
@@ -3633,7 +3642,7 @@ defaults to the inline character limit for each stream."
          "with no implicit shell interpretation. Use the latest capability "
          "snapshot for allowed commands. A prefix (\"make\" \"test\") accepts "
          "program \"make\" with args [\"test\", \"-k\"]. Examples are not permissions.")
- ende-tools--run-host-command-schema
+ (apply-partially #'ende-tools--capture-parameters ende-tools--run-host-command-schema)
  #'ende-tools--run-host-command '(:resource-kind none :async t))
 
 (ende-tool-register

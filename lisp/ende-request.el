@@ -39,6 +39,8 @@
 (require 'ende-provider-config)
 
 (declare-function ende--validate-messages "ende-operations" (messages))
+(declare-function ende-responses-worker-profile "ende-codex" (builder profile))
+(declare-function ende-responses-worker-body "ende-codex" (messages profile))
 
 (define-error 'ende-request-history-unavailable
   "Native reasoning history unavailable: restore the chat store and enable replay, or start a fresh context with a visible handoff")
@@ -242,11 +244,11 @@ carry the already captured raster, never a path to reopen."
          (origin (and retained (ende-request-retained-debug-origin retained)))
          (debug (if replay (plist-get origin :debug)
                   (and ende-debugging-enabled ende-debug--session-directory debug)))
+         (responses (memq builder '(ende-responses--request-body ende-codex--request-body)))
          (preparation (when debug
                         (if replay (ende-debug-prepare-retry origin)
                           (ende-debug-prepare-request
-                           profile (car debug) (cadr debug) (nth 2 debug)
-                           (memq builder '(ende-responses--request-body ende-codex--request-body))))))
+                           profile (car debug) (cadr debug) (nth 2 debug) responses))))
          (counter (if replay (plist-get origin :counter) ende-debug--sequence-context))
          (worker (or file-backed (ende-request--worker-p (list messages finalization))))
          release-baseline)
@@ -345,6 +347,10 @@ carry the already captured raster, never a path to reopen."
                         (setq capture-file (make-temp-file (expand-file-name "ende-capture-" (ende-curl-local-directory))))
                         (ende-transport-session-add-canceller lifecycle (lambda () (delete-file capture-file))))
                     (error (funcall capture-failed err) (setq receive nil))))
+                (when responses
+                  (require library)
+                  (setq profile (ende-responses-worker-profile builder profile)
+                        builder #'ende-responses-worker-body))
                 (ende-worker-run
                  'ende-request #'ende-request--write
                  (list library builder messages profile file full-file debug preparation finalization replay capture-file) bindings

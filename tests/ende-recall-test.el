@@ -19,6 +19,7 @@
     (should (equal (plist-get (aref (plist-get (ende-recall-list (list a b c) (list :cursor cursor)) :items) 0) :id) "a"))
     (should-error (ende-recall-list (list b c) (list :cursor cursor)))
     (should-error (ende-recall-list rows (list :cursor cursor :status "failed")))
+    (should-error (ende-recall-list rows (list :cursor cursor :anchor "b")))
     (should (equal (plist-get (aref (plist-get (ende-recall-list rows '(:order "top" :anchor "a")) :items) 0) :id) "b"))
     (let ((dated (ende-recall-list rows '(:since "2025-01-01T00:00:00Z"))))
       (should (= (plist-get dated :undated_excluded) 1)) (should (= (plist-get dated :visible_count) 1)))

@@ -243,6 +243,11 @@ grants do not confer ownership.  Do not modify the returned list."
       (error "Evidence is not available in this job or phase"))
     job))
 
+(defun ende-evidence-inline-only-p (job)
+  "Whether JOB must receive output inline rather than capture evidence."
+  (and (eq (ende-job-type job) 'agent)
+       (not (ende-chat-config-spawn-roles (ende-job-access-policy job)))))
+
 (defun ende-evidence-capture-writer (label arguments)
   "Bind LABEL, ARGUMENTS' invocation, and owner now for a completed capture.
 Spawned agents may capture only when their policy permits delegation.
@@ -255,8 +260,7 @@ The writer accepts streams, receipt metadata and an optional observed window."
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
          (invocation (ende-observation-invocation name arguments)) (label (ende-observation-field label)))
-    (when (and (eq (ende-job-type job) 'agent)
-               (not (ende-chat-config-spawn-roles (ende-job-access-policy job))))
+    (when (ende-evidence-inline-only-p job)
       (error "This agent cannot delegate; omit destination for inline output"))
     (lambda (streams metadata &optional window)
       (unless (ende-job-execution-current-p job generation)

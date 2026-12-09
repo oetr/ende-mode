@@ -349,7 +349,7 @@
          (profile (list :tool-definitions definitions))
          (tools (alist-get :tools (ende-responses--request-body nil profile))))
     (should (equal tools (alist-get :tools (car (alist-get :tools (ende-codex--request-body nil profile))))))
-    (should-not (cl-some (lambda (tool) (assq :strict tool)) tools))
+    (should (cl-every (lambda (tool) (eq (alist-get :strict tool) :json-false)) tools))
     (cl-loop for before in ordinary for after in definitions
              unless (member (alist-get :name (alist-get :function after)) '("edit_file" "search_project" "spawn_agent"))
              do (should (equal before after)))
@@ -394,6 +394,23 @@
             (let ((all (cl-find-if (lambda (branch) (gethash "all" (gethash "properties" branch))) branches)))
               (should (equal (gethash "enum" (gethash "all" (gethash "properties" all))) [t])))))))
     (should (equal original (json-encode ordinary)))))
+
+(ert-deftest ende-test/responses-wire-keeps-inline-output-and-first-page-optional ()
+  (let* ((profile (list :tool-definitions
+                        (ende-tool-definitions '(:active-tools (list_history)) nil 'openai-responses t)))
+         (flat (alist-get :tools (ende-responses--request-body nil profile)))
+         (namespace (car (alist-get :tools (ende-codex--request-body nil profile)))))
+    (dolist (tools (list flat (alist-get :tools namespace)))
+      (dolist (case '(("run_host_command" "destination") ("run_sandbox_command" "destination")
+                      ("read_buffer" "destination") ("list_history" "anchor" "cursor")))
+        (let* ((tool (cl-find (car case) tools :test #'equal :key (lambda (x) (alist-get :name x))))
+               (wire (ende-protocol-json-read-string (json-encode tool)))
+               (schema (gethash "parameters" wire)))
+          ;; Missing, JSON null and false have different meanings to Responses.
+          (should (eq (gethash "strict" wire) :false))
+          (dolist (key (cdr case))
+            (should (gethash key (gethash "properties" schema)))
+            (should-not (member key (append (gethash "required" schema) nil)))))))))
 
 (ert-deftest ende-test/responses-search-executes-without-changing-replay ()
   (ende-test--with-project (root)
@@ -1260,6 +1277,25 @@
             (should (= (length (plist-get result :stdout)) 65536))
             (should (eq (plist-get result :stdout_truncated) t))))
       (delete-directory root t))))
+
+(ert-deftest ende-test/only-leaf-agents-get-inline-only-tool-schemas ()
+  (dolist (api '(openai-responses anthropic-messages))
+    ;; Build in both directions: one job must not mutate the registry for the next.
+    (dolist (case '((agent nil nil) (agent t t) (chat nil t) (agent nil nil)))
+      (pcase-let* ((`(,kind ,delegates ,capture) case)
+                   (policy (if delegates '(:active-tools (spawn_agent) :spawn-roles (worker))
+                             '(:active-tools (run_host_command) :spawn-roles (worker))))
+                   (job (ende--make-job :type kind :access-policy policy :profile (list :api api))))
+        (ende-agent--set-tool-definitions job policy)
+        (let ((definitions (plist-get (ende-job-profile job) :tool-definitions)))
+          (dolist (name '("run_host_command" "run_sandbox_command" "read_buffer"))
+            (let* ((schema (ende-test--public-tool-schema definitions name))
+                   (destination (gethash "destination" (gethash "properties" schema))))
+              (should (eq (not (null destination)) capture))
+              (should (eq (gethash "additionalProperties" schema) :false))))
+          ;; This destination is a required file path, not evidence capture.
+          (should (member "destination" (append (gethash "required" (ende-test--public-tool-schema
+                                                                      definitions "copy_from_sandbox")) nil))))))))
 
 (ert-deftest ende-test/leaf-agent-runs-commands-inline-but-rejects-evidence-capture ()
   (ende-test--with-project (root)
