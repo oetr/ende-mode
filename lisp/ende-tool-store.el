@@ -502,9 +502,24 @@ The caller must select ID first.  Never unpack native items or image data."
              (ende-tool-store--text-window db id (if captured name "result") "$.content" start count owner tool captured))
        filename))))
 
-(defun ende-tool-store-selected-evidence (id owner tool filename)
+(defun ende-tool-store--legacy-inline-p (db id tool)
+  "Verify ID's legacy text result for TOOL without returning its payload.
+A receipt proves only that a capture happened, not what it retained."
+  (sqlite-select
+   db (concat "SELECT 1 FROM (SELECT json_extract(r.payload,'$.content') AS content "
+              "FROM tool_payloads q JOIN tool_payloads r USING(execution_id) "
+              "WHERE q.execution_id=? AND q.kind='request' AND r.kind='result' "
+              "AND json_extract(q.payload,'$.tool_name')=? AND json_type(q.payload,'$.arguments')='text' "
+              "AND json_type(q.payload,'$.provider_call_id')='text' AND json_type(r.payload,'$.content')='text' "
+              "AND nullif(json_extract(q.payload,'$.provider_call_id'),'')=json_extract(r.payload,'$.provider_call_id')) "
+              "WHERE CASE WHEN json_valid(content) THEN json_type(content,'$.result.evidence') IS NULL ELSE 1 END")
+   (vector id tool)))
+
+(defun ende-tool-store-selected-evidence (id owner tool filename &optional legacy)
   "Return the frozen observation for already-selected ID, OWNER and TOOL.
 FILENAME is the pinned chat store.  Return nil without a matching header.
+LEGACY also admits verified old inline results of an eligible TOOL; these
+have no recorded elapsed offset or invocation description.
 :streams contains only names, character lengths and clipping flags.  The
 :read function accepts a stream name, zero-based start and character count."
   (unless (and (stringp filename) (file-name-absolute-p filename) (stringp owner) (not (string-empty-p owner)) (stringp tool))
@@ -512,15 +527,19 @@ FILENAME is the pinned chat store.  Return nil without a matching header.
   (ende-tool-store--call-with-database
    nil (lambda (db)
          (when (sqlite-select db "SELECT 1 FROM sqlite_schema WHERE name='tool_headers' AND type='table'")
-           (pcase (car (sqlite-select db (concat "SELECT json_extract(header,'$.evidence'), json_extract(header,'$.result_chars') "
+           (pcase (car (sqlite-select db (concat "SELECT json_extract(header,'$.evidence'), json_extract(header,'$.result_chars'), "
+                                                 "json_extract(header,'$.time'), json_extract(header,'$.status') "
                                                  "FROM tool_headers WHERE execution_id=? AND json_extract(header,'$.owner')=? "
                                                  "AND json_extract(header,'$.tool')=?") (vector id owner tool)))
-             (`(,(and (pred stringp) encoded) ,(and (pred natnump) length))
-              (let* ((evidence (json-parse-string encoded :object-type 'plist :null-object nil))
-                     (captured (plist-get evidence :streams))
-                     (streams (or captured (vector (list :name "result" :length length :clipped nil)))))
-                (setq evidence (plist-put evidence :streams streams))
-                (plist-put evidence :read (ende-tool-store--evidence-reader id owner tool filename streams captured))))))) filename))
+             (`(,encoded ,(and (pred natnump) length) ,time ,status)
+              (when-let* ((evidence (if encoded (json-parse-string encoded :object-type 'plist :null-object nil)
+                                      (when-let* ((legacy) ((stringp time)) (completed (ignore-errors (float-time (date-to-time time))))
+                                                  ((ende-tool-store--legacy-inline-p db id tool)))
+                                        (list :completed completed :elapsed "" :description (if (equal status "failed") "failed" ""))))))
+                (let* ((captured (plist-get evidence :streams))
+                       (streams (or captured (vector (list :name "result" :length length :clipped nil)))))
+                  (setq evidence (plist-put evidence :streams streams))
+                  (plist-put evidence :read (ende-tool-store--evidence-reader id owner tool filename streams captured)))))))) filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)
   "Load and validate EXECUTION-ID from FILENAME as a semantic execution plist.

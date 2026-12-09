@@ -71,7 +71,7 @@
   "Resolve already-selected EXECUTION-ID, OWNER and TOOL in pinned FILENAME.
 Return only a frozen header and its restricted stream reader, or nil."
   (when-let* (((ende-evidence--substantive-p tool))
-              (h (ende-tool-store-selected-evidence execution-id owner tool filename)))
+              (h (ende-tool-store-selected-evidence execution-id owner tool filename t)))
     (ende-evidence--item :id (ende-evidence--stored-id execution-id) :execution-id execution-id
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)

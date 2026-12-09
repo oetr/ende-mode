@@ -247,6 +247,35 @@
         (should-not (ende-tool-store-selected-evidence id "turn" "run_host_command" other))
         (should-not (file-exists-p other))))))
 
+(ert-deftest ende-test/tool-store-recovers-only-verified-legacy-inline-text-without-migration ()
+  (ende-test--with-project (root)
+    (let ((file (expand-file-name "legacy.sqlite" root)) (content "seen\0雪\n"))
+      (cl-labels ((legacy (provider text)
+                    (let ((id (plist-get (ende-tool-store-create-execution provider "run_host_command" "{}" file) :execution-id)))
+                      (ende-tool-store-store-result id provider text file nil "turn" "2026-03-01T04:05:06Z") id))
+                  (read-old (id) (ende-tool-store-selected-evidence id "turn" "run_host_command" file t)))
+        (let ((plain (legacy "call" content))
+              (receipt (legacy "capture" "{\"ok\":true,\"result\":{\"evidence\":{\"id\":\"e1.1\"}}}"))
+              (broken (legacy "bad" "not matched")))
+          (ende-tool-store--call-with-database
+           t (lambda (db)
+               (sqlite-execute db "DROP TABLE tool_captures")
+               (sqlite-execute db "UPDATE tool_payloads SET payload=json_set(payload,'$.provider_call_id','other') WHERE execution_id=? AND kind='result'"
+                               (vector broken))) file)
+          (let ((h (read-old plain)))
+            (should (equal (plist-get h :elapsed) ""))
+            (should (equal (funcall (plist-get h :read) "result" 4 2) "\0雪")))
+          (should-not (read-old receipt)) (should-not (read-old broken))
+          (should (equal (plist-get (ende-tool-store-load-execution receipt file) :content)
+                         "{\"ok\":true,\"result\":{\"evidence\":{\"id\":\"e1.1\"}}}"))
+          (should-not (ende-tool-store--call-with-database
+                       nil (lambda (db) (sqlite-select db "SELECT 1 FROM sqlite_schema WHERE name='tool_captures'")) file))
+          ;; An even older store has replay payloads but no authenticated owner header.
+          (let ((db (sqlite-open file)))
+            (unwind-protect (sqlite-execute db "DROP TABLE tool_headers") (sqlite-close db)))
+          (should-not (read-old plain))
+          (should (equal (plist-get (ende-tool-store-load-execution plain file) :content) content)))))))
+
 (ert-deftest ende-test/tool-store-preserves-provider-call-items ()
   (let* ((directory (make-temp-file "ende-tool-store-call-" t))
          (ende-tool-store-file (expand-file-name "store.sqlite3" directory))
