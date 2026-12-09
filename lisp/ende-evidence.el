@@ -35,11 +35,13 @@
 (require 'ende-chat-config)
 (require 'ende-observation)
 (require 'ende-queue)
+(require 'ende-tool-store)
 (require 'ende-tools)
 (require 'ende-transcript)
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
-  id tool elapsed description streams)
+  "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes."
+  id tool elapsed description streams read completed execution-id)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
   items last (count 0) tail)
@@ -57,6 +59,22 @@
 (defun ende-evidence--next-id (job index)
   "Return the ID of the next item to be inserted in JOB's INDEX."
   (ende-evidence--id job (1+ (ende-evidence--index-count index))))
+
+(defun ende-evidence--stored-id (execution-id)
+  "Encode the globally unique chat EXECUTION-ID as a compact public ID."
+  (concat "e-" (base64url-encode-string (secure-hash 'sha256 execution-id nil nil t) t)))
+
+(defun ende-evidence-stored-item (execution-id owner tool filename)
+  "Resolve already-selected EXECUTION-ID, OWNER and TOOL in pinned FILENAME.
+Return only a frozen header and its restricted stream reader, or nil."
+  (when-let* (((ende-evidence--substantive-p tool))
+              (h (ende-tool-store-selected-evidence execution-id owner tool filename)))
+    (ende-evidence--item :id (ende-evidence--stored-id execution-id) :execution-id execution-id
+                         :tool (ende-observation-field tool) :completed (plist-get h :completed)
+                         :description (plist-get h :description) :elapsed (plist-get h :elapsed)
+                         :streams (cl-loop for s across (plist-get h :streams)
+                                           collect (list (plist-get s :name) (plist-get s :length) (plist-get s :clipped)))
+                         :read (plist-get h :read))))
 
 (defun ende-evidence--offset (job completed)
   "Format COMPLETED as an offset from JOB's creation, to the second."
@@ -167,7 +185,7 @@ Attached grants do not confer ownership.  Do not modify the returned list."
 
 (defun ende-evidence--stream-headers (streams)
   "Describe retained STREAMS without including body text."
-  (vconcat (cl-loop for (name text clipped) in streams collect (list :name name :length (length text) :clipped clipped))))
+  (vconcat (cl-loop for (name body clipped) in streams collect (list :name name :length (ende-evidence--size body) :clipped clipped))))
 
 (defun ende-evidence--summary (id label streams)
   "Describe ID, LABEL and retained STREAMS without including body text."
@@ -242,18 +260,30 @@ RESUME is the position following the scanned portion, or nil if exhausted."
              (lambda (n) (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…"))) 1)) #'fits))
           (error "Browse byte limit too small for an evidence listing")))))
 
-(defun ende-evidence--search (query text start budget)
-  "Find literal QUERY in TEXT from START, testing at most BUDGET starts.
+(defun ende-evidence--size (body)
+  "Return the character count of BODY, either frozen text or its stored size."
+  (if (stringp body) (length body) body))
+
+(defun ende-evidence--window (item name body start count)
+  "Read exactly COUNT characters of ITEM's BODY named NAME from START."
+  (if (stringp body) (substring-no-properties body start (+ start count))
+    (let ((text (funcall (ende-evidence-item-read item) name start count)))
+      (unless (and (stringp text) (= (length text) count)) (error "Retained evidence stream is no longer available"))
+      text)))
+
+(defun ende-evidence--search (item name body query start budget)
+  "Find literal QUERY in ITEM's BODY named NAME from START, testing at most BUDGET starts.
 Return (HIT NEXT SPAN): the first matching offset, the continuation on a
 bounded miss, and the number of candidate starts in the window."
-  (when (> start (length text)) (error "Search position is outside this field"))
-  (pcase-let* ((`(,span . ,window) (ende-tools--literal-window (length text) start query budget
-                                                              (lambda (i n) (substring-no-properties text i (+ i n)))))
-               (hit (and window (string-search query window))) (next (+ start span)))
-    (list (and hit (+ start hit)) (and (not hit) (<= (+ next (length query)) (length text)) next) span)))
+  (let ((size (ende-evidence--size body)))
+    (when (> start size) (error "Search position is outside this field"))
+    (pcase-let* ((`(,span . ,window) (ende-tools--literal-window size start query budget
+                                                                (lambda (i n) (ende-evidence--window item name body i n))))
+                 (hit (and window (string-search query window))) (next (+ start span)))
+      (list (and hit (+ start hit)) (and (not hit) (<= (+ next (length query)) size) next) span))))
 
 (defun ende-evidence--fields (item in)
-  "Return searchable fields of ITEM selected by IN as (KIND NAME TEXT)."
+  "Return searchable fields of ITEM selected by IN as (KIND NAME TEXT-OR-SIZE)."
   (append (unless (equal in "streams")
             (list (list :field "id" (ende-evidence-item-id item)) (list :field "tool" (ende-evidence-item-tool item))
                   (list :field "elapsed" (ende-evidence-item-elapsed item)) (list :field "description" (ende-evidence-item-description item))))
@@ -277,8 +307,8 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
            (t
             (unless fields
               (setq fields (or (nthcdr f (ende-evidence--fields item in)) (error "Cursor is outside this item's fields"))))
-            (pcase-let* ((`(,kind ,name ,text) (car fields))
-                         (`(,hit ,next ,span) (ende-evidence--search query text at budget)))
+            (pcase-let* ((`(,kind ,name ,body) (car fields))
+                         (`(,hit ,next ,span) (ende-evidence--search item name body query at budget)))
               (cl-decf budget span)
               (cond (hit (accept item (list kind name :offset hit)))
                     (next (setq at next))
@@ -318,20 +348,21 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
          (name (ende-tools--argument arguments "stream"))
          (stream (or (if name (assoc name streams) (and (not (cdr streams)) (car streams)))
                      (error "Select a named stream from the evidence catalog")))
-         (text (cadr stream)) (size (length text))
+         (body (cadr stream)) (size (ende-evidence--size body))
          (start (ende-tools--bounded-integer arguments "start" 0 size 0))
          (count (ende-tools--bounded-integer arguments "count" 2048 ende-evidence--max-read))
          (query (ende-tools--literal-query arguments))
-         (search (when query (ende-evidence--search query text start ende-tools--scan-chars)))
+         (search (when query (ende-evidence--search item (car stream) body query start ende-tools--scan-chars)))
          (at (if query (car search) start))
          (base (list :id id :stream (car stream) :length size :clipped (caddr stream))))
     (if (null at)
         (append base (list :found nil) (when (cadr search) (list :next_start (cadr search))))
-      (let ((limit (ende-tools--browse-byte-limit "read_evidence")))
+      (let* ((limit (ende-tools--browse-byte-limit "read_evidence")) (n (min count (- size at)))
+             (text (ende-evidence--window item (car stream) body at n)))
         (or (ende-tools--fit-window
-             (if (< at size) 1 0) (min count (- size at))
+             (min 1 n) n
              (lambda (n) (append base (when query (list :found t))
-                                 (list :start at :content (substring-no-properties text at (+ at n)))
+                                 (list :start at :content (substring text 0 n))
                                  (when (< (+ at n) size) (list :next_start (+ at n)))))
              (lambda (page) (<= (ende-tools--browse-response-bytes 'read_evidence page) limit)))
             (error "Browse byte limit too small for an evidence excerpt"))))))
