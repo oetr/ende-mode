@@ -3708,162 +3708,80 @@
       (when (file-directory-p root)
         (delete-directory root t)))))
 
+(ert-deftest ende-test/project-tools-edit-file-rejects-malformed-requests ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "main.txt" root))
+          (edits (list (ende-test--anchor-edit "one" "replace" "two")))
+          (ende-project-root-directory root))
+      (with-temp-file path (insert "one"))
+      (cl-flet ((reject (label request)
+                  (ert-info (label)
+                    (should-not (plist-get (ende-tool-call "edit_file" request root) :ok))
+                    (should (equal (ende-test--disk-text path) "one")))))
+        (reject "Missing path" (list :edits edits))
+        (reject "Empty edits" '(:path "main.txt" :edits nil))
+        (reject "Forbidden base_digest"
+                (list :path "main.txt" :edits edits :base_digest (secure-hash 'sha256 "one")))
+        (reject "Forbidden buffer_id"
+                (list :path "main.txt" :edits edits :buffer_id (ende-project-buffer-id (find-file-noselect path))))))))
+
 (ert-deftest ende-test/project-tools-edit-file-leaves-disk-unchanged-on-invalid-batches ()
-  (let* ((root (make-temp-file "ende-tools-invalid-edits-" t))
-         (path (expand-file-name "main.txt" root))
-         (ende-project-root-directory root))
-    (unwind-protect
-        (progn
-          (with-temp-file path (insert "one one"))
-          (dolist (request
-                   (list
-                    (list (cons "path" "main.txt")
-                          (cons "edits"
-                                (list (ende-test--anchor-edit
-                                       "one" "replace" "two"))))
-                    (list (cons "path" "main.txt")
-                          (cons "edits"
-                                (list (ende-test--anchor-edit
-                                       "missing" "replace" "two"))))
-                    (list (cons "path" "main.txt")
-                          (cons "edits"
-                                (list (ende-test--anchor-edit
-                                       "one" "replace" "two")
-                                      (ende-test--anchor-edit
-                                       "absent" "after" "!"))))
-                    (list (cons "path" "main.txt")
-                          (cons "buffer_id" "not-accepted")
-                          (cons "base_digest" "not-accepted")
-                          (cons "edits" nil))
-                    (list (cons "edits"
-                                (list (ende-test--anchor-edit
-                                       "one" "replace" "two"))))
-                    (list (cons "path" "main.txt")
-                          (cons "edits" nil))
-                    (list (cons "path" "main.txt")
-                          (cons "edits"
-                                (list (append
-                                       (ende-test--anchor-edit
-                                        "one" "replace" "two")
-                                       '(("reason" . "unknown"))))))))
-            (should-not (plist-get (ende-tool-call "edit_file" request root)
-                                   :ok))
-            (should (equal (ende-test--disk-text path)
-                           "one one")))
-          (with-temp-file path (insert "abcdef"))
-          (let ((overlap
-                 (ende-test--edit-file-call
-                  "main.txt"
-                  (list (ende-test--anchor-edit
-                         "abc" "replace" "A")
-                        (ende-test--anchor-edit
-                         "bcd" "replace" "B"))
-                  root)))
-            (should-not (plist-get overlap :ok))
-            (should (equal (ende-test--disk-text path)
-                           "abcdef"))))
-      (when (file-directory-p root)
-        (delete-directory root t)))))
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "main.txt" root)) (ende-project-root-directory root))
+      (cl-flet ((reject (label original &rest edits)
+                  (ert-info (label)
+                    (with-temp-file path (insert original))
+                    (should-not (plist-get (ende-test--edit-file-call "main.txt" edits root) :ok))
+                    (should (equal (ende-test--disk-text path) original)))))
+        (reject "Ambiguous anchor" "one one"
+                (ende-test--anchor-edit "one" "replace" "two"))
+        (reject "Missing anchor" "one"
+                (ende-test--anchor-edit "missing" "replace" "two"))
+        (reject "Valid first edit, missing second anchor" "one"
+                (ende-test--anchor-edit "one" "replace" "two")
+                (ende-test--anchor-edit "absent" "after" "!"))
+        (reject "Overlapping replacements" "abcdef"
+                (ende-test--anchor-edit "abc" "replace" "A")
+                (ende-test--anchor-edit "bcd" "replace" "B"))
+        (reject "Unknown reason field" "one"
+                (ende-test--anchor-edit "one" "replace" "two" '("reason" . "unknown")))
+        (reject "Explicit false all" "one"
+                (ende-test--anchor-edit "one" "replace" "ONE" '("all" . :false)))
+        (reject "Both occurrence and all" "one one"
+                (ende-test--anchor-edit "one" "replace" "ONE" '("occurrence" . 1) '("all" . t)))
+        (reject "Case mismatch" "Hello"
+                (ende-test--anchor-edit "hello" "replace" "bye"))))))
 
 (ert-deftest ende-test/project-tools-edit-file-anchor-positions-and-selection ()
-  (let* ((root (make-temp-file "ende-tools-anchors-" t))
-         (path (expand-file-name "main.txt" root))
-         (ende-project-root-directory root))
-    (unwind-protect
-        (progn
-          (with-temp-file path (insert "hello world\n"))
-          (should (plist-get
-                   (ende-test--edit-file-call
-                    "main.txt"
-                    (list (ende-test--anchor-edit "world" "before" "[")
-                          (ende-test--anchor-edit "world" "after" "]"))
-                    root)
-                   :ok))
-          (should (equal (ende-test--disk-text path)
-                         "hello [world]\n"))
-          (with-temp-file path (insert "ab"))
-          (should (plist-get
-                   (ende-test--edit-file-call
-                    "main.txt"
-                    (list (ende-test--anchor-edit "a" "after" "!")
-                          (ende-test--anchor-edit "b" "replace" "B"))
-                    root)
-                   :ok))
-          (should (equal (ende-test--disk-text path)
-                         "a!B"))
-          (with-temp-file path (insert "one one"))
-          (should (plist-get
-                   (ende-test--edit-file-call
-                    "main.txt"
-                    (list (ende-test--anchor-edit
-                           "one" "replace" "two" '("occurrence" . 2)))
-                    root)
-                   :ok))
-          (should (equal (ende-test--disk-text path)
-                         "one two"))
-          (with-temp-file path (insert "one one"))
-          (let ((result (ende-test--tool-result
-                         "edit_file"
-                         (list :path "main.txt" :edits
-                               (list (ende-test--anchor-edit
-                                      "one" "replace" "ONE" '("all" . t))))
-                         root)))
-            (should (= (plist-get result :edit_count) 2))
-            (should (= (plist-get result :applied_edits) 2)))
-          (should (equal (ende-test--disk-text path)
-                         "ONE ONE"))
-          (with-temp-file path (insert "one one"))
-          (should-not (plist-get
-                       (ende-test--edit-file-call
-                        "main.txt"
-                        (list (ende-test--anchor-edit
-                               "one" "replace" "ONE" '("all" . :false)))
-                        root)
-                       :ok))
-          (should-not (plist-get
-                       (ende-test--edit-file-call
-                        "main.txt"
-                        (list (ende-test--anchor-edit
-                               "one" "replace" "ONE"
-                               '("occurrence" . 1) '("all" . t)))
-                        root)
-                       :ok))
-          (should (equal (ende-test--disk-text path)
-                         "one one"))
-          (with-temp-file path (insert "remove this keep"))
-          (should (plist-get
-                   (ende-test--edit-file-call
-                    "main.txt"
-                    (list (ende-test--anchor-edit
-                           "remove this " "replace" ""))
-                    root)
-                   :ok))
-          (should (equal (ende-test--disk-text path)
-                         "keep"))
-          (with-temp-file path (insert "first middle last"))
-          (should (plist-get
-                   (ende-test--edit-file-call
-                    "main.txt"
-                    (list (ende-test--anchor-edit
-                           "first" "replace" "a much longer first")
-                          (ende-test--anchor-edit
-                           "last" "replace" "end"))
-                    root)
-                   :ok))
-          (should (equal (ende-test--disk-text path)
-                         "a much longer first middle end"))
-          (with-temp-file path (insert "Hello"))
-          (should-not (plist-get
-                       (ende-test--edit-file-call
-                        "main.txt"
-                        (list (ende-test--anchor-edit
-                               "hello" "replace" "bye"))
-                        root)
-                       :ok))
-          (should (equal (ende-test--disk-text path)
-                         "Hello")))
-      (when (file-directory-p root)
-        (delete-directory root t)))))
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "main.txt" root)) (ende-project-root-directory root))
+      (cl-flet ((accept (label original expected &rest edits)
+                  (ert-info (label)
+                    (with-temp-file path (insert original))
+                    (should (plist-get (ende-test--edit-file-call "main.txt" edits root) :ok))
+                    (should (equal (ende-test--disk-text path) expected)))))
+        (accept "Before and after the same anchor" "hello world\n" "hello [world]\n"
+                (ende-test--anchor-edit "world" "before" "[")
+                (ende-test--anchor-edit "world" "after" "]"))
+        (accept "Insertion adjacent to a replacement" "ab" "a!B"
+                (ende-test--anchor-edit "a" "after" "!")
+                (ende-test--anchor-edit "b" "replace" "B"))
+        (accept "Second occurrence only" "one one" "one two"
+                (ende-test--anchor-edit "one" "replace" "two" '("occurrence" . 2)))
+        (accept "Delete with empty text" "remove this keep" "keep"
+                (ende-test--anchor-edit "remove this " "replace" ""))
+        (accept "Match later anchors against the original file" "first middle last" "first and last middle end"
+                (ende-test--anchor-edit "first" "replace" "first and last")
+                (ende-test--anchor-edit "last" "replace" "end")))
+      (ert-info ("All occurrences count as separate edits")
+        (with-temp-file path (insert "one one"))
+        (let ((result (ende-test--tool-result
+                       "edit_file" (list :path "main.txt" :edits
+                                         (list (ende-test--anchor-edit "one" "replace" "ONE" '("all" . t))))
+                       root)))
+          (should (= (plist-get result :edit_count) 2))
+          (should (= (plist-get result :applied_edits) 2))
+          (should (equal (ende-test--disk-text path) "ONE ONE")))))))
 
 (ert-deftest ende-test/project-tools-edit-file-honors-edit-expansion-limits ()
   (let* ((root (make-temp-file "ende-tools-edit-limits-" t))
