@@ -37,6 +37,7 @@
 (require 'ende-project)
 (require 'ende-url)
 (require 'ende-tools)
+(require 'ende-curl)
 
 (declare-function ende-provider-names "ende-provider" ())
 
@@ -55,6 +56,18 @@
 
 (defvar ende-chat-config--import-bytes-left 0
   "Remaining source budget for the current resolution.")
+
+(defcustom ende-mcp-catalog-file (expand-file-name "ende/mcp-servers.ende" user-emacs-directory)
+  "User-owned local data file defining MCP servers, never an Org setting.
+Each form is (mcp-server NAME (stdio PROGRAM ARG...)) or (mcp-server NAME
+(http URL)).  Use an absolute local executable and literal arguments, or
+an HTTPS endpoint (HTTP is allowed on loopback).  Do not put credentials in
+arguments or URLs.  In a chat or role, (tools (mcp NAME \"TOOL\" ...)) grants
+only those tools; clear-tools accepts the same selectors."
+  :type 'file :risky t :group 'ende)
+
+(defvar ende-chat-config--mcp-catalog-cache nil
+  "Optional cell memoizing the catalog within one policy resolution.")
 
 (defun ende-chat-config--location (form)
   "Describe FORM's source and inclusion chain."
@@ -182,6 +195,79 @@ PARENT identifies the importing form, if any."
     (when (eq (ende-tool-resource-kind tool) 'job-evidence)
       (ende-chat-config--error "job-evidence tool cannot be configured: %s" name))
     name))
+
+(defun ende-chat-config--mcp-transport (spec)
+  "Validate catalog transport SPEC without starting it or echoing its values."
+  (pcase spec
+    (`(stdio ,program . ,args)
+     (unless (and (proper-list-p args) (cl-every #'stringp (cons program args))
+                  (file-name-absolute-p program) (not (file-remote-p program))
+                  (not (string-prefix-p "~" program))
+                  (not (cl-some (lambda (arg) (string-match-p "\0" arg)) (cons program args))))
+       (error "Invalid MCP stdio transport"))
+     spec)
+    (`(http ,(and (pred stringp) url))
+     (list 'http (ende-curl--validated-url (list :url url))))
+    (_ (error "Invalid MCP transport"))))
+
+(defun ende-chat-config-mcp-catalog ()
+  "Read trusted server definitions as (NAME TRANSPORT BINDING) entries.
+BINDING identifies the transport without copying launch data into a policy."
+  (let ((file (default-value 'ende-mcp-catalog-file)))
+    (unless (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file)))
+      (error "The MCP catalog must be an absolute local file"))
+    (let ((attrs (file-attributes file 'integer)))
+      (unless (and attrs (not (file-attribute-type attrs)) (file-regular-p file)
+                   (equal (file-attribute-user-id attrs) (user-uid))
+                   (zerop (logand (file-modes file) #o022)))
+        (error "Expected a user-owned regular MCP catalog, not writable by group or others")))
+    ;; Never interpolate parser errors: malformed entries can contain credentials.
+    (condition-case nil
+        (let ((ende-chat-config--import-bytes-left (* 256 1024)) entries)
+          (dolist (source (ende-chat-config--read-config-file file))
+            (pcase (ende-chat-config--form-value source)
+              (`(mcp-server ,name ,spec)
+               (unless (and name (not (eq name t)) (ende-chat-config--name name "MCP server")
+                            (not (assq name entries)))
+                 (error "Invalid MCP server name"))
+               (let ((transport (ende-chat-config--mcp-transport spec)))
+                 (push (list name transport
+                             (secure-hash 'sha256 (json-serialize
+                                                   (vconcat (list (symbol-name (car transport))) (cdr transport)))))
+                       entries)))
+              (_ (error "Not an MCP server definition"))))
+          (nreverse entries))
+      (error (error "Invalid MCP catalog; check its server definitions")))))
+
+(defun ende-chat-config--mcp-alias (server remote)
+  "Return a stable provider-safe name for SERVER's REMOTE tool."
+  (let* ((case-fold-search nil)
+         (component (rx string-start (+ (any "a-zA-Z0-9-")) (* "_" (+ (any "a-zA-Z0-9-"))) string-end))
+         (server (symbol-name server))
+         (label (concat server "__" remote)))
+    (intern
+     (if (and (<= (length label) 59) (string-match-p component server) (string-match-p component remote))
+         (concat "mcp__" label)
+       (concat "mcpx_" (replace-regexp-in-string "[^A-Za-z0-9_-]" "_" (substring label 0 (min 34 (length label))))
+               "_" (substring (secure-hash 'sha256 (concat server "\0" remote)) 0 24))))))
+
+(defun ende-chat-config--mcp-grants (selector)
+  "Resolve (mcp SERVER TOOL...) SELECTOR to named grants without discovery."
+  (unless (and (proper-list-p selector) (eq (car-safe selector) 'mcp) (cddr selector)
+               (cl-every (lambda (tool) (and (stringp tool) (<= 1 (length tool) 256)
+                                            (not (string-match-p "[[:cntrl:]]" tool))))
+                         (cddr selector)))
+    (ende-chat-config--error "expected (mcp SERVER \"tool\" ...)"))
+  (let* ((server (ende-chat-config--name (cadr selector) "MCP server"))
+         (cache ende-chat-config--mcp-catalog-cache)
+         (catalog (if (and cache (car cache)) (cdr cache)
+                    (let ((entries (ende-chat-config-mcp-catalog)))
+                      (when cache (setcar cache t) (setcdr cache entries)) entries)))
+         (entry (assq server catalog)))
+    (unless entry (ende-chat-config--error "unknown MCP server: %s" server))
+    (cl-loop for remote in (cddr selector) for name = (ende-chat-config--mcp-alias server remote)
+             when (ende-tool--find name) do (ende-chat-config--error "MCP name conflicts with registered tool: %s" name)
+             collect (list name server remote (nth 2 entry)))))
 
 (defun ende-chat-config--provider-name (value)
   "Validate and return configured provider VALUE."
@@ -807,37 +893,39 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
     ('group (ende-chat-config--define-group form configuration))
     ('resource (ende-chat-config--define-resource form configuration))
     ('tools
-     (unless (and (>= (length form) 2)
-                  (cl-every #'symbolp (cdr form)))
-       (ende-chat-config--error "tools expects one or more tool or group names"))
-     (dolist (name (cdr form))
-       (ende-chat-config--target-tools name configuration))
-     (let ((selected (ende-chat-config--resolve-tools
-                      (cdr form) configuration)))
+     (unless (cdr form) (ende-chat-config--error "tools expects one or more selectors"))
+     (let* ((names (cl-remove-if #'consp (cdr form)))
+            (selected (ende-chat-config--resolve-tools names configuration)))
+       (dolist (selector (cl-remove-if-not #'consp (cdr form)))
+         (dolist (grant (ende-chat-config--mcp-grants selector))
+           (when-let* ((existing (assq (car grant) (plist-get configuration :mcp-tools))))
+             (unless (equal existing grant) (ende-chat-config--error "conflicting MCP tool name: %s" (car grant))))
+           (cl-pushnew grant (plist-get configuration :mcp-tools) :test #'equal)))
        (setq configuration
              (plist-put configuration :active-targets
                         (delete-dups
                          (append (plist-get configuration :active-targets)
-                                 (cdr form)))))
+                                 names))))
        (setq configuration
              (plist-put configuration :excluded-tools
                         (cl-set-difference
                          (plist-get configuration :excluded-tools) selected)))
        configuration))
     ('clear-tools
-     (unless (cl-every (lambda (name)
-                         (and (symbolp name) (not (keywordp name))))
-                       (cdr form))
-       (ende-chat-config--error "clear-tools expects tool names"))
      (if (null (cdr form))
          (progn
            ;; Mandatory tools are added during normalization, not inherited here.
+           (setf (plist-get configuration :mcp-tools) nil)
            (setq configuration
                  (plist-put configuration :active-targets nil))
            (setq configuration
                  (plist-put configuration :excluded-tools nil))
            configuration)
-       (let ((tools (mapcar #'ende-chat-config--tool-name (cdr form))))
+       (let ((tools (mapcar #'ende-chat-config--tool-name (cl-remove-if #'consp (cdr form)))))
+         (dolist (selector (cl-remove-if-not #'consp (cdr form)))
+           (dolist (grant (ende-chat-config--mcp-grants selector))
+             (setf (plist-get configuration :mcp-tools)
+                   (assq-delete-all (car grant) (plist-get configuration :mcp-tools)))))
          (setq configuration
                (plist-put configuration :excluded-tools
                           (delete-dups
@@ -920,7 +1008,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
   "Return fresh resolver state, including activation and grant provenance."
   (list :root nil :skills nil :podman-image nil :groups nil :resources nil
         :provider nil :model nil
-        :active-targets nil :excluded-tools nil
+        :active-targets nil :excluded-tools nil :mcp-tools nil
         :host-command-policy nil
         :grants nil :revoked-resources nil))
 
@@ -942,6 +1030,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :podman-image (plist-get configuration :podman-image)
           :groups (plist-get configuration :groups)
           :resources (plist-get configuration :resources)
+          :mcp-tools (plist-get configuration :mcp-tools)
           :active-tools (append active-tools (cl-remove-if-not #'ende-tool--find '(list_evidence read_evidence)))
           :host-command-policy
           (or configured-policy
@@ -1084,8 +1173,9 @@ With INFERENCE, include explicit provider and effort settings in model choices."
 (defun ende-chat-config--capability-policy (policy &optional fenced)
   "Return available capabilities for POLICY, including history only if FENCED."
   (let ((tools (ende-chat-config--capability-set
-                (if fenced (plist-get policy :active-tools)
-                  (cl-remove-if (lambda (name) (memq name ende-tools-history-names)) (plist-get policy :active-tools)))))
+                (append (mapcar #'car (plist-get policy :mcp-tools))
+                        (if fenced (plist-get policy :active-tools)
+                          (cl-remove-if (lambda (name) (memq name ende-tools-history-names)) (plist-get policy :active-tools))))))
         (commands (plist-get policy :host-command-policy))
         groups referenced)
     (dolist (tool tools)
@@ -1218,7 +1308,8 @@ PARENT-TABLE supplies ancestry.  Optionally reuse TREE's BLOCKS-BY-NODE index."
 (defun ende-chat-config-resolve-environment (tree parent-table headline &optional blocks-by-node)
   "Resolve policy and visible agents for HEADLINE in TREE using PARENT-TABLE.
 Optionally reuse TREE's BLOCKS-BY-NODE index."
-  (let* ((scopes (ende-chat-config--resolve-scopes tree parent-table headline blocks-by-node))
+  (let* ((ende-chat-config--mcp-catalog-cache (list nil))
+         (scopes (ende-chat-config--resolve-scopes tree parent-table headline blocks-by-node))
          (configuration (car scopes))
          (definitions (cdr scopes))
          (registry (ende-chat-config--agent-registry definitions configuration))
@@ -1235,8 +1326,9 @@ without config blocks or after `clear-tools'; resource grants cannot disable
 them.  Definitions need not be used.  An explicit root is required only when
 an active tool needs a project.  Invalid forms or
 active tools without required resources or roots signal errors before dispatch."
-  (ende-chat-config--finalize-policy
-   (car (ende-chat-config--resolve-scopes tree parent-table headline))))
+  (let ((ende-chat-config--mcp-catalog-cache (list nil)))
+    (ende-chat-config--finalize-policy
+     (car (ende-chat-config--resolve-scopes tree parent-table headline)))))
 
 (provide 'ende-chat-config)
 
