@@ -52,6 +52,9 @@
 (defconst ende-evidence--max-read 4096)
 (defconst ende-evidence--max-streams 8)
 
+(defvar ende-evidence--call-entry nil
+  "Host-prepared transcript call currently entering tool dispatch.")
+
 (defun ende-evidence--id (job index)
   "Return the public ID for JOB's one-based item INDEX."
   (format "e%d.%d" (ende-job-id job) index))
@@ -89,20 +92,20 @@ Return only a frozen header and its restricted stream reader, or nil."
       (concat "streams=" (mapconcat (lambda (s) (concat (car s) (when (caddr s) "(clipped)"))) streams ","))
     (when (caddr (car streams)) "clipped")))
 
-(defun ende-evidence--insert (job index streams name detail completed)
-  "Retain detached STREAMS with NAME and DETAIL at COMPLETED in JOB's INDEX."
-  (let* ((id (ende-evidence--next-id job index))
-         (cell (list (ende-evidence--item :id id :tool (or name "capture") :elapsed (ende-evidence--offset job completed)
-                                          :description (or detail "") :streams streams))))
+(defun ende-evidence--insert (job index item)
+  "Append ITEM to JOB's INDEX, allocating a local ID for private observations."
+  (unless (ende-evidence-item-id item) (setf (ende-evidence-item-id item) (ende-evidence--next-id job index)))
+  (let ((cell (list item)))
     (if-let* ((last (ende-evidence--index-last index))) (setcdr last cell)
       (setf (ende-evidence--index-items index) cell))
     (setf (ende-evidence--index-last index) cell)
     (cl-incf (ende-evidence--index-count index))
-    id))
+    (ende-evidence-item-id item)))
 
 (defun ende-evidence--substantive-p (name)
   "Whether a text result from NAME can be an observation."
-  (not (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"))))
+  (not (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"
+                      "list_history" "search_history" "read_history"))))
 
 (defun ende-evidence-observer (entry arguments)
   "Return an observer for call ENTRY using only selected fields of ARGUMENTS."
@@ -110,11 +113,36 @@ Return only a frozen header and its restricted stream reader, or nil."
     (when (ende-evidence--substantive-p name)
       (let ((invocation (ende-observation-invocation name arguments)))
         (lambda (result)
-          (let ((value (plist-get result :result)))
+          ;; Only a host capture writer can mark an entry as a receipt.
+          (unless (plist-get (ende-transcript-entry-data entry) :observation)
             (setf (plist-get (ende-transcript-entry-data entry) :observation)
-                  (if (and (listp value) (plist-get value :evidence)) 'receipt
-                    (list :time (float-time) :invocation invocation
-                          :description (when (plist-get result :ok) (ende-observation-description name invocation value)))))))))))
+                  (list :time (float-time) :invocation invocation
+                        :description (when (plist-get result :ok)
+                                       (ende-observation-description name invocation (plist-get result :result)))))))))))
+
+(defun ende-evidence--detail (note status)
+  "Return the observed description of a result with NOTE and STATUS."
+  (if (eq status 'failed) (string-join (delq nil (list (plist-get note :invocation) "failed")) "; ")
+    (or (plist-get note :description) "")))
+
+(defun ende-evidence-result-snapshot (job call content status note)
+  "Freeze chat JOB's completed CALL and NOTE for the result transaction."
+  (when (and (stringp content) (not (eq note 'receipt)) (ende-evidence--substantive-p (plist-get call :name)))
+    (let ((time (or (plist-get note :time) (float-time))))
+      (append (list :completed time :elapsed (ende-evidence--offset job time) :description (ende-evidence--detail note status))
+              (when (and (not (eq status 'failed)) (plist-get note :capture)) (list :capture (plist-get note :capture)))))))
+
+(defun ende-evidence--entry-item (job entry)
+  "Return JOB's completed text observation for ENTRY, if any."
+  (let* ((data (ende-transcript-entry-data entry)) (note (plist-get data :observation))
+         (call (plist-get data :call)) (name (plist-get call :name)) (status (ende-transcript-entry-status entry)))
+    (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result)
+               (memq status '(succeeded failed returned)) (ende-evidence--substantive-p name) (not (eq note 'receipt)))
+      (if-let* ((file (and (eq (ende-job-type job) 'chat) (plist-get call :store-file))))
+          (ende-evidence-stored-item (plist-get call :execution-id) (plist-get (ende-job-instruction job) :request-id) name file)
+        (let ((time (or (plist-get note :time) (float-time (date-to-time (plist-get data :completed-at))))))
+          (ende-evidence--item :tool (ende-observation-field name) :completed time :elapsed (ende-evidence--offset job time)
+                               :description (ende-evidence--detail note status) :streams (list (list "result" (ende-transcript-entry-text entry)))))))))
 
 (defun ende-evidence--owned-index (job)
   "Return JOB's index, adding only newly completed transcript text results."
@@ -126,34 +154,19 @@ Return only a frozen header and its restricted stream reader, or nil."
          (rest (if tail (cdr tail)
                  (when-let* ((transcript (ende-job-transcript job))) (ende-transcript-entries transcript)))) pending)
     (while rest
-      (let* ((entry (car rest)) (data (ende-transcript-entry-data entry)) (note (plist-get data :observation))
-             (name (plist-get (plist-get data :call) :name)))
-        (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result)
-                   (memq (ende-transcript-entry-status entry) '(succeeded failed returned))
-                   (ende-evidence--substantive-p name) (not (eq note 'receipt)))
-          (push (list (or (plist-get note :time) (float-time (date-to-time (plist-get data :completed-at))))
-                      (ende-observation-field name)
-                      (if (eq (ende-transcript-entry-status entry) 'failed)
-                          (string-join (delq nil (list (plist-get note :invocation) "failed")) "; ")
-                        (plist-get note :description))
-                      (ende-transcript-entry-text entry)) pending))
-        (setf (ende-evidence--index-tail index) rest)
-        (setq rest (cdr rest))))
+      (when-let* ((item (ende-evidence--entry-item job (car rest)))) (push item pending))
+      (setf (ende-evidence--index-tail index) rest)
+      (setq rest (cdr rest)))
     ;; A spawn batch publishes results together in request order, not finish order.
-    (pcase-dolist (`(,time ,name ,detail ,text) (cl-stable-sort (nreverse pending) #'< :key #'car))
-      (ende-evidence--insert job index (list (list "result" text)) name detail time))
+    (dolist (item (cl-stable-sort (nreverse pending) #'< :key #'ende-evidence-item-completed))
+      (ende-evidence--insert job index item))
     index))
 
-(defun ende-evidence-register (job streams &optional label detail)
-  "Freeze STREAMS owned by JOB and return a short, delegable item ID.
-Each stream is (NAME TEXT [CLIPPED]); TEXT is precisely the retained text,
-including any trailing newline.  CLIPPED is t when the producer omitted
-source text.  Lengths and read positions count characters, not bytes.
-LABEL and DETAIL are optional display text, not grants of access."
-  (unless (and (proper-list-p streams) (<= 1 (length streams) ende-evidence--max-streams)
-               (or (null label) (stringp label)) (or (null detail) (stringp detail)))
-    (error "Expected one to eight evidence streams and optional text labels"))
-  (let ((completed (float-time)) names frozen)
+(defun ende-evidence--freeze-streams (streams)
+  "Validate and detach the exact named text STREAMS of one capture."
+  (unless (and (proper-list-p streams) (<= 1 (length streams) ende-evidence--max-streams))
+    (error "Expected one to eight evidence streams"))
+  (let (names frozen)
     (dolist (stream streams)
       (pcase-let ((`(,name ,text . ,flags) stream))
         (unless (and (proper-list-p stream) (<= 2 (length stream) 3)
@@ -162,8 +175,19 @@ LABEL and DETAIL are optional display text, not grants of access."
           (error "Expected distinct named text streams with optional clipped flags"))
         (push name names)
         (push (list (substring-no-properties name) (substring-no-properties text) (car flags)) frozen)))
-    (copy-sequence (ende-evidence--insert job (ende-evidence--owned-index job) (nreverse frozen)
-                                          (ende-observation-field label) (ende-observation-field detail 512) completed))))
+    (nreverse frozen)))
+
+(defun ende-evidence-register (job streams &optional label detail)
+  "Freeze private STREAMS owned by JOB and return a delegable item ID.
+Each stream is (NAME TEXT [CLIPPED]); TEXT is precisely the retained text,
+including any trailing newline.  CLIPPED is t when the producer omitted
+source text.  Lengths and read positions count characters, not bytes.
+LABEL and DETAIL are optional display text, not grants of access."
+  (unless (and (or (null label) (stringp label)) (or (null detail) (stringp detail))) (error "Expected text labels"))
+  (let* ((time (float-time))
+         (item (ende-evidence--item :tool (or (ende-observation-field label) "capture") :completed time :elapsed (ende-evidence--offset job time)
+                                    :description (or (ende-observation-field detail 512) "") :streams (ende-evidence--freeze-streams streams))))
+    (copy-sequence (ende-evidence--insert job (ende-evidence--owned-index job) item))))
 
 (defun ende-evidence-owned-items (job)
   "Return JOB's authorized owned catalog in observation order, oldest first.
@@ -220,6 +244,9 @@ Spawned agents may capture only when their policy permits delegation.
 The writer accepts streams, receipt metadata and an optional observed window."
   (let* ((job (ende-evidence--caller))
          (generation (or (ende-job-execution-generation job) 0))
+         (entry ende-evidence--call-entry) (call (and entry (plist-get (ende-transcript-entry-data entry) :call)))
+         (stored-id (and (eq (ende-job-type job) 'chat) (plist-get call :store-file)
+                         (ende-evidence--stored-id (plist-get call :execution-id))))
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
          (invocation (ende-observation-invocation name arguments)) (label (ende-observation-field label)))
@@ -231,10 +258,17 @@ The writer accepts streams, receipt metadata and an optional observed window."
         (error "Evidence capture no longer belongs to a current job execution"))
       (cl-flet ((receipt (id) (cons :evidence (cons (ende-evidence--summary id label streams) metadata))))
         (when (and limit (> (ende-tools--browse-response-bytes
-                             tool (receipt (ende-evidence--next-id job (ende-evidence--owned-index job)))) limit))
+                             tool (receipt (or stored-id (ende-evidence--next-id job (ende-evidence--owned-index job))))) limit))
           (error "Browse byte limit too small for an evidence receipt"))
-        (let ((detail (ende-observation-description name invocation (or window metadata))))
-          (receipt (ende-evidence-register job streams name (string-join (delq nil (list detail (unless (equal label name) label))) "; "))))))))
+        (let* ((detail (ende-observation-description name invocation (or window metadata)))
+               (description (string-join (delq nil (list detail (unless (equal label name) label))) "; "))
+               (id (or stored-id (ende-evidence-register job streams name description))))
+          (when entry
+            (setf (plist-get (ende-transcript-entry-data entry) :observation)
+                  (if stored-id (list :time (float-time) :invocation invocation :description (ende-observation-field description 512)
+                                      :capture (ende-evidence--freeze-streams streams))
+                    'receipt)))
+          (receipt id))))))
 
 (defun ende-evidence--header (item index)
   "Return the public header for ITEM at INDEX, with no body text."
@@ -272,7 +306,7 @@ RESUME is the position following the scanned portion, or nil if exhausted."
       text)))
 
 (defun ende-evidence--search (item name body query start budget)
-  "Find literal QUERY in ITEM's BODY named NAME from START, testing at most BUDGET starts.
+  "Find literal QUERY in ITEM's BODY named NAME from START within BUDGET starts.
 Return (HIT NEXT SPAN): the first matching offset, the continuation on a
 bounded miss, and the number of candidate starts in the window."
   (let ((size (ende-evidence--size body)))
