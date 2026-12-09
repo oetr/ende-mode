@@ -332,15 +332,16 @@
                                  (should-error (register '(:mutates-local :write))))))
         (should (eq (ende-tool--find 'custom) valid))))))
 
+(defun ende-test--public-tool-function (definitions name)
+  "Return the JSON-decoded public function named NAME in DEFINITIONS."
+  (cl-loop for definition in definitions
+           for function = (alist-get :function definition)
+           when (equal (alist-get :name function) name)
+           return (ende-protocol-json-read-string (json-encode function))))
+
 (defun ende-test--public-tool-schema (definitions name)
   "Return the public generated schema for tool NAME from DEFINITIONS."
-  (let* ((definition
-          (cl-find-if
-           (lambda (candidate)
-             (equal (alist-get :name (alist-get :function candidate)) name))
-           definitions))
-         (parameters (alist-get :parameters (alist-get :function definition))))
-    (ende-protocol-json-read-string (json-encode parameters))))
+  (gethash "parameters" (ende-test--public-tool-function definitions name)))
 
 (ert-deftest ende-test/responses-tool-schemas-preserve-choices ()
   (let* ((ordinary (ende-tool-definitions))
@@ -449,249 +450,152 @@
            (equal (cdr (assq 'state attributes)) "Z"))))
    :timeout 8.0 :description (format "host process %s stopped" pid)))
 
-(ert-deftest ende-test/project-tools-expose-json-definitions ()
-  (let ((definitions (ende-tool-definitions)))
-    (let ((names (mapcar (lambda (definition)
-                           (alist-get :name (alist-get :function definition)))
-                         definitions)))
-      (should (= (length names) (length (delete-dups (copy-sequence names)))))
-      (should-not (member "run_command" names))
-      (should (member "run_sandbox_command" names))
-      (should-not (ende-tool--find "run_command"))
-      (dolist (required '("about_thinking" "project_info" "list_project_files" "file_info"
-                          "read_file" "list_project_buffers" "read_buffer"
-                          "search_project" "edit_file" "create_file"
-                          "delete_file" "apply_patch" "web_fetch"
-                          "run_sandbox_command" "run_host_command"
-                          "copy_from_sandbox"))
-        (should (member required names))))
-    (dolist (definition definitions)
-      (let* ((function (alist-get :function definition))
-             (schema
-              (ende-protocol-json-read-string
-               (json-encode (alist-get :parameters function)))))
-        (should (hash-table-p (gethash "properties" schema)))
-        (should (eq (gethash "additionalProperties" schema) :false))))
-    (let* ((schema (ende-test--public-tool-schema definitions "search_project"))
-           (properties (gethash "properties" schema)))
-      (should-not (gethash "required" schema))
-      (should (= (gethash "minLength" (gethash "query" properties)) 1))
-      (should (= (gethash "minLength" (gethash "glob" properties)) 1))
-      (should (= (gethash "minimum" (gethash "context_before" properties)) 0))
-      (should (= (gethash "minimum" (gethash "context_after" properties)) 0))
-      (should (string-match-p "Defaults to 0"
-                              (gethash "description"
-                                       (gethash "context_before" properties))))
-      (should (string-match-p "Defaults to 30"
-                              (gethash "description"
-                                       (gethash "max_results" properties))))
-      (should (= ende-tools-max-search-context-lines 20))
-      (should (= ende-tools-max-browse-output-bytes 16384))
-      (should (= (gethash "minItems" (gethash "patterns" properties)) 1))
-      (should (string-match-p "literal"
-                              (gethash "description" (gethash "query" properties))))
-      (should (string-match-p "literal"
-                              (gethash "description" (gethash "patterns" properties))))
-      (should (string-match-p "Emacs"
-                              (gethash "description" (gethash "regexp" properties)))))
-    (dolist (case `(("list_project_files" "max_results"
-                     ,ende-tools-max-listed-files)
-                    ("read_file" "line_count" ,ende-tools-max-read-lines)
-                    ("read_buffer" "line_count" ,ende-tools-max-read-lines)
-                    ("search_project" "context_before"
-                     ,ende-tools-max-search-context-lines)
-                    ("search_project" "context_after"
-                     ,ende-tools-max-search-context-lines)
-                    ("search_project" "max_results"
-                     ,ende-tools-max-search-results)))
-      (let* ((schema (ende-test--public-tool-schema definitions (nth 0 case)))
-             (property (gethash (nth 1 case) (gethash "properties" schema))))
-        (should (= (gethash "maximum" property) (nth 2 case)))))
-    (should-not (ende-tool-read-only (ende-tool--find "edit_file")))
-    (should-not (ende-tool-read-only (ende-tool--find "create_file")))
-    (should-not (ende-tool-read-only (ende-tool--find "copy_from_sandbox")))
-    (should (ende-tool-async (ende-tool--find "run_sandbox_command")))
-    (should (eq (ende-tool-resource-kind
-                 (ende-tool--find "run_sandbox_command"))
-                'file))
-    (should-not (ende-tool-requires-resources
-                 (ende-tool--find "run_sandbox_command")))
-    (should (ende-tool-async (ende-tool--find "run_host_command")))
-    (should-not (ende-tool-requires-resources
-                 (ende-tool--find "run_host_command")))
-    (should (eq (ende-tool-resource-kind
-                 (ende-tool--find "run_host_command"))
-                'none))
-    (let* ((descriptions
-            (mapcar (lambda (definition)
-                      (cons (alist-get :name (alist-get :function definition))
-                            (alist-get :description
-                                       (alist-get :function definition))))
-                    definitions))
-           (run-description (cdr (assoc "run_sandbox_command" descriptions)))
-           (host-description (cdr (assoc "run_host_command" descriptions))))
-      (dolist (phrase '("private development workspace"
-                        "normal tool" "builds" "tests" "linters"
-                        "repository inspection" "temporary diagnostics"
-                        "dedicated project mutation tools"))
-        (should (string-match-p (regexp-quote phrase) run-description)))
-      (dolist (phrase '("directly on the host" "bypassing the"
-                        "private development workspace"
-                        "only when host execution is specifically required"
-                        "edit_file" "create_file" "delete_file" "apply_patch"
-                        "program is only the executable" "args excludes the executable"
-                        "literal arguments" "no implicit shell"
-                        "latest capability snapshot" "Examples are not permissions"))
-        (should (string-match-p (regexp-quote phrase) host-description))))
-    (let* ((schema (ende-test--public-tool-schema definitions "file_info"))
-           (path (gethash "path" (gethash "properties" schema)))
-           (read-file (ende-test--public-tool-schema definitions "read_file"))
-           (read-path (gethash "path" (gethash "properties" read-file)))
-           (read-buffer (ende-test--public-tool-schema definitions "read_buffer"))
-           (buffer-id (gethash "buffer_id" (gethash "properties" read-buffer)))
-           (list-files (ende-test--public-tool-schema definitions "list_project_files"))
-           (list-glob (gethash "glob" (gethash "properties" list-files))))
-      (should (= (gethash "minLength" path) 1))
-      (should (= (gethash "minLength" read-path) 1))
-      (should (= (gethash "minLength" buffer-id) 1))
-      (should (gethash "destination" (gethash "properties" read-buffer)))
-      (should-not (gethash "destination" (gethash "properties" read-file)))
-      (should (= (gethash "minLength" list-glob) 1)))
-    (let* ((fetch (ende-test--public-tool-schema definitions "web_fetch"))
-           (max-chars (gethash "max_chars" (gethash "properties" fetch)))
-           (patch (ende-test--public-tool-schema definitions "apply_patch"))
-           (patch-property (gethash "patch" (gethash "properties" patch)))
-           (patch-description (gethash "description" patch-property)))
-      (should (= (gethash "maximum" max-chars)
-                 ende-web-fetch-max-output-chars))
-      (should (= (gethash "maxLength" patch-property) ende-patch-max-chars))
-      (dolist (marker '("*** Begin Patch" "*** Add File" "*** Update File"
-                        "*** Delete File" "@@" "*** End Patch"))
-        (should (string-match-p (regexp-quote marker) patch-description)))
-      (should (string-match-p "exact update context" patch-description)))
-    (let* ((run (ende-test--public-tool-schema definitions "run_sandbox_command"))
-           (run-cwd (gethash "description"
-                             (gethash "cwd" (gethash "properties" run))))
-           (host (ende-test--public-tool-schema definitions "run_host_command"))
-           (host-cwd (gethash "description"
-                              (gethash "cwd" (gethash "properties" host))))
-           (copy (ende-test--public-tool-schema definitions "copy_from_sandbox"))
-           (copy-properties (gethash "properties" copy))
-           (create (ende-test--public-tool-schema definitions "create_file"))
-           (create-description (gethash "description"
-                                        (gethash "path" (gethash "properties" create)))))
-      (dolist (phrase '("workspace-relative" "private workspace" "optional" "defaults to"))
-        (should (string-match-p (regexp-quote phrase) run-cwd)))
-      (dolist (phrase '("local working directory" "relative values" "project root"
-                        "absolute local directories" "optional" "default"))
-        (should (string-match-p (regexp-quote phrase) host-cwd)))
-      (dolist (phrase '("workspace-relative" "existing regular file"))
-        (should (string-match-p (regexp-quote phrase)
-                                (gethash "description" (gethash "source" copy-properties)))))
-      (dolist (phrase '("independently authorized" "project-relative" "creates a missing file"
-                        "replaces an existing regular file"))
-        (should (string-match-p (regexp-quote phrase)
-                                (gethash "description" (gethash "destination" copy-properties)))))
-      (should (string-match-p "parent directory must already exist" create-description)))
+(defun ende-test--schema-property (schema name)
+  "Return the property named NAME from JSON-decoded SCHEMA."
+  (gethash name (gethash "properties" schema)))
+
+(defun ende-test--description-mentions (object &rest phrases)
+  "Check each literal in PHRASES against JSON OBJECT's public description."
+  (let ((description (gethash "description" object)))
+    (dolist (phrase phrases)
+      (should (string-match-p (regexp-quote phrase) description)))))
+
+(ert-deftest ende-test/project-tool-definitions-are-unique-and-closed ()
+  (let* ((definitions (ende-tool-definitions))
+         (names (ende-test--tool-definition-names definitions))
+         (wire (json-encode definitions)))
+    (should (= (length names) (length (delete-dups (copy-sequence names)))))
+    (dolist (required '("about_thinking" "project_info" "list_project_files" "file_info"
+                        "read_file" "list_project_buffers" "read_buffer" "search_project"
+                        "edit_file" "create_file" "delete_file" "apply_patch" "web_fetch"
+                        "run_sandbox_command" "run_host_command" "copy_from_sandbox"))
+      (should (member required names)))
+    (should-not (member "run_command" names))
+    (should-not (ende-tool--find "run_command"))
     (should-not (ende-tool--find "edit_source"))
     (should-not (plist-get (ende-tool-call "edit_source" nil) :ok))
-    (should (string-match-p "edit_file" (json-encode definitions)))
-    (should-not (string-match-p "edit_source" (json-encode definitions)))
-    (let* ((definition
-            (cl-find-if
-             (lambda (candidate)
-               (equal (alist-get :name (alist-get :function candidate))
-                      "edit_file"))
-             definitions))
-           (schema (ende-protocol-json-read-string
-                    (json-encode
-                     (alist-get :parameters (alist-get :function definition)))))
-           (properties (gethash "properties" schema))
-           (item (gethash "items" (gethash "edits" properties)))
-           (item-properties (gethash "properties" item))
-           (edits-description
-            (gethash "description" (gethash "edits" properties))))
-      (should (string-match-p "disk contents" (gethash "description" schema)))
-      (should (string-match-p "visiting buffer" (gethash "description" schema)))
-      (should (string-match-p "same original file" edits-description))
-      (should (string-match-p "not sequentially" edits-description))
-      (should (string-match-p "not overlap" edits-description))
-      (should (string-match-p "original file contents"
-                              (gethash "description"
-                                       (gethash "anchor" item-properties))))
-      (should (string-match-p "one location"
-                              (gethash "description"
-                                       (gethash "anchor" item-properties))))
-      (should (string-match-p "before or after"
-                              (gethash "description"
-                                       (gethash "position" item-properties))))
-      (should (string-match-p "replace"
-                              (gethash "description"
-                                       (gethash "position" item-properties))))
-      (should (string-match-p "particular repeated anchor"
-                              (gethash "description"
-                                       (gethash "occurrence" item-properties))))
-      (should (string-match-p "every matching occurrence"
-                              (gethash "description"
-                                       (gethash "all" item-properties))))
-      (should (equal (append (gethash "required" schema) nil)
-                     '("path" "edits")))
-      (should (eq (gethash "additionalProperties" schema) :false))
-      (should-not (gethash "buffer_id" properties))
-      (should-not (gethash "base_digest" properties))
-      (should (= (gethash "minItems" (gethash "edits" properties)) 1))
-      (should (= (gethash "maxItems" (gethash "edits" properties))
-                 ende-tools-max-edits))
-      (should (equal (append (gethash "required" item) nil)
-                     '("anchor" "position" "text")))
-      (should (eq (gethash "additionalProperties" item) :false))
-      (should (equal (append (gethash "enum" (gethash "position"
-                                                      item-properties))
-                             nil)
-                     '("before" "after" "replace")))
-      (should (= (gethash "minLength" (gethash "anchor" item-properties)) 1))
-      (should-not (gethash "minLength" (gethash "text" item-properties)))
-      (should (= (gethash "minimum" (gethash "occurrence" item-properties))
-                 1))
-      (should (eq (gethash "const" (gethash "all" item-properties)) t))
-      (should (equal (append (gethash "required" (gethash "not" item)) nil)
-                     '("occurrence" "all"))))
-    (let* ((definition
-            (cl-find-if
-             (lambda (candidate)
-               (equal (alist-get :name (alist-get :function candidate))
-                      "run_sandbox_command"))
-             definitions))
-           (schema (ende-protocol-json-read-string
-                    (json-encode
-                     (alist-get :parameters (alist-get :function definition)))))
-           (properties (gethash "properties" schema)))
-      (should (equal (append (gethash "required" schema) nil)
-                     '("command")))
-      (should (equal (sort (let (keys)
-                             (maphash (lambda (key _value) (push key keys))
-                                      properties)
-                             keys)
-                           #'string<)
-                     '("command" "cwd" "destination" "timeout")))
-      (should (eq (gethash "additionalProperties" schema) :false)))
-    (let* ((definition
-            (cl-find-if
-             (lambda (candidate)
-               (equal (alist-get :name (alist-get :function candidate))
-                      "create_file"))
-             definitions))
-           (schema (ende-protocol-json-read-string
-                    (json-encode
-                     (alist-get :parameters (alist-get :function definition)))))
-           (properties (gethash "properties" schema)))
-      (should (equal (append (gethash "required" schema) nil)
-                     '("path" "content")))
-      (should (eq (gethash "additionalProperties" schema) :false))
-      (should (= (gethash "minLength" (gethash "path" properties)) 1))
-      (should (equal (gethash "type" (gethash "content" properties))
-                     "string"))
-      (should-not (gethash "minLength" (gethash "content" properties))))))
+    (should (string-match-p "edit_file" wire))
+    (should-not (string-match-p "edit_source" wire))
+    (dolist (name names)
+      (ert-info (name)
+        (let ((schema (ende-test--public-tool-schema definitions name)))
+          (should (hash-table-p (gethash "properties" schema)))
+          (should (eq (gethash "additionalProperties" schema) :false)))))))
+
+(ert-deftest ende-test/project-tool-definitions-advertise-browse-constraints ()
+  (let* ((definitions (ende-tool-definitions))
+         (search (ende-test--public-tool-schema definitions "search_project"))
+         (file (ende-test--public-tool-schema definitions "read_file"))
+         (buffer (ende-test--public-tool-schema definitions "read_buffer")))
+    (should (= ende-tools-max-search-context-lines 20))
+    (should (= ende-tools-max-browse-output-bytes 16384))
+    (pcase-dolist (`(,tool ,field ,bound ,expected)
+                   `(("file_info" "path" "minLength" 1)
+                     ("list_project_files" "glob" "minLength" 1)
+                     ("list_project_files" "max_results" "maximum" ,ende-tools-max-listed-files)
+                     ("read_file" "path" "minLength" 1)
+                     ("read_file" "line_count" "maximum" ,ende-tools-max-read-lines)
+                     ("read_buffer" "buffer_id" "minLength" 1)
+                     ("read_buffer" "line_count" "maximum" ,ende-tools-max-read-lines)
+                     ("search_project" "query" "minLength" 1)
+                     ("search_project" "glob" "minLength" 1)
+                     ("search_project" "patterns" "minItems" 1)
+                     ("search_project" "context_before" "minimum" 0)
+                     ("search_project" "context_after" "minimum" 0)
+                     ("search_project" "context_before" "maximum" ,ende-tools-max-search-context-lines)
+                     ("search_project" "context_after" "maximum" ,ende-tools-max-search-context-lines)
+                     ("search_project" "max_results" "maximum" ,ende-tools-max-search-results)
+                     ("web_fetch" "max_chars" "maximum" ,ende-web-fetch-max-output-chars)))
+      (ert-info ((format "%s.%s %s" tool field bound))
+        (let ((schema (ende-test--public-tool-schema definitions tool)))
+          (should (= (gethash bound (ende-test--schema-property schema field)) expected)))))
+    (should-not (gethash "required" search))
+    (pcase-dolist (`(,field ,phrase) '(("query" "literal") ("patterns" "literal") ("regexp" "Emacs")
+                                      ("context_before" "Defaults to 0") ("max_results" "Defaults to 30")))
+      (ert-info (field)
+        (ende-test--description-mentions (ende-test--schema-property search field) phrase)))
+    (should (ende-test--schema-property buffer "destination"))
+    (should-not (ende-test--schema-property file "destination"))))
+
+(ert-deftest ende-test/project-tool-definitions-describe-anchor-edits ()
+  (let* ((schema (ende-test--public-tool-schema (ende-tool-definitions) "edit_file"))
+         (edits (ende-test--schema-property schema "edits"))
+         (item (gethash "items" edits))
+         (anchor (ende-test--schema-property item "anchor"))
+         (position (ende-test--schema-property item "position"))
+         (occurrence (ende-test--schema-property item "occurrence"))
+         (all (ende-test--schema-property item "all")))
+    (should (equal (gethash "required" schema) ["path" "edits"]))
+    (should-not (ende-test--schema-property schema "buffer_id"))
+    (should-not (ende-test--schema-property schema "base_digest"))
+    (ende-test--description-mentions schema "disk contents" "visiting buffer")
+    (ende-test--description-mentions edits "same original file" "not sequentially" "not overlap")
+    (should (= (gethash "minItems" edits) 1))
+    (should (= (gethash "maxItems" edits) ende-tools-max-edits))
+    (should (equal (gethash "required" item) ["anchor" "position" "text"]))
+    (should (eq (gethash "additionalProperties" item) :false))
+    (should (= (gethash "minLength" anchor) 1))
+    (should (equal (gethash "enum" position) ["before" "after" "replace"]))
+    (should-not (gethash "minLength" (ende-test--schema-property item "text")))
+    (should (= (gethash "minimum" occurrence) 1))
+    (should (eq (gethash "const" all) t))
+    (should (equal (gethash "required" (gethash "not" item)) ["occurrence" "all"]))
+    (ende-test--description-mentions anchor "original file contents" "one location")
+    (ende-test--description-mentions position "before or after" "replace")
+    (ende-test--description-mentions occurrence "particular repeated anchor")
+    (ende-test--description-mentions all "every matching occurrence")))
+
+(ert-deftest ende-test/project-tool-definitions-describe-file-mutations ()
+  (let* ((definitions (ende-tool-definitions))
+         (create (ende-test--public-tool-schema definitions "create_file"))
+         (path (ende-test--schema-property create "path"))
+         (content (ende-test--schema-property create "content"))
+         (copy (ende-test--public-tool-schema definitions "copy_from_sandbox"))
+         (patch (ende-test--schema-property (ende-test--public-tool-schema definitions "apply_patch") "patch")))
+    (dolist (name '("edit_file" "create_file" "copy_from_sandbox"))
+      (ert-info (name) (should-not (ende-tool-read-only (ende-tool--find name)))))
+    (should (equal (gethash "required" create) ["path" "content"]))
+    (should (= (gethash "minLength" path) 1))
+    (should (equal (gethash "type" content) "string"))
+    (should-not (gethash "minLength" content))
+    (ende-test--description-mentions path "parent directory must already exist")
+    (ende-test--description-mentions (ende-test--schema-property copy "source")
+                                     "workspace-relative" "existing regular file")
+    (ende-test--description-mentions (ende-test--schema-property copy "destination")
+                                     "independently authorized" "project-relative" "creates a missing file"
+                                     "replaces an existing regular file")
+    (should (= (gethash "maxLength" patch) ende-patch-max-chars))
+    (ende-test--description-mentions patch "*** Begin Patch" "*** Add File" "*** Update File"
+                                     "*** Delete File" "@@" "*** End Patch" "exact update context")))
+
+(ert-deftest ende-test/project-tool-definitions-distinguish-host-and-sandbox-commands ()
+  (let* ((definitions (ende-tool-definitions))
+         (sandbox (ende-test--public-tool-function definitions "run_sandbox_command"))
+         (host (ende-test--public-tool-function definitions "run_host_command"))
+         (sandbox-schema (gethash "parameters" sandbox)))
+    (pcase-dolist (`(,name . ,kind) '(("run_sandbox_command" . file) ("run_host_command" . none)))
+      (ert-info (name)
+        (let ((tool (ende-tool--find name)))
+          (should (ende-tool-async tool))
+          (should (eq (ende-tool-resource-kind tool) kind))
+          (should-not (ende-tool-requires-resources tool)))))
+    (should (equal (gethash "required" sandbox-schema) ["command"]))
+    (should (equal (sort (hash-table-keys (gethash "properties" sandbox-schema)) #'string<)
+                   '("command" "cwd" "destination" "timeout")))
+    (ende-test--description-mentions sandbox "private development workspace" "normal tool" "builds" "tests"
+                                     "linters" "repository inspection" "temporary diagnostics"
+                                     "dedicated project mutation tools")
+    (ende-test--description-mentions host "directly on the host" "bypassing the" "private development workspace"
+                                     "only when host execution is specifically required"
+                                     "edit_file" "create_file" "delete_file" "apply_patch"
+                                     "program is only the executable" "args excludes the executable"
+                                     "literal arguments" "no implicit shell" "latest capability snapshot"
+                                     "Examples are not permissions")
+    (ende-test--description-mentions (ende-test--schema-property sandbox-schema "cwd")
+                                     "workspace-relative" "private workspace" "optional" "defaults to")
+    (ende-test--description-mentions (ende-test--schema-property (gethash "parameters" host) "cwd")
+                                     "local working directory" "relative values" "project root"
+                                     "absolute local directories" "optional" "default")))
 
 (ert-deftest ende-test/tool-json-results-normalize-only-boolean-fields ()
   (let* ((root (make-temp-file "ende-tool-json-results-" t))
