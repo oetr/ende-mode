@@ -279,11 +279,19 @@ The writer accepts streams, receipt metadata and an optional observed window."
                     'receipt)))
           (receipt id))))))
 
+(defconst ende-evidence--header-fields
+  '((:id . ende-evidence-item-id)
+    (:tool . ende-evidence-item-tool)
+    (:elapsed . ende-evidence-item-elapsed)
+    (:description . ende-evidence-item-description))
+  "Searchable header keys and their item accessors, in match order.")
+
 (defun ende-evidence--header (item index)
   "Return the public header for ITEM at INDEX, with no body text."
   (let ((streams (ende-evidence-item-streams item)))
-    (append (list :index index :id (ende-evidence-item-id item) :tool (ende-evidence-item-tool item)
-                  :elapsed (ende-evidence-item-elapsed item) :description (ende-evidence-item-description item))
+    (append (list :index index)
+            (cl-loop for (key . accessor) in ende-evidence--header-fields
+                     append (list key (funcall accessor item)))
             (unless (and (not (cdr streams)) (equal (caar streams) "result") (not (caddr (car streams))))
               (list :streams (ende-evidence--stream-headers streams))))))
 
@@ -328,8 +336,8 @@ bounded miss, and the number of candidate starts in the window."
 (defun ende-evidence--fields (item in)
   "Return searchable fields of ITEM selected by IN as (KIND NAME TEXT-OR-SIZE)."
   (append (unless (equal in "streams")
-            (list (list :field "id" (ende-evidence-item-id item)) (list :field "tool" (ende-evidence-item-tool item))
-                  (list :field "elapsed" (ende-evidence-item-elapsed item)) (list :field "description" (ende-evidence-item-description item))))
+            (cl-loop for (key . accessor) in ende-evidence--header-fields
+                     collect (list :field (ende-tools--property-name key) (funcall accessor item))))
           (unless (equal in "header")
             (cl-loop for (name text) in (ende-evidence-item-streams item) collect (list :stream name text)))))
 
@@ -372,8 +380,9 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
          (query (ende-tools--literal-query args)) (in (ende-tools--enum args "search_in" '("header" "streams" "both") "header"))
          (key (list 'evidence (ende-job-id job) scope start end tool query in)))
     (when (and end (< end start)) (error "end_index must not precede start_index"))
-    (pcase-let* ((`(,items ,sig ,pos) (ende-tools--page-state entries (ende-tools--argument args "cursor") key #'ende-evidence-item-id
-                                                              (if query (+ 4 ende-evidence--max-streams) 1)))
+    (pcase-let* ((`(,items ,sig ,pos)
+                  (ende-tools--page-state entries (ende-tools--argument args "cursor") key #'ende-evidence-item-id
+                                          (if query (+ (length ende-evidence--header-fields) ende-evidence--max-streams) 1)))
                  (total (length items)) (stop (min total (or end total))))
       (when (and pos (not (and (<= start (car pos)) (< (car pos) stop) (or query (zerop (caddr pos))))))
         (error "Cursor is outside this range"))
