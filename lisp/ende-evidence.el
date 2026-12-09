@@ -106,8 +106,8 @@ Return only a frozen header and its restricted stream reader, or nil."
 
 (defun ende-evidence--substantive-p (name)
   "Whether a text result from NAME can be an observation."
-  (not (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"
-                      "list_history" "search_history" "read_history"))))
+  (not (or (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"))
+           (cl-find name ende-tools-history-names :key #'symbol-name :test #'equal))))
 
 (defun ende-evidence-observer (entry arguments)
   "Return an observer for call ENTRY using only selected fields of ARGUMENTS."
