@@ -315,31 +315,32 @@ RESUME is the position following the scanned portion, or nil if exhausted."
   "Return the character count of BODY, either frozen text or its stored size."
   (if (stringp body) (length body) body))
 
-(defun ende-evidence--window (item name body start count)
-  "Read exactly COUNT characters of ITEM's BODY named NAME from START."
-  (if (stringp body) (substring-no-properties body start (+ start count))
-    (let ((text (funcall (ende-evidence-item-read item) name start count)))
-      (unless (and (stringp text) (= (length text) count)) (error "Retained evidence stream is no longer available"))
-      text)))
+(defun ende-evidence--window (item stream start count)
+  "Read exactly COUNT characters of ITEM's STREAM from START."
+  (let ((body (cadr stream)))
+    (if (stringp body) (substring-no-properties body start (+ start count))
+      (let ((text (funcall (ende-evidence-item-read item) (car stream) start count)))
+        (unless (and (stringp text) (= (length text) count)) (error "Retained evidence stream is no longer available"))
+        text))))
 
-(defun ende-evidence--search (item name body query start budget)
-  "Find literal QUERY in ITEM's BODY named NAME from START within BUDGET starts.
+(defun ende-evidence--search (item stream query start budget)
+  "Find literal QUERY in ITEM's STREAM from START within BUDGET starts.
 Return (HIT NEXT SPAN): the first matching offset, the continuation on a
 bounded miss, and the number of candidate starts in the window."
-  (let ((size (ende-evidence--size body)))
+  (let ((size (ende-evidence--size (cadr stream))))
     (when (> start size) (error "Search position is outside this field"))
     (pcase-let* ((`(,span . ,window) (ende-tools--literal-window size start query budget
-                                                                (lambda (i n) (ende-evidence--window item name body i n))))
+                                                                (lambda (i n) (ende-evidence--window item stream i n))))
                  (hit (and window (string-search query window))) (next (+ start span)))
       (list (and hit (+ start hit)) (and (not hit) (<= (+ next (length query)) size) next) span))))
 
 (defun ende-evidence--fields (item in)
-  "Return searchable fields of ITEM selected by IN as (KIND NAME TEXT-OR-SIZE)."
+  "Return ITEM's fields selected by IN as (KIND NAME TEXT-OR-SIZE [CLIPPED])."
   (append (unless (equal in "streams")
             (cl-loop for (key . accessor) in ende-evidence--header-fields
                      collect (list :field (ende-tools--property-name key) (funcall accessor item))))
           (unless (equal in "header")
-            (cl-loop for (name text) in (ende-evidence-item-streams item) collect (list :stream name text)))))
+            (cl-loop for stream in (ende-evidence-item-streams item) collect (cons :stream stream)))))
 
 (defun ende-evidence--scan (items signature start stop step pos tool query in limit)
   "Scan snapshot ITEMS with SIGNATURE between START and STOP in STEP order.
@@ -358,10 +359,10 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
            (t
             (unless fields
               (setq fields (or (nthcdr f (ende-evidence--fields item in)) (error "Cursor is outside this item's fields"))))
-            (pcase-let* ((`(,kind ,name ,body) (car fields))
-                         (`(,hit ,next ,span) (ende-evidence--search item name body query at budget)))
+            (pcase-let* ((`(,kind . ,stream) (car fields))
+                         (`(,hit ,next ,span) (ende-evidence--search item stream query at budget)))
               (cl-decf budget span)
-              (cond (hit (accept item (list kind name :offset hit)))
+              (cond (hit (accept item (list kind (car stream) :offset hit)))
                     (next (setq at next))
                     ((cdr fields) (pop fields) (cl-incf f) (setq at 0))
                     (t (advance))))))))
@@ -400,17 +401,17 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
          (name (ende-tools--argument arguments "stream"))
          (stream (or (if name (assoc name streams) (and (not (cdr streams)) (car streams)))
                      (error "Select a named stream from the evidence catalog")))
-         (body (cadr stream)) (size (ende-evidence--size body))
+         (size (ende-evidence--size (cadr stream)))
          (start (ende-tools--bounded-integer arguments "start" 0 size 0))
          (count (ende-tools--bounded-integer arguments "count" 2048 ende-evidence--max-read))
          (query (ende-tools--literal-query arguments))
-         (search (when query (ende-evidence--search item (car stream) body query start ende-tools--scan-chars)))
+         (search (when query (ende-evidence--search item stream query start ende-tools--scan-chars)))
          (at (if query (car search) start))
          (base (list :id id :stream (car stream) :length size :clipped (caddr stream))))
     (if (null at)
         (append base (list :found nil) (when (cadr search) (list :next_start (cadr search))))
       (let* ((limit (ende-tools--browse-byte-limit "read_evidence")) (n (min count (- size at)))
-             (text (ende-evidence--window item (car stream) body at n)))
+             (text (ende-evidence--window item stream at n)))
         (or (ende-tools--fit-window
              (min 1 n) n
              (lambda (n) (append base (when query (list :found t))
