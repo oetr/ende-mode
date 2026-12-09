@@ -261,8 +261,9 @@ damaged history is an error; a missing database is never created on replay."
       (error "Missing chat archive: %s" request)))
 
 (defun ende-tool-store--evidence-id (db execution-id)
-  "Return the decimal ID registered for EXECUTION-ID in DB, or nil."
-  (caar (sqlite-select db "SELECT CAST(number AS TEXT) FROM evidence_numbers WHERE execution_id=?" (vector execution-id))))
+  "Return the decimal ID registered for EXECUTION-ID in DB, or signal an error."
+  (or (caar (sqlite-select db "SELECT CAST(number AS TEXT) FROM evidence_numbers WHERE execution_id=?" (vector execution-id)))
+      (error "Missing registered evidence ID for execution %s" execution-id)))
 
 (defun ende-tool-store-reserve-private-id (filename)
   "Reserve an evidence ID in FILENAME without archiving a private call."
@@ -276,7 +277,7 @@ damaged history is an error; a missing database is never created on replay."
 (defun ende-tool-store-put (execution-id kind payload &optional filename header)
   "Store immutable JSON PAYLOAD for EXECUTION-ID and KIND in FILENAME.
 Optional HEADER constructs a small result index in the same transaction.
-For requests, return the evidence ID allocated at registration, if any."
+For requests, return the evidence ID allocated at registration."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (member kind '(request result))
                (stringp payload))
@@ -418,7 +419,7 @@ READER accepts zero-based start and character count."
 
 (defun ende-tool-store--store-evidence (db id evidence)
   "Store ID's explicit capture bodies, returning a body-free EVIDENCE header."
-  (let ((captured (plist-get evidence :capture)) streams)
+  (let ((number (ende-tool-store--evidence-id db id)) (captured (plist-get evidence :capture)) streams)
     (pcase-dolist (`(,name ,text ,clipped) captured)
       (let ((payload (ende-tool-store--encode-payload "content" text)))
         (sqlite-execute db "INSERT OR IGNORE INTO tool_captures VALUES (?, ?, ?)" (vector id name payload))
@@ -426,8 +427,7 @@ READER accepts zero-based start and character count."
                                (vector id name payload))
           (error "Conflicting immutable evidence stream %s for execution %s" name id)))
       (push (list :name name :length (length text) :clipped clipped) streams))
-    (append (when-let* ((number (ende-tool-store--evidence-id db id))) (list :id number))
-            (list :completed (plist-get evidence :completed) :elapsed (plist-get evidence :elapsed)
+    (append (list :id number :completed (plist-get evidence :completed) :elapsed (plist-get evidence :elapsed)
                   :description (plist-get evidence :description))
             (when captured (list :streams (vconcat (nreverse streams)))))))
 
@@ -518,7 +518,7 @@ The caller must select ID first.  Never unpack native items or image data."
 
 (defun ende-tool-store-selected-evidence (id owner tool filename)
   "Return the frozen observation for already-selected ID, OWNER and TOOL.
-FILENAME is the pinned chat store.  Return nil without a matching header.
+FILENAME is the pinned chat store.  Return nil if no numbered header matches.
 :streams contains only names, character lengths and clipping flags.  The
 :read function accepts a stream name, zero-based start and character count."
   (unless (and (stringp filename) (file-name-absolute-p filename) (stringp owner) (not (string-empty-p owner)) (stringp tool))
@@ -531,10 +531,12 @@ FILENAME is the pinned chat store.  Return nil without a matching header.
                                                  "AND json_extract(header,'$.tool')=?") (vector id owner tool)))
              (`(,(and (pred stringp) encoded) ,(and (pred natnump) length))
               (let* ((evidence (json-parse-string encoded :object-type 'plist :null-object nil))
+                     (number (plist-get evidence :id))
                      (captured (plist-get evidence :streams))
                      (streams (or captured (vector (list :name "result" :length length :clipped nil)))))
-                (setq evidence (plist-put evidence :streams streams))
-                (plist-put evidence :read (ende-tool-store--evidence-reader id owner tool filename streams captured))))))) filename))
+                (when (and (stringp number) (string-match-p "\\`[1-9][0-9]*\\'" number))
+                  (setq evidence (plist-put evidence :streams streams))
+                  (plist-put evidence :read (ende-tool-store--evidence-reader id owner tool filename streams captured)))))))) filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)
   "Load and validate EXECUTION-ID from FILENAME as a semantic execution plist.

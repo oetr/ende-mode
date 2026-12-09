@@ -221,6 +221,19 @@
         (dolist (field '("arguments" "result"))
           (should (equal (ende-tool-store-history-window id field 1 11 file) (substring text 1 12))))))))
 
+(ert-deftest ende-test/tool-store-requires-a-registered-evidence-number ()
+  (ende-test--with-project (root)
+    (let* ((file (expand-file-name "chat.sqlite" root))
+           (id (plist-get (ende-tool-store-create-execution "call" "read_file" "{}" file) :execution-id))
+           (request (ende-tool-store-get id 'request file)))
+      (should (equal (ende-tool-store-put id 'request request file) "1"))
+      (ende-tool-store--call-with-database
+       t (lambda (db) (sqlite-execute db "DELETE FROM evidence_numbers WHERE execution_id=?" (vector id))) file)
+      (should-error (ende-tool-store-put id 'request request file))
+      (should-error (ende-tool-store-store-result id "call" "frozen" file nil "turn" nil nil
+                                                  '(:completed 1 :elapsed "+1s" :description "file")))
+      (should-not (ende-tool-store-get id 'result file)))))
+
 (ert-deftest ende-test/tool-store-pins-immutable-evidence-outside-normal-replay ()
   (ende-test--with-project (root)
     (let* ((file (expand-file-name "one.sqlite" root)) (other (expand-file-name "other.sqlite" root))

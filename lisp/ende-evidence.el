@@ -57,16 +57,12 @@
 (defvar ende-evidence--call-entry nil
   "Host-prepared transcript call currently entering tool dispatch.")
 
-(defun ende-evidence--legacy-id (execution-id)
-  "Return the originally issued ID for an unnumbered stored EXECUTION-ID."
-  (concat "e-" (base64url-encode-string (secure-hash 'sha256 execution-id nil nil t) t)))
-
 (defun ende-evidence-stored-item (execution-id owner tool filename)
   "Resolve already-selected EXECUTION-ID, OWNER and TOOL in pinned FILENAME.
 Return only a frozen header and its restricted stream reader, or nil."
   (when-let* (((ende-evidence--substantive-p tool))
               (h (ende-tool-store-selected-evidence execution-id owner tool filename)))
-    (ende-evidence--item :id (or (plist-get h :id) (ende-evidence--legacy-id execution-id))
+    (ende-evidence--item :id (plist-get h :id)
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)
                          :streams (cl-loop for s across (plist-get h :streams)

@@ -34,28 +34,20 @@
 (require 'ende-test-helpers)
 (require 'ende-chat-test-helpers)
 
-(ert-deftest ende-test/evidence-keeps-issued-ids-in-unnumbered-stores ()
+(ert-deftest ende-test/evidence-selects-only-numbered-headers ()
   (ende-test--with-project (root)
-    (let* ((file (expand-file-name "chat.sqlite" root)) (old "legacy-execution")
-           (issued "e-0DEaIZ-7eYOht4ycL9m0uHBwTfM3fDXvX01hU_v4_2Y")
-           (request "{\"provider_call_id\":\"call\",\"tool_name\":\"read_file\",\"arguments\":\"{}\"}"))
-      (ende-tool-store--call-with-database
-       t (lambda (db)
-           (sqlite-execute db "DROP TABLE evidence_numbers")
-           (sqlite-execute db "INSERT INTO tool_payloads VALUES (?, 'request', ?), (?, 'result', ?)"
-                           (vector old request old "{\"provider_call_id\":\"call\",\"content\":\"frozen\"}"))
-           (sqlite-execute db "INSERT INTO tool_headers VALUES (?, ?)"
-                           (vector old (json-serialize '(:tool "read_file" :owner "turn" :result_chars 6
-                                                         :evidence (:completed 1 :elapsed "+1s" :description "file")))))) file)
-      (cl-flet ((check-issued ()
-                  (cl-letf (((symbol-function 'ende-tool-store--initialize) (lambda (&rest _) (ert-fail "Read initialized store"))))
-                    (let ((item (ende-evidence-stored-item old "turn" "read_file" file)))
-                      (should (equal (ende-evidence-item-id item) issued))
-                      (should (equal (funcall (ende-evidence-item-read item) "result" 0 6) "frozen"))))))
-        (check-issued)
-        (should-not (ende-tool-store-put old 'request request file))
-        (should (equal (plist-get (ende-tool-store-create-execution "call" "read_file" "{}" file) :evidence-id) "1"))
-        (check-issued)))))
+    (let* ((file (expand-file-name "chat.sqlite" root))
+           (id (plist-get (ende-tool-store-create-execution "call" "read_file" "{}" file) :execution-id)))
+      (ende-tool-store-store-result id "call" "frozen" file nil "turn" nil nil
+                                   '(:completed 1 :elapsed "+1s" :description "file"))
+      (cl-flet ((item () (ende-evidence-stored-item id "turn" "read_file" file)))
+        (should (equal (ende-evidence-item-id (item)) "1"))
+        (dolist (patch '("{\"evidence\":{\"id\":null}}" "{\"evidence\":{\"id\":\"e-obsolete\"}}"))
+          (ende-tool-store--call-with-database
+           t (lambda (db)
+               (sqlite-execute db "UPDATE tool_headers SET header=json_patch(header,?) WHERE execution_id=?"
+                               (vector patch id))) file)
+          (should-not (item)))))))
 
 (ert-deftest ende-test/evidence-browses-granted-stored-streams-in-bounded-windows ()
   (ende-test--with-project (root)
