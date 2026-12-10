@@ -768,14 +768,24 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
       (ende-agent--send-work job messages configuration callbacks rounds base-messages))))
 
 (defun ende-agent-tool-definitions (job configuration &optional fenced)
-  "Build JOB's request schemas under CONFIGURATION, with history if FENCED."
-  (ende-tool-definitions
-   (if (ende-evidence-inline-only-p job)
-       (cons :inline-output-only (cons t configuration))
-     configuration)
-   (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced
-   (when (eq (ende-job-request-phase job) 'work)
-     (ende-mcp-tools (gethash job ende-agent--mcp-clients) configuration))))
+  "Build JOB's request schemas under CONFIGURATION, with history if FENCED.
+Advertise only the title tool in the title phase."
+  (let* ((phase (ende-job-request-phase job))
+         (definitions
+          (ende-tool-definitions
+           (if (ende-evidence-inline-only-p job)
+               (cons :inline-output-only (cons t configuration))
+             configuration)
+           (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced
+           (when (eq phase 'work)
+             (ende-mcp-tools (gethash job ende-agent--mcp-clients) configuration)))))
+    (if (eq phase 'title)
+        (cl-remove-if-not
+         (lambda (definition)
+           (ende-tools-phase-allows-p
+            (alist-get :name (alist-get :function definition)) phase))
+         definitions)
+      definitions)))
 
 (defun ende-agent--set-tool-definitions (job configuration)
   "Build JOB's request schemas from CONFIGURATION and return its fence gate."
