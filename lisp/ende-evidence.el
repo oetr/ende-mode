@@ -46,7 +46,9 @@
   id tool elapsed description streams read completed)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
-  items last tail)
+  "ITEMS-TAIL points to the last cons of the published ITEMS.
+TRANSCRIPT-TAIL points to the last entry scanned, even if it yielded no item."
+  items items-tail transcript-tail)
 
 (defconst ende-evidence-max-attachments 8
   "Maximum distinct items granted to one delegated job.")
@@ -82,13 +84,13 @@ Return only a frozen header and its restricted stream reader, or nil."
       (concat "streams=" (mapconcat (lambda (s) (concat (car s) (when (caddr s) "(clipped)"))) streams ","))
     (when (caddr (car streams)) "clipped")))
 
-(defun ende-evidence--insert (index item)
-  "Append the already numbered ITEM to INDEX."
-  (let ((cell (list item)))
-    (if-let* ((last (ende-evidence--index-last index))) (setcdr last cell)
-      (setf (ende-evidence--index-items index) cell))
-    (setf (ende-evidence--index-last index) cell)
-    (ende-evidence-item-id item)))
+(defun ende-evidence--append-items (index items)
+  "Splice the fresh list ITEMS onto INDEX in observation order."
+  (when items
+    (if-let* ((tail (ende-evidence--index-items-tail index)))
+        (setcdr tail items)
+      (setf (ende-evidence--index-items index) items))
+    (setf (ende-evidence--index-items-tail index) (last items))))
 
 (defun ende-evidence--substantive-p (name)
   "Whether a text result from NAME can be an observation."
@@ -132,18 +134,33 @@ When TOOL is supplied, skip tools that cannot produce an observation."
       (append (list :completed time :elapsed (ende-evidence--offset job time) :description (ende-evidence--detail note status))
               (when (and (not (eq status 'failed)) (plist-get note :capture)) (list :capture (plist-get note :capture)))))))
 
+(defun ende-evidence--call-store (job call)
+  "Return CALL's pinned chat store in JOB, or nil for private evidence."
+  (and (eq (ende-job-type job) 'chat) (plist-get call :store-file)))
+
 (defun ende-evidence--entry-item (job entry)
   "Return JOB's completed text observation for ENTRY, if any."
-  (let* ((data (ende-transcript-entry-data entry)) (note (plist-get data :observation))
-         (call (plist-get data :call)) (name (plist-get call :name)) (status (ende-transcript-entry-status entry)))
-    (when (and (eq (ende-transcript-entry-kind entry) 'tool-result) (plist-get data :text-result)
-               (memq status '(succeeded failed returned)) (ende-evidence--substantive-p name) (not (eq note 'receipt)))
-      (if-let* ((file (and (eq (ende-job-type job) 'chat) (plist-get call :store-file))))
-          (ende-evidence-stored-item (plist-get call :execution-id) (plist-get (ende-job-instruction job) :request-id) name file)
+  (when-let* (((eq (ende-transcript-entry-kind entry) 'tool-result))
+              (status (ende-transcript-entry-status entry))
+              ((memq status '(succeeded failed returned)))
+              (data (ende-transcript-entry-data entry))
+              ((plist-get data :text-result)))
+    (let* ((note (plist-get data :observation))
+           (call (plist-get data :call))
+           (name (plist-get call :name))
+           (file (ende-evidence--call-store job call)))
+      (cond
+       ((eq note 'receipt) nil) ; The private capture is already indexed.
+       (file
+        (ende-evidence-stored-item (plist-get call :execution-id)
+                                   (plist-get (ende-job-instruction job) :request-id) name file))
+       ((ende-evidence--substantive-p name)
         (let ((time (or (plist-get note :time) (float-time (date-to-time (plist-get data :completed-at))))))
           (ende-evidence--item :id (or (plist-get call :evidence-id) (error "Missing private evidence ID"))
-                               :tool (ende-observation-field name) :completed time :elapsed (ende-evidence--offset job time)
-                               :description (ende-evidence--detail note status) :streams (list (list "result" (ende-transcript-entry-text entry)))))))))
+                               :tool (ende-observation-field name)
+                               :completed time :elapsed (ende-evidence--offset job time)
+                               :description (ende-evidence--detail note status)
+                               :streams (list (list "result" (ende-transcript-entry-text entry))))))))))
 
 (defun ende-evidence--owned-index (job)
   "Return JOB's index, adding only newly completed transcript text results."
@@ -151,16 +168,16 @@ When TOOL is supplied, skip tools that cannot produce an observation."
                     (let ((new (ende-evidence--make-index)))
                       (setf (plist-get (ende-job-instruction job) :evidence-index) new)
                       new)))
-         (tail (ende-evidence--index-tail index))
-         (rest (if tail (cdr tail)
-                 (when-let* ((transcript (ende-job-transcript job))) (ende-transcript-entries transcript)))) pending)
-    (while rest
-      (when-let* ((item (ende-evidence--entry-item job (car rest)))) (push item pending))
-      (setf (ende-evidence--index-tail index) rest)
-      (setq rest (cdr rest)))
+         (tail (ende-evidence--index-transcript-tail index))
+         (entries (if tail (cdr tail)
+                    (when-let* ((transcript (ende-job-transcript job)))
+                      (ende-transcript-entries transcript))))
+         (pending (cl-loop for cell on entries
+                           for item = (ende-evidence--entry-item job (car cell))
+                           do (setf (ende-evidence--index-transcript-tail index) cell)
+                           when item collect item)))
     ;; A spawn batch publishes results together in request order, not finish order.
-    (dolist (item (cl-stable-sort (nreverse pending) #'< :key #'ende-evidence-item-completed))
-      (ende-evidence--insert index item))
+    (ende-evidence--append-items index (cl-stable-sort pending #'< :key #'ende-evidence-item-completed))
     index))
 
 (defun ende-evidence--freeze-streams (streams)
@@ -184,7 +201,7 @@ When TOOL is supplied, skip tools that cannot produce an observation."
   (let* ((time (float-time))
          (item (ende-evidence--item :id id :tool (or (ende-observation-field label) "capture") :completed time :elapsed (ende-evidence--offset job time)
                                     :description (or (ende-observation-field detail 512) "") :streams (ende-evidence--freeze-streams streams))))
-    (copy-sequence (ende-evidence--insert (ende-evidence--owned-index job) item))))
+    (ende-evidence--append-items (ende-evidence--owned-index job) (list item))))
 
 (defun ende-evidence-register (job streams &optional label detail)
   "Freeze private STREAMS owned by JOB and return a delegable item ID.
@@ -192,7 +209,9 @@ Each stream is (NAME TEXT [CLIPPED]); TEXT is precisely the retained text,
 including any trailing newline.  CLIPPED is t when the producer omitted
 source text.  Lengths and read positions count characters, not bytes.
 LABEL and DETAIL are optional display text, not grants of access."
-  (ende-evidence--register-capture job (ende-evidence-reserve-private-id job) streams label detail))
+  (let ((id (ende-evidence-reserve-private-id job)))
+    (ende-evidence--register-capture job id streams label detail)
+    (copy-sequence id)))
 
 (defun ende-evidence-owned-items (job)
   "Return JOB's authorized owned catalog in observation order, oldest first.
@@ -257,8 +276,9 @@ Spawned agents may capture only when their policy permits delegation.
 The writer accepts streams, receipt metadata and an optional observed window."
   (let* ((job (ende-evidence--caller))
          (generation (or (ende-job-execution-generation job) 0))
-         (entry ende-evidence--call-entry) (call (and entry (plist-get (ende-transcript-entry-data entry) :call)))
-         (stored (and (eq (ende-job-type job) 'chat) (plist-get call :store-file)))
+         (entry ende-evidence--call-entry)
+         (call (and entry (plist-get (ende-transcript-entry-data entry) :call)))
+         (file (ende-evidence--call-store job call))
          (registered (plist-get call :evidence-id))
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
@@ -268,18 +288,22 @@ The writer accepts streams, receipt metadata and an optional observed window."
     (lambda (streams metadata &optional window)
       (unless (ende-job-execution-current-p job generation)
         (error "Evidence capture no longer belongs to a current job execution"))
-      (let* ((id (or registered (if stored (error "Missing registered evidence ID") (ende-evidence-reserve-private-id job))))
+      (let* ((id (or registered
+                     (if file (error "Missing registered evidence ID")
+                       (ende-evidence-reserve-private-id job))))
              (receipt (cons :evidence (cons (ende-evidence--summary id label streams) metadata))))
         (when (and limit (> (ende-tools--browse-response-bytes tool receipt) limit))
           (error "Browse byte limit too small for an evidence receipt"))
         (let* ((detail (ende-observation-description name invocation (or window metadata)))
-               (description (string-join (delq nil (list detail (unless (equal label name) label))) "; ")))
-          (unless stored (ende-evidence--register-capture job id streams name description))
+               (description (string-join (delq nil (list detail (unless (equal label name) label))) "; "))
+               (note (if file
+                         (list :time (float-time) :invocation invocation
+                               :description (ende-observation-field description 512)
+                               :capture (ende-evidence--freeze-streams streams))
+                       (ende-evidence--register-capture job id streams name description)
+                       'receipt)))
           (when entry
-            (setf (plist-get (ende-transcript-entry-data entry) :observation)
-                  (if stored (list :time (float-time) :invocation invocation :description (ende-observation-field description 512)
-                                   :capture (ende-evidence--freeze-streams streams))
-                    'receipt)))
+            (setf (plist-get (ende-transcript-entry-data entry) :observation) note))
           receipt)))))
 
 (defconst ende-evidence--header-fields
@@ -302,16 +326,20 @@ The writer accepts streams, receipt metadata and an optional observed window."
   "Fit ROWS and their continuation in the snapshot of TOTAL with SIGNATURE.
 RESUME is the position following the scanned portion, or nil if exhausted."
   (let ((limit (ende-tools--browse-byte-limit "list_evidence")) (count (length rows)))
-    (cl-labels ((build (selected n)
-                  (let ((pos (if (< n count) (list (plist-get (nth n rows) :index) 0 0) resume)))
+    (cl-labels ((build (selected)
+                  ;; A byte-limited page must revisit the first omitted match.
+                  (let* ((omitted (nth (length selected) rows))
+                         (pos (if omitted (list (plist-get omitted :index) 0 0) resume)))
                     (append (list :total total :items (vconcat selected))
                             (when pos (list :next_cursor (ende-tools--page-cursor total signature pos))))))
                 (fits (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
-      (or (ende-tools--fit-window (min 1 count) count (lambda (n) (build (seq-take rows n) n)) #'fits)
+      (or (ende-tools--fit-window (min 1 count) count (lambda (n) (build (seq-take rows n))) #'fits)
           (when-let* ((row (car rows)) (detail (plist-get row :description)) ((not (string-empty-p detail))))
             (ende-tools--fit-window
              0 (1- (length detail))
-             (lambda (n) (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…"))) 1)) #'fits))
+             (lambda (n)
+               (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))))
+             #'fits))
           (error "Browse byte limit too small for an evidence listing")))))
 
 (defun ende-evidence--size (body)
@@ -338,38 +366,49 @@ bounded miss, and the number of candidate starts in the window."
       (list (and hit (+ start hit)) (and (not hit) (<= (+ next (length query)) size) next) span))))
 
 (defun ende-evidence--fields (item in)
-  "Return ITEM's fields selected by IN as (KIND NAME TEXT-OR-SIZE [CLIPPED])."
-  (append (unless (equal in "streams")
-            (cl-loop for (key . accessor) in ende-evidence--header-fields
-                     collect (list :field (ende-tools--property-name key) (funcall accessor item))))
-          (unless (equal in "header")
-            (cl-loop for stream in (ende-evidence-item-streams item) collect (cons :stream stream)))))
+  "Return a vector of ITEM's fields selected by IN, indexed as in the cursor.
+Each field is (KIND NAME TEXT-OR-SIZE [CLIPPED])."
+  (vconcat (unless (equal in "streams")
+             (cl-loop for (key . accessor) in ende-evidence--header-fields
+                      collect (list :field (ende-tools--property-name key) (funcall accessor item))))
+           (unless (equal in "header")
+             (cl-loop for stream in (ende-evidence-item-streams item) collect (cons :stream stream)))))
 
-(defun ende-evidence--scan (items signature start stop step pos tool query in limit)
-  "Scan snapshot ITEMS with SIGNATURE between START and STOP in STEP order.
-Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
-  (pcase-let ((`(,i ,f ,at) pos) (visits ende-tools--scan-fields) (budget ende-tools--scan-chars) (fields nil) (rows nil))
-    (cl-labels ((advance () (cl-incf i step) (setq f 0 at 0 fields nil))
-                (accept (item match)
-                  (push (append (ende-evidence--header item i) (when match (list :match match))) rows)
+(defun ende-evidence--scan (snapshot own start end tool query in limit)
+  "Scan SNAPSHOT from START to exclusive END, newest first for OWN items.
+Filter by TOOL and literal QUERY in fields IN, returning up to LIMIT rows."
+  (pcase-let* ((`(,items ,signature ,pos) snapshot)
+               (total (length items))
+               (stop (min total (or end total)))
+               (step (if own -1 1))
+               (`(,index ,field ,offset) (or pos (list (if own (1- stop) start) 0 0)))
+               (visits ende-tools--scan-fields) (budget ende-tools--scan-chars)
+               (fields nil) (rows nil))
+    (cl-labels ((in-range-p () (and (<= start index) (< index stop)))
+                (advance () (cl-incf index step) (setq field 0 offset 0 fields nil))
+                (accept (item &optional match)
+                  (push (append (ende-evidence--header item index) (when match (list :match match))) rows)
                   (advance)))
-      (while (and (<= start i) (< i stop) (> visits 0) (> budget 0) (< (length rows) limit))
+      (when (and pos (not (and (in-range-p) (or query (zerop offset)))))
+        (error "Cursor is outside this range"))
+      (while (and (in-range-p) (> visits 0) (> budget 0) (< (length rows) limit))
         (cl-decf visits)
-        (let ((item (aref items i)))
+        (let ((item (aref items index)))
           (cond
            ((and tool (not (equal (ende-evidence-item-tool item) tool))) (advance))
-           ((not query) (accept item nil))
+           ((not query) (accept item))
            (t
             (unless fields
-              (setq fields (or (nthcdr f (ende-evidence--fields item in)) (error "Cursor is outside this item's fields"))))
-            (pcase-let* ((`(,kind . ,stream) (car fields))
-                         (`(,hit ,next ,span) (ende-evidence--search item stream query at budget)))
+              (setq fields (ende-evidence--fields item in))
+              (when (>= field (length fields)) (error "Cursor is outside this item's fields")))
+            (pcase-let* ((`(,kind . ,stream) (aref fields field))
+                         (`(,hit ,next ,span) (ende-evidence--search item stream query offset budget)))
               (cl-decf budget span)
               (cond (hit (accept item (list kind (car stream) :offset hit)))
-                    (next (setq at next))
-                    ((cdr fields) (pop fields) (cl-incf f) (setq at 0))
+                    (next (setq offset next))
+                    ((< (1+ field) (length fields)) (cl-incf field) (setq offset 0))
                     (t (advance))))))))
-      (ende-evidence--page (length items) signature (nreverse rows) (and (<= start i) (< i stop) (list i f at))))))
+      (ende-evidence--page total signature (nreverse rows) (and (in-range-p) (list index field offset))))))
 
 (defun ende-evidence--list-tool (args _root)
   "Browse a repeatable, bounded page selected by ARGS from the caller's catalog."
@@ -384,13 +423,26 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
          (query (ende-tools--literal-query args)) (in (ende-tools--enum args "search_in" '("header" "streams" "both") "header"))
          (key (list 'evidence (ende-job-id job) scope start end tool query in)))
     (when (and end (< end start)) (error "end_index must not precede start_index"))
-    (pcase-let* ((`(,items ,sig ,pos)
-                  (ende-tools--page-state entries (ende-tools--argument args "cursor") key #'ende-evidence-item-id
-                                          (if query (+ (length ende-evidence--header-fields) ende-evidence--max-streams) 1)))
-                 (total (length items)) (stop (min total (or end total))))
-      (when (and pos (not (and (<= start (car pos)) (< (car pos) stop) (or query (zerop (caddr pos))))))
-        (error "Cursor is outside this range"))
-      (ende-evidence--scan items sig start stop (if own -1 1) (or pos (list (if own (1- stop) start) 0 0)) tool query in limit))))
+    (let* ((field-count (if query (+ (length ende-evidence--header-fields) ende-evidence--max-streams) 1))
+           (snapshot (ende-tools--page-state entries (ende-tools--argument args "cursor") key
+                                              #'ende-evidence-item-id field-count)))
+      (ende-evidence--scan snapshot own start end tool query in limit))))
+
+(defun ende-evidence--excerpt (item stream start count header)
+  "Fit up to COUNT characters of ITEM's STREAM from START into a read response.
+HEADER includes the retained stream's full :length, not the page length."
+  (let* ((limit (ende-tools--browse-byte-limit "read_evidence"))
+         (size (plist-get header :length))
+         (available (min count (- size start)))
+         (text (ende-evidence--window item stream start available)))
+    (or (ende-tools--fit-window
+         (min 1 available) available
+         (lambda (n)
+           (let ((next (+ start n)))
+             (append header (list :start start :content (substring text 0 n))
+                     (when (< next size) (list :next_start next)))))
+         (lambda (page) (<= (ende-tools--browse-response-bytes 'read_evidence page) limit)))
+        (error "Browse byte limit too small for an evidence excerpt"))))
 
 (defun ende-evidence--read-tool (arguments _root)
   "Search or read one bounded range in the caller's owned or attached items."
@@ -408,20 +460,13 @@ Resume at POS; filter by TOOL and literal QUERY in fields IN, up to LIMIT."
          (start (ende-tools--bounded-integer arguments "start" 0 size 0))
          (count (ende-tools--bounded-integer arguments "count" 2048 ende-evidence--max-read))
          (query (ende-tools--literal-query arguments))
-         (search (when query (ende-evidence--search item stream query start ende-tools--scan-chars)))
-         (at (if query (car search) start))
-         (base (list :id id :stream (car stream) :length size :clipped (caddr stream))))
-    (if (null at)
-        (append base (list :found nil) (when (cadr search) (list :next_start (cadr search))))
-      (let* ((limit (ende-tools--browse-byte-limit "read_evidence")) (n (min count (- size at)))
-             (text (ende-evidence--window item stream at n)))
-        (or (ende-tools--fit-window
-             (min 1 n) n
-             (lambda (n) (append base (when query (list :found t))
-                                 (list :start at :content (substring text 0 n))
-                                 (when (< (+ at n) size) (list :next_start (+ at n)))))
-             (lambda (page) (<= (ende-tools--browse-response-bytes 'read_evidence page) limit)))
-            (error "Browse byte limit too small for an evidence excerpt"))))))
+         (header (list :id id :stream (car stream) :length size :clipped (caddr stream))))
+    (if (not query)
+        (ende-evidence--excerpt item stream start count header)
+      (pcase-let ((`(,hit ,resume ,_) (ende-evidence--search item stream query start ende-tools--scan-chars)))
+        (if hit
+            (ende-evidence--excerpt item stream hit count (append header '(:found t)))
+          (append header (list :found nil) (when resume (list :next_start resume))))))))
 
 (ende-tool-register
  'list_evidence
