@@ -202,7 +202,9 @@ the shared option in new setups."
        (<= (length title) ende-title-max-length)
        (equal title (string-trim title))
        (not (string-match-p "[[:cntrl:]  ]" title))
-       (not (cl-some (lambda (char) (memq char '(?\" ?` ?* ?~ ?= ?< ?> ?\[ ?\])))
+       ;; A single non-leading asterisk (as in a glob) is literal Org text.
+       (not (string-match-p "\\`\\*\\|\\*.*\\*" title))
+       (not (cl-some (lambda (char) (memq char '(?\" ?` ?~ ?= ?< ?> ?\[ ?\])))
                      (string-to-list title)))
        (not (string-prefix-p "#+" title))
        (not (string-match-p "\\`['‘“].*['’”]\\'" title))

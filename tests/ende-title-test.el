@@ -52,8 +52,8 @@
            (lambda (value) (setq title value))))
       (should-not (plist-get (ende-tool-call 'about_thinking
                                             '(:title "Work" :status "Work.")) :ok))
-      (dolist (value '("" "  " "two\nlines" "* Heading" "\"Quoted\""
-                       "'Quoted'" "/Italic/" "_Underlined_" "+Struck+"))
+      (dolist (value '("" "  " "two\nlines" "* Heading" "Inspect *marked up* title"
+                       "\"Quoted\"" "'Quoted'" "/Italic/" "_Underlined_" "+Struck+"))
         (should-not (plist-get (ende-tool-call 'generate_title
                                               (list :title value)) :ok)))
       (should (plist-get (ende-tool-call 'generate_title
@@ -85,7 +85,7 @@
              (if (= (length requests) 1)
                  '(:content "Title-only prose" :tool-calls
                    ((:id "title" :name "generate_title"
-                     :arguments "{\"title\":\"Inspect queue lifecycle\"}")
+                     :arguments "{\"title\":\"Inspect queue files matching job*\"}")
                     (:id "spawn" :name "spawn_agent" :arguments "{\"title\":\"Forbidden\",\"task\":\"Forbidden\"}")
                     (:id "effect" :name "title_test_effect" :arguments "{}")))
                (if (= (length requests) 2)
@@ -105,7 +105,7 @@
           (ende-test--chat-goto "** ")
           (let ((job (ende-ask)))
             (should (eq (ende-job-state job) 'completed))
-            (should (equal (ende-job-title job) "Inspect queue lifecycle"))
+            (should (equal (ende-job-title job) "Inspect queue files matching job*"))
             (should (= effects 1))
             (should-not (ende-job-children job))
             (should (= (length requests) 3))
@@ -169,7 +169,7 @@
             (should-not (string-match-p "Ende temporary title phase"
                                         (buffer-string)))
             (should-not (string-match-p "spawn_agent" (buffer-string)))
-            (should (string-match-p "\\*\\* Inspect queue lifecycle"
+            (should (string-match-p "^\\*\\* Inspect queue files matching job\\*$"
                                     (buffer-string)))
             (should (string-match-p "ENDE_CHAT_GENERATED_TITLE: t" (buffer-string)))
             (ende-test--chat-goto "** Next")
@@ -180,8 +180,7 @@
               (should-not (string-match-p "Ende temporary title phase" context))
               (should-not (string-match-p "spawn_agent" context))
               (should (string-match-p "title_test_effect" context))
-              (should-not (string-match-p "\\*\\* Inspect queue lifecycle"
-                                          context)))))
+              (should-not (string-search "Inspect queue files matching job*" context)))))
       (ende-test--reset))))
 
 (ert-deftest ende-test/title-correction-is-bounded-and-keeps-the-local-fallback ()
