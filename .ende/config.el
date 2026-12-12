@@ -37,9 +37,6 @@
 (tools spawn_agent)
 
 (agent-config worker
-	      (models ("gpt-6.2-astra" :reasoning-effort "max"
-		                       :purpose "Use for complex tasks. Describe the task normally. Use for code reviews, implementation, planning, architecture...")
-		                       :provider openai-codex)
 	      (root ".")
 	      (tools read-only  write-only)
 	      (set-tool-resources read-only write-only 
