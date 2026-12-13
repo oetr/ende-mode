@@ -25,9 +25,13 @@ search path is never passed to Podman or its helpers."
   :type '(choice (const :tag "Search the operator's path" nil) file)
   :risky t :group 'ende)
 
+(defvar ende-eval-box-oci-runtime nil
+  "Trusted absolute OCI runtime executable for new evaluation boxes.
+Nil leaves runtime selection to Podman.")
+
 (cl-defstruct (ende-eval-box (:constructor ende-eval-box--create)
                              (:conc-name ende-eval-box--))
-  ram root mount-id program manager parent image-name id blocked)
+  ram root mount-id program manager parent image-name id blocked oci-runtime)
 
 (defconst ende-eval-box--memory (* 512 1024 1024))
 (defconst ende-eval-box--pids 128)
@@ -203,13 +207,19 @@ search path is never passed to Podman or its helpers."
                             (= (file-attribute-user-id socket) (user-uid)) (file-writable-p path))))
                    '("/bus" "/systemd/private")))))
 
+(defun ende-eval-box--check-oci-runtime (path box)
+  (when (and path (not (ende-eval-box--trusted-program-p path box)))
+    (ende-eval-box--fail 'prerequisite "EVAL_OCI_RUNTIME must name a trusted absolute local executable"))
+  path)
+
 (defun ende-eval-box--select-host (box)
   (let ((parent (ende-eval-box--cgroup-parent)))
     (setf (ende-eval-box--parent box) parent
           (ende-eval-box--manager box) (cond (parent 'cgroupfs)
                                              ((and (ende-eval-box--controllers-p "/sys/fs/cgroup/cgroup.controllers")
                                                    (ende-eval-box--user-bus-p)) 'systemd))
-          (ende-eval-box--program box) (ende-eval-box--resolve-program box)))
+          (ende-eval-box--program box) (ende-eval-box--resolve-program box)
+          (ende-eval-box--oci-runtime box) (ende-eval-box--check-oci-runtime ende-eval-box-oci-runtime box)))
   (unless (ende-eval-box--manager box)
     (ende-eval-box--fail 'cgroup "Require a delegated cgroup v2 parent or a private local systemd user session"))
   (when (eq (ende-eval-box--manager box) 'systemd)
@@ -285,8 +295,9 @@ search path is never passed to Podman or its helpers."
 (defun ende-eval-box-doctor (ram image)
   "Check host prerequisites for RAM and IMAGE without writing or running Podman.
 Return a symbol-key alist with status `ready' or `error', and the chosen
-executable and manager when known.  Ready does not imply that Podman can
-run, the image exists, or effective payload limits have been verified."
+executable, explicit OCI runtime and manager when known.
+Ready does not imply that Podman can run, the image exists, or effective
+payload limits have been verified."
   (let (box result)
     (condition-case err
         (progn (setq box (ende-eval-box--spec ram image)) (ende-eval-box--storage box 'doctor)
@@ -294,6 +305,7 @@ run, the image exists, or effective payload limits have been verified."
       (ende-eval-box-error (setq result `((status . error) (code . ,(cadr err)) (message . ,(caddr err)))))
       (file-error (setq result '((status . error) (code . prerequisite) (message . "Cannot inspect local prerequisites")))))
     (append result (when (and box (ende-eval-box--program box)) `((executable . ,(ende-eval-box--program box))))
+            (when (and box (ende-eval-box--oci-runtime box)) `((oci_runtime . ,(ende-eval-box--oci-runtime box))))
             (when (and box (ende-eval-box--manager box)) `((manager . ,(ende-eval-box--manager box)))))))
 
 (defun ende-eval-box-open (ram image)
@@ -370,11 +382,13 @@ process group; its caller also owns teardown of the named container."
 (defun ende-eval-box--podman (box args deadline out-limit &optional key)
   (ende-eval-box--storage box)
   (let* ((root (ende-eval-box--root box)) (exe (ende-eval-box--program box))
+         (runtime (ende-eval-box--check-oci-runtime (ende-eval-box--oci-runtime box) box))
          (env (ende-eval-box--environment box))
          (argv (append (list exe "--remote=false" "--log-level=error" (format "--cgroup-manager=%s" (ende-eval-box--manager box))
                              "--storage-driver=overlay" "--events-backend=none"
                              "--root" (expand-file-name "graph" root) "--runroot" (expand-file-name "run" root)
-                             "--tmpdir" (expand-file-name "libpod" root) "--hooks-dir" (expand-file-name "hooks" root)) args)))
+                             "--tmpdir" (expand-file-name "libpod" root) "--hooks-dir" (expand-file-name "hooks" root))
+                       (when runtime (list (concat "--runtime=" runtime))) args)))
     (unless (ende-eval-box--trusted-program-p exe box)
       (ende-eval-box--fail 'prerequisite "The selected Podman executable is no longer trusted"))
     (condition-case nil
