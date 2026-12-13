@@ -242,8 +242,6 @@ Tool calls remain after their assistant content and before their results."
 
 (defun ende-content-check-audio-input (profile api)
   "Signal an input error if API or PROFILE forbids audio."
-  (when (eq (plist-get profile :service) 'openai-codex)
-    (setq api 'openai-codex))
   (unless (memq api '(openai-chat-completions openai-responses))
     (signal 'ende-content-input-error
             (list (format "%s does not support audio input; remove the file or select an audio-capable profile" api))))

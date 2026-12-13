@@ -45,7 +45,7 @@ An empty list disables provider selection; it does not imply a local server."
   "Settings for built-in services and independently named instances.
 Entries have the form (NAME KEY VALUE ...).  Named instances require
 :provider.  Ende tries images by default, and audio on Chat Completions
-and Responses (except Codex).
+and Responses.
 Set :image-input or :audio-input to nil for a profile or in
 :model-settings to disable that input.  `view_image' requires an
 explicit file grant.
