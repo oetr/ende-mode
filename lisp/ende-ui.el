@@ -196,10 +196,18 @@
 Format only when the report changes, not on each spinner tick."
   (ende-ui--format-paragraph status))
 
-(defun ende-ui--put-badge (ov spinner)
+(defun ende-ui--put-badge (ov spinner &optional changed)
   "Place the SPINNER badge on OV's appropriate side.
+Rebuild cached content when CHANGED or a summary is pending.
 Zero-width indicators use `after-string' so point can remain before them;
 range overlays keep their badge before the covered text."
+  (when-let* ((summary (overlay-get ov 'reasoning-summary))
+              (text (cdr summary)))
+    (setcdr summary nil)
+    (overlay-put ov 'reasoning-paragraph (ende-ui--focus-paragraph text))
+    (setq changed t))
+  (when changed
+    (overlay-put ov 'badge-content (ende-ui--format-badge ov)))
   (let ((badge (concat
                 (if (string= (or (overlay-get ov 'status) "Queued") "Queued")
                     "⏳"
@@ -229,7 +237,7 @@ range overlays keep their badge before the covered text."
           (funcall live-overlays ende-ui--spinning-overlays))))
 
 (defun ende-ui--refresh-all-overlays ()
-  "Refresh all active overlays. Queued items remain static; active items spin."
+  "Animate visible running jobs, leaving queued and hidden badges static."
   (ende-ui--prune-dead-overlays)
   (cond
    ((null ende-ui--spinning-overlays)
@@ -244,7 +252,8 @@ range overlays keep their badge before the covered text."
              (length (ende-ui--spinner-frames))))
     (let ((spinner (ende-ui--spinner-frame ende-ui--spinner-index)))
       (dolist (ov ende-ui--spinning-overlays)
-        (ende-ui--put-badge ov spinner))))))
+        (when (get-buffer-window (overlay-buffer ov) 'visible)
+          (ende-ui--put-badge ov spinner)))))))
 
 (defun ende-ui--start-spinner ()
   "Start spinner animation timer if not currently running."
@@ -273,8 +282,9 @@ When APPEARANCE is `badge-only', do not apply a face to the covered text."
       (overlay-put ov 'usage nil)
       (overlay-put ov 'activity-paragraph nil)
       (overlay-put ov 'reasoning-paragraph nil)
-      (overlay-put ov 'badge-content (ende-ui--format-badge ov))
-      (ende-ui--put-badge ov (ende-ui--spinner-frame 0 t))
+      ;; (ITEM . PENDING-TEXT) lets deltas replace text without touching OV.
+      (overlay-put ov 'reasoning-summary (cons nil nil))
+      (ende-ui--put-badge ov (ende-ui--spinner-frame 0 t) t)
       (push ov ende-ui--managed-overlays)
       ov)))
 
@@ -301,16 +311,31 @@ When APPEARANCE is `badge-only', do not apply a face to the covered text."
            (overlay-put ov 'activity-paragraph
                         (ende-ui--activity-paragraph val)))
           (:reasoning-summary
+           (setcdr (overlay-get ov 'reasoning-summary) nil)
            (overlay-put ov 'reasoning-paragraph
                         (ende-ui--focus-paragraph val)))
           (:usage (overlay-put ov 'usage val))
           (:tokens (overlay-put ov 'tokens val))
           (:speed  (overlay-put ov 'speed val))
           (:estimated (overlay-put ov 'estimated val)))))
-    (overlay-put ov 'badge-content (ende-ui--format-badge ov))
     (let ((spinner (ende-ui--spinner-frame ende-ui--spinner-index
-                                             ende-reduced-motion)))
-      (ende-ui--put-badge ov spinner))))
+                                           ende-reduced-motion)))
+      (ende-ui--put-badge ov spinner t))))
+
+(defun ende-ui--update-summary (ov job event)
+  "Show JOB's first summary or replacement on OV, merging deltas until refresh."
+  (let ((summary (overlay-get ov 'reasoning-summary))
+        (item (ende-job-reasoning-summary-item job))
+        (text (ende-job-reasoning-summary-text job)))
+    (if (and (equal item (car summary))
+             (overlay-get ov 'reasoning-paragraph)
+             (not (plist-get event :replace))
+             (not ende-reduced-motion)
+             (timerp ende-ui--spinner-timer)
+             (memq ov ende-ui--spinning-overlays))
+        (setcdr summary text)
+      (setcar summary item)
+      (ende-ui-update-overlay ov :reasoning-summary text))))
 
 (defun ende-ui-job-event (job event)
   "Update JOB's indicator in response to lifecycle EVENT.
@@ -333,8 +358,7 @@ adapter for queued and terminal states."
           :activity-status (ende-job-activity-status job))))
       (:reasoning-summary
        (when overlay
-         (ende-ui-update-overlay
-          overlay :reasoning-summary (ende-job-reasoning-summary-text job))))
+         (ende-ui--update-summary overlay job event)))
       (:settled
        (when overlay
          (ende-ui-delete-overlay overlay)

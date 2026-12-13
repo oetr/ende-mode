@@ -210,6 +210,42 @@
         (should-not (string-match-p "Thinking" plain)))
       (ende-ui-delete-overlay overlay))))
 
+(ert-deftest ende-test/overlay-coalesces-streaming-updates-until-visible ()
+  (ende-test--reset)
+  (ende-test--with-buffer "source"
+    (let* ((overlay (ende-ui-create-overlay (current-buffer) 1 1))
+           (job (ende--make-job :state 'running :execution-generation 1 :overlay overlay))
+           (ende--active-jobs (list job))
+           (statuses 0)
+           (ende-job-event-functions
+            (list #'ende-ui-job-event
+                  (lambda (_job event)
+                    (when (eq (plist-get event :type) :status) (cl-incf statuses))))))
+      (unwind-protect
+          (progn
+            (ende--handle-llm-event job '(:type :status :status "Thinking"))
+            (ende-job-emit-event job '(:type :reasoning-summary :item a :text "Reading"))
+            (let ((first (overlay-get overlay 'after-string)))
+              (should (string-match-p "Focus: Reading" first))
+              (dolist (text '(" the" " source"))
+                (ende--handle-llm-event job '(:type :status :status "Thinking"))
+                (ende-job-emit-event job (list :type :reasoning-summary :item 'a :text text)))
+              (should (= statuses 3))
+              (ende-ui--refresh-all-overlays)
+              (should (eq first (overlay-get overlay 'after-string))))
+            (save-window-excursion
+              (set-window-buffer (selected-window) (current-buffer))
+              (ende-ui--refresh-all-overlays)
+              (should (string-match-p "Focus: Reading the source" (ende-test--overlay-label overlay)))
+              (ende-job-emit-event job '(:type :reasoning-summary :item a :text " again"))
+              (ende--handle-llm-event job '(:type :response-restarted :text "Reconnecting"))
+              (should (string-match-p "Reconnecting" (ende-test--overlay-label overlay)))
+              (ende--handle-llm-event job '(:type :status :status "Thinking"))
+              (ende-ui--refresh-all-overlays)
+              (should (string-match-p "Thinking" (ende-test--overlay-label overlay)))
+              (should-not (string-match-p "Focus:" (ende-test--overlay-label overlay)))))
+        (ende-ui-delete-overlay overlay)))))
+
 (ert-deftest ende-test/spinner-fallback-and-reduced-motion-cleanup ()
   (ende-test--reset)
   (let ((ende-ui--svg-spinner-frames nil)

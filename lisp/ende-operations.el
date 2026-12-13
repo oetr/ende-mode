@@ -214,12 +214,13 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
         (pcase type
           (:response-restarted
            (when (ende-job-overlay job)
-             (ende-ui-update-overlay (ende-job-overlay job) :status (plist-get event :text)
-                                     :tokens nil :speed nil :estimated nil :usage nil)))
-          (:status
-           (when (ende-job-overlay job)
              (ende-ui-update-overlay
-              (ende-job-overlay job) :status (plist-get event :status))))
+              (ende-job-overlay job) :status (plist-get event :text)
+              :reasoning-summary nil :tokens nil :speed nil :estimated nil :usage nil)))
+          (:status
+           (let ((overlay (ende-job-overlay job)) (status (plist-get event :status)))
+             (when (and overlay (not (equal status (overlay-get overlay 'status))))
+               (ende-ui-update-overlay overlay :status status))))
           (:metadata
            (ende--apply-job-metadata job (plist-get event :metadata)))
           (:usage
