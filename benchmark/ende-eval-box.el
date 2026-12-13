@@ -378,17 +378,21 @@ process group; its caller also owns teardown of the named container."
                              deadline out-limit ende-eval-box--stderr-bytes)
       (file-error (ende-eval-box--fail 'launch "Cannot execute local Podman")))))
 
+(defun ende-eval-box--image-command (box args deadline failure)
+  "Run a Podman command returning a single full image ID."
+  (pcase-let ((`(,code ,raw ,_ ,cut ,_) (ende-eval-box--podman box args deadline 128)))
+    (unless (zerop code) (ende-eval-box--fail 'image failure))
+    (let ((id (string-remove-prefix "sha256:" (string-trim raw))) (case-fold-search nil))
+      (unless (and (not cut) (string-match-p "\\`[a-f0-9]\\{64\\}\\'" id))
+        (ende-eval-box--fail 'image "Podman did not return a full image content ID"))
+      id)))
+
 (defun ende-eval-box--image (box deadline)
   (or (ende-eval-box--id box)
-      (pcase-let ((`(,code ,raw ,_ ,cut ,_)
-                   (ende-eval-box--podman box (list "image" "inspect" "--format={{.ID}}" "--" (ende-eval-box--image-name box))
-                                          deadline 128)))
-        (unless (zerop code)
-          (ende-eval-box--fail 'image "Cannot inspect local image in the RAM store; prepare it with ende-eval-box-build"))
-        (let ((id (string-remove-prefix "sha256:" (string-trim raw))) (case-fold-search nil))
-          (unless (and (not cut) (string-match-p "\\`[a-f0-9]\\{64\\}\\'" id))
-            (ende-eval-box--fail 'image "Podman did not return a full image content ID"))
-          (setf (ende-eval-box--id box) id)))))
+      (setf (ende-eval-box--id box)
+            (ende-eval-box--image-command
+             box (list "image" "inspect" "--format={{.ID}}" "--" (ende-eval-box--image-name box)) deadline
+             "Cannot inspect local image in the RAM store; prepare it with ende-eval-box-build"))))
 
 (defun ende-eval-box-image-id (box)
   "Resolve BOX's local image once to an immutable 64-hex content ID; never pull."
@@ -608,27 +612,37 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
       (ende-eval-box--check-key json key)
       json)))
 
-(defun ende-eval-box--run-args (name kind mounts input image parent deadline command)
-  (let ((repo (memq kind '(tool bash))) (live (eq kind 'round)))
+(defun ende-eval-box--run-args (box name deadline)
+  (let ((parent (ende-eval-box--parent box)))
     (append
-     (list "run" "--rm" "--name" name "--pull=never" "--read-only" "--read-only-tmpfs=false"
-           "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"
-           "--tmpfs=/home/eval:rw,noexec,nosuid,nodev,size=32m,mode=0700" "--shm-size=8m"
-           "--ipc=private" "--pid=private" "--uts=private" "--hostname=ende-eval" "--user=0:0" "--cap-drop=ALL"
+     (list "run" "--name" name "--pull=never"
+           "--ipc=private" "--pid=private" "--uts=private" "--hostname=ende-eval" "--user=0:0"
            "--security-opt=no-new-privileges" "--ulimit=core=0:0" "--ulimit=nofile=1024:1024"
            "--cgroups=no-conmon" "--cgroupns=private" (format "--timeout=%d" (ceiling (ende-eval-box--remaining deadline)))
            "--stop-timeout=0" "--log-driver=none" "--sdnotify=ignore" "--no-healthcheck" "--image-volume=ignore"
-           "--unsetenv-all" "--http-proxy=false" "--no-hosts" "--env=PATH=/usr/bin:/bin" "--env=LC_ALL=C.UTF-8"
+           "--unsetenv-all" "--http-proxy=false" "--no-hosts")
+     (ende-eval-box--resource-args nil)
+     (when parent (list (concat "--cgroup-parent=" parent))))))
+
+(defun ende-eval-box--guard-args (image &optional merge-stderr)
+  (list "--entrypoint=/bin/sh" "--" image "-c"
+        (if merge-stderr (concat ende-eval-box--check-limits " 2>&1") ende-eval-box--check-limits) "ende-eval"
+        (number-to-string ende-eval-box--memory) (number-to-string ende-eval-box--pids)))
+
+(defun ende-eval-box--worker-args (box name kind mounts input image deadline command)
+  (let ((repo (memq kind '(tool bash))) (live (eq kind 'round)))
+    (append
+     (ende-eval-box--run-args box name deadline)
+     (list "--rm" "--read-only" "--read-only-tmpfs=false" "--cap-drop=ALL"
+           "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"
+           "--tmpfs=/home/eval:rw,noexec,nosuid,nodev,size=32m,mode=0700" "--shm-size=8m"
+           "--env=PATH=/usr/bin:/bin" "--env=LC_ALL=C.UTF-8"
            "--env=HOME=/home/eval" "--env=TMPDIR=/tmp" (if repo "--workdir=/src" "--workdir=/home/eval"))
      (if live '("--network=slirp4netns:allow_host_loopback=false" "--env=ENDE_EVAL_API_KEY")
        '("--network=none"))
-     (ende-eval-box--resource-args nil)
-     (when parent (list (concat "--cgroup-parent=" parent)))
      (unless repo (list (format "--ulimit=fsize=%d:%d" ende-eval-box--state-bytes ende-eval-box--state-bytes)))
      mounts (when input (list (ende-eval-box--bind input "/input.json" nil)))
-     (list "--entrypoint=/bin/sh" "--" image "-c"
-           (if (eq kind 'bash) (concat ende-eval-box--check-limits " 2>&1") ende-eval-box--check-limits) "ende-eval"
-           (number-to-string ende-eval-box--memory) (number-to-string ende-eval-box--pids))
+     (ende-eval-box--guard-args image (eq kind 'bash))
      (if (eq kind 'bash) (list "/bin/bash" "--noprofile" "--norc" "-c" command)
        '("emacs" "-Q" "--batch" "-L" "/runner" "-L" "/harness" "-l" "ende-eval-worker" "-f" "ende-eval-worker-batch")))))
 
@@ -661,14 +675,17 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
             (key (ende-eval-box--check-key (json-serialize reply :null-object :null :false-object :false) key)))
       reply)))
 
+(defun ende-eval-box--require-ready (code err)
+  ;; 125..127 are also ordinary Bash statuses.  Only the trusted entrypoint
+  ;; can precede the payload on this pipe; never expose setup diagnostics.
+  (unless (string-prefix-p ende-eval-box--ready err)
+    (if (and (= code 125) (string-search "ende-eval-cgroup" err))
+        (ende-eval-box--fail 'cgroup "Effective private CPU, memory, swap or PID limits not enforced")
+      (ende-eval-box--fail 'launch "Cannot start isolated payload; check image, cgroup delegation and Podman setup"))))
+
 (defun ende-eval-box--reply (kind result max-bytes key)
   (pcase-let ((`(,code ,raw ,err ,out-cut ,_) result))
-    ;; 125..127 are also ordinary Bash statuses.  Only the trusted entrypoint
-    ;; can precede the payload on this pipe; never expose setup diagnostics.
-    (unless (string-prefix-p ende-eval-box--ready err)
-      (if (and (= code 125) (string-search "ende-eval-cgroup" err))
-          (ende-eval-box--fail 'cgroup "Effective private CPU, memory, swap or PID limits not enforced")
-        (ende-eval-box--fail 'launch "Cannot start isolated payload; check image, cgroup delegation and Podman setup")))
+    (ende-eval-box--require-ready code err)
     (cond
      ((eq kind 'bash) (ende-eval-box--prefix (ende-eval-box--text raw out-cut) max-bytes))
      ((not (zerop code)) (ende-eval-box--fail 'worker (format "Isolated worker exited with status %d" code)))
@@ -686,6 +703,36 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
       (setf (ende-eval-box--blocked box) name)
       (ende-eval-box--fail 'cleanup (format "Cannot confirm removal of %s in the RAM store; stop evaluation" name)))))
 
+(defun ende-eval-box--with-container (box input action)
+  "Call ACTION with a unique container name and optional INPUT file, then tear down."
+  (let* ((dir (ende-eval-box--temp-dir box "ende-eval-")) (name (file-name-nondirectory dir))
+         (file (and input (expand-file-name "input.json" dir))))
+    (unwind-protect
+        (progn
+          (when file (ende-eval-box--config-file file input t))
+          (unwind-protect (funcall action name file)
+            (ende-eval-box--remove box name)))
+      (ende-sandbox--delete-tree dir))))
+
+(defun ende-eval-box--probe-base (box base deadline)
+  "Pull BASE anonymously and return its pinned ID only after an offline limit check."
+  (let* ((root (ende-eval-box--root box))
+         ;; A tag like dir:foo must not select a local file transport.
+         (pull (list "pull" "--quiet" "--authfile" (expand-file-name "home/.config/containers/auth.json" root)
+                     "--cert-dir" (expand-file-name "certs" root) "--" (concat "docker://" base)))
+         (id (ende-eval-box--image-command box pull deadline "Cannot pull anonymous base image in the RAM store"))
+         (end (min deadline (+ (float-time) 30))))
+    (ende-eval-box--with-container
+     box nil
+     (lambda (name _)
+       (let* ((args (append (ende-eval-box--run-args box name end)
+                            '("--rm" "--network=none" "--read-only" "--read-only-tmpfs=false" "--cap-drop=ALL")
+                            (ende-eval-box--guard-args id) '("/bin/true")))
+              (result (ende-eval-box--podman box args end 0)))
+         (ende-eval-box--require-ready (car result) (nth 2 result))
+         (unless (zerop (car result)) (ende-eval-box--fail 'build "Offline base image probe failed")))))
+    id))
+
 (defun ende-eval-box-call (box kind runner harness source state request seconds max-bytes &optional key)
   "Run one disposable KIND worker in BOX against private session directories.
 RUNNER (pinned *.el), HARNESS (worker only), SOURCE (eligible export) and
@@ -702,21 +749,15 @@ MAX-BYTES bounds the provider wire reply or the returned tool/Bash text.  Signal
   (let* ((start (float-time)) (payload (ende-eval-box--request kind request seconds max-bytes key))
          (deadline (+ start seconds)))
     (ende-eval-box--storage box)
-    (let* ((mounts (ende-eval-box--mount-args box kind runner harness source state deadline))
-           (parent (ende-eval-box--parent box))
-           (image (ende-eval-box--image box deadline))
-           (dir (ende-eval-box--temp-dir box "ende-eval-")) (name (file-name-nondirectory dir))
-           (input (unless (eq kind 'bash) (expand-file-name "input.json" dir))))
-      (unwind-protect
-          (progn
-            (when input (ende-eval-box--config-file input payload t))
-            (let ((args (ende-eval-box--run-args name kind mounts input image parent deadline payload)))
-              (unwind-protect
-                  (prog1 (ende-eval-box--reply kind (ende-eval-box--podman box args deadline (ende-eval-box--wire-limit kind max-bytes) key)
-                                               max-bytes key)
-                    (ende-eval-box--remaining deadline))
-                (ende-eval-box--remove box name))))
-        (ende-sandbox--delete-tree dir)))))
+    (let ((mounts (ende-eval-box--mount-args box kind runner harness source state deadline))
+          (image (ende-eval-box--image box deadline)))
+      (ende-eval-box--with-container
+       box (unless (eq kind 'bash) payload)
+       (lambda (name input)
+         (let* ((args (ende-eval-box--worker-args box name kind mounts input image deadline payload))
+                (result (ende-eval-box--podman box args deadline (ende-eval-box--wire-limit kind max-bytes) key)))
+           (prog1 (ende-eval-box--reply kind result max-bytes key)
+             (ende-eval-box--remaining deadline))))))))
 
 (provide 'ende-eval-box)
 ;;; ende-eval-box.el ends here

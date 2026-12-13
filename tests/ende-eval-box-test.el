@@ -292,6 +292,52 @@
     (dolist (var '("HOST_ONLY" "HTTP_PROXY" "SSH_AUTH_SOCK")) (should-not (getenv var)))
     (should (equal (getenv "ENDE_EVAL_API_KEY") key))))
 
+(defun ende-eval-box-test--check-build-run (argv id)
+  (dolist (flag '("--pull=never" "--cpus=1" "--memory=536870912" "--memory-swap=536870912"
+                  "--pids-limit=128" "--cgroups=no-conmon" "--cgroupns=private" "--cgroup-parent=/delegated"
+                  "--entrypoint=/bin/sh" "--image-volume=ignore" "--unsetenv-all" "--http-proxy=false"))
+    (should (member flag argv)))
+  (should-not (ende-eval-box-test--mounts argv))
+  (should-not (cl-intersection argv '("--privileged" "--env-host" "--network=host" "--env=ENDE_EVAL_API_KEY") :test #'equal))
+  (should (equal (seq-take (cdr (member "--" argv)) 6)
+                 (list id "-c" ende-eval-box--check-limits "ende-eval" "536870912" "128"))))
+
+(ert-deftest ende-eval-box-probes-a-pinned-anonymous-base-offline ()
+  (ende-eval-box-test--with-store (box _session)
+    (let ((id (make-string 64 ?a))
+          (process-environment (append '("ENDE_EVAL_API_KEY=ambient" "HOST_ONLY=ambient" "HTTP_PROXY=ambient"
+                                         "SSH_AUTH_SOCK=ambient") process-environment)))
+      (dolist (failure '(nil image cgroup launch build timeout))
+        (let (launched removed)
+          (ende-eval-box-test--cli
+              (lambda (argv cwd env deadline _out _err)
+                (ende-eval-box-test--check-cli argv cwd env nil)
+                (cond
+                 ((member "pull" argv)
+                  (should (equal (car (last argv)) "docker://debian:testing"))
+                  (should (equal (ende-eval-box--read (cadr (member "--authfile" argv))) "{\"auths\":{}}\n"))
+                  (should-not (directory-files (cadr (member "--cert-dir" argv)) nil directory-files-no-dot-files-regexp))
+                  (list 0 (if (eq failure 'image) "abc" (concat "sha256:" id "\n")) "" nil nil))
+                 ((member "run" argv)
+                  (should (<= 0 (- deadline (float-time)) 30))
+                  (ende-eval-box-test--check-build-run argv id)
+                  (should (member "--network=none" argv))
+                  (should (equal (car (last argv)) "/bin/true"))
+                  (setq launched (cadr (member "--name" argv)))
+                  (pcase failure
+                    ('cgroup '(125 "" "ende-eval-cgroup\n" nil nil))
+                    ('launch '(0 "" "" nil nil))
+                    ('timeout (ende-eval-box--fail 'timeout "Deadline expired"))
+                    (_ (list (if failure 1 0) "" ende-eval-box--ready nil nil))))
+                 ((member "rm" argv) (setq removed (car (last argv))) '(0 "" "" nil nil))
+                 (t (ert-fail "Unexpected Podman command"))))
+            (let ((probe (lambda () (ende-eval-box--probe-base box "debian:testing" (+ (float-time) 60)))))
+              (if failure (ende-eval-box-test--fails failure (funcall probe))
+                (should (equal (funcall probe) id))))
+            (should (if (eq failure 'image) (not launched) launched))
+            (should (equal removed launched))
+            (should-not (ende-eval-box--id box))))))))
+
 (ert-deftest ende-eval-box-systemd-uses-the-host-bus-only-for-the-cli ()
   (ende-eval-box-test--with-store (box session t)
     (let ((src (ende-eval-box-test--dir session "src")) (recipe (expand-file-name "recipe" session)) (id (make-string 64 ?a)) commands
