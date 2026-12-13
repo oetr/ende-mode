@@ -1665,6 +1665,50 @@
 
 
 
+(ert-deftest ende-test/chat-config-rejects-overlapping-resource-sets ()
+  (ende-test--with-project (root)
+    (let ((default-directory (file-name-as-directory root)))
+      (with-temp-file "base.el"
+        (insert "(set-tool-resources inspect :resources project docs)\n"))
+      (with-temp-buffer
+        (org-mode)
+        (setq buffer-file-name (expand-file-name "chat.org"))
+        (insert (ende-test--chat-config-block
+                 '((config "base.el")
+                   (set-tool-resources edit_file :resources docs)
+                   (set-tool-resources search_project :resources project)
+                   (set-tool-resources read_file search_project file_info :resources docs)
+                   (group inspect read_file file_info list_project_files)
+                   (resource project (include "**"))
+                   (resource docs (include "*.org")))))
+        (let ((message (error-message-string
+                        (should-error (ende-chat--environment (ende-chat--build-document) nil)))))
+          (should (string-search
+                   (format (concat "set-tool-resources used on a tool multiple times in the same block\n"
+                                   "  Tools: read_file, search_project, file_info\n"
+                                   "      - set at %s:1 <- %s:2: inspect → project docs\n"
+                                   "      - set at %s:4: search_project → project\n"
+                                   "      - set at %s:5: read_file search_project file_info → docs")
+                           (file-truename "base.el") buffer-file-name buffer-file-name buffer-file-name)
+                   message)))))))
+
+(ert-deftest ende-test/agent-config-rejects-set-after-overlapping-add ()
+  (let* ((failure (should-error
+                   (ende-test--agent-environment
+                    '(group first read_file file_info)
+                    '(group second file_info search_project)
+                    '(resource narrow (include "main.el"))
+                    '(resource extra (include "other.el"))
+                    '(agent-config worker
+                                   (add-tool-resources second :resources extra)
+                                   (set-tool-resources first :resources narrow)))))
+         (message (error-message-string failure)))
+    (should (string-search (concat "set-tool-resources would overwrite resources added earlier in this block\n"
+                                   "  Tools: file_info\n")
+                           message))
+    (should (string-match-p "- add at .*:6: second → extra\n      - set at .*:6: first → narrow" message))
+    (should (string-search "in agent-config worker" message))))
+
 (ert-deftest ende-test/chat-config-assignment-operations-remain-ordered ()
   (let ((root (make-temp-file "ende-config-order-" t)))
     (unwind-protect
@@ -1674,8 +1718,8 @@
                      (add-tool-resources second :resources extra))
                     (narrow) (narrow extra) (wide extra))
                    (((add-tool-resources second :resources extra)
-                     (set-tool-resources first :resources narrow))
-                    (narrow) (narrow) (wide extra))
+                     (add-tool-resources first :resources narrow))
+                    (wide narrow) (wide extra narrow) (wide extra))
                    (((clear-tool-resources)
                      (set-tool-resources first second :resources narrow))
                     (narrow) (narrow) (narrow))))
@@ -1727,6 +1771,9 @@
                (((group inspect read_file) (tools inspect)
                  (set-tool-resources inspect :resources project)
                  (clear-tool-resources)) "no assigned resources")
+               (((set-tool-resources inspect :resources project)
+                 (set-tool-resources inspect :resources project))
+                "set-tool-resources used on a tool multiple times")
                (((resource project (include "**"))) "resource redefinition revoked project")
                (((group inspect project_info) (group inspect read_file)) "defined twice")
                (((resource project (include "**"))

@@ -803,9 +803,40 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
      (list (car entry)) (mapcar #'car (cdr entry)) configuration))
   configuration)
 
-(defun ende-chat-config--assign-resources (form configuration additive)
-  "Apply resource assignment FORM to CONFIGURATION.
-When ADDITIVE is non-nil, union with each tool's current assignment."
+(defun ende-chat-config--describe-assignment (source)
+  "Describe the original selectors and resources of assignment SOURCE."
+  (let ((form (ende-chat-config--form-value source)))
+    (format "      - %s at %s: %s"
+            (if (eq (car form) 'set-tool-resources) "set" "add")
+            (ende-chat-config--location source)
+            (mapconcat (lambda (name)
+                         (if (eq name :resources) "→" (symbol-name name)))
+                       (cdr form) " "))))
+
+(defun ende-chat-config--declare-assignment (tools additive declarations)
+  "Record the assignment to TOOLS in this block's DECLARATIONS.
+Only ADDITIVE assignments may target previously assigned tools."
+  (unless additive
+    (let ((sources (list ende-chat-config--current-form)) shared repeated)
+      (pcase-dolist (`(,source . ,targets) (gethash :assignments declarations))
+        (when-let* ((overlap (cl-intersection tools targets)))
+          (push source sources)
+          (setq shared (append overlap shared))
+          (when (eq (car (ende-chat-config--form-value source)) 'set-tool-resources)
+            (setq repeated t))))
+      (when shared
+        (let ((ende-chat-config--current-form nil)
+              (conflicts (cl-loop for tool in tools when (memq tool shared) collect tool)))
+          (ende-chat-config--error
+           "set-tool-resources %s\n  Tools: %s\n%s"
+           (if repeated "used on a tool multiple times in the same block"
+             "would overwrite resources added earlier in this block")
+           (mapconcat #'symbol-name conflicts ", ")
+           (mapconcat #'ende-chat-config--describe-assignment sources "\n"))))))
+  (push (cons ende-chat-config--current-form tools) (gethash :assignments declarations)))
+
+(defun ende-chat-config--assign-resources (form configuration declarations)
+  "Apply resource assignment FORM to CONFIGURATION using local DECLARATIONS."
   (unless (ende-chat-config--proper-list-p form)
     (ende-chat-config--error "malformed resource assignment: %S" form))
   (let ((separator (cl-position :resources form)))
@@ -819,12 +850,14 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
         (ende-chat-config--error
          "resource assignment may contain only one :resources separator: %S"
          form))
-      (let ((tools (ende-chat-config--resolve-tools names configuration))
+      (let ((additive (eq (car form) 'add-tool-resources))
+            (tools (ende-chat-config--resolve-tools names configuration))
             (resources (ende-chat-config--resource-names
                         raw-resources configuration))
             (assignments (plist-get configuration :grants)))
         (ende-chat-config--check-assignment-types
          tools resources configuration)
+        (ende-chat-config--declare-assignment tools additive declarations)
         ;; Clear once so overlapping targets retain both origins.
         (unless additive
           (setq assignments
@@ -840,8 +873,8 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
                      tool (delete-dups (append current grants)) assignments)))))
         (plist-put configuration :grants assignments)))))
 
-(defun ende-chat-config--apply-form (form configuration role)
-  "Apply supported operation FORM to CONFIGURATION for ROLE, or an Org scope."
+(defun ende-chat-config--apply-form (form configuration role declarations)
+  "Apply FORM to CONFIGURATION with local DECLARATIONS for ROLE or an Org scope."
   (unless (ende-chat-config--proper-list-p form)
     (ende-chat-config--error "configuration form must be a list: %S" form))
   (pcase (car form)
@@ -935,10 +968,8 @@ When ADDITIVE is non-nil, union with each tool's current assignment."
     ('restrict-host-commands
      (plist-put configuration :host-command-policy
                 (ende-chat-config--host-command-rules (cdr form))))
-    ('set-tool-resources
-     (ende-chat-config--assign-resources form configuration nil))
-    ('add-tool-resources
-     (ende-chat-config--assign-resources form configuration t))
+    ((or 'set-tool-resources 'add-tool-resources)
+     (ende-chat-config--assign-resources form configuration declarations))
     ('clear-tool-resources
      (unless (= (length form) 1)
        (ende-chat-config--error "clear-tool-resources takes no arguments"))
@@ -992,13 +1023,13 @@ Duplicate declarations are local to this evaluation, not inherited state."
                             (ende-chat-config--form-line source)) sources))
               (when (memq (car form) '(group resource root podman-image))
                 (setq configuration
-                      (ende-chat-config--apply-form form configuration role)))))
+                      (ende-chat-config--apply-form form configuration role declarations)))))
           (dolist (source forms)
             (let ((ende-chat-config--current-form source)
                   (form (ende-chat-config--form-value source)))
               (unless (memq (car form) '(group resource root podman-image))
                 (setq configuration
-                      (ende-chat-config--apply-form form configuration role))))))
+                      (ende-chat-config--apply-form form configuration role declarations))))))
       (error
        (error "%s (in %s)" (error-message-string failure)
               (if role (format "agent-config %s" role) "block"))))
