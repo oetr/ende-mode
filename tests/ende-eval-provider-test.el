@@ -40,7 +40,7 @@
             ((symbol-function 'ende-curl-start-request) (lambda (&rest _) (ert-fail "Unexpected curl"))))
     (ende-eval-provider-test--step request)))
 
-(defun ende-eval-provider-test--chunks (request chunks)
+(defun ende-eval-provider-test--chunks (request chunks &optional finish)
   "Keep the real HTTP handoff, body observer and filter; no external process."
   (cl-letf (((symbol-function 'ende-curl-start-request)
              (lambda (&rest options)
@@ -48,7 +48,8 @@
                  (run-at-time 0 nil (lambda ()
                                       (dolist (chunk chunks)
                                         (funcall (plist-get options :observe-body) chunk)
-                                        (funcall (plist-get options :filter) pipe chunk))))
+                                        (funcall (plist-get options :filter) pipe chunk))
+                                      (when finish (funcall finish options pipe))))
                  (list :process pipe)))))
     (ende-eval-provider-test--step request)))
 
@@ -107,7 +108,37 @@
   (should (equal (alist-get 'status (ende-eval-provider-test--step
                                      (ende-eval-provider-test--request "preflight" "anthropic" "claude" "anthropic-messages"))) "unsupported")))
 
-(ert-deftest ende-eval-provider-rejects-oauth-batch-websocket-and-bad-menu ()
+(ert-deftest ende-eval-provider-chatgpt-plan-round-uses-only-host-bearer ()
+  (ende-eval-provider-test--private
+    (let ((request (ende-eval-provider-test--request "preflight" "openai-codex" "gpt-6.3-astra" "openai-responses"
+                                                    '(auth_method . "chatgpt-plan-oauth") '(effort . "max")))
+          (lookups 0) headers)
+      (cl-letf (((symbol-function 'ende-codex-auth-lookup) (lambda (&rest _) (cl-incf lookups) (error "No account")))
+                ((symbol-function 'ende-stream-response-headers) (lambda (_) '(200 . "text/event-stream"))))
+        (should (equal (alist-get 'status (ende-eval-provider-test--step request)) "ready"))
+        (setf (alist-get 'op request) "round"
+              (alist-get 'messages request) [((role . "tool") (id . "ack") (content . "result"))])
+        (let ((reply (ende-eval-provider-test--chunks
+                      request (list (concat "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],"
+                                            "\"reasoning\":{\"effort\":\"max\"},\"usage\":{\"output_tokens\":7}}}\n\n"))
+                      (lambda (options pipe)
+                        (setq headers (plist-get options :internal-headers))
+                        (delete-process pipe)
+                        (funcall (plist-get options :sentinel) pipe "finished")))))
+          (should (equal (alist-get 'status reply) "ok"))
+          (should (zerop lookups))
+          (should (member (concat "Authorization: Bearer " ende-eval-provider-test--key) headers))
+          (should (equal (alist-get 'auth_method (alist-get 'resolved reply)) "chatgpt-plan-oauth"))
+          (should (equal (alist-get 'tools (alist-get 'encoded reply)) ["read_file" "rg"]))
+          (should (eq (alist-get 'output_tokens (alist-get 'encoded reply)) :null))
+          (dolist (field '(encoded reported)) (should (equal (alist-get 'effort (alist-get field reply)) "max")))
+          (should (eql (alist-get 'output (alist-get 'usage reply)) 7))
+          (should (equal (alist-get 'sha256 (aref (alist-get 'delivered reply) 0)) (secure-hash 'sha256 "result")))
+          (should-not (string-search ende-eval-provider-test--key (json-serialize reply)))
+          (should (equal (ende-eval-provider-test--query "SELECT COUNT(*) FROM blobs WHERE instr(bytes,CAST(? AS BLOB))>0"
+                                                        (vector ende-eval-provider-test--key)) '((0)))))))))
+
+(ert-deftest ende-eval-provider-rejects-implicit-oauth-batch-websocket-and-bad-menu ()
   (let ((ende-builtin-provider-settings '((codex-alias :provider openai-codex) (openrouter :transport openrouter-batch)
                                           (openai :transport websocket))) (oauth 0))
     (cl-letf (((symbol-function 'ende-codex--account-profile) (lambda (&rest _) (cl-incf oauth) (error "OAuth lookup"))))
@@ -292,7 +323,7 @@
            (calls '((:key 7 :id "one" :name "rg" :arguments "{ }") (:key 19 :id "two" :name "rg" :arguments "{}")))
            (message (ende-eval-provider-test--wire (ende-eval-provider--assistant (list :content "interlude" :protocol-items (cons api (append items nil)) :tool-calls calls))))
            (replay (ende-eval-provider--message message api))
-           (body (funcall (ende-eval-provider--builder api) (list replay) (list :model "fixture" :output-tokens 32)))
+           (body (funcall (ende-eval-provider--builder (list :api api)) (list replay) (list :model "fixture" :output-tokens 32)))
            (history (gethash history-field (ende-protocol-json-read-string (json-encode body)))))
       (should (equal (mapcar (lambda (c) (list (alist-get 'id c) (alist-get 'arguments c))) (alist-get 'calls message))
                      '(("one" "{ }") ("two" "{}"))))

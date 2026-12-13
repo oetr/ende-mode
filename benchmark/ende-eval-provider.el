@@ -82,40 +82,52 @@ after settlement to flush a harmless suffix and close the receiver."
     `((provider . ,(ende-eval-provider--string (alist-get 'provider profile)))
       (model . ,(ende-eval-provider--string (alist-get 'model profile)))
       (api . ,(ende-eval-provider--string (alist-get 'api profile)))
+      ,@(when (assq 'auth_method profile) (list (assq 'auth_method profile)))
       ,@(when effort `((effort . ,(ende-eval-provider--string (cdr effort)))))
       ,@(when budget (list budget)) (tools . ,tools))))
 
+(defun ende-eval-provider--key-profile (name model api)
+  (unless (or (assq name ende-provider-config--services) (assq name ende-builtin-provider-settings)
+              (assq name ende-custom-providers))
+    (ende-eval-provider--unsupported "unsupported-provider"))
+  ;; Reject OAuth aliases before profile composition consults the account store.
+  (let ((base (ende-provider-config-resolve name)))
+    (unless (and (eq (plist-get base :auth-method) 'auth-source)
+                 (not (eq (plist-get base :service) 'openai-codex)))
+      (ende-eval-provider--unsupported "api-key-required"))
+    (unless (eq (plist-get base :transport) 'auto)
+      (ende-eval-provider--unsupported "unsupported-transport"))
+    (unless (memq api (ende-provider-config-supported-apis base))
+      (ende-eval-provider--unsupported "unsupported-api"))
+    (when (and (plist-get base :models-explicit-p) (not (member model (plist-get base :models))))
+      (ende-eval-provider--unsupported "model-not-configured")))
+  (ende-provider-profile-for-model name model api))
+
 (defun ende-eval-provider--resolve (settings)
   "Resolve SETTINGS without looking up an account, credentials or live models."
-  (let ((name (intern-soft (alist-get 'provider settings)))
-        (api (intern-soft (alist-get 'api settings))) (model (alist-get 'model settings)))
-    (unless (or (assq name ende-provider-config--services) (assq name ende-builtin-provider-settings)
-                (assq name ende-custom-providers))
-      (ende-eval-provider--unsupported "unsupported-provider"))
-    ;; Lower-level config resolution, unlike profile composition, does not
-    ;; consult Codex's account store.  This also catches named OAuth aliases.
-    (let ((base (ende-provider-config-resolve name)))
-      (unless (and (eq (plist-get base :auth-method) 'auth-source)
-                   (not (eq (plist-get base :service) 'openai-codex)))
-        (ende-eval-provider--unsupported "api-key-required"))
-      (unless (eq (plist-get base :transport) 'auto)
-        (ende-eval-provider--unsupported "unsupported-transport"))
-      (unless (memq api (ende-provider-config-supported-apis base))
-        (ende-eval-provider--unsupported "unsupported-api"))
-      (when (and (plist-get base :models-explicit-p) (not (member model (plist-get base :models))))
-        (ende-eval-provider--unsupported "model-not-configured")))
-    (let* ((profile (ende-provider-profile-for-model name model api))
-           (effort (alist-get 'effort settings)) (budget (alist-get 'output_tokens settings)))
-      (when effort
-        (setq profile (ende-provider-profile-with-control-preferences profile (list :reasoning-effort effort))))
-      (when budget (setq profile (plist-put profile :output-tokens budget)))
-      (plist-put profile :tool-definitions
-                 (ende-eval-tools-menu (mapcar #'intern-soft (alist-get 'tools settings)) api)))))
+  (let* ((name (intern-soft (alist-get 'provider settings)))
+         (api (intern-soft (alist-get 'api settings))) (model (alist-get 'model settings))
+         (profile
+          (if (not (assq 'auth_method settings))
+              (ende-eval-provider--key-profile name model api)
+            (unless (and (equal (alist-get 'auth_method settings) "chatgpt-plan-oauth")
+                         (eq name 'openai-codex) (eq api 'openai-responses))
+              (ende-eval-provider--unsupported "unsupported-auth-method"))
+            (when (assq 'output_tokens settings) (ende-eval-provider--unsupported "unsupported-output-tokens"))
+            (ende-codex--account-profile
+             (ende-provider-config-resolve name model api '(:auth-method chatgpt-plan-oauth :transport auto)))))
+         (effort (alist-get 'effort settings)) (budget (alist-get 'output_tokens settings)))
+    (when effort
+      (setq profile (ende-provider-profile-with-control-preferences profile (list :reasoning-effort effort))))
+    (when budget (setq profile (plist-put profile :output-tokens budget)))
+    (plist-put profile :tool-definitions
+               (ende-eval-tools-menu (mapcar #'intern-soft (alist-get 'tools settings)) api))))
 
-(defun ende-eval-provider--builder (api)
-  (pcase api
+(defun ende-eval-provider--builder (profile)
+  (pcase (plist-get profile :api)
     ('openai-chat-completions #'ende-llm--request-body)
-    ('openai-responses #'ende-responses--request-body)
+    ('openai-responses (if (eq (plist-get profile :auth-method) 'chatgpt-plan-oauth)
+                           #'ende-codex--request-body #'ende-responses--request-body))
     ('anthropic-messages #'ende-messages--request-body)
     (_ (ende-eval-provider--unsupported "unsupported-api"))))
 
@@ -132,8 +144,12 @@ after settlement to flush a harmless suffix and close the receiver."
   (let* ((path (plist-get (ende-provider-control-descriptor profile :reasoning-effort) :path))
          (value (and path (ende-eval-provider--field body path)))
          (field (ende-eval-provider--budget-key profile)) (budget (gethash field body))
-         (names (mapcar (lambda (item) (gethash "name" (or (gethash "function" item) item)))
-                        (gethash "tools" body))))
+         (tools (gethash "tools" body))
+         (menu (if (eq (plist-get profile :auth-method) 'chatgpt-plan-oauth)
+                   (and (= (length tools) 1) (equal (gethash "name" (aref tools 0)) "ende")
+                        (gethash "tools" (aref tools 0)))
+                 tools))
+         (names (mapcar (lambda (item) (gethash "name" (or (gethash "function" item) item))) menu)))
     `((model . ,(or (gethash "model" body) :null)) (effort . ,(or value :null))
       (effort_path . ,(if value (vconcat path) :null)) (output_tokens . ,(or budget :null))
       (output_tokens_field . ,(if budget field :null)) (tools . ,(vconcat names)))))
@@ -163,7 +179,7 @@ after settlement to flush a harmless suffix and close the receiver."
       (ende-eval-provider--unsupported "unsupported-output-tokens"))
     (ende-provider-validate-profile profile)
     ;; No prompt, tool result or credential is needed to validate model knobs.
-    (let* ((body (funcall (ende-eval-provider--builder api) '((:role "user" :content "preflight")) profile))
+    (let* ((body (funcall (ende-eval-provider--builder profile) '((:role "user" :content "preflight")) profile))
            (encoded (ende-eval-provider--encoded (ende-protocol-json-read-string (json-encode body)) profile)))
       (setf (ende-eval-provider--s-encoded state) encoded)
       (unless (and (equal (alist-get 'model settings) (alist-get 'model encoded))
@@ -243,14 +259,26 @@ after settlement to flush a harmless suffix and close the receiver."
       (unwind-protect
           (progn
             (setenv "HOME" dir) (setenv "TMPDIR" dir)
-            (with-file-modes #o600
-              (with-temp-file (car auth-sources)
-                (insert (format "machine %S port %d login %S password %S\n" (plist-get profile :auth-source-host)
-                                (plist-get profile :auth-source-port) (plist-get profile :auth-source-user) key))))
-            (let ((bound (ende-credentials-capture profile)))
-              (unless (equal key (ignore-errors (ende-credentials-secret bound)))
-                (ende-eval-provider--invalid "credential-unavailable"))
-              (funcall function bound key)))
+            (if (eq (plist-get profile :auth-method) 'chatgpt-plan-oauth)
+                ;; The host checked these grants on the bound registration.
+                ;; Keep the one-round bearer outside the profile and recorder.
+                (cl-letf (((symbol-function 'ende-codex--resolve-auth)
+                           (lambda (callback connection)
+                             (unless (eq (plist-get connection :auth-method) 'chatgpt-plan-oauth)
+                               (ende-eval-provider--invalid "credential-unavailable"))
+                             (funcall callback (list :auth-method 'chatgpt-plan-oauth :access-token key
+                                                     :account (plist-get profile :account)
+                                                     :scope "offline_access chatgpt.tokens.use.direct"))
+                             nil)))
+                  (funcall function profile key))
+              (with-file-modes #o600
+                (with-temp-file (car auth-sources)
+                  (insert (format "machine %S port %d login %S password %S\n" (plist-get profile :auth-source-host)
+                                  (plist-get profile :auth-source-port) (plist-get profile :auth-source-user) key))))
+              (let ((bound (ende-credentials-capture profile)))
+                (unless (equal key (ignore-errors (ende-credentials-secret bound)))
+                  (ende-eval-provider--invalid "credential-unavailable"))
+                (funcall function bound key))))
         (delete-directory dir t)))))
 
 (defun ende-eval-provider--delivered (body api)
