@@ -471,38 +471,45 @@ Each visited field can additionally read one query-length minus one for overlap.
       query)))
 
 (defun ende-tools--literal-window (size start query budget reader)
-  "Read candidate starts for QUERY in a field of SIZE using READER.
-Return (SPAN . TEXT) testing up to BUDGET starts from START.  READER takes
-an offset and character count.  Right overlap includes split matches; on a
-miss the next possible start is START + SPAN."
-  (let* ((overlap (1- (length query))) (span (min budget (max 0 (- size start overlap)))))
-    (cons span (when (> span 0) (funcall reader start (+ span overlap))))))
+  "Find the first literal QUERY in a field of SIZE using READER.
+Return (HIT NEXT SPAN): the absolute hit offset, the continuation on a
+bounded miss, and the number of candidate starts in this window.  Test up
+to BUDGET starts from START, reading right overlap for split matches."
+  (when (> start size) (error "Search position is outside this field"))
+  (let* ((overlap (1- (length query))) (span (min budget (max 0 (- size start overlap))))
+         (hit (and (> span 0) (string-search query (funcall reader start (+ span overlap)))))
+         (next (+ start span)))
+    (list (and hit (+ start hit)) (and (not hit) (< (+ next overlap) size) next) span)))
 
-(defun ende-tools--page-state (entries cursor key revision field-count)
+(defun ende-tools--page-state (entries cursor key revision field-count &optional allow-pending)
   "Validate CURSOR against KEY and the original ordered prefix of ENTRIES.
 REVISION maps an entry to its immutable identity and revision, never its body.
 Return (PREFIX-VECTOR SIGNATURE POSITION); POSITION is (INDEX FIELD OFFSET)
-or nil for a fresh page.  A field index must be below FIELD-COUNT."
-  (let* ((total (length entries)) (size total) pos signature)
+or nil for a fresh page.  A field index must be below FIELD-COUNT.
+ALLOW-PENDING permits one extra offset for a hit awaiting another field."
+  (let* ((total (length entries)) (size total) pos)
     (when cursor
       (unless (and (stringp cursor) (< (length cursor) 140)
                    (string-match (rx string-start "h1." (group (+ digit)) "." (group (+ digit)) "."
-                                     (group (+ digit)) "." (group (+ digit)) "." (group (= 32 xdigit)) string-end) cursor))
+                                     (group (+ digit)) "." (group (+ digit)) "." (? (group (+ digit)) ".")
+                                     (= 32 xdigit) string-end) cursor))
         (error "Malformed page cursor"))
-      (setq signature (match-string 5 cursor)
-            pos (cl-loop for i from 2 to 4 collect (string-to-number (match-string i cursor)))
+      (setq pos (cl-loop for i from 2 to 5 for value = (match-string i cursor) when value collect (string-to-number value))
             size (string-to-number (match-string 1 cursor)))
-      (unless (and (> size 0) (<= size total) (< (car pos) size) (< (cadr pos) field-count))
+      (unless (and (> size 0) (<= size total) (< (car pos) size) (< (cadr pos) field-count)
+                   (or allow-pending (not (nth 3 pos))))
         (error "Cursor is outside this scope")))
     (let* ((print-level nil) (print-length nil) (prefix (if (= size total) entries (seq-take entries size)))
            (digest (substring (secure-hash 'sha256 (prin1-to-string (cons key (mapcar revision prefix)))) 0 32)))
-      (when (and signature (not (equal signature digest))) (error "Selection or query changed; start a new page"))
+      (when (and cursor (not (equal cursor (ende-tools--page-cursor size digest pos))))
+        (error "Cursor, selection or query changed; start a new page"))
       (list (vconcat prefix) digest pos))))
 
 (defun ende-tools--page-cursor (size signature pos)
-  "Encode POS in a snapshot of SIZE with SIGNATURE."
+  "Bind POS, including any pending hit, to a snapshot of SIZE with SIGNATURE."
   (when (and pos (<= 0 (car pos)) (< (car pos) size))
-    (format "h1.%d.%d.%d.%d.%s" size (car pos) (cadr pos) (caddr pos) signature)))
+    (let ((prefix (format "h1.%d.%s." size (mapconcat #'number-to-string pos "."))))
+      (concat prefix (substring (secure-hash 'sha256 (concat prefix signature)) 0 32)))))
 
 (defun ende-tools--json-encode-tool-result (result &optional limit)
   "Serialize tool RESULT, using a dispatch-time browsing LIMIT when supplied."

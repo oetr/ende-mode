@@ -344,15 +344,9 @@ RESUME is the position following the scanned portion, or nil if exhausted."
         text))))
 
 (defun ende-evidence--search (item stream query start budget)
-  "Find literal QUERY in ITEM's STREAM from START within BUDGET starts.
-Return (HIT NEXT SPAN): the first matching offset, the continuation on a
-bounded miss, and the number of candidate starts in the window."
-  (let ((size (ende-evidence--size (cadr stream))))
-    (when (> start size) (error "Search position is outside this field"))
-    (pcase-let* ((`(,span . ,window) (ende-tools--literal-window size start query budget
-                                                                (lambda (i n) (ende-evidence--window item stream i n))))
-                 (hit (and window (string-search query window))) (next (+ start span)))
-      (list (and hit (+ start hit)) (and (not hit) (<= (+ next (length query)) size) next) span))))
+  "Find literal QUERY in ITEM's STREAM from START within BUDGET starts."
+  (ende-tools--literal-window (ende-evidence--size (cadr stream)) start query budget
+                              (lambda (i n) (ende-evidence--window item stream i n))))
 
 (defun ende-evidence--fields (item in)
   "Return a vector of ITEM's fields selected by IN, indexed as in the cursor.

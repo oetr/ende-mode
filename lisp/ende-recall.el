@@ -331,11 +331,13 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
          (lambda (k) (append (ende-recall--identify e field) (list :length_chars size :start at :text (substring text 0 k))
                              (when (< (+ at k) size) (list :next_start (+ at k))))))))))
 
-(defun ende-recall--page-state (entries cursor key)
-  "Select the original history prefix from ENTRIES for CURSOR and KEY."
+(defun ende-recall--page-state (entries cursor key &optional both)
+  "Select the original prefix of ENTRIES for CURSOR and KEY.
+BOTH allows a search to resume between a tool's result and arguments."
   (ende-tools--page-state entries cursor key
                           (lambda (e) (list (plist-get e :id) (plist-get e :key) (plist-get e :revision)
-                                            (plist-get e :origin) (plist-get (plist-get e :header) :time))) 4))
+                                            (plist-get e :origin) (plist-get (plist-get e :header) :time)))
+                          (if both 2 1) both))
 
 (defun ende-recall--header (e preview)
   "Return E's bounded public header with optional PREVIEW samples."
@@ -383,44 +385,61 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
                              (when (or (nth 3 filters) (nth 4 filters)) (list :undated_excluded undated))
                              (when-let* ((next (nth k indices))) (list :next_cursor (ende-tools--page-cursor size sig (list next 0 0)))))))))))
 
+(defun ende-recall--hit (entry field at query also)
+  "Describe ENTRY's match for QUERY in FIELD at AT, noting ALSO in arguments."
+  (let* ((from (max 0 (- at 40))) (end (+ at (length query)))
+         (to (min (ende-recall--entry-length entry field) (+ end 40)))
+         (snippet (ende-recall--excerpt entry field from (- to from))))
+    (unless (equal query (substring snippet (- at from) (- end from))) (error "History match changed"))
+    (append (ende-recall--identify entry field) (list :start at :snippet_start from :snippet snippet)
+            (when also '(:also ["arguments"])))))
+
+(defun ende-recall--scan (rows pos filters query only limit)
+  "Scan ROWS from POS for QUERY with FILTERS, restricting to ONLY if given.
+Return up to LIMIT indexed hits and the next scan position.  A tool result
+match stays pending until we know whether the arguments match as well."
+  (let ((index (or (car pos) (1- (length rows)))) (second (eql (cadr pos) 1))
+        (offset (or (caddr pos) 0)) (pending (nth 3 pos))
+        (budget ende-tools--scan-chars) (visits ende-tools--scan-fields) hits)
+    (while (and (>= index 0) (> visits 0) (> budget 0) (< (length hits) limit))
+      (cl-decf visits)
+      (let* ((entry (aref rows index)) (eligible (ende-recall--matches entry filters))
+             (both (and eligible (not only) (>= (or (ende-recall--entry-length entry "arguments") 0) (length query))))
+             (field (or only (if second "arguments" (ende-recall--default-field entry))))
+             (size (or (and eligible (ende-recall--entry-length entry field)) 0)))
+        (when (or (and second (not both))
+                  (and pending (or (not second)
+                                   (> (+ pending (length query)) (or (ende-recall--entry-length entry "result") 0)))))
+          (error "Invalid history search position"))
+        (pcase-let ((`(,hit ,next ,span) (ende-tools--literal-window
+                                          size offset query budget (lambda (i n) (ende-recall--excerpt entry field i n)))))
+          (cl-decf budget span)
+          (cond (next (setq offset next))
+                ((and both (not second)) (setq second t offset 0 pending hit))
+                (t
+                 (when-let* ((start (or pending hit)))
+                   (push (cons index (ende-recall--hit entry (if pending "result" field) start query (and pending hit))) hits))
+                 (cl-decf index)
+                 (setq second nil offset 0 pending nil))))))
+    (list (nreverse hits) (append (list index (if second 1 0) offset) (when pending (list pending))))))
+
 (defun ende-recall-search (entries args)
-  "Search literal text in selected ENTRIES, including beyond header previews."
-  (ende-tools--assert-properties args '("query" "cursor" "max_results" "kind" "tool" "status" "since" "until") "search_history")
-  (let* ((query (ende-tools--literal-query args t)) (qlen (length query))
-         (limit (ende-tools--bounded-integer args "max_results" 8 ende-recall--max-page))
-         (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor")))
-    (pcase-let* ((`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'search filters query)))
-                 (size (length rows)) (i (or (car pos) (1- size))) (f (or (cadr pos) 0)) (at (or (caddr pos) 0))
-                 (budget ende-tools--scan-chars) (visits ende-tools--scan-fields)
-                 (hits nil) (after nil))
-      (while (and (>= i 0) (> budget 0) (> visits 0) (< (length hits) limit))
-        (let* ((e (aref rows i)) (field (aref ["arguments" "result" "summary" "text"] f))
-               (len (and (ende-recall--matches e filters) (ende-recall--entry-length e field)))
-               (window (ende-tools--literal-window (or len 0) at query budget (lambda (i n) (ende-recall--excerpt e field i n))))
-               (span (car window)))
-          (cl-decf visits)
-          (when (> span 0)
-            (let* ((start at) (text (cdr window)) (p 0) hit)
-              (while (and (< (length hits) limit) (setq hit (string-search query text p)))
-                (let* ((from (max 0 (- hit 40))) (end (min (length text) (+ hit qlen 40))))
-                  (push (append (ende-recall--identify e field)
-                                (list :start (+ start hit) :end (+ start hit qlen)
-                                      :snippet_start (+ start from) :snippet (substring text from end))) hits))
-                (setq p (+ hit qlen))
-                (push (list i f (+ start p)) after))
-              (setq at (+ start (if (= (length hits) limit) p span)))
-              (cl-decf budget span)))
-          (when (or (not len) (> (+ at qlen) len))
-            (setq at 0 f (1+ f))
-            (when (= f 4) (setq f 0 i (1- i))))))
-      (setq hits (nreverse hits) after (nreverse after))
-      (let ((n (length hits)) (resume (list i f at)))
-        (ende-recall--fit
-         'search_history (min 1 n) n
-         (lambda (k) (append (list :hits (vconcat (seq-take hits k)) :page_size k)
-                             (when (or (nth 3 filters) (nth 4 filters)) (list :undated_policy "excluded"))
-                             (when-let* ((next (ende-tools--page-cursor size sig (if (< k n) (nth (1- k) after) resume))))
-                               (list :next_cursor next)))))))))
+  "Search selected ENTRIES for a literal, returning one hit per event."
+  (ende-tools--assert-properties args '("query" "field" "cursor" "max_results" "kind" "tool" "status" "since" "until") "search_history")
+  (pcase-let* ((query (ende-tools--literal-query args t)) (only (ende-tools--enum args "field" ende-recall--fields))
+               (limit (ende-tools--bounded-integer args "max_results" 8 ende-recall--max-page))
+               (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor"))
+               (`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'search filters query only) (not only)))
+               (`(,hits ,resume) (ende-recall--scan rows pos filters query only limit))
+               (n (length hits)))
+    (ende-recall--fit
+     'search_history (min 1 n) n
+     (lambda (k)
+       (let* ((omitted (nth k hits)) (next (if omitted (list (car omitted) 0 0) resume))
+              (token (ende-tools--page-cursor (length rows) sig next)))
+         (append (list :hits (vconcat (mapcar #'cdr (seq-take hits k))) :page_size k)
+                 (when (or (nth 3 filters) (nth 4 filters)) (list :undated_policy "excluded"))
+                 (when token (list :next_cursor token))))))))
 
 (defun ende-recall--choices-schema (item)
   "Accept ITEM or a nonempty array of ITEMs."
@@ -453,7 +472,8 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
  'search_history
  "Search your selected compacted history, newest first, for a case-sensitive literal in retained messages, arguments, results and summaries. Hits identify a field, zero-based character offsets and a snippet. Resume next_cursor even on an empty page: each search scans bounded windows, not just listing samples."
  `((:type . "object")
-   (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query))) ,@ende-recall--filters-schema))
+   (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query)))
+                   (:field . ((:type . "string") (:enum . ,(vconcat ende-recall--fields)))) ,@ende-recall--filters-schema))
    (:required . ["query"]) (:additionalProperties . :json-false))
  (lambda (args _root) (ende-recall--call 'search_history #'ende-recall-search args)) '(:resource-kind none :requires-root nil))
 
