@@ -387,27 +387,23 @@ process group; its caller also owns teardown of the named container."
         (ende-eval-box--fail 'image "Podman did not return a full image content ID"))
       id)))
 
+(defun ende-eval-box--resolve-image (box deadline)
+  (ende-eval-box--image-command
+   box (list "image" "inspect" "--format={{.ID}}" "--" (ende-eval-box--image-name box)) deadline
+   "Cannot inspect local image in the RAM store; prepare it with ende-eval-box-build"))
+
 (defun ende-eval-box--image (box deadline)
   (or (ende-eval-box--id box)
-      (setf (ende-eval-box--id box)
-            (ende-eval-box--image-command
-             box (list "image" "inspect" "--format={{.ID}}" "--" (ende-eval-box--image-name box)) deadline
-             "Cannot inspect local image in the RAM store; prepare it with ende-eval-box-build"))))
+      (setf (ende-eval-box--id box) (ende-eval-box--resolve-image box deadline))))
 
 (defun ende-eval-box-image-id (box)
   "Resolve BOX's local image once to an immutable 64-hex content ID; never pull."
   (ende-eval-box--storage box)
   (ende-eval-box--image box (+ (float-time) 30)))
 
-(defun ende-eval-box--temp-dir (box prefix)
-  (with-file-modes #o700
-    (make-temp-file (expand-file-name (concat "io/" prefix) (ende-eval-box--root box)) t)))
-
-(defun ende-eval-box--resource-args (build)
-  ;; Buildah does not generally implement the run command's --cpus shortcut.
-  (append (if build '("--cpu-period=100000" "--cpu-quota=100000") '("--cpus=1"))
-          (list (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
-                (format "--pids-limit=%d" ende-eval-box--pids))))
+(defun ende-eval-box--resource-args ()
+  (list "--cpus=1" (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
+        (format "--pids-limit=%d" ende-eval-box--pids)))
 
 (defun ende-eval-box--recipe (containerfile)
   "Read (BASE SHELL-COMMAND WORKDIR) from the supported subset of CONTAINERFILE."
@@ -434,41 +430,6 @@ process group; its caller also owns teardown of the named container."
                         string-end) body)))
       (ende-eval-box--fail 'build "Require one tagged FROM, one shell RUN and one absolute WORKDIR"))
     (list (match-string 1 body) (match-string 2 body) (match-string 3 body))))
-
-(defun ende-eval-box-build (box containerfile)
-  "Explicitly build BOX's image from trusted local CONTAINERFILE; return its ID.
-Only the recipe is copied into the private context.  Refuse if Podman's
-build frontend cannot limit build steps to one CPU, 512 MiB, no swap and
-128 PIDs.  Unlike offline calls, builds may download anonymous dependencies."
-  (ende-eval-box--storage box)
-  (ende-eval-box--recipe containerfile)
-  (let ((root (ende-eval-box--root box)) (limits (ende-eval-box--resource-args t))
-        (deadline (+ (float-time) ende-eval-box--max-seconds)) context)
-    ;; Podman parses build's own flags before displaying help.  A supported
-    ;; run flag, a per-UID nproc ulimit or a stage count is not a PID limit.
-    (unless (zerop (car (ende-eval-box--podman box (append '("build") limits '("--help"))
-                                              (min deadline (+ (float-time) 30)) 0)))
-      (ende-eval-box--fail 'build "Podman build must accept CPU quota/period, memory, memory-swap and --pids-limit"))
-    (setq context (ende-eval-box--temp-dir box "ende-build-"))
-    (unwind-protect
-        (let* ((parent (ende-eval-box--parent box))
-               ;; Buildah can use --cgroup-parent as the OCI leaf itself.
-               ;; Never apply the step limits to the delegation root.
-               (group (and parent (concat (file-name-as-directory parent) (file-name-nondirectory context)))))
-          (when (and group (file-exists-p (concat "/sys/fs/cgroup" group)))
-            (ende-eval-box--fail 'cgroup "Expected a fresh build cgroup"))
-          (copy-file containerfile (expand-file-name "Containerfile" context))
-          (setf (ende-eval-box--id box) nil)
-          (let ((args (append '("build" "--isolation=rootless" "--jobs=1" "--network=private" "--uts=private"
-                                "--pull=missing" "--http-proxy=false" "--no-hosts" "--force-rm" "--layers=false")
-                              limits (when group (list (concat "--cgroup-parent=" group)))
-                              (list "--authfile" (expand-file-name "home/.config/containers/auth.json" root)
-                                    "--cert-dir" (expand-file-name "certs" root) "--hooks-dir" (expand-file-name "hooks" root)
-                                    "--tag" (ende-eval-box--image-name box) "--" context))))
-            (unless (zerop (car (ende-eval-box--podman box args deadline 4096)))
-              (ende-eval-box--fail 'build "Resource-limited image preparation failed in the dedicated RAM store")))
-          (ende-eval-box--image box deadline))
-      (ende-sandbox--delete-tree context))))
 
 (defun ende-eval-box--cgroup-parent ()
   "Find an already delegated cgroup v2 ancestor; never change host delegation."
@@ -621,7 +582,7 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
            "--cgroups=no-conmon" "--cgroupns=private" (format "--timeout=%d" (ceiling (ende-eval-box--remaining deadline)))
            "--stop-timeout=0" "--log-driver=none" "--sdnotify=ignore" "--no-healthcheck" "--image-volume=ignore"
            "--unsetenv-all" "--http-proxy=false" "--no-hosts")
-     (ende-eval-box--resource-args nil)
+     (ende-eval-box--resource-args)
      (when parent (list (concat "--cgroup-parent=" parent))))))
 
 (defun ende-eval-box--guard-args (image &optional merge-stderr)
@@ -705,7 +666,8 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
 
 (defun ende-eval-box--with-container (box input action)
   "Call ACTION with a unique container name and optional INPUT file, then tear down."
-  (let* ((dir (ende-eval-box--temp-dir box "ende-eval-")) (name (file-name-nondirectory dir))
+  (let* ((dir (with-file-modes #o700 (make-temp-file (expand-file-name "io/ende-eval-" (ende-eval-box--root box)) t)))
+         (name (file-name-nondirectory dir))
          (file (and input (expand-file-name "input.json" dir))))
     (unwind-protect
         (progn
@@ -713,6 +675,23 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
           (unwind-protect (funcall action name file)
             (ende-eval-box--remove box name)))
       (ende-sandbox--delete-tree dir))))
+
+(defun ende-eval-box--build-run (box name id deadline &optional command workdir)
+  "Run a guarded offline probe or execute COMMAND and create WORKDIR in ID."
+  (let* ((args (append
+                (ende-eval-box--run-args box name deadline)
+                (if command
+                    '("--network=private" "--env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "--env=HOME=/root")
+                  '("--rm" "--network=none" "--read-only" "--read-only-tmpfs=false" "--cap-drop=ALL"))
+                (ende-eval-box--guard-args id)
+                (if command
+                    ;; Package files must not inherit the worker's private umask.
+                    (list "/bin/sh" "-c" "umask 022 && /bin/sh -c \"$1\" && mkdir -p -- \"$2\"" "ende-build" command workdir)
+                  '("/bin/true"))))
+         (result (ende-eval-box--podman box args deadline 0)))
+    (ende-eval-box--require-ready (car result) (nth 2 result))
+    (unless (zerop (car result))
+      (ende-eval-box--fail 'build (if command "Eval image installation failed" "Offline base image probe failed")))))
 
 (defun ende-eval-box--probe-base (box base deadline)
   "Pull BASE anonymously and return its pinned ID only after an offline limit check."
@@ -722,16 +701,54 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
                      "--cert-dir" (expand-file-name "certs" root) "--" (concat "docker://" base)))
          (id (ende-eval-box--image-command box pull deadline "Cannot pull anonymous base image in the RAM store"))
          (end (min deadline (+ (float-time) 30))))
-    (ende-eval-box--with-container
-     box nil
-     (lambda (name _)
-       (let* ((args (append (ende-eval-box--run-args box name end)
-                            '("--rm" "--network=none" "--read-only" "--read-only-tmpfs=false" "--cap-drop=ALL")
-                            (ende-eval-box--guard-args id) '("/bin/true")))
-              (result (ende-eval-box--podman box args end 0)))
-         (ende-eval-box--require-ready (car result) (nth 2 result))
-         (unless (zerop (car result)) (ende-eval-box--fail 'build "Offline base image probe failed")))))
+    (ende-eval-box--with-container box nil (lambda (name _) (ende-eval-box--build-run box name id end)))
     id))
+
+(defun ende-eval-box--startup (box id deadline)
+  "Read (ENTRYPOINT CMD WORKDIR) from the local image ID."
+  (pcase-let* ((args (list "image" "inspect" "--format={{json .Config}}" "--" id))
+               (`(,code ,raw ,_ ,cut ,_) (ende-eval-box--podman box args deadline 65536))
+               (config (and (zerop code) (not cut)
+                            (ignore-errors (json-parse-string (decode-coding-string raw 'utf-8-unix) :null-object nil))))
+               (entry (and (hash-table-p config) (or (gethash "Entrypoint" config) [])))
+               (cmd (and (hash-table-p config) (or (gethash "Cmd" config) []))))
+    ;; An empty pair cannot override the installer's command at commit time.
+    (unless (and (vectorp entry) (cl-every #'stringp entry) (vectorp cmd) (cl-every #'stringp cmd)
+                 (or (length> entry 0) (length> cmd 0)))
+      (ende-eval-box--fail 'image "Cannot determine image startup command"))
+    (list entry cmd (gethash "WorkingDir" config))))
+
+(defun ende-eval-box--install (box base command workdir deadline)
+  (pcase-let ((`(,entry ,cmd ,_) (ende-eval-box--startup box base deadline)))
+    (let ((id (ende-eval-box--with-container
+               box nil
+               (lambda (name _)
+                 (ende-eval-box--build-run box name base deadline command workdir)
+                 (ende-eval-box--image-command
+                  box (list "commit" "--quiet" "--change" (concat "ENTRYPOINT " (json-serialize entry))
+                            "--change" (concat "CMD " (json-serialize cmd)) "--change" (concat "WORKDIR " workdir)
+                            "--" name)
+                  deadline "Cannot commit the eval image")))))
+      (unless (equal (ende-eval-box--startup box id deadline) (list entry cmd workdir))
+        (ende-eval-box--fail 'image "Committed image has unexpected startup settings"))
+      id)))
+
+(defun ende-eval-box-build (box containerfile)
+  "Build BOX's image from trusted local CONTAINERFILE and return its full ID.
+Only the anonymous base pull and package installation may download.  Require
+one CPU, 512 MiB, zero swap and 128 tasks both offline and at installation."
+  (ende-eval-box--storage box)
+  (pcase-let* ((`(,from ,command ,workdir) (ende-eval-box--recipe containerfile))
+               (deadline (+ (float-time) ende-eval-box--max-seconds))
+               (base (ende-eval-box--probe-base box from deadline))
+               (id (ende-eval-box--install box base command workdir deadline))
+               (tag (list "tag" "--" id (ende-eval-box--image-name box))))
+    ;; Don't publish the tag until the committed configuration has been checked.
+    (setf (ende-eval-box--id box) nil)
+    (unless (and (zerop (car (ende-eval-box--podman box tag deadline 0)))
+                 (equal id (ende-eval-box--resolve-image box deadline)))
+      (ende-eval-box--fail 'image "Cannot verify the eval image tag"))
+    (setf (ende-eval-box--id box) id)))
 
 (defun ende-eval-box-call (box kind runner harness source state request seconds max-bytes &optional key)
   "Run one disposable KIND worker in BOX against private session directories.
