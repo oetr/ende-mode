@@ -217,7 +217,8 @@
             (should-not (plist-member header :result_chars)) (should-not (plist-member header :samples))
             (should (equal (plist-get header :media_type) "image/jpeg"))
             (should (= (plist-get header :bytes) (length ende-artifact-test-jpeg)))
-            (should (equal result (list :id id :field "result" :media_type "image/jpeg" :bytes (length ende-artifact-test-jpeg))))
+            (should (equal result (list :id id :kind "tool" :tool "view_image" :field "result"
+                                        :media_type "image/jpeg" :bytes (length ende-artifact-test-jpeg))))
             (let ((ende-tools-max-browse-output-bytes 24)) (should-error (ende-recall-read rows (list :id id)))))))
       (let ((org-text (buffer-string)))
         (with-temp-buffer

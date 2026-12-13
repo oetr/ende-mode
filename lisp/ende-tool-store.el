@@ -470,7 +470,6 @@ For history calls, index only the body-free OUTCOME, not replay samples."
          (error "Incomplete evidence for execution %s" execution-id))
        (when row
          (append (list :tool (car row) :arguments_chars (cadr row)
-                       :subject (ende-tool-store--text-window db execution-id "request" "$.arguments" 0 96)
                        :owner owner :time (or time (when evidence (format-time-string "%FT%TZ" (plist-get evidence :completed) t))
                                               (ende-transcript-utc-now))
                        :status (symbol-name (or status (ende-transcript-result-status content))))
@@ -517,7 +516,9 @@ The caller must select ID first.  Never unpack native items or image data."
   "Read the indexed completion header for selected ID from FILENAME, if any."
   (ende-tool-store--call-with-database
    nil (lambda (db)
-         (when-let* ((header (caar (sqlite-select db "SELECT json_remove(header,'$.evidence') FROM tool_headers WHERE execution_id=?" (vector id)))))
+         (when-let* ((header (caar (sqlite-select db (concat "SELECT json_set(json_remove(header,'$.evidence'),"
+                                                             "'$.subject',json_extract(header,'$.evidence.description')) "
+                                                             "FROM tool_headers WHERE execution_id=?") (vector id)))))
            (json-parse-string header :object-type 'plist :null-object nil))) filename))
 
 (defun ende-tool-store--evidence-reader (id owner tool filename streams captured)

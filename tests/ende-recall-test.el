@@ -6,13 +6,13 @@
 (defun ende-test--recall-item (id text &optional time)
   (list :id id :kind "tool" :revision text
         :header (list :tool "read_file" :time time :status "succeeded" :result_chars (length text) :arguments_chars 2
-                      :subject "{}" :samples (ende-tool-store-samples (length text) (lambda (i n) (substring text i (+ i n)))))
+                      :samples (ende-tool-store-samples (length text) (lambda (i n) (substring text i (+ i n)))))
         :read (lambda (field i n) (substring (if (equal field "result") text "{}") i (+ i n)))))
 
 (ert-deftest ende-test/recall-list-cursor-is-stable-across-appends-not-scope-edits ()
   (let* ((a (ende-test--recall-item "a" "one")) (b (ende-test--recall-item "b" "two" "2026-03-01T04:05:06Z"))
          (c (ende-test--recall-item "c" "three")) (rows (list a b))
-         (page (ende-recall-list rows '(:max_results 1 :preview "none"))) (cursor (plist-get page :next_cursor)))
+         (page (ende-recall-list rows '(:max_results 1))) (cursor (plist-get page :next_cursor)))
     (should (equal (plist-get (aref (plist-get page :items) 0) :id) "b"))
     (should-not (plist-member (aref (plist-get page :items) 0) :samples))
     (should (= (plist-get page :page_size) 1)) (should (= (plist-get page :visible_count) 2))
@@ -26,6 +26,27 @@
       (should (= (plist-get dated :undated_excluded) 1)) (should (= (plist-get dated :visible_count) 1)))
     (let ((other (ende-recall-list rows '(:tool "another_tool" :since "2025-01-01T00:00:00Z"))))
       (should (zerop (plist-get other :undated_excluded))) (should (zerop (plist-get other :visible_count))))))
+
+(ert-deftest ende-test/recall-filters-combine-alternatives-within-each-property ()
+  (let* ((job (ende--make-job :id 12 :type 'agent)) (tape (ende-job-ensure-transcript job)))
+    (dolist (name '("read_file" "user_guidance" "read_buffer" "search_project"))
+      (ende-transcript-tool-result tape (list :name name :execution-id name :arguments "{}") "same\ntext"))
+    (ende-transcript-record-context-fence tape "Checkpoint")
+    (let* ((rows (ende-recall-scope job t))
+           (args (json-parse-string "{\"kind\":[\"guidance\",\"tool\"],\"tool\":[\"read_file\",\"read_buffer\"]}"))
+           (page (ende-recall-list rows args))
+           (all (ende-recall-list rows '(:kind ["guidance" "tool"] :preview "samples")))
+           (guidance (aref (plist-get all :items) 2)))
+      (should (= (plist-get all :visible_count) 4))
+      (should (equal (plist-get guidance :subject) "same text"))
+      (should (equal (plist-get guidance :samples) [(:start 0 :text "same\ntext")]))
+      (should (= (plist-get page :visible_count) 2))
+      (puthash "query" "same" args)
+      (dolist (items (list (plist-get page :items) (plist-get (ende-recall-search rows args) :hits)))
+        (should (equal (mapcar (lambda (item) (plist-get item :tool)) items) '("read_buffer" "read_file"))))
+      (dolist (bad '("{\"kind\":[]}" "{\"kind\":[\"user\",\"bogus\"]}" "{\"tool\":[]}" "{\"tool\":null}"
+                     "{\"tool\":[\"read_file\",\"\"]}" "{\"tool\":[1]}" "{\"kind\":{}}"))
+        (should-error (ende-recall-list rows (json-parse-string bad)))))))
 
 (ert-deftest ende-test/recall-time-filters-share-utc-and-conversation-boundaries ()
   (let* ((rows (ende-recall-number
@@ -44,6 +65,8 @@
     (dolist (items (list (plist-get page :items) (plist-get search :hits)))
       (should (length= items 1))
       (should (equal (plist-get (aref items 0) :id) "2"))
+      (should (equal (plist-get (aref items 0) :kind) "user"))
+      (should-not (plist-member (aref items 0) :time))
       (should (equal (plist-get (aref items 0) :elapsed) "+8s")))
     (should (equal (plist-get (ende-recall-read rows '(:id "4")) :elapsed) "+2d3h"))
     (should (= (plist-get (ende-recall-list rows '(:since "+0s" :until "+3d")) :visible_count) 3))
@@ -100,11 +123,11 @@
       (should (equal (plist-get read :text) "needle")) (should (= (plist-get read :next_start) 26))
       (should (= (plist-get read :length_chars) 226)))
     (should-error (ende-recall-read rows '(:id "not-selected")))
-    (let* ((ende-tools-max-browse-output-bytes 180)
+    (let* ((ende-tools-max-browse-output-bytes 210)
            (read (ende-recall-read rows '(:id "id" :count 200))))
       (should (> (plist-get read :next_start) 0))
       (should (< (plist-get read :next_start) 200))
-      (should (<= (ende-tools--browse-response-bytes 'read_history read) 180)))))
+      (should (<= (ende-tools--browse-response-bytes 'read_history read) 210)))))
 
 (provide 'ende-recall-test)
 ;;; ende-recall-test.el ends here

@@ -136,5 +136,10 @@
                                                                                 (:stderr_truncated . "stderr"))
                                                         when (eq (plist-get value key) t) collect stream) ","))))))))
 
+(defun ende-observation-detail (note status)
+  "Return the observed description of a result with NOTE and STATUS."
+  (if (eq status 'failed) (ende-observation--join (plist-get note :invocation) "failed")
+    (or (plist-get note :description) "")))
+
 (provide 'ende-observation)
 ;;; ende-observation.el ends here

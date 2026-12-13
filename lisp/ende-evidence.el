@@ -116,16 +116,11 @@ When TOOL is supplied, skip tools that cannot produce an observation."
                         :description (when (plist-get result :ok)
                                        (ende-observation-description name invocation (plist-get result :result)))))))))))
 
-(defun ende-evidence--detail (note status)
-  "Return the observed description of a result with NOTE and STATUS."
-  (if (eq status 'failed) (string-join (delq nil (list (plist-get note :invocation) "failed")) "; ")
-    (or (plist-get note :description) "")))
-
 (defun ende-evidence-result-snapshot (job call content status note)
   "Freeze chat JOB's completed CALL and NOTE for the result transaction."
   (when (and (stringp content) (not (eq note 'receipt)) (ende-evidence--substantive-p (plist-get call :name)))
     (let ((time (or (plist-get note :time) (float-time))))
-      (append (list :completed time :elapsed (ende-evidence--offset job time) :description (ende-evidence--detail note status))
+      (append (list :completed time :elapsed (ende-evidence--offset job time) :description (ende-observation-detail note status))
               (when (and (not (eq status 'failed)) (plist-get note :capture)) (list :capture (plist-get note :capture)))))))
 
 (defun ende-evidence--call-store (job call)
@@ -153,7 +148,7 @@ When TOOL is supplied, skip tools that cannot produce an observation."
           (ende-evidence--item :id (or (plist-get call :evidence-id) (error "Missing private evidence ID"))
                                :tool (ende-observation-field name)
                                :completed time :elapsed (ende-evidence--offset job time)
-                               :description (ende-evidence--detail note status)
+                               :description (ende-observation-detail note status)
                                :streams (list (list "result" (ende-transcript-entry-text entry))))))))))
 
 (defun ende-evidence--owned-index (job)

@@ -30,6 +30,7 @@
 
 (require 'ert)
 (require 'sqlite)
+(require 'ende-test-helpers)
 (require 'ende-tool-store)
 
 (ert-deftest ende-test/tool-store-capabilities-are-exact-host-records ()
@@ -217,8 +218,8 @@
       (ende-tool-store-store-result id "sample" text file)
       (let ((h (ende-tool-store-history-header id file)))
         (should (= (plist-get h :arguments_chars) (length text))) (should (= (plist-get h :result_chars) (length text)))
-        (should (equal (plist-get h :subject) text))
         (dolist (field '("arguments" "result"))
+          (should (equal (ende-tool-store-history-window id field 0 (length text) file) text))
           (should (equal (ende-tool-store-history-window id field 1 11 file) (substring text 1 12))))))))
 
 (ert-deftest ende-test/tool-store-requires-a-registered-evidence-number ()
@@ -246,7 +247,9 @@
         (should-error (store (plist-put (copy-sequence snapshot) :description "changed")))
         (should-error (store (append header (list :capture (list (list "out" (upcase text) t) '("err" "" nil)))))))
       (should (equal (plist-get (ende-tool-store-load-execution id file) :content) "small receipt"))
-      (should-not (plist-get (ende-tool-store-history-header id file) :evidence))
+      (let ((history (ende-tool-store-history-header id file)))
+        (should-not (plist-get history :evidence))
+        (should (equal (plist-get history :subject) "Build")))
       (let* ((observation (ende-tool-store-selected-evidence id "turn" "run_host_command" file))
              (read (plist-get observation :read)))
         (should (equal (plist-get observation :description) "Build"))

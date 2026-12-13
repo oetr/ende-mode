@@ -425,19 +425,27 @@
 
 (ert-deftest ende-test/responses-wire-keeps-inline-output-and-first-page-optional ()
   (let* ((profile (list :tool-definitions
-                        (ende-tool-definitions '(:active-tools (list_history)) nil 'openai-responses t)))
+                        (ende-tool-definitions '(:active-tools (list_history search_history)) nil 'openai-responses t)))
          (flat (alist-get :tools (ende-responses--request-body nil profile)))
          (namespace (car (alist-get :tools (ende-codex--request-body nil profile)))))
     (dolist (tools (list flat (alist-get :tools namespace)))
       (dolist (case '(("run_host_command" "destination") ("run_sandbox_command" "destination")
-                      ("read_buffer" "destination") ("list_history" "anchor" "cursor")))
+                      ("read_buffer" "destination") ("list_history" "anchor" "cursor" "kind" "tool")
+                      ("search_history" "cursor" "kind" "tool")))
         (let* ((tool (cl-find (car case) tools :test #'equal :key (lambda (x) (alist-get :name x))))
                (wire (ende-protocol-json-read-string (json-encode tool)))
                (schema (gethash "parameters" wire)))
           ;; Missing, JSON null and false have different meanings to Responses.
           (should (eq (gethash "strict" wire) :false))
           (dolist (key (cdr case))
-            (should (gethash key (gethash "properties" schema)))
+            (let ((field (gethash key (gethash "properties" schema))))
+              (should field)
+              (when (member key '("kind" "tool"))
+                (let* ((branches (gethash "anyOf" field)) (type (lambda (item) (gethash "type" item)))
+                       (array (cl-find "array" branches :key type :test #'equal)))
+                  (should (cl-find "string" branches :key type :test #'equal))
+                  (should (= (gethash "minItems" array) 1))
+                  (should (equal (gethash "type" (gethash "items" array)) "string")))))
             (should-not (member key (append (gethash "required" schema) nil)))))))))
 
 (ert-deftest ende-test/responses-search-executes-without-changing-replay ()
@@ -1274,7 +1282,11 @@
           (should (equal "[\"make\",\"check\",\"…\"]; cwd=sub; failed"
                          (row "run_host_command" '(:command (:program "make" :args ["check" "--token" "SECRET"]) :cwd "sub"))))
           (should (equal "shell script; cwd=.; failed"
-                         (row "run_sandbox_command" '(:command "echo SECRET | other-command")))))))))
+                         (row "run_sandbox_command" '(:command "echo SECRET | other-command"))))
+          (ende-transcript-record-context-fence (ende-job-transcript owner) "Checkpoint")
+          (let ((headers (plist-get (ende-recall-list (ende-recall-scope owner t) '(:order "top")) :items)))
+            (should (string-search "1 hit; truncated" (plist-get (aref headers 0) :subject)))
+            (should-not (string-search "SECRET" (json-encode headers)))))))))
 
 (ert-deftest ende-test/host-capture-freezes-more-than-an-ordinary-result ()
   (ende-test--with-project (root)

@@ -30,6 +30,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'ende-observation)
 (require 'ende-queue)
 (require 'ende-tool-store)
 (require 'ende-tools)
@@ -39,6 +40,8 @@
 
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
+(defconst ende-recall--kinds '("tool" "compaction" "user" "guidance" "assistant"))
+(defconst ende-recall--fields '("arguments" "result" "summary" "text"))
 
 (defun ende-recall--outcome (name page entries)
   "Keep only the outcome of NAME's final fitted PAGE over ENTRIES.
@@ -62,7 +65,7 @@ Counts and ranges belong to the original page.  Never follow a reference."
      ((not (and (equal status "succeeded") (consp outcome))) nil)
      ((equal (plist-get header :tool) "read_history")
       (when-let* ((id (gethash (plist-get outcome :key) positions))
-                  (field (plist-get outcome :field)) ((member field '("arguments" "result" "summary" "text"))))
+                  (field (plist-get outcome :field)) ((member field ende-recall--fields)))
         (let ((start (plist-get outcome :start)) (end (plist-get outcome :end)))
           (cond ((and (natnump start) (natnump end) (<= start end))
                  (list :id id :field field :start start :end end))
@@ -73,16 +76,25 @@ Counts and ranges belong to the original page.  Never follow a reference."
         (list :page_size (length keys) :more more
               :ids (vconcat (cl-loop for key across keys for id = (gethash key positions) when id collect id))))))))
 
+(defun ende-recall--outcome-subject (outcome)
+  "Describe a previous lookup from its currently visible OUTCOME."
+  (cond ((null outcome) "unavailable")
+        ((plist-get outcome :page_size)
+         (format "%d returned%s" (plist-get outcome :page_size) (if (eq t (plist-get outcome :more)) "; more" "")))
+        ((plist-get outcome :id)
+         (concat (plist-get outcome :id) "/" (plist-get outcome :field)
+                 (when-let* ((start (plist-get outcome :start))) (format "[%d:%d]" start (plist-get outcome :end)))))))
+
 (defun ende-recall--history-row (row positions)
   "Replace ROW's replay result and header with its outcome in POSITIONS."
   (let* ((h (plist-get row :header)) (read (plist-get row :read))
-         (text (json-serialize (or (ende-recall--project-outcome h positions) '(:available :false))))
-         (result (lambda (i n) (substring text i (+ i n)))))
+         (outcome (ende-recall--project-outcome h positions))
+         (text (json-serialize (or outcome '(:available :false)))))
     (list :key (plist-get row :key) :kind "tool" :revision (secure-hash 'sha256 text)
           :header (list :tool (plist-get h :tool) :time (plist-get h :time) :status (plist-get h :status)
-                        :arguments_chars (plist-get h :arguments_chars) :subject (plist-get h :subject)
-                        :result_chars (length text) :samples (ende-tool-store-samples (length text) result))
-          :read (lambda (field i n) (if (equal field "arguments") (funcall read field i n) (funcall result i n))))))
+                        :arguments_chars (plist-get h :arguments_chars) :subject (ende-recall--outcome-subject outcome)
+                        :result_chars (length text))
+          :read (lambda (field i n) (if (equal field "arguments") (funcall read field i n) (substring text i (+ i n)))))))
 
 (defun ende-recall--seconds (utc)
   "Return integer seconds for a canonical UTC timestamp, otherwise nil."
@@ -168,21 +180,21 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
       ('context-fence
        (when (eq (ende-transcript-entry-status entry) 'complete)
          (list :key (ende-recall--child-key job entry) :kind "compaction"
-               :header (list :time time :status "complete" :subject (funcall reader 0 (min 96 size))
-                             :summary_chars size :samples (ende-tool-store-samples size reader))
+               :header (list :time time :status "complete" :summary_chars size)
                :read (lambda (_field i n) (funcall reader i n)))))
       ('tool-result
        (let* ((call (plist-get data :call)) (name (plist-get call :name)) (args (plist-get call :arguments))
-              (id (plist-get call :execution-id)) (image (plist-get data :image)) (status (ende-transcript-entry-status entry)))
+              (id (plist-get call :execution-id)) (image (plist-get data :image)) (status (ende-transcript-entry-status entry))
+              (note (plist-get data :observation)))
          (when (and (stringp id) (stringp name) (stringp args) (memq status '(succeeded failed returned))
                     (not (equal name "about_thinking")))
            (if (equal name "user_guidance") (ende-recall-text-row id "guidance" size reader time)
              (list :key id :kind "tool"
                    :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
-                                         :subject (substring args 0 (min 96 (length args))))
+                                         :subject (when (consp note) (ende-observation-detail note status)))
                                    (cond ((ende-tools-history-name-p name) (list :outcome (plist-get data :outcome)))
                                          (image image)
-                                         (t (list :result_chars size :samples (ende-tool-store-samples size reader)))))
+                                         (t (list :result_chars size))))
                    :read (lambda (field i n) (if (equal field "arguments") (substring args i (+ i n)) (funcall reader i n)))))))))))
 
 (defun ende-recall-scope (job &optional full)
@@ -233,14 +245,23 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
           (if origin (format-time-string "%FT%TZ" (+ origin seconds) t) seconds)))
        (t (error "%s must be a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or offset such as +2h30m" key))))))
 
+(defun ende-recall--choices (args key &optional allowed)
+  "Validate KEY in ARGS as one or more strings, optionally from ALLOWED."
+  (when-let* ((value (ende-tools--argument args key)))
+    (let ((choices (if (stringp value) (list value) (ende-tools--sequence value))))
+      (unless (and choices (cl-every (lambda (s) (and (stringp s) (not (string-empty-p s))
+                                                      (or (not allowed) (member s allowed)))) choices))
+        (error "%s must be a nonempty string or array of such strings%s" key
+               (if allowed (format " from %s" allowed) "")))
+      choices)))
+
 (defun ende-recall--filters (args entries)
   "Validate shared event filters in ARGS against ENTRIES' conversation clock."
-  (let* ((kind (ende-tools--enum args "kind" '("tool" "compaction" "user" "guidance" "assistant")))
-         (tool (ende-tools--argument args "tool"))
+  (let* ((kind (ende-recall--choices args "kind" ende-recall--kinds))
+         (tool (ende-recall--choices args "tool"))
          (status (ende-tools--enum args "status" '("succeeded" "failed" "returned" "complete")))
          (origin (plist-get (car entries) :origin))
          (since (ende-recall--bound args "since" origin)) (until (ende-recall--bound args "until" origin)))
-    (when tool (ende-tools--required-string args "tool"))
     (when (and entries (or (numberp since) (numberp until))) (error "Missing conversation start time"))
     (when (or (and (numberp since) (numberp until) (>= since until))
               (and (stringp since) (stringp until) (not (string< since until))))
@@ -251,8 +272,8 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
   "Whether ENTRY meets FILTERS, optionally checking only its non-time filters."
   (pcase-let* ((`(,kind ,tool ,status ,since ,until) filters)
                (h (plist-get entry :header)) (time (plist-get h :time)))
-    (and (or (not kind) (equal kind (plist-get entry :kind)))
-         (or (not tool) (equal tool (plist-get h :tool)))
+    (and (or (not kind) (member (plist-get entry :kind) kind))
+         (or (not tool) (member (plist-get h :tool) tool))
          (or (not status) (equal status (plist-get h :status)))
          (or ignore-time
              (and (or (not since) (and time (not (string< time since))))
@@ -276,10 +297,17 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
     (or (ende-tools--fit-window low high build (lambda (page) (<= (ende-tools--browse-response-bytes tool page) limit)))
         (error "Browse byte limit too small for a history response"))))
 
-(defun ende-recall--field (entry field)
-  "Identify ENTRY's FIELD and its conversation time for reads and hits."
-  (append (list :id (plist-get entry :id) :field field)
-          (when-let* ((elapsed (plist-get (plist-get entry :header) :elapsed))) (list :elapsed elapsed))))
+(defun ende-recall--default-field (entry)
+  "Return the default read and preview field of ENTRY."
+  (pcase (plist-get entry :kind) ("tool" "result") ("compaction" "summary") (_ "text")))
+
+(defun ende-recall--identify (entry &optional field)
+  "Identify ENTRY and optional FIELD for listings, reads and hits."
+  (let ((h (plist-get entry :header)))
+    (append (list :id (plist-get entry :id) :kind (plist-get entry :kind))
+            (when-let* ((name (plist-get h :tool))) (list :tool name))
+            (when-let* ((elapsed (plist-get h :elapsed))) (list :elapsed elapsed))
+            (when field (list :field field)))))
 
 (defun ende-recall-read (entries args)
   "Read a bounded field window in one of ENTRIES, selected by ARGS."
@@ -287,13 +315,12 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
   (let* ((id (ende-tools--required-string args "id"))
          (e (or (cl-find id entries :test #'equal :key (lambda (r) (plist-get r :id))) (error "ID is not in selected history")))
          (h (plist-get e :header))
-         (field (ende-tools--enum args "field" '("arguments" "result" "summary" "text")
-                                  (pcase (plist-get e :kind) ("tool" "result") ("compaction" "summary") (_ "text"))))
+         (field (ende-tools--enum args "field" ende-recall--fields (ende-recall--default-field e)))
          (size (ende-recall--entry-length e field)))
     (if (not size)
         (if (and (equal field "result") (plist-get h :media_type))
             (ende-recall--fit 'read_history 0 0
-                              (lambda (_) (append (ende-recall--field e field)
+                              (lambda (_) (append (ende-recall--identify e field)
                                                   (list :media_type (plist-get h :media_type) :bytes (plist-get h :bytes)))))
           (error "No such text field in this history entry"))
       (let* ((at (ende-tools--bounded-integer args "start" 0 size 0))
@@ -301,7 +328,7 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
              (text (ende-recall--excerpt e field at n)))
         (ende-recall--fit
          'read_history (min 1 n) n
-         (lambda (k) (append (ende-recall--field e field) (list :length_chars size :start at :text (substring text 0 k))
+         (lambda (k) (append (ende-recall--identify e field) (list :length_chars size :start at :text (substring text 0 k))
                              (when (< (+ at k) size) (list :next_start (+ at k))))))))))
 
 (defun ende-recall--page-state (entries cursor key)
@@ -312,16 +339,24 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
 
 (defun ende-recall--header (e preview)
   "Return E's bounded public header with optional PREVIEW samples."
-  (let ((h (plist-get e :header)))
-    (append (list :id (plist-get e :id) :kind (plist-get e :kind))
-            (cl-loop for (k v) on h by #'cddr
-                     unless (or (memq k '(:owner :outcome)) (and (not preview) (eq k :samples))) append (list k v)))))
+  (let* ((h (plist-get e :header)) (field (ende-recall--default-field e))
+         (size (ende-recall--entry-length e field))
+         (read (lambda (i n) (ende-recall--excerpt e field i n)))
+         (subject (if (plist-get h :tool) (ende-observation-field (plist-get h :subject) 192)
+                    (ende-observation-field (or (plist-get h :subject) (funcall read 0 (min 97 size))) 96))))
+    (append (ende-recall--identify e)
+            (when (and (not (plist-get h :elapsed)) (plist-get h :time)) (list :time (plist-get h :time)))
+            (when subject (list :subject subject))
+            (cl-loop for key in '(:status :text_chars :summary_chars :arguments_chars :result_chars :media_type :bytes)
+                     for value = (plist-get h key) when value append (list key value))
+            (when (and preview size)
+              (list :samples (or (plist-get h :samples) (ende-tool-store-samples size read)))))))
 
 (defun ende-recall-list (entries args)
   "Browse a page of selected ENTRIES according to ARGS."
   (ende-tools--assert-properties args '("order" "anchor" "cursor" "max_results" "preview" "kind" "tool" "status" "since" "until") "list_history")
   (let* ((order (ende-tools--enum args "order" '("top" "bottom") "bottom"))
-         (preview (equal "samples" (ende-tools--enum args "preview" '("samples" "none") "samples")))
+         (preview (equal "samples" (ende-tools--enum args "preview" '("samples" "none") "none")))
          (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor"))
          (anchor (ende-tools--argument args "anchor"))
          (limit (ende-tools--bounded-integer args "max_results" 12 ende-recall--max-page))
@@ -368,7 +403,7 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
             (let* ((start at) (text (cdr window)) (p 0) hit)
               (while (and (< (length hits) limit) (setq hit (string-search query text p)))
                 (let* ((from (max 0 (- hit 40))) (end (min (length text) (+ hit qlen 40))))
-                  (push (append (ende-recall--field e field)
+                  (push (append (ende-recall--identify e field)
                                 (list :start (+ start hit) :end (+ start hit qlen)
                                       :snippet_start (+ start from) :snippet (substring text from end))) hits))
                 (setq p (+ hit qlen))
@@ -387,21 +422,25 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
                              (when-let* ((next (ende-tools--page-cursor size sig (if (< k n) (nth (1- k) after) resume))))
                                (list :next_cursor next)))))))))
 
+(defun ende-recall--choices-schema (item)
+  "Accept ITEM or a nonempty array of ITEMs."
+  `((:anyOf . [,item ((:type . "array") (:minItems . 1) (:items . ,item))])))
+
 (defconst ende-recall--filters-schema
-  '((:kind . ((:type . "string") (:enum . ["tool" "compaction" "user" "guidance" "assistant"])))
-    (:tool . ((:type . "string") (:minLength . 1)))
+  `((:kind . ,(ende-recall--choices-schema `((:type . "string") (:enum . ,(vconcat ende-recall--kinds)))))
+    (:tool . ,(ende-recall--choices-schema '((:type . "string") (:minLength . 1))))
     (:status . ((:type . "string") (:enum . ["succeeded" "failed" "returned" "complete"])))
     (:since . ((:type . "string") (:description . "Inclusive UTC time YYYY-MM-DDTHH:MM:SSZ or elapsed since first request (+0s, +2h30m, +3d); undated entries excluded.")))
     (:until . ((:type . "string") (:description . "Exclusive UTC time or elapsed offset in the same formats.")))
     (:cursor . ((:type . "string") (:description . "Resume next_cursor with the same filters and order/query.")))
-    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . 32)))))
+    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-page)))))
 
 (ende-tool-register
  'list_history
  (concat "Browse selected messages, tools and summaries covered by your own committed context fences. "
          "Omit anchor and cursor for the first page. Use anchor to start beside a known entry ID, "
          "or pass next_cursor as cursor to continue; never send both. Newest first (bottom), or oldest first (top). "
-         "Headers include character lengths and result samples unless preview is none. "
+         "Headers include character lengths; request preview=samples for excerpts. "
          "page_size is this page; visible_count includes all matching entries.")
  `((:type . "object")
    (:properties . ((:order . ((:type . "string") (:enum . ["bottom" "top"])))
@@ -423,7 +462,7 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
  "Read exact text by ID from your selected compacted history, never rerunning a tool. Field defaults to result for tools, summary for compactions, text for messages. start is a zero-based character offset (default 0); count caps the excerpt (default 2048). Resume with next_start. A nontext result returns its descriptor, not binary data."
  `((:type . "object")
    (:properties . ((:id . ((:type . "string") (:minLength . 1)))
-                   (:field . ((:type . "string") (:enum . ["arguments" "result" "summary" "text"])))
+                   (:field . ((:type . "string") (:enum . ,(vconcat ende-recall--fields))))
                    (:start . ((:type . "integer") (:minimum . 0)))
                    (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-read)))))
    (:required . ["id"]) (:additionalProperties . :json-false))
