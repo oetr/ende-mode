@@ -50,7 +50,8 @@
           (ende-websocket--utf8-feed state (substring bytes split) t)))
       (should (equal text (decode-coding-string bytes 'utf-8-unix)))))
   (dolist (bytes (list '(#xc0 #x80) '(#xed #xa0 #x80) '(#xf4 #x90 #x80 #x80)
-                       '(#x80) '(#xe0 #x9f #xbf) '(#xf0 #x8f #xbf #xbf) '(#xc2)))
+                       '(#x80) '(#xe0 #x9f #xbf) '(#xf0 #x8f #xbf #xbf) '(#xc2)
+                       '(?a #xc2 ?b #x80)))
     (setq bytes (apply #'unibyte-string bytes))
     (dotimes (split (1+ (length bytes)))
       (should-error
