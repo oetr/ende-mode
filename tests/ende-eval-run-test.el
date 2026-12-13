@@ -123,6 +123,50 @@
   `((status . "error") (error . "credential-unavailable") (attempted . :false)
     (started . ,(float-time)) (sent_at . :null) (delivery_known . :false) (delivered . [])))
 
+(ert-deftest ende-eval-run-subscription-binds-refreshes-and-stops-on-refusal ()
+  (ende-eval-run-test--store
+   (lambda (config)
+     (let ((auth (list :auth-method 'chatgpt-plan-oauth :account 'default :registration-id "fixture"
+                       :access-token "expired-access" :expires-at 0 :refresh-token "private-refresh"
+                       :scope "offline_access chatgpt.tokens.use.direct"))
+           (catalog '((:id "fixture-model" :efforts ("high")))) (probes 0) calls)
+       (setf (alist-get 'profiles config)
+             [((id . "p") (provider . "openai-codex") (api . "openai-responses")
+               (auth_method . "chatgpt-plan-oauth") (model . "fixture-model") (effort . "low"))])
+       (cl-letf (((symbol-function 'ende-codex-auth-lookup)
+                  (lambda (method account)
+                    (should (= probes 2)) (should (eq method 'chatgpt-plan-oauth)) (should (eq account 'default)) auth))
+                 ((symbol-function 'ende-codex--probe-catalog)
+                  (lambda (connection callback)
+                    (should (eq (plist-get connection :auth-method) 'chatgpt-plan-oauth))
+                    (funcall callback catalog nil)))
+                 ((symbol-function 'ende-codex--refresh-auth)
+                  (lambda (record callback)
+                    (should (equal (plist-get record :refresh-token) "private-refresh"))
+                    (setf (plist-get auth :access-token) "fresh-access" (plist-get auth :expires-at) (+ 3600 (floor (float-time))))
+                    (funcall callback auth)))
+                 ((symbol-function 'ende-eval-box-call)
+                  (lambda (_box kind _runner _harness source _state request seconds _bytes &optional key)
+                    (should-not source)
+                    (pcase kind
+                      ('preflight
+                       (should-not key) (cl-incf probes)
+                       (ende-eval-provider-step (append `((op . "preflight") (seconds . ,seconds)) request)))
+                      ('round
+                       (push key calls)
+                       (should (equal (alist-get 'auth_method (alist-get 'profile request)) "chatgpt-plan-oauth"))
+                       (should-not (string-match-p "fresh-access\\|private-refresh" (json-serialize request)))
+                       `((status . "error") (error . "http") (attempted . t) (started . ,(float-time))
+                         (sent_at . :null) (delivery_known . :false) (delivered . [])))))))
+         (should-error (ende-eval-run-live "/test-worktree" config "RUN-SCORED") :type 'user-error)
+         (should-not calls)
+         (setq probes 0 catalog '((:id "fixture-model")))
+         (should-error (ende-eval-run-live "/test-worktree" config "RUN-SCORED"))
+         (should (equal calls '("fresh-access")))
+         (let ((trace (ende-eval-session-trace ende-eval-run-last-session "t1-p1-r1-native")))
+           (should (equal (alist-get 'reason trace) "http"))
+           (should-not (string-match-p "fresh-access\\|private-refresh" (prin1-to-string trace)))))))))
+
 (ert-deftest ende-eval-run-live-preflights-every-menu-before-isolated-rounds ()
   (ende-eval-run-test--store
    (lambda (config)

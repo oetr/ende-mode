@@ -79,7 +79,13 @@ The profiles specify requested settings, not claims about service access.")
   text)
 
 (defun ende-eval-plan--profile (profile)
-  (ende-eval-plan--object profile 'profile '(id provider model api key_env) '(effort output_tokens))
+  (if (equal (alist-get 'provider profile) "openai-codex")
+      (progn
+        (ende-eval-plan--object profile 'profile '(id provider model api auth_method effort))
+        (unless (and (equal (alist-get 'auth_method profile) "chatgpt-plan-oauth")
+                     (equal (alist-get 'api profile) "openai-responses"))
+          (error "Subscription profiles require ChatGPT-plan OAuth and Responses")))
+    (ende-eval-plan--object profile 'profile '(id provider model api key_env) '(effort output_tokens)))
   (ende-eval-plan--identifier (alist-get 'provider profile) 'provider)
   (dolist (field '(model effort))
     (when-let* ((entry (assq field profile)))
@@ -88,9 +94,10 @@ The profiles specify requested settings, not claims about service access.")
           (error "%s must be a nonempty request identifier" field)))))
   (unless (member (alist-get 'api profile) '("openai-responses" "openai-chat-completions" "anthropic-messages"))
     (error "Unknown profile API"))
-  (let ((key (alist-get 'key_env profile)) (case-fold-search nil))
-    (unless (and (stringp key) (<= (length key) 128) (string-match-p "\\`[a-zA-Z_][a-zA-Z_0-9]*\\'" key))
-      (error "key_env must name an environment variable, not supply a credential")))
+  (when (assq 'key_env profile)
+    (let ((key (alist-get 'key_env profile)) (case-fold-search nil))
+      (unless (and (stringp key) (<= (length key) 128) (string-match-p "\\`[a-zA-Z_][a-zA-Z_0-9]*\\'" key))
+        (error "key_env must name an environment variable, not supply a credential"))))
   (when-let* ((entry (assq 'output_tokens profile))) (ende-eval-plan--positive (cdr entry) 'output_tokens 1048576)))
 
 (defun ende-eval-plan--workflow (workflow)
@@ -123,6 +130,9 @@ The profiles specify requested settings, not claims about service access.")
     (let ((items (ende-eval-plan--array (alist-get field config) field 32)))
       (mapc (if (eq field 'profiles) #'ende-eval-plan--profile #'ende-eval-plan--workflow) items)
       (ende-eval-plan--distinct (mapcar (lambda (v) (ende-eval-plan--identifier (alist-get 'id v) field)) items) field)))
+  (let ((profiles (alist-get 'profiles config)))
+    (unless (cl-every (lambda (p) (equal (alist-get 'auth_method p) (alist-get 'auth_method (aref profiles 0)))) profiles)
+      (error "Do not mix subscription and API key profiles")))
   (let ((active (ende-eval-plan--array (alist-get 'active_workflows config) 'active_workflows 32))
         (ids (mapcar (lambda (w) (alist-get 'id w)) (alist-get 'workflows config))))
     (ende-eval-plan--distinct active 'active_workflows)
@@ -134,9 +144,9 @@ The profiles specify requested settings, not claims about service access.")
 Objects are symbol-key alists; arrays are vectors.  JSON null and false
 are :null and :false, not missing fields or defaults.  FILE is a local
 regular UTF-8 file of at most 256 KiB.  No Lisp is read or evaluated.
-Menus, active workflows and profiles retain their order.  Effort and
-output_tokens may be absent; explicit effort (including \"none\") is never
-rewritten.  key_env is a variable name, not looked up by this function."
+Menus, active workflows and profiles retain their order.  Subscription
+profiles require effort and forbid output_tokens.  Separate API key plans
+name credential variables in key_env.  Never look up credentials here."
   (ende-eval-plan--validate
    (if (null file) (copy-tree ende-eval-plan-default t)
      (unless (and (stringp file) (not (file-remote-p file)) (file-regular-p file)

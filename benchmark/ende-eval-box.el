@@ -563,7 +563,7 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
   (unless (if (eq kind 'round)
               (and (stringp key) (<= 1 (string-bytes key) 16384) (not (string-match-p "[[:cntrl:]]" key)))
             (null key))
-    (ende-eval-box--fail 'credential "Only a live round accepts and requires an explicit API key"))
+    (ende-eval-box--fail 'credential "Only a live round accepts and requires a credential"))
   (unless (and (proper-list-p request)
                (cl-every (lambda (p) (and (consp p) (symbolp (car p)) (car p) (not (keywordp (car p))))) request)
                (= (length request) (length (delete-dups (mapcar #'car request))))

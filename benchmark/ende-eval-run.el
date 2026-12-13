@@ -15,6 +15,13 @@
 (require 'ende-eval-session)
 (require 'ende-eval-report)
 
+(declare-function ende-provider-config-resolve "ende-provider-config")
+(declare-function ende-codex--account-profile "ende-codex")
+(declare-function ende-codex-capture-binding "ende-codex")
+(declare-function ende-codex--probe-catalog "ende-codex")
+(declare-function ende-codex--resolve-auth "ende-codex")
+(declare-function ende-codex--access-token "ende-codex")
+
 (defvar ende-eval-run-last-session nil
   "Most recently frozen private session directory, including on interruption.")
 
@@ -53,13 +60,18 @@
                  (pcase status
                    ("ready" (and (not (assq 'error reply)) (listp resolved) (listp encoded)
                                  (cl-every (lambda (k) (equal (alist-get k requested) (alist-get k resolved))) '(provider model api tools))
-                                 (cl-every (lambda (k) (equal (alist-get k requested) (alist-get k encoded))) '(model tools))))
+                                 (cl-every (lambda (k) (equal (alist-get k requested) (alist-get k encoded))) '(model tools))
+                                 (or (not (assq 'auth_method requested))
+                                     (and (equal (alist-get 'auth_method resolved) "chatgpt-plan-oauth")
+                                          (equal (alist-get 'service resolved) "openai-codex")
+                                          (equal (alist-get 'effort requested) (alist-get 'effort encoded))
+                                          (eq (alist-get 'output_tokens encoded) :null)))))
                    ((or "unsupported" "error") (and (stringp reason) (string-match-p "\\`[a-z][a-z0-9-]\\{0,63\\}\\'" reason)))))
       (error "Unexpected preflight result")))
   reply)
 
 (defun ende-eval-run--probe (box runner harness profile workflow seconds)
-  (let* ((public (ende-eval-report--select profile '(provider model api effort output_tokens)))
+  (let* ((public (ende-eval-report--select profile '(provider model api auth_method effort output_tokens)))
          (tools (assq 'tools workflow)) (requested (append public (list tools)))
          (reply
           (condition-case err
@@ -124,40 +136,91 @@ protocol, isolation and persistence failures stop the command."
             (puthash name key keys)
           (push name missing))))
     (when missing (user-error "Set valid single-line API keys in: %s" (string-join (nreverse missing) ", ")))
-    keys))
+    (lambda (profile _seconds)
+      (or (gethash (alist-get 'key_env profile) keys) (error "No checked live credential")))))
 
-(defun ende-eval-run--invoker (box runner harness source state solver key)
+(defun ende-eval-run--await (start seconds)
+  "Wait up to SECONDS for START's callback, discarding private diagnostics."
+  (let ((deadline (+ (float-time) seconds)) (inhibit-message t) (message-log-max nil)
+        (debug-on-error nil) (debug-on-quit nil) done value cancel)
+    (unwind-protect
+        (condition-case nil
+            (progn
+              (setq cancel (funcall start (lambda (result &optional failure)
+                                            (setq done t value (unless (or failure (ende-error-p result)) result)))))
+              (while (and (not done) (< (float-time) deadline)) (accept-process-output nil 0.05))
+              value)
+          (error nil))
+      (when (and cancel (not done)) (ignore-errors (funcall cancel))))))
+
+(defun ende-eval-run--subscription (rows profiles seconds)
+  "Check ready ROWS against one account and return a per-round token supplier."
+  (require 'ende-codex)
+  (let* ((connection (ende-codex-capture-binding
+                      (ende-codex--account-profile
+                       (ende-provider-config-resolve 'openai-codex nil 'openai-responses
+                                                     '(:auth-method chatgpt-plan-oauth :account default)))))
+         (catalog (ende-eval-run--await (apply-partially #'ende-codex--probe-catalog connection) seconds)))
+    (unless catalog (user-error "Cannot verify the default ChatGPT-plan account catalog; check sign-in and quota"))
+    (dolist (id (delete-dups (mapcar (lambda (row) (alist-get 'profile row)) rows)))
+      (let* ((profile (ende-eval-run--by-id profiles id))
+             (entry (cl-find (alist-get 'model profile) catalog :key (lambda (e) (plist-get e :id)) :test #'equal))
+             (efforts (plist-get entry :efforts)))
+        (unless (and entry (or (null efforts) (member (alist-get 'effort profile) efforts)))
+          (user-error "ChatGPT-plan catalog does not advertise requested profile %s" id))))
+    (lambda (_profile timeout)
+      (let ((auth (ende-eval-run--await (lambda (callback) (ende-codex--resolve-auth callback connection)) timeout)))
+        (or (and (eq (plist-get auth :auth-method) 'chatgpt-plan-oauth) (ende-codex--access-token auth))
+            (error "ChatGPT-plan authentication unavailable"))))))
+
+(defun ende-eval-run--invoker (box runner harness source state profile credential)
   (lambda (kind request seconds bytes)
     (cond ((eq kind 'bash) (ende-eval-box-call box kind nil nil source nil request seconds bytes))
           ((eq kind 'tool) (ende-eval-box-call box kind runner harness source nil request seconds bytes))
-          ((eq kind solver) (ende-eval-box-call box kind runner harness nil (and (eq kind 'round) state) request seconds bytes key))
+          ((and (eq kind 'scripted) (not credential))
+           (ende-eval-box-call box kind runner harness nil nil request seconds bytes))
+          ((and (eq kind 'round) credential)
+           (let* ((deadline (+ (float-time) seconds)) (key (funcall credential profile seconds))
+                  (remaining (if (assq 'auth_method profile) (floor (- deadline (float-time))) seconds)))
+             (unless (> remaining 0) (error "Credential resolution exceeded round deadline"))
+             (setf (alist-get 'seconds request) remaining)
+             (ende-eval-box-call box kind runner harness nil state request remaining bytes key)))
           (t (error "Unexpected worker kind for session")))))
 
-(defun ende-eval-run--solve-rows (session manifest box rows &optional keys)
+(defun ende-eval-run--solve-rows (session manifest box rows &optional credential)
   (let* ((config (alist-get 'config manifest)) (tasks (ende-eval-session-tasks session manifest))
          (source (ende-eval-session-source session manifest)) (runner (expand-file-name "runner" session))
          (harness (expand-file-name "harness" session)) (mode (alist-get 'mode manifest)) (fixture (equal mode "fixture")))
-    (unless (or (and fixture (null keys)) (and (equal mode "live") (hash-table-p keys))) (error "Invalid solve mode"))
+    (unless (or (and fixture (null credential)) (and (equal mode "live") (functionp credential))) (error "Invalid solve mode"))
     (dolist (row rows)
       (let* ((id (alist-get 'id row)) (profile (ende-eval-run--by-id (alist-get 'profiles config) (alist-get 'profile row)))
              (workflow (ende-eval-run--by-id (alist-get 'workflows config) (alist-get 'workflow row)))
              (prompt (alist-get 'prompt (ende-eval-run--by-id tasks (alist-get 'task row))))
-             (key (unless fixture (or (gethash (alist-get 'key_env profile) keys) (error "No checked live credential"))))
              (state (ende-eval-session-state session id))
-             (invoke (ende-eval-run--invoker box runner harness source state (if fixture 'scripted 'round) key))
+             (invoke (ende-eval-run--invoker box runner harness source state profile credential))
              (ende-eval-loop-journal-function (apply-partially #'ende-eval-session-save-trace session id))
              (trace (ende-eval-loop-solve profile (alist-get 'tools workflow) prompt (alist-get 'limits config) invoke fixture)))
         (let ((inhibit-quit t)) (ende-eval-session-save-trace session id trace))
         ;; The loop returns even on C-g, failed journal callbacks and box
         ;; teardown errors.  A final record is not permission to continue.
         (when (equal (alist-get 'status trace) "cancelled") (signal 'quit nil))
-        (when (or (ende-eval-box--blocked box) (member (alist-get 'reason trace) '("journal-error" "box-cleanup" "supervisor-error")))
+        ;; The adapter deliberately discards provider diagnostics.  A failed
+        ;; subscription request could be an auth or quota refusal.
+        (when (or (and credential (assq 'auth_method profile)
+                       (or (equal (alist-get 'status trace) "provider-error")
+                           (member (alist-get 'reason trace) '("incomplete" "box-credential"))))
+                  (ende-eval-box--blocked box) (member (alist-get 'reason trace) '("journal-error" "box-cleanup" "supervisor-error")))
           (error "Stopped evaluation; inspect private session %s" session))))))
 
 (defun ende-eval-run--live (session manifest box)
   (let* ((index (ende-eval-run--preflights session manifest box)) (rows (ende-eval-run--eligible session manifest index)))
     (when rows
-      (ende-eval-run--solve-rows session manifest box rows (ende-eval-run--keys rows (alist-get 'profiles (alist-get 'config manifest)))))))
+      (let* ((config (alist-get 'config manifest)) (profiles (alist-get 'profiles config))
+             (temporary-file-directory (file-name-as-directory (expand-file-name "tmp" (ende-eval-box--root box))))
+             (credential (if (assq 'auth_method (aref profiles 0))
+                             (ende-eval-run--subscription rows profiles (alist-get 'round_seconds (alist-get 'limits config)))
+                           (ende-eval-run--keys rows profiles))))
+        (ende-eval-run--solve-rows session manifest box rows credential)))))
 
 (defun ende-eval-run-live (root config confirmation)
   "Start one fresh, sequential scored session in checkout ROOT for CONFIG.
