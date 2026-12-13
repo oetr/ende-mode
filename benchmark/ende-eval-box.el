@@ -405,12 +405,8 @@ process group; its caller also owns teardown of the named container."
           (list (format "--memory=%d" ende-eval-box--memory) (format "--memory-swap=%d" ende-eval-box--memory)
                 (format "--pids-limit=%d" ende-eval-box--pids))))
 
-(defun ende-eval-box-build (box containerfile)
-  "Explicitly build BOX's image from trusted local CONTAINERFILE; return its ID.
-Only the recipe is copied into the private context.  Refuse if Podman's
-build frontend cannot limit build steps to one CPU, 512 MiB, no swap and
-128 PIDs.  Unlike offline calls, builds may download anonymous dependencies."
-  (ende-eval-box--storage box)
+(defun ende-eval-box--recipe (containerfile)
+  "Read (BASE SHELL-COMMAND WORKDIR) from the supported subset of CONTAINERFILE."
   (setq containerfile (ende-eval-box--path (expand-file-name containerfile)))
   (let ((attrs (file-attributes containerfile 'integer)))
     (unless (and attrs (not (file-attribute-type attrs)) (file-regular-p containerfile)
@@ -418,6 +414,30 @@ build frontend cannot limit build steps to one CPU, 512 MiB, no swap and
                  (zerop (logand (file-modes containerfile) #o022))
                  (<= 1 (file-attribute-size attrs) 65536))
       (ende-eval-box--fail 'build "Expected a trusted regular Containerfile of at most 64 KiB")))
+  (let* ((raw (ende-eval-box--read containerfile))
+         (case-fold-search t)
+         (lines (cl-remove-if (lambda (line) (string-match-p "\\`[ \t]*\\(?:#\\|\\'\\)" line))
+                              (split-string raw "\n" t)))
+         (body (string-replace "\\\n" "" (string-join lines "\n"))))
+    (unless (and (string-match-p "\\`[\n\t -~]+\\'" raw)
+                 (not (string-match-p "^[ \t]*#[ \t]*\\(?:escape\\|syntax\\|check\\)[ \t]*=" raw))
+                 (let ((case-fold-search nil))
+                   (string-match
+                    (rx string-start
+                        "FROM " (group (any "a-z0-9") (* (any "a-z0-9._/-")) ":" (+ (any "a-zA-Z0-9._-"))) "\n"
+                        "RUN " (group (any "a-zA-Z/") (* nonl)) "\n"
+                        "WORKDIR " (group (+ "/" (any "a-zA-Z0-9_") (* (any "a-zA-Z0-9._-"))))
+                        string-end) body)))
+      (ende-eval-box--fail 'build "Require one tagged FROM, one shell RUN and one absolute WORKDIR"))
+    (list (match-string 1 body) (match-string 2 body) (match-string 3 body))))
+
+(defun ende-eval-box-build (box containerfile)
+  "Explicitly build BOX's image from trusted local CONTAINERFILE; return its ID.
+Only the recipe is copied into the private context.  Refuse if Podman's
+build frontend cannot limit build steps to one CPU, 512 MiB, no swap and
+128 PIDs.  Unlike offline calls, builds may download anonymous dependencies."
+  (ende-eval-box--storage box)
+  (ende-eval-box--recipe containerfile)
   (let ((root (ende-eval-box--root box)) (limits (ende-eval-box--resource-args t))
         (deadline (+ (float-time) ende-eval-box--max-seconds)) context)
     ;; Podman parses build's own flags before displaying help.  A supported

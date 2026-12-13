@@ -194,10 +194,29 @@
       (setq parent "/delegated")
       (should (equal (funcall doctor) '((status . ready) (executable . "/operator/bin/podman") (manager . cgroupfs)))))))
 
+(defconst ende-eval-box-test--recipe
+  "# A fixture, not the package list\nFROM debian:testing\n\nRUN first \\\n && second '$var'\nWORKDIR /project\n")
+
+(ert-deftest ende-eval-box-build-requires-a-single-supported-recipe-before-podman ()
+  (ende-eval-box-test--with-store (box session)
+    (let ((file (expand-file-name "recipe" session)))
+      (ende-eval-box-test--cli #'ende-eval-box-test--no-process
+        (with-file-modes #o600 (write-region ende-eval-box-test--recipe nil file nil 'silent))
+        (should (equal (ende-eval-box--recipe file) '("debian:testing" "first  && second '$var'" "/project")))
+        (dolist (bad '("FROM debian:testing AS builder\nRUN first\nWORKDIR /project"
+                       "FROM debian:testing\nRUN [\"first\"]\nWORKDIR /project"
+                       "FROM debian:testing\nRUN --mount=type=bind first\nWORKDIR /project"
+                       "FROM debian:testing\nRUN first\nRUN second\nWORKDIR /project"
+                       "FROM debian:testing\nRUN first \\\nWORKDIR /project"
+                       "FROM debian:testing\nRUN first\nWORKDIR /../project"
+                       "FROM debian:testing\nCOPY . /src\nRUN first\nWORKDIR /project"))
+          (write-region bad nil file nil 'silent)
+          (ende-eval-box-test--fails 'build (ende-eval-box-build box file)))))))
+
 (ert-deftest ende-eval-box-prepares-only-the-recipe-and-pins-the-local-image ()
   (ende-eval-box-test--with-store (box session)
     (let ((recipe (expand-file-name "trusted" session)) (id (make-string 64 ?b)) context probed prepared (inspects 0))
-      (with-file-modes #o600 (write-region "FROM scratch\n" nil recipe nil 'silent))
+      (with-file-modes #o600 (write-region ende-eval-box-test--recipe nil recipe nil 'silent))
       (write-region "not build input" nil (expand-file-name "excluded" session) nil 'silent)
       (ende-eval-box-test--cli
           (lambda (argv cwd env _deadline _out _err)
@@ -220,7 +239,7 @@
               (should-not (member "--no-hostname" argv))
               (should (file-in-directory-p context cwd))
               (should (equal (directory-files context nil directory-files-no-dot-files-regexp) '("Containerfile")))
-              (should (equal (ende-eval-box--read (expand-file-name "Containerfile" context)) "FROM scratch\n"))
+              (should (equal (ende-eval-box--read (expand-file-name "Containerfile" context)) ende-eval-box-test--recipe))
               (should (equal (ende-eval-box--read (cadr (member "--authfile" argv))) "{\"auths\":{}}\n"))
               (should-not (directory-files (cadr (member "--cert-dir" argv)) nil directory-files-no-dot-files-regexp))
               (should-not (directory-files (cadr (member "--hooks-dir" (member "build" argv))) nil directory-files-no-dot-files-regexp))
@@ -238,7 +257,7 @@
 (ert-deftest ende-eval-box-build-refuses-before-staging-if-build-lacks-a-pid-limit ()
   (ende-eval-box-test--with-store (box session)
     (let ((recipe (expand-file-name "recipe" session)) (calls 0))
-      (write-region "FROM scratch\n" nil recipe nil 'silent)
+      (write-region ende-eval-box-test--recipe nil recipe nil 'silent)
       (ende-eval-box-test--cli
           (lambda (argv _cwd _env _deadline _out _err)
             (cl-incf calls)
@@ -277,7 +296,7 @@
   (ende-eval-box-test--with-store (box session t)
     (let ((src (ende-eval-box-test--dir session "src")) (recipe (expand-file-name "recipe" session)) (id (make-string 64 ?a)) commands
           (process-environment (cons "DBUS_SESSION_BUS_ADDRESS=tcp:host=untrusted" process-environment)))
-      (write-region "FROM scratch\n" nil recipe nil 'silent)
+      (write-region ende-eval-box-test--recipe nil recipe nil 'silent)
       (ende-eval-box-test--cli
           (lambda (argv cwd env _deadline _out _err)
             (ende-eval-box-test--check-cli argv cwd env nil t)
