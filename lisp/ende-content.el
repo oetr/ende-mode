@@ -120,6 +120,10 @@ Return MESSAGES itself if BLOCK is nil or there is no user task."
                          (or (plist-get part :name) (file-name-nondirectory (plist-get part :path)))
                          (plist-get part :width) (plist-get part :height)
                          (/ (or (plist-get part :bytes) 0) 1024.0)))
+         ((or :audio (and :source (guard (eq (plist-get part :kind) :audio))))
+          (format "\n[%s: %s, %.1f KB]\n" (plist-get part :media-type)
+                  (file-name-nondirectory (plist-get part :path))
+                  (/ (nth 1 (plist-get part :signature)) 1024.0)))
          (:source
           (if (eq (plist-get part :kind) :image)
               (format "\n[%s: %s, ?×?, %.1f KB]\n"
@@ -157,7 +161,7 @@ Return MESSAGES itself when no sources need resolution."
       (if changed resolved messages))))
 
 (defun ende-content-empty-p (content)
-  "Return non-nil if CONTENT has neither images nor nonblank text."
+  "Return non-nil if CONTENT has neither media nor nonblank text."
   (if (stringp content) (string-blank-p content)
     (cl-every (lambda (part) (and (eq (plist-get part :type) :text)
                                  (string-blank-p (plist-get part :text)))) content)))

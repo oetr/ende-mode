@@ -59,6 +59,30 @@
            ,@body)
        (delete-directory directory t))))
 
+(defconst ende-artifact-test-mp3
+  (concat "ID3\4\0\0\0\0\0\0" (unibyte-string #xff #xfb #x90 0) (make-string 413 0)))
+
+(defconst ende-artifact-test-wav
+  (concat "RIFF\46\0\0\0WAVEfmt \20\0\0\0\1\0\1\0\100\37\0\0\200\76\0\0\2\0\20\0"
+          "data\2\0\0\0\1\0"))
+
+(ert-deftest ende-artifact-audio-validation ()
+  (ende-artifact-test-with-files
+    (dolist (fixture `(("track.MP3" . ,ende-artifact-test-mp3) ("track.wav" . ,ende-artifact-test-wav)))
+      (let* ((path (expand-file-name (car fixture) directory)) (bytes (cdr fixture))
+             (ende-audio-input-byte-limit (length bytes)))
+        (ende-file-write-new path bytes 'no-conversion)
+        (let* ((source (ende-artifact-file-part path 0)) (part (ende-artifact-resolve-source source)))
+          (should (equal (ende-content-readable (list source)) (ende-content-readable (list part))))
+          (should (equal bytes (ende-artifact-audio-data part)))
+          (let ((ende-audio-input-byte-limit (1- (length bytes))))
+            (should-error (ende-artifact-file-part path 0)))
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region (substring bytes 0 -1) nil path nil 'silent))
+          (should-error (ende-artifact-audio-data part))
+          (should-error (ende-artifact-resolve-source source))
+          (should-error (ende-artifact-file-part path) :type 'ende-artifact-validation-error))))))
+
 (ert-deftest ende-artifact-image-handling ()
   (ende-artifact-test-with-files
     (let ((base (ende-artifact-base))

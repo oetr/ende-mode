@@ -39,7 +39,12 @@
 (require 'ende-css)
 (require 'ende-file)
 
-(defgroup ende-artifact nil "Conversation images." :group 'ende)
+(defgroup ende-artifact nil "Conversation media." :group 'ende)
+
+(defcustom ende-audio-input-byte-limit (* 50 1024 1024)
+  "Maximum bytes per injected MP3 or WAV before base64 encoding."
+  :type 'natnum
+  :group 'ende-artifact)
 
 (defcustom ende-artifact-preview-width 440
   "Maximum inline preview width in pixels."
@@ -112,7 +117,7 @@ Check containment even when intermediate directories are symlinks."
     (set-buffer-multibyte nil)
     (insert-file-contents-literally path nil 0 (and limit (1+ limit)))
     (when (and limit (> (buffer-size) limit))
-      (signal 'ende-artifact-validation-error '("Image exceeds the size limit")))
+      (signal 'ende-artifact-validation-error '("Attachment exceeds the size limit")))
     (buffer-string)))
 
 (defun ende-artifact--svg (bytes)
@@ -768,6 +773,64 @@ Ordinary file links are prose.  No files are read or written."
         (mapconcat (lambda (part) (plist-get part :text)) parts "")
       parts)))
 
+(defconst ende-artifact--audio-media-types
+  '(("mp3" . "audio/mpeg") ("wav" . "audio/wav")))
+
+(defun ende-artifact--header (path offset count)
+  "Read up to COUNT bytes at OFFSET in PATH without loading the payload."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally path nil offset (+ offset count))
+    (buffer-string)))
+
+(defun ende-artifact--mp3-p (path size)
+  "Check for a complete MPEG Layer III frame after optional ID3v2 in PATH of SIZE."
+  (let* ((head (ende-artifact--header path 0 10))
+         (offset (if (not (string-prefix-p "ID3" head)) 0
+                   (and (= (length head) 10) (<= 2 (aref head 3) 4)
+                        (cl-loop for i from 6 to 9 always (< (aref head i) 128))
+                        (+ 10 (ash (aref head 6) 21) (ash (aref head 7) 14)
+                           (ash (aref head 8) 7) (aref head 9)
+                           (if (and (= (aref head 3) 4) (/= 0 (logand 16 (aref head 5)))) 10 0))))))
+    (when (and offset (<= (+ offset 4) size))
+      (let* ((frame (if (zerop offset) head (ende-artifact--header path offset 4)))
+             (flags (aref frame 1)) (rates (aref frame 2))
+             (version (logand 3 (ash flags -3)))
+             (kbps (aref (if (= version 3)
+                             [nil 32 40 48 56 64 80 96 112 128 160 192 224 256 320 nil]
+                           [nil 8 16 24 32 40 48 56 64 80 96 112 128 144 160 nil])
+                         (ash rates -4)))
+             (hz (aref [44100 48000 32000 nil] (logand 3 (ash rates -2)))))
+        (and (= (aref frame 0) 255) (= (logand flags #xe6) #xe2)
+             (/= version 1) kbps hz
+             (<= (+ offset (/ (* (if (= version 0) 288000 144000) kbps) hz)
+                    (logand 1 (ash rates -1))) size))))))
+
+(defun ende-artifact--wav-p (path size)
+  "Check RIFF chunk boundaries and require format and sample data in PATH of SIZE."
+  (let ((header (ende-artifact--header path 0 12)) (offset 12) format-seen data-seen)
+    (and (= (length header) 12) (string-prefix-p "RIFF" header) (string-suffix-p "WAVE" header)
+         (= (+ 8 (ende-artifact--u32be (reverse header) 4)) size)
+         (progn
+           (while (<= (+ offset 8) size)
+             (let* ((chunk (ende-artifact--header path offset 8))
+                    (bytes (ende-artifact--u32be (reverse chunk) 0)))
+               (cond ((string-prefix-p "fmt " chunk)
+                      (setq format-seen (>= bytes 16)))
+                     ((string-prefix-p "data" chunk)
+                      (setq data-seen (and format-seen (> bytes 0)))))
+               (cl-incf offset (+ 8 bytes (mod bytes 2)))))
+           (and data-seen (= offset size))))))
+
+(defun ende-artifact-audio-data (part)
+  "Read validated audio PART unchanged, bound by its captured identity and size."
+  (let ((path (plist-get part :path)) (signature (plist-get part :signature)))
+    (ende-artifact--check-signature path signature)
+    (let ((bytes (ende-artifact--read-bytes path (nth 1 signature))))
+      (ende-artifact--check-signature path signature)
+      (when ende-artifact--observe-original (funcall ende-artifact--observe-original path bytes))
+      bytes)))
+
 (defun ende-artifact--text-part (path target &optional expected)
   "Read and validate text attachment PATH named TARGET, checking EXPECTED."
   (let* ((path (ende-artifact--local-path path))
@@ -775,7 +838,7 @@ Ordinary file links are prose.  No files are read or written."
     (when expected (ende-artifact--check-signature path expected))
     (let ((bytes (ende-artifact--read-bytes path)))
       (when (or (image-type-from-data bytes) (string-match-p (string 0) bytes))
-        (error "Unsupported file attachment format; use PNG, JPEG, SVG or text: %s" target))
+        (error "Unsupported file attachment format; use PNG, JPEG, SVG, MP3, WAV or text: %s" target))
       (ende-artifact--check-signature path signature)
       (when ende-artifact--observe-original (funcall ende-artifact--observe-original path bytes))
       (list :type :text :text
@@ -792,12 +855,21 @@ Ordinary file links are prose.  No files are read or written."
        (let ((part (ende-artifact--load-image path (plist-get source :media-type))))
          (ende-artifact--check-signature path signature)
          (plist-put part :signature signature)))
+      (:audio
+       (let ((media (plist-get source :media-type)) (size (nth 1 signature)))
+         (unless (pcase media
+                   ("audio/mpeg" (ende-artifact--mp3-p path size))
+                   ("audio/wav" (ende-artifact--wav-p path size)))
+           (signal 'ende-artifact-validation-error
+                   (list (format "Invalid or truncated %s attachment: %s" media path))))
+         (ende-artifact--check-signature path signature)
+         (list :type :audio :path path :media-type media :bytes size :signature signature)))
       (:text (ende-artifact--text-part path (plist-get source :target) signature))
       (_ (error "Unsupported attachment source")))))
 
 (defun ende-artifact-file-part (path &optional defer-threshold expected-target)
   "Load approved PATH as one attachment part; never interpret its contents.
-With DEFER-THRESHOLD, capture images and larger text for worker validation.
+With DEFER-THRESHOLD, capture media and larger text for worker validation.
 Reject redirection away from EXPECTED-TARGET before loading."
   (let* ((path (ende-artifact--local-path path))
          (extension (downcase (or (file-name-extension path) ""))))
@@ -807,8 +879,16 @@ Reject redirection away from EXPECTED-TARGET before loading."
      ((assoc extension ende-artifact--image-media-types)
       (if defer-threshold (ende-artifact--image-source path)
         (ende-artifact--load-image path)))
+     ((assoc extension ende-artifact--audio-media-types)
+      (let* ((signature (ende-artifact--file-signature path)) (size (nth 1 signature))
+             (source (list :type :source :kind :audio :path path :signature signature
+                           :media-type (cdr (assoc extension ende-artifact--audio-media-types)))))
+        (when (> size ende-audio-input-byte-limit)
+          (error "Audio file %s is %d bytes; shorten it or increase ende-audio-input-byte-limit (%d bytes)"
+                 path size ende-audio-input-byte-limit))
+        (if defer-threshold source (ende-artifact-resolve-source source))))
      ((member extension '("gif" "webp" "bmp" "tif" "tiff" "avif" "heic"))
-      (error "Unsupported file attachment format; use PNG, JPEG, SVG or text: %s" path))
+      (error "Unsupported file attachment format; use PNG, JPEG, SVG, MP3, WAV or text: %s" path))
      (t (let ((signature (ende-artifact--file-signature path)))
           (if (and defer-threshold (> (nth 1 signature) defer-threshold))
               (list :type :source :kind :text :path path :target path :signature signature)
