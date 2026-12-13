@@ -2291,7 +2291,9 @@
                       (input (plist-get call :messages))
                       (options (plist-get call :options))
                       (names (ende-test--tool-definition-names (plist-get options :tool-definitions)))
-                      (snapshot (ende-content-body (cl-find-if #'ende-content-capabilities-p input :from-end t)))
+                      (current (memq (cl-find-if #'ende-content-capabilities-p input :from-end t) input))
+                      (snapshot (ende-content-body (car current)))
+                      (resume (ende-compact-resume-instruction '(list_history read_history)))
                       (enabled (memq index '(4 6)))
                       (ende-tools--execution-owner (ende-job-id job))
                       (ende-tools--request-phase (plist-get options :request-phase))
@@ -2304,6 +2306,7 @@
                  (dolist (name '("list_history" "read_history"))
                    (should (eq (not (member name names)) (not enabled)))
                    (should (eq (not (string-search name snapshot)) (not enabled))))
+                 (should (eq (not (cl-find resume current :key #'ende-content-body :test #'equal)) (not enabled)))
                  (should (eq (not (plist-get listed :ok)) (not enabled)))
                  (when enabled
                    (let* ((items (plist-get (plist-get listed :result) :items))

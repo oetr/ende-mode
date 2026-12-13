@@ -441,50 +441,64 @@ match stays pending until we know whether the arguments match as well."
                  (when (or (nth 3 filters) (nth 4 filters)) (list :undated_policy "excluded"))
                  (when token (list :next_cursor token))))))))
 
-(defun ende-recall--choices-schema (item)
-  "Accept ITEM or a nonempty array of ITEMs."
-  `((:anyOf . [,item ((:type . "array") (:minItems . 1) (:items . ,item))])))
+(defun ende-recall--choices-schema (item description)
+  "Accept ITEM or a nonempty array of ITEMs with DESCRIPTION."
+  `((:description . ,description)
+    (:anyOf . [,item ((:type . "array") (:minItems . 1) (:items . ,item))])))
 
 (defconst ende-recall--filters-schema
-  `((:kind . ,(ende-recall--choices-schema `((:type . "string") (:enum . ,(vconcat ende-recall--kinds)))))
-    (:tool . ,(ende-recall--choices-schema '((:type . "string") (:minLength . 1))))
-    (:status . ((:type . "string") (:enum . ["succeeded" "failed" "returned" "complete"])))
+  `((:kind . ,(ende-recall--choices-schema
+               `((:type . "string") (:enum . ,(vconcat ende-recall--kinds)))
+               "Match any listed kind, e.g. [\"user\",\"guidance\"] for corrections. All other filters must also match."))
+    (:tool . ,(ende-recall--choices-schema '((:type . "string") (:minLength . 1))
+                                           "Only tool calls with any of these exact names."))
+    (:status . ((:type . "string") (:enum . ["succeeded" "failed" "returned" "complete"])
+                (:description . "Messages and compactions use complete.")))
     (:since . ((:type . "string") (:description . "Inclusive UTC time YYYY-MM-DDTHH:MM:SSZ or elapsed since first request (+0s, +2h30m, +3d); undated entries excluded.")))
     (:until . ((:type . "string") (:description . "Exclusive UTC time or elapsed offset in the same formats.")))
-    (:cursor . ((:type . "string") (:description . "Resume next_cursor with the same filters and order/query.")))
+    (:cursor . ((:type . "string") (:description . "Pass next_cursor with unchanged filters and order or query and field.")))
     (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-page)))))
 
 (ende-tool-register
  'list_history
- (concat "Browse selected messages, tools and summaries covered by your own committed context fences. "
-         "Omit anchor and cursor for the first page. Use anchor to start beside a known entry ID, "
-         "or pass next_cursor as cursor to continue; never send both. Newest first (bottom), or oldest first (top). "
-         "Headers include character lengths; request preview=samples for excerpts. "
-         "page_size is this page; visible_count includes all matching entries.")
+ (concat "Browse selected compacted events outside the active context. Default: 12 newest first (bottom); top starts oldest. "
+         "IDs are conversation positions and can have gaps. Omit anchor and cursor for the first page; never send both. "
+         "page_size counts returned headers; visible_count counts all matches.")
  `((:type . "object")
    (:properties . ((:order . ((:type . "string") (:enum . ["bottom" "top"])))
-                   (:anchor . ((:type . "string") (:minLength . 1)))
-                   (:preview . ((:type . "string") (:enum . ["samples" "none"]))) ,@ende-recall--filters-schema))
+                   (:anchor . ((:type . "string") (:minLength . 1)
+                               (:description . "Start just before this history ID (bottom) or just after it (top).")))
+                   (:preview . ((:type . "string") (:enum . ["samples" "none"])
+                                (:description . "Default none. Samples add first, middle and last excerpts of text, summary or result.")))
+                   ,@ende-recall--filters-schema))
    (:additionalProperties . :json-false))
  (lambda (args _root) (ende-recall--call 'list_history #'ende-recall-list args)) '(:resource-kind none :requires-root nil))
 
 (ende-tool-register
  'search_history
- "Search your selected compacted history, newest first, for a case-sensitive literal in retained messages, arguments, results and summaries. Hits identify a field, zero-based character offsets and a snippet. Resume next_cursor even on an empty page: each search scans bounded windows, not just listing samples."
+ (concat "Find a case-sensitive literal in selected compacted history, newest first (default 8 events). "
+         "One snippet per event; start is the first match’s zero-based character offset in field. "
+         "If both tool fields match, field=\"result\" and also=[\"arguments\"]. "
+         "Scans full fields in bounded windows; follow next_cursor even on an empty page.")
  `((:type . "object")
    (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query)))
-                   (:field . ((:type . "string") (:enum . ,(vconcat ende-recall--fields)))) ,@ende-recall--filters-schema))
+                   (:field . ((:type . "string") (:enum . ,(vconcat ende-recall--fields))
+                              (:description . "Restrict to one field. Default: message text, summaries, tool arguments and results.")))
+                   ,@ende-recall--filters-schema))
    (:required . ["query"]) (:additionalProperties . :json-false))
  (lambda (args _root) (ende-recall--call 'search_history #'ende-recall-search args)) '(:resource-kind none :requires-root nil))
 
 (ende-tool-register
  'read_history
- "Read exact text by ID from your selected compacted history, never rerunning a tool. Field defaults to result for tools, summary for compactions, text for messages. start is a zero-based character offset (default 0); count caps the excerpt (default 2048). Resume with next_start. A nontext result returns its descriptor, not binary data."
+ (concat "Read an exact excerpt by history ID without rerunning a tool. Defaults: text for messages, summary for compactions, "
+         "result for tools. Prior history calls retain arguments and compact outcomes, not copies of retrieved text. "
+         "Images return descriptors. Use a hit’s id, field and start. Continue with next_start.")
  `((:type . "object")
    (:properties . ((:id . ((:type . "string") (:minLength . 1)))
                    (:field . ((:type . "string") (:enum . ,(vconcat ende-recall--fields))))
-                   (:start . ((:type . "integer") (:minimum . 0)))
-                   (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-read)))))
+                   (:start . ((:type . "integer") (:minimum . 0) (:description . "Zero-based character offset (default 0).")))
+                   (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-read)
+                              (:description . "Maximum characters (default 2048).")))))
    (:required . ["id"]) (:additionalProperties . :json-false))
  (lambda (args _root) (ende-recall--call 'read_history #'ende-recall-read args)) '(:resource-kind none :requires-root nil))
 
