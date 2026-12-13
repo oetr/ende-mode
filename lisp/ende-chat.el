@@ -2280,7 +2280,8 @@ when all completed entries are already materialized."
 (defun ende-chat--save-history (job id sources time normalized)
   "Witness JOB's fence ID, selected SOURCES, TIME and NORMALIZED summary header."
   (let ((instruction (ende-job-instruction job)))
-    (let* ((body (plist-get normalized :content)) (text (ende-chat--restore-response-parts body normalized)))
+    (let* ((body (ende-escape-nuls (plist-get normalized :content)))
+           (text (ende-chat--restore-response-parts body normalized)))
       (ende-tool-store--save-protocol-item
        "ende" "compaction" (list :fence id :request (plist-get instruction :request-id)
                                  :question (plist-get instruction :question-id) :sources sources :time time
@@ -2674,12 +2675,13 @@ content properties last; a prospective fence puts SOURCES last."
          (source-property (when sources
                             (ende-chat--response-property
                              ende-chat-context-sources-property (json-encode sources)))))
-    (ende-chat--assistant-text
-     level question-id request-id
-     (if transcript-properties
-         (concat transcript-properties source-property content-properties)
-       (concat content-properties source-property))
-     normalized t)))
+    (ende-escape-nuls
+     (ende-chat--assistant-text
+      level question-id request-id
+      (if transcript-properties
+          (concat transcript-properties source-property content-properties)
+        (concat content-properties source-property))
+      normalized t))))
 
 (defun ende-chat--compaction-fence-text (snapshot summary &optional sources)
   "Render SNAPSHOT's prospective SUMMARY fence, optionally with SOURCES."
@@ -3748,7 +3750,7 @@ Advance the in-memory list cursor only after its complete batch commits."
           (let* ((groups (ende-chat--archive-groups (plist-get metadata :request-id) (plist-get metadata :question-id) count))
                  (reply (plist-get (car (last groups)) :reply)))
             (list metadata
-                  (concat (mapconcat (lambda (group) (or (plist-get group :fence-text) "")) groups "")
+                  (concat (ende-escape-nuls (mapconcat (lambda (group) (or (plist-get group :fence-text) "")) groups ""))
                           (when reply (ende-chat--archive-reply reply count (plist-get metadata :archive-capabilities))))
                   groups)))))))
 
@@ -5369,7 +5371,7 @@ FINAL includes retained tool images and trims compaction output."
                             (ende-chat--save-history job (concat "compact-" request-id)
                                                      (or (plist-get instruction :history) []) (ende-transcript-utc-now) normalized)))
                    normalized t))
-                 (response (concat answer reasoning))
+                 (response (ende-escape-nuls (concat answer reasoning)))
                  (buffer (ende-target-buffer (ende-job-target job)))
                  (question-pair (ende-chat--marked-question-document job))
                  (question-document (car question-pair))

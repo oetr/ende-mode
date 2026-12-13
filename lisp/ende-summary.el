@@ -221,7 +221,7 @@ Return the heading position."
           (atomic-change-group
             (unless (bobp) (insert "\n\n"))
             (setq start (point))
-            (insert text)))
+            (insert (ende-escape-nuls text))))
         (goto-char start))
       start)))
 

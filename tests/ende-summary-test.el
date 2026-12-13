@@ -73,7 +73,7 @@
             (ende-summary-append
              first-source "First summary" '(:model "one"))
             (ende-summary-append
-             second-source "Second summary" '(:model "two"))))
+             second-source "Second\0summary — ✓" '(:model "two"))))
       (kill-buffer first)
       (kill-buffer second)))
   (with-current-buffer ende-summary-buffer-name
@@ -88,7 +88,7 @@
                      "File: [[ende-buffer:s2::1][second.org]]\n"
                      "Model: two\n"
                      "\n"
-                     "Second summary")))))
+                     "Second\\000summary — ✓")))))
 
 (ert-deftest ende-test/summarize-reports-progress-and-points-at-new-entry ()
   (ende-test--reset)
