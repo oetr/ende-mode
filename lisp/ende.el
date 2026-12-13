@@ -377,7 +377,7 @@ In Org buffers, refuse to save literal NULs that can disrupt encoding detection.
   :keymap ende-mode-map
   (ende--configure-presentation ende-mode)
   (ende-artifact-configure ende-mode)
-  (ende--configure-org)
+  (ende--configure-org-template)
   (if ende-mode
       (progn
         (ende-tool-store--initialize-buffer)
@@ -416,7 +416,7 @@ In Org buffers, refuse to save literal NULs that can disrupt encoding detection.
                      (string-join (nreverse locations) ", ")
                      (if (search-forward "\0" nil t) ", …" "")))))))
 
-(defun ende--configure-org ()
+(defun ende--configure-org-template ()
   "Configure Org template expansion, columns and save checks in this buffer."
   (if (and ende-mode (derived-mode-p 'org-mode))
       (progn
@@ -490,7 +490,7 @@ In Org buffers, refuse to save literal NULs that can disrupt encoding detection.
       (with-current-buffer buffer
         (when ende-mode
           (ende-tool-store--initialize-buffer)
-          (ende--configure-org)
+          (ende--configure-org-template)
           (ende-artifact-configure t))))
     (message "ende: reloaded from %s" dir)))
 
