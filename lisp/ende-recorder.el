@@ -309,7 +309,7 @@ project and Org tool store.  Relative paths are resolved against
   ;; arbitrary headers, authenticator objects and credential selectors.
   (cl-loop for key in '(:name :service :api :image-api :transport :model :controls :temperature :thinking
                         :reasoning-effort :parameters :chat-system-layout :context-window :max-output-tokens
-                        :output-tokens :tool-definitions :image-input :request-timeout)
+                        :output-tokens :tool-definitions :image-input :audio-input :request-timeout)
            when (plist-member profile key) append (list key (plist-get profile key))))
 
 (defun ende-recorder--message (db request direction ordinal role snapshot content)

@@ -166,7 +166,7 @@ Return the outgoing bytes, encoded body, and optional capture record."
   "Write the request to FILE and return payload-free diagnostics.
 If supplied, CAPTURE-FILE receives the original bytes for recording."
   (require library)
-  (condition-case nil
+  (condition-case failure
       (pcase-let* ((capture (and capture-file (make-ende-request-capture :file capture-file)))
                    (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
                    (`(,data ,body ,record) (ende-request--encode builder messages profile debug preparation finalization replay))
@@ -181,7 +181,8 @@ If supplied, CAPTURE-FILE receives the original bytes for recording."
         (write-region data nil file nil 'silent)
         (list :bytes (length data) :body (list (assq :tools body))
               :capture capture :debug-preparation origin :debug-record record))
-    (ende-request-history-unavailable '(:history-unavailable t))))
+    ((ende-request-history-unavailable ende-content-input-error)
+     (list :input-error (error-message-string failure)))))
 
 (defconst ende-request--worker-threshold (* 64 1024))
 
@@ -202,7 +203,7 @@ Bound the estimate by charging for string bytes and traversed structure."
           (cond
            ((consp value)
             (when (and (eq (car value) :type)
-                       (memq (car-safe (cdr value)) '(:image :source)))
+                       (memq (car-safe (cdr value)) '(:image :audio :source)))
               (throw 'worker t))
             (push (cdr value) pending)
             (push (car value) pending))
@@ -217,7 +218,7 @@ Bound the estimate by charging for string bytes and traversed structure."
 (cl-defun ende-request-prepare (lifecycle library builder messages profile debug callback
                                           &optional finalization file-backed retained baseline current-p)
   "Prepare MESSAGES for PROFILE and call CALLBACK with data, body and record.
-Image-bearing and large requests use a worker and a file owned by LIFECYCLE.
+Media-bearing and large requests use a worker and a file owned by LIFECYCLE.
 DEBUG contains transport, endpoint, and optional OAuth account continuity.
 FINALIZATION is (FUNCTION . ARGUMENTS), containing only serializable data.
 It converts the complete logical body to the actual captured wire request.
@@ -302,14 +303,14 @@ carry the already captured raster, never a path to reopen."
                        (ende-ignore-errors #'ende-debug-record-completion
                                            (plist-get result :debug-record) 'discarded nil nil nil))
                    (condition-case nil
-                       (if (or error (plist-get result :history-unavailable))
+                       (if (or error (plist-get result :input-error))
                            (progn
                              (ende-request-retained-release wire lifecycle)
                              (unless replay (ende-request-retained-release retained lifecycle))
                              (funcall failed (ende-error-create
                                               :kind 'startup :message
                                               (if error "Request preparation failed"
-                                                (error-message-string '(ende-request-history-unavailable))))))
+                                                (plist-get result :input-error)))))
                          (progn
                            (when (and retained debug (not replay))
                              (setf (ende-request-retained-debug-origin retained)

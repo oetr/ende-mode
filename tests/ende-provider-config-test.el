@@ -40,8 +40,8 @@
           '((local :api openai-chat-completions :auth-method none
                    :base-url "http://127.0.0.1:8080/v1/"
                    :models ("a" "b")
-                   :image-input t
-                   :model-settings (("a" :context-window 32 :image-input nil :parameters (:top_k 20)))
+                   :image-input t :audio-input t
+                   :model-settings (("a" :context-window 32 :image-input nil :audio-input nil :parameters (:top_k 20)))
                    :context-window 128 :output-tokens nil
                    :parameters (:top_p 0.9))))
          (ende-default-output-tokens 100)
@@ -56,6 +56,9 @@
     (should (equal (plist-get local :models-url) "http://127.0.0.1:8080/v1/models"))
     (should (equal (plist-get local :model) "a"))
     (should (= (plist-get local :context-window) 32))
+    (should (plist-member local :audio-input))
+    (should-not (plist-get local :audio-input))
+    (should (eq (plist-get (ende-provider-config-resolve 'local "b") :audio-input) t))
     (should (plist-member local :image-input))
     (should-not (plist-get local :image-input))
     (should (eq (plist-get (ende-provider-config-resolve 'local "b") :image-input) t))
@@ -76,7 +79,7 @@
                         (:account ../work) (:account Work) (:transport openrouter-batch)
                         (:parameters (:model "bad"))
                         (:model-settings (("dormant" :parameters (:input []))))
-                        (:max-concurrency 0) (:models ()) (:image-input "yes")
+                        (:max-concurrency 0) (:models ()) (:image-input "yes") (:audio-input "yes")
                         (:models ("a" "a"))
                         (:models ("a") :model-settings (("b" :output-tokens 1)))
                         (:request-timeout 1.0e+INF)))

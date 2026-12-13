@@ -5896,7 +5896,13 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
          (check (plist-get instruction :check-input))
          (buffer (current-buffer))
          (generation (or (ende-job-execution-generation job) 0)))
-    (when included (ende--validate-messages request))
+    (when included
+      (ende--validate-messages request)
+      (dolist (message request)
+        (let ((body (ende-content-body message)) (profile (ende-job-profile job)))
+          (when (and (listp body)
+                     (cl-some (lambda (part) (eq (or (plist-get part :kind) (plist-get part :type)) :audio)) body))
+            (ende-content-check-audio-input profile (plist-get profile :api))))))
     (if (not (and included
                   (cl-some (lambda (message)
                              (let ((body (ende-content-body message)))

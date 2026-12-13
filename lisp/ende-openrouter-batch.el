@@ -198,6 +198,7 @@
           (plist-get profile :auth-source-port)
           (plist-get profile :credential-binding)
           (plist-get profile :model)
+          (and (plist-member profile :audio-input) (not (plist-get profile :audio-input)))
           (ende-provider-config-chat-system-layout profile)
           (plist-get profile :output-tokens)
           (plist-get profile :parameters)
@@ -426,7 +427,8 @@
                 profile :batch-max-request-bytes
                 ende-openrouter-batch-max-request-bytes)))
     (when (and limit (> bytes limit))
-      (error "Batch request exceeds ende-openrouter-batch-max-request-bytes"))
+      (signal 'ende-content-input-error
+              (list (format "Batch request exceeds ende-openrouter-batch-max-request-bytes (%d bytes); reduce attachments or batch size" limit))))
     limit))
 
 (defun ende-openrouter-batch--members (group)

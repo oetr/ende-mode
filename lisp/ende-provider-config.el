@@ -44,8 +44,9 @@ An empty list disables provider selection; it does not imply a local server."
 (defcustom ende-builtin-provider-settings nil
   "Settings for built-in services and independently named instances.
 Entries have the form (NAME KEY VALUE ...).  Named instances require
-:provider.  Ende tries image input by default.  Set :image-input nil for
-a profile or in :model-settings to disable it.  `view_image' requires an
+:provider.  Ende tries images and Chat Completions audio by default.
+Set :image-input or :audio-input to nil for a profile or in
+:model-settings to disable that input.  `view_image' requires an
 explicit file grant.
 API keys belong in auth-source, never in these settings."
   :type 'sexp
@@ -57,7 +58,8 @@ Specify :api, exactly one of :base-url or :endpoints, and an explicit
 :auth-method of none or auth-source.  :models is an ordered static catalog;
 its first entry is the initial model.  Without it, select a discovered or
 manually entered model.  :model-settings refines shared model defaults.
-Ende tries image input by default; set :image-input nil to disable it.
+Ende tries images and Chat Completions audio by default.  Set :image-input
+or :audio-input to nil to disable that input.
 `view_image' requires an explicit file grant."
   :type 'sexp
   :group 'ende)
@@ -92,7 +94,7 @@ Ende tries image input by default; set :image-input nil to disable it.
 
 (defconst ende-provider-config--model-fields
   '(:context-window :max-output-tokens :output-tokens :temperature
-                    :thinking :reasoning-effort :parameters :chat-system-layout :image-input))
+                    :thinking :reasoning-effort :parameters :chat-system-layout :image-input :audio-input))
 
 (defconst ende-provider-config--common-fields
   (append '(:display-name :api :models :model-settings :request-timeout
@@ -154,7 +156,7 @@ Ende tries image input by default; set :image-input nil to disable it.
      (:max-concurrency
       (unless (and (integerp value) (> value 0))
         (error ":max-concurrency: supply a positive integer")))
-     ((or :parallel :source-name-disclosure :image-input)
+     ((or :parallel :source-name-disclosure :image-input :audio-input)
       (unless (memq value '(nil t)) (error "%s: use t or nil" key)))
      ((or :display-name :name :base-url :models-url :auth-source-user)
       (ende-provider-config--string value key))

@@ -277,6 +277,7 @@ Omit accumulated arguments when METADATA-ONLY is non-nil."
     (mapcar (lambda (part)
               (pcase (plist-get part :type)
                 (:text (list (cons :type "text") (cons :text (plist-get part :text))))
+                (:audio (ende-content-check-audio-input profile 'anthropic-messages))
                 (:image
                  (ende-content-check-image-input profile)
                  (let ((data (ende-content-image-data part)))

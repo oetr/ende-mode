@@ -200,6 +200,9 @@ Tool calls remain after their assistant content and before their results."
    (lambda (message)
      (let ((role (ende-content-role message))
            (content (ende-content-body message)))
+       (when (and (not (equal role "user")) (listp content)
+                  (cl-find :audio content :key (lambda (part) (plist-get part :type))))
+         (signal 'ende-content-input-error '("Audio is only supported in user messages")))
        (when (and (not (stringp content))
                   (cl-some (lambda (part) (eq (plist-get part :type) :source)) content))
          (error "Attachment sources must be resolved before provider encoding"))
@@ -233,22 +236,40 @@ Tool calls remain after their assistant content and before their results."
              (not (eq (plist-get profile :image-input) t)))
     (error "Selected model does not support image input")))
 
+(define-error 'ende-content-input-error "Unsupported request input")
+
+(defun ende-content-check-audio-input (profile api)
+  "Require audio support on API unless PROFILE explicitly disables it."
+  (unless (eq api 'openai-chat-completions)
+    (signal 'ende-content-input-error
+            (list (format "%s does not support audio input; remove the file or select an audio-capable Chat Completions profile" api))))
+  (when (and (plist-member profile :audio-input) (not (eq (plist-get profile :audio-input) t)))
+    (signal 'ende-content-input-error
+            '("Selected model does not support audio input (:audio-input nil); remove the file or select an audio-capable model"))))
+
 (defun ende-content-provider-content (role content wire &optional profile)
-  "Encode CONTENT for ROLE and WIRE, respecting PROFILE image capability."
+  "Encode CONTENT for ROLE and WIRE, respecting PROFILE media capabilities."
   (if (or (null content) (stringp content))
       (if (eq wire 'chat) content
         (if (equal role "system") content
           (list (list (cons :type (if (equal role "assistant") "output_text" "input_text"))
                       (cons :text content)))))
     (unless (or (equal role "user") (and (eq wire 'responses) (equal role "tool")))
-      (error "Images are unsupported in %s messages on %s" role wire))
-    (ende-content-check-image-input profile)
+      (error "Media are unsupported in %s messages on %s" role wire))
     (mapcar
      (lambda (part)
        (pcase (plist-get part :type)
          (:text (list (cons :type (if (eq wire 'chat) "text" "input_text"))
                       (cons :text (plist-get part :text))))
-         (:image (let ((url (ende-content-data-url part)))
+         (:audio
+          (ende-content-check-audio-input profile (if (eq wire 'chat) 'openai-chat-completions 'openai-responses))
+          (let ((format (car (rassoc (plist-get part :media-type) ende-artifact--audio-media-types))))
+            (unless format (error "Unsupported audio format; use MP3 or WAV"))
+            `((:type . "input_audio")
+              (:input_audio . ((:format . ,format)
+                               (:data . ,(base64-encode-string (ende-artifact-audio-data part) t)))))))
+         (:image (ende-content-check-image-input profile)
+                 (let ((url (ende-content-data-url part)))
                    (if (eq wire 'chat)
                        (list (cons :type "image_url") (cons :image_url (list (cons :url url))))
                      (list (cons :type "input_image") (cons :image_url url)))))
