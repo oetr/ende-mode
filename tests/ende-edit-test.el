@@ -575,10 +575,11 @@
 (ert-deftest ende-test/write-anywhere-applies-from-another-current-buffer ()
   (ende-test--reset)
   (let* ((response
-          "{\"version\":1,\"edits\":[{\"anchor\":\"test\",\"position\":\"before\",\"text\":\"A\"}]}" )
+          "{\"version\":1,\"edits\":[{\"anchor\":\"test\",\"position\":\"before\",\"text\":\"A\\u0000\"}]}")
          (ende-llm-function
           (ende-test--fake-llm (list (list :content response)) t)))
     (ende-test--with-buffer "test"
+			    (org-mode)
 			    (let ((job (ende-write-anywhere))
 				  (callback-buffer (generate-new-buffer " *ende-callback*")))
 			      (unwind-protect
@@ -587,7 +588,7 @@
 				(when (buffer-live-p callback-buffer)
 				  (kill-buffer callback-buffer)))
 			      (should (eq (ende-job-state job) 'completed))
-			      (should (string= (buffer-string) "Atest"))
+			      (should (string= (buffer-string) "A\\000test"))
 			      (should-not buffer-read-only)
 			      (should (= (length (ende-review--overlays-in-buffer)) 1))))))
 

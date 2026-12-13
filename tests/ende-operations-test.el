@@ -46,6 +46,21 @@
 			      (let ((user-msg (cdr (cadr (car ende-test--prompts)))))
 				(should (string-match "hello<CURSOR> world" user-msg)))))))
 
+(ert-deftest ende-test/insert-escapes-only-generated-nuls-in-org ()
+  (ende-test--reset)
+  (let* ((answer "New\0text — ✓")
+         (ende-llm-function (ende-test--fake-llm (list answer answer))))
+    (dolist (mode '(org-mode text-mode))
+      (with-temp-buffer
+        (funcall mode)
+        (insert "Old\0text: ")
+        (let ((job (ende-insert-at-cursor)))
+          (should (eq (ende-job-state job) 'completed))
+          (should (equal (plist-get (ende-job-result job) :content) answer))
+          (should (equal (buffer-string)
+                         (if (eq mode 'org-mode) "Old\0text: New\\000text — ✓"
+                           "Old\0text: New\0text — ✓"))))))))
+
 (ert-deftest ende-test/insert-at-buffer-boundaries ()
   (ende-test--reset)
   (let ((ende-llm-function (ende-test--fake-llm '("START " " END"))))

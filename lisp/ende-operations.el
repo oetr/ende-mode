@@ -446,6 +446,10 @@ SKIP-REVIEW is non-nil, it must return the review overlay it creates."
       ((error quit)
        (ende-job-fail job (ende--application-error failure))))))
 
+(defun ende--generated-edit-text (text)
+  "Return generated TEXT for insertion in the current target buffer."
+  (if (derived-mode-p 'org-mode) (ende-escape-nuls text) text))
+
 (defun ende--apply-insert-result (job result)
   "Apply RESULT for insert JOB atomically and settle JOB."
   (ende--apply-result
@@ -472,7 +476,8 @@ SKIP-REVIEW is non-nil, it must return the review overlay it creates."
                     (error "target is outside the original restriction"))
                   (when selected
                     (ende-target-validate-source target start end))
-                  (setq ins-start cursor)
+                  (setq ins-start cursor
+                        content (ende--generated-edit-text content))
                   (save-excursion
                     (goto-char cursor)
                     (pcase (ende-target-placement target)
@@ -523,7 +528,7 @@ SKIP-REVIEW is non-nil, it must return the review overlay it creates."
          (when replace
            (delete-region start end))
          (let ((review-start (point)))
-           (insert text)
+           (insert (ende--generated-edit-text text))
            (ende--create-review-overlay
             buffer review-start (point) display original)))))))
 
@@ -900,7 +905,7 @@ PREVIOUS contains failures from the preceding structured pass."
                        (delete-region latest-start latest-end)
                        (goto-char latest-start)
                        (let ((review-start (point)))
-                         (insert content)
+                         (insert (ende--generated-edit-text content))
                          (ende--create-review-overlay
                           buffer review-start (point)
                           display original-source))))))
