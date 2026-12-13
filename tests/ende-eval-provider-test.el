@@ -53,7 +53,8 @@
     (ende-eval-provider-test--step request)))
 
 (ert-deftest ende-eval-provider-preflight-actual-model-knobs-and-menu ()
-  (let ((lookups 0) (process-environment (copy-sequence process-environment)))
+  (let ((ende-builtin-provider-settings nil)
+        (lookups 0) (process-environment (copy-sequence process-environment)))
     (setenv "ENDE_EVAL_API_KEY" nil)
     (cl-letf* ((forbidden (lambda (&rest _) (cl-incf lookups) (error "No credential or network in preflight")))
                ((symbol-function 'ende-credentials--resolve) forbidden)
@@ -133,7 +134,8 @@
 
 (ert-deftest ende-eval-provider-confirmed-wire-not-requested-history ()
   (ende-eval-provider-test--private
-    (let ((request (ende-eval-provider-test--request "round" "openrouter" "mock/model" "openai-chat-completions"))
+    (let ((ende-builtin-provider-settings nil)
+          (request (ende-eval-provider-test--request "round" "openrouter" "mock/model" "openai-chat-completions"))
           (count 0) private-home isolated protected wait-safe)
       (setenv "UNRELATED_API_KEY" "another-unavailable-key")
       (setf (alist-get 'messages request)
