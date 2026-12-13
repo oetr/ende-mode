@@ -3071,7 +3071,8 @@ reference would obscure the inherited source at the reply destination."
   (let* ((ordinary (condition-case err
                        (org-with-wide-buffer
                         (let* ((doc (ende-chat--conversation-document))
-                               (env (ende-chat--environment doc (ende-chat--headline-at-point doc))))
+                               (env (ende-chat--environment doc (ende-chat--headline-at-point doc)))
+                               (print-escape-control-characters t))
                           (pp-to-string (plist-get env :access-policy))))
                      (error (error-message-string err))))
          (buffer (get-buffer-create "*ende config*")))

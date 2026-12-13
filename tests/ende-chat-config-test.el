@@ -1009,19 +1009,25 @@
            (ende-test--chat-config-block
             `((root ,root)
               (group development run_host_command)
+              (resource project (include "*.el"))
               (tools development)))
            "* Conversation\n** Inspect me\n"
            (ende-test--chat-config-block '((restrict-host-commands "git"))))
           (ende-test--chat-goto "** Inspect me")
           (org-narrow-to-subtree)
           (save-window-excursion
-            (ende-inspect-config-at-point)
+            (let ((print-escape-control-characters nil))
+              (ende-inspect-config-at-point))
             (with-current-buffer "*ende config*"
               (should (derived-mode-p 'special-mode))
               (should buffer-read-only)
               (goto-char (point-min))
+              (should-not (search-forward "\0" nil t))
               (search-forward "Ordinary chat:")
-              (let ((policy (read (current-buffer))))
+              (let* ((policy (read (current-buffer)))
+                     (project (alist-get 'project (plist-get policy :resources))))
+                (should (equal (plist-get project :include-regexps)
+                               (list (wildcard-to-regexp "*.el"))))
                 (should (memq 'run_host_command (plist-get policy :active-tools)))
                 (should (equal (plist-get policy :host-command-policy)
                                '(:restricted t :open ("git") :fixed nil)))))))
