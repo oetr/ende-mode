@@ -257,7 +257,10 @@ search path is never passed to Podman or its helpers."
     (ende-eval-box--runtime box create)
     ;; An existing empty user mounts.conf takes precedence over host subscription
     ;; mounts.  HOME itself is private to Podman, never the operator's home.
+    ;; Storage is initialized before CLI flags; a missing driver emits
+    ;; warnings on stderr ahead of the trusted cgroup readiness marker.
     (dolist (item '(("home/.config/containers/mounts.conf" . "")
+                    ("home/.config/containers/storage.conf" . "[storage]\ndriver=\"overlay\"\n")
                     ("home/.config/containers/auth.json" . "{\"auths\":{}}\n")
                     ("home/.config/containers/registries.conf" . "credential-helpers=[\"containers-auth.json\"]\n[aliases]\ndebian=\"docker.io/library/debian\"\n")))
       (ende-eval-box--config-file (expand-file-name (car item) root) (cdr item) create))
@@ -309,13 +312,14 @@ Return an opaque box handle."
 
 (defun ende-eval-box--environment (box)
   (let ((root (ende-eval-box--root box)))
-    (append '("PATH=/usr/sbin:/usr/bin:/sbin:/bin" "LC_ALL=C.UTF-8" "CONTAINERS_STORAGE_CONF=/dev/null")
+    (append '("PATH=/usr/sbin:/usr/bin:/sbin:/bin" "LC_ALL=C.UTF-8")
             (list (concat "XDG_RUNTIME_DIR=" (ende-eval-box--runtime-dir box))
                   (concat "CONTAINERS_CONF=" (ende-eval-box--conf box)))
             (when (eq (ende-eval-box--manager box) 'systemd)
               (list (concat "DBUS_SESSION_BUS_ADDRESS=unix:path=" (ende-eval-box--user-runtime) "/bus")))
             (mapcar (lambda (p) (concat (car p) "=" (expand-file-name (cdr p) root)))
                     '(("HOME" . "home") ("TMPDIR" . "tmp")
+                      ("CONTAINERS_STORAGE_CONF" . "home/.config/containers/storage.conf")
                       ("XDG_CACHE_HOME" . "home/.cache") ("XDG_CONFIG_HOME" . "home/.config")
                       ("XDG_DATA_HOME" . "home/.local/share") ("XDG_STATE_HOME" . "home/.local/state")
                       ("REGISTRY_AUTH_FILE" . "home/.config/containers/auth.json"))))))
