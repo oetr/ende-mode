@@ -142,7 +142,7 @@ the shared option in new setups."
 (cl-defstruct (ende-tool (:constructor ende-tool--create))
   "One model-callable ende tool."
   name description parameters handler resource-kind requires-resources requires-root
-  mutates-local async always-available internal-only)
+  mutates-local async always-available internal-only mcp-grant)
 
 (defvar ende-tools--registry nil
   "Registered model tools, keyed by their symbolic names.")
@@ -357,7 +357,7 @@ the history schemas explicitly granted in ACCESS-CONFIG."
       (error "internal tool requires a host-created title phase"))
     (when (and (or access-config (eq (ende-tool-resource-kind tool) 'mcp)) (not (ende-tool-internal-only tool)))
       (unless (if (eq (ende-tool-resource-kind tool) 'mcp)
-                  (assq tool-name (plist-get access-config :mcp-tools))
+                  (member (ende-tool-mcp-grant tool) (plist-get access-config :mcp-tools))
                 (memq tool-name (ende-tool-active-names (plist-get access-config :active-tools))))
         (error "tool is not active in this chat: %s" tool-name))
       (when (and (ende-tool-requires-resources tool) (null assigned))

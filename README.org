@@ -145,6 +145,19 @@ For a specific host command, enable it and give it an exact allowlist:
 
 Host commands run with Emacs's permissions and are not confined by file resources. Without a restriction, the host-command tool allows any command.
 
+For an MCP server registered in ~ende-mcp-catalog-file~, use ~"*"~ to grant every tool the server advertises, including tools added later. For example, inside a chat configuration block:
+
+#+begin_src elisp
+  (tools (mcp supercollider "*"))
+#+end_src
+
+To exclude a tool, follow the wildcard with a form such as ~(clear-tools (mcp supercollider "delete_session"))~, using the actual remote tool name. To switch to a fixed list in a narrower scope, clear the server first:
+
+#+begin_src elisp
+  (clear-tools (mcp docs "*"))
+  (tools (mcp docs "search" "lookup"))
+#+end_src
+
 For builds and tests, you can instead grant a disposable sandbox. For sandbox-only commands, omit the host-command forms above. Add these forms, replacing the image placeholder with a locally available image and its SHA-256 digest:
 
 #+begin_src elisp

@@ -63,7 +63,8 @@ Each form is (mcp-server NAME (stdio PROGRAM ARG...)) or (mcp-server NAME
 (http URL)).  Use an absolute local executable and literal arguments, or
 an HTTPS endpoint (HTTP is allowed on loopback).  Do not put credentials in
 arguments or URLs.  In a chat or role, (tools (mcp NAME \"TOOL\" ...)) grants
-only those tools; clear-tools accepts the same selectors."
+only those tools; use \"*\" for all current and future tools on NAME.
+The same selectors work with clear-tools."
   :type 'file :risky t :group 'ende)
 
 (defvar ende-chat-config--mcp-catalog-cache nil
@@ -251,12 +252,15 @@ BINDING identifies the transport without copying launch data into a policy."
        (concat "mcpx_" (replace-regexp-in-string "[^A-Za-z0-9_-]" "_" (substring label 0 (min 34 (length label))))
                "_" (substring (secure-hash 'sha256 (concat server "\0" remote)) 0 24))))))
 
+(defun ende-chat-config--mcp-tool-name-p (name)
+  "Return non-nil for a valid MCP tool NAME."
+  (and (stringp name) (<= 1 (length name) 256)
+       (not (string-match-p "[[:cntrl:]]" name))))
+
 (defun ende-chat-config--mcp-grants (selector)
   "Resolve (mcp SERVER TOOL...) SELECTOR to named grants without discovery."
   (unless (and (proper-list-p selector) (eq (car-safe selector) 'mcp) (cddr selector)
-               (cl-every (lambda (tool) (and (stringp tool) (<= 1 (length tool) 256)
-                                            (not (string-match-p "[[:cntrl:]]" tool))))
-                         (cddr selector)))
+               (cl-every #'ende-chat-config--mcp-tool-name-p (cddr selector)))
     (ende-chat-config--error "expected (mcp SERVER \"tool\" ...)"))
   (let* ((server (ende-chat-config--name (cadr selector) "MCP server"))
          (cache ende-chat-config--mcp-catalog-cache)
@@ -268,6 +272,30 @@ BINDING identifies the transport without copying launch data into a policy."
     (cl-loop for remote in (cddr selector) for name = (ende-chat-config--mcp-alias server remote)
              when (ende-tool--find name) do (ende-chat-config--error "MCP name conflicts with registered tool: %s" name)
              collect (list name server remote (nth 2 entry)))))
+
+(defun ende-chat-config--select-mcp (configuration selector clear)
+  "Apply SELECTOR to CONFIGURATION, removing grants when CLEAR.
+A server has either named grants or one wildcard with excluded names
+in its fifth field.  Never mutate a grant inherited from another scope."
+  (dolist (grant (ende-chat-config--mcp-grants selector))
+    (let* ((grants (plist-get configuration :mcp-tools))
+           (server (cadr grant)) (remote (caddr grant))
+           (wild (cl-find-if (lambda (g) (and (eq (cadr g) server) (equal (caddr g) "*"))) grants))
+           (existing (assq (car grant) grants)))
+      (when (and existing (not (equal (cl-subseq existing 0 4) grant)))
+        (ende-chat-config--error "conflicting MCP tool name: %s" (car grant)))
+      (setf (plist-get configuration :mcp-tools)
+            (cond
+             ((equal remote "*")
+              (let ((others (cl-remove server grants :key #'cadr)))
+                (if clear others (cons grant others))))
+             (wild
+              (let* ((excluded (nth 4 wild))
+                     (names (if clear (cl-adjoin remote excluded :test #'equal) (remove remote excluded))))
+                (cons (append (cl-subseq wild 0 4) (when names (list names))) (remq wild grants))))
+             (clear (remq existing grants))
+             (existing grants)
+             (t (cons grant grants)))))))
 
 (defun ende-chat-config--provider-name (value)
   "Validate and return configured provider VALUE."
@@ -930,10 +958,7 @@ Only ADDITIVE assignments may target previously assigned tools."
      (let* ((names (cl-remove-if #'consp (cdr form)))
             (selected (ende-chat-config--resolve-tools names configuration)))
        (dolist (selector (cl-remove-if-not #'consp (cdr form)))
-         (dolist (grant (ende-chat-config--mcp-grants selector))
-           (when-let* ((existing (assq (car grant) (plist-get configuration :mcp-tools))))
-             (unless (equal existing grant) (ende-chat-config--error "conflicting MCP tool name: %s" (car grant))))
-           (cl-pushnew grant (plist-get configuration :mcp-tools) :test #'equal)))
+         (ende-chat-config--select-mcp configuration selector nil))
        (setq configuration
              (plist-put configuration :active-targets
                         (delete-dups
@@ -956,9 +981,7 @@ Only ADDITIVE assignments may target previously assigned tools."
            configuration)
        (let ((tools (mapcar #'ende-chat-config--tool-name (cl-remove-if #'consp (cdr form)))))
          (dolist (selector (cl-remove-if-not #'consp (cdr form)))
-           (dolist (grant (ende-chat-config--mcp-grants selector))
-             (setf (plist-get configuration :mcp-tools)
-                   (assq-delete-all (car grant) (plist-get configuration :mcp-tools)))))
+           (ende-chat-config--select-mcp configuration selector t))
          (setq configuration
                (plist-put configuration :excluded-tools
                           (delete-dups
@@ -1204,7 +1227,10 @@ With INFERENCE, include explicit provider and effort settings in model choices."
 (defun ende-chat-config--capability-policy (policy &optional fenced)
   "Return available capabilities for POLICY, including history only if FENCED."
   (let ((tools (ende-chat-config--capability-set
-                (append (mapcar #'car (plist-get policy :mcp-tools))
+                (append (cl-loop for grant in (plist-get policy :mcp-tools)
+                                 collect (if (equal (caddr grant) "*")
+                                             `(mcp ,(cadr grant) "*" ,@(when (nth 4 grant) `(:except ,(nth 4 grant))))
+                                           (car grant)))
                         (if fenced (plist-get policy :active-tools)
                           (cl-remove-if (lambda (name) (memq name ende-tools-history-names)) (plist-get policy :active-tools))))))
         (commands (plist-get policy :host-command-policy))

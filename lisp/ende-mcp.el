@@ -34,7 +34,7 @@
   "Create independent, unstarted clients for exactly the frozen GRANTS."
   (let ((catalog (ende-chat-config-mcp-catalog)) clients)
     (dolist (grant grants)
-      (pcase-let* ((`(,_ ,server ,_ ,binding) grant)
+      (pcase-let* ((`(,_ ,server ,_ ,binding . ,_) grant)
                    (entry (assq server catalog)))
         (unless (and entry (equal binding (nth 2 entry)))
           (error "MCP catalog binding for %s changed; resolve policy again" server))
@@ -217,8 +217,8 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                                 (when-let* ((structured (gethash "structuredContent" result)))
                                   (list :structuredContent (ende-protocol-json-for-request structured)))) nil)))))
 
-(defun ende-mcp--call (client grant arguments callback)
-  "Call GRANT's remote tool on CLIENT with ARGUMENTS and handler CALLBACK."
+(defun ende-mcp--call (client grant remote arguments callback)
+  "Call REMOTE under GRANT on CLIENT with ARGUMENTS and handler CALLBACK."
   (unless (and (ende-mcp-client-ready client) (member grant (plist-get ende-tools--access-config :mcp-tools)))
     (error "MCP tool is not available in this policy"))
   (let ((register ende-tools--register-cancellation-function))
@@ -227,7 +227,7 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                   (when register (funcall register nil))
                   (if failure (funcall callback nil failure) (ende-mcp--call-result result callback))))
       (ende-mcp--exchange
-       client "tools/call" (list :name (nth 2 grant) :arguments arguments)
+       client "tools/call" (list :name remote :arguments arguments)
        (lambda (result failure)
          (if (not (eq failure :expired)) (finish result failure)
            ;; Reestablish the session, never replay a possibly side-effecting call.
@@ -238,23 +238,31 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
 
 (defun ende-mcp--selected-tool (client grant spec)
   "Construct a transient tool from CLIENT's explicitly selected GRANT and SPEC."
-  (let ((schema (gethash "inputSchema" spec)) (description (gethash "description" spec "")))
+  (let* ((schema (gethash "inputSchema" spec)) (description (gethash "description" spec ""))
+         (remote (gethash "name" spec))
+         (alias (ende-chat-config--mcp-alias (cadr grant) remote)))
+    (when (ende-tool--find alias) (error "MCP tool conflicts with registered tool"))
     (unless (and (stringp description) (equal (ende-protocol-json-get "type" schema) "object"))
       (error "Invalid selected MCP tool schema"))
-    (cons (car grant)
-          (ende-tool--create :name (car grant) :description description
+    (cons alias
+          (ende-tool--create :name alias :description description :mcp-grant grant
                              :parameters (ende-protocol-json-for-request schema) :resource-kind 'mcp :async t
-                             :handler (lambda (args _root callback) (ende-mcp--call client grant args callback))))))
+                             :handler (lambda (args _root callback) (ende-mcp--call client grant remote args callback))))))
 
 (defun ende-mcp--collect-tools (client page tools)
   "Add selected schemas from PAGE to CLIENT's staging list TOOLS."
   (unless (vectorp page) (error "Invalid MCP tool list"))
-  (cl-loop for spec across page
+  (cl-loop with grants = (ende-mcp-client-grants client)
+           with wild = (cl-find "*" grants :key #'caddr :test #'equal)
+           for spec across page
            for name = (ende-protocol-json-get "name" spec)
-           for grant = (cl-find name (ende-mcp-client-grants client) :key #'caddr :test #'equal)
+           for grant = (if wild (unless (member name (nth 4 wild)) wild)
+                         (cl-find name grants :key #'caddr :test #'equal))
            when grant do
-           (when (assq (car grant) tools) (error "Duplicate MCP tool"))
-           (push (ende-mcp--selected-tool client grant spec) tools))
+           (unless (ende-chat-config--mcp-tool-name-p name) (error "Invalid MCP tool name"))
+           (let ((entry (ende-mcp--selected-tool client grant spec)))
+             (when (assq (car entry) tools) (error "Duplicate MCP tool"))
+             (push entry tools)))
   tools)
 
 (defun ende-mcp--discover (client callback)
@@ -277,7 +285,8 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                                   (< (length cursors) (1- ende-mcp--max-pages)) (not (member next cursors)))
                              (progn (push next cursors) (page next))
                            (funcall callback "Invalid MCP pagination")))
-                   ((/= (length tools) (length grants)) (funcall callback "MCP server did not offer every selected tool"))
+                   ((and (not (equal (caddr (car grants)) "*")) (/= (length tools) (length grants)))
+                    (funcall callback "MCP server did not offer every selected tool"))
                    (t (setf (ende-mcp-client-tools client) (nreverse tools) (ende-mcp-client-ready client) t)
                       (funcall callback nil)))))))))
       (page nil))))
@@ -313,9 +322,8 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
 (defun ende-mcp-tools (clients policy)
   "Return only discovered tools of CLIENTS that are explicitly granted by POLICY."
   (cl-loop for client in clients when (ende-mcp-client-ready client) append
-           (cl-loop for grant in (ende-mcp-client-grants client)
-                    for entry = (assq (car grant) (ende-mcp-client-tools client))
-                    when (and entry (member grant (plist-get policy :mcp-tools))) collect entry)))
+           (cl-loop for entry in (ende-mcp-client-tools client)
+                    when (member (ende-tool-mcp-grant (cdr entry)) (plist-get policy :mcp-tools)) collect entry)))
 
 (provide 'ende-mcp)
 ;;; ende-mcp.el ends here

@@ -290,7 +290,9 @@ metadata, or ON-ERROR with the failure.  Never finish JOB or edit its history."
                                 (when-let* ((name (and (consp definition) (alist-get :name (alist-get :function definition)))))
                                   (let ((tool (intern-soft name)))
                                     (or (memq tool ende-tools-history-names)
-                                        (assq tool (plist-get (ende-job-access-policy job) :mcp-tools))))))
+                                        ;; Both alias formats include dynamically discovered tools.
+                                        (string-prefix-p "mcp__" name)
+                                        (string-prefix-p "mcpx_" name)))))
                               (plist-get profile :tool-definitions)))
           (ende--validate-messages request)
           (ende--handle-llm-event job '(:type :status :status "Summarizing context") generation)
