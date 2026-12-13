@@ -39,10 +39,13 @@
     (ende-transcript-accept tape '(:content "xx") (list a b))
     (ende-transcript-tool-result tape b "B")
     (ende-transcript-tool-result tape a "A")
+    (ende-transcript-tool-result tape '(:name "user_guidance" :execution-id "guide" :arguments "{}") "Focus here")
     (ende-transcript-record-context-fence tape "summary")
     (let ((rows (ende-recall-scope job t)))
       (should (equal (plist-get (ende-recall-read rows '(:id "4")) :text) "A"))
       (should (equal (plist-get (ende-recall-read rows '(:id "5")) :text) "B"))
+      (should (equal (plist-get (ende-recall-read rows '(:id "3")) :text) "xx"))
+      (should (equal (plist-get (ende-recall-read rows '(:id "6")) :text) "Focus here"))
       (should-error (ende-recall-read rows '(:id "first"))))))
 
 (ert-deftest ende-test/recall-search-resumes-a-split-match-and-reads-exact-characters ()

@@ -51,19 +51,25 @@ the numbering and readers never see the keys."
              when row do (remhash key selected)
              and collect (cons :id (cons (number-to-string position) row)))))
 
-(defun ende-recall-response-events (entry)
+(defun ende-recall--child-key (job entry)
+  "Return the private transcript identity of JOB's ENTRY."
+  (format "%s-%s:%s" (ende-transcript-entry-kind entry) (ende-job-id job) (ende-transcript-entry-id entry)))
+
+(defun ende-recall-response-events (entry &optional child)
   "Return logical Work keys for accepted response ENTRY in provider order.
-The final reply has its own editable heading, outside Work."
+The final reply has its own editable heading outside Work, except in a
+private CHILD transcript where accepted text items are the source."
   (let* ((data (ende-transcript-entry-data entry)) (items (plist-get data :items))
-         (reply (and (plist-get data :final) (cl-find 'text items :key #'ende-transcript-entry-kind :from-end t))))
+         (reply (and (not child) (plist-get data :final) (cl-find 'text items :key #'ende-transcript-entry-kind :from-end t))))
     (cl-loop for item in items unless (eq item reply)
-             collect (if (eq (ende-transcript-entry-kind item) 'tool-call)
-                         (plist-get (plist-get (ende-transcript-entry-data item) :call) :execution-id)
-                       t))))
+             collect (pcase (ende-transcript-entry-kind item)
+                       ('tool-call (plist-get (plist-get (ende-transcript-entry-data item) :call) :execution-id))
+                       ('text (if child (ende-recall--child-key child item) t))
+                       (_ t)))))
 
 (defun ende-recall--child-events (job entries)
   "Return JOB's private event order through the committed ENTRIES."
-  (let ((events (when (ende-transcript-task (ende-job-transcript job)) (list t)))
+  (let ((events (when (ende-transcript-task (ende-job-transcript job)) (list "task")))
         (calls (make-hash-table :test #'equal)))
     (cl-labels ((event (key)
                   (unless (and (stringp key) (gethash key calls))
@@ -74,15 +80,21 @@ The final reply has its own editable heading, outside Work."
           (pcase (ende-transcript-entry-kind entry)
             ('response
              (when (eq (ende-transcript-entry-status entry) 'complete)
-               (mapc #'event (ende-recall-response-events entry))
-               (when (plist-get data :final) (event t))))
+               (mapc #'event (ende-recall-response-events entry job))))
             ('tool-result (event (plist-get (plist-get data :call) :execution-id)))
             ('tool-call
              (when (eq (plist-get (plist-get data :call) :host-kind) 'startup)
                (event (plist-get (plist-get data :call) :execution-id))))
             ((or 'progress 'summary) (event t))
-            ('context-fence (event (format "compact-%s:%s" (ende-job-id job) (ende-transcript-entry-id entry))))))))
+            ('context-fence (event (ende-recall--child-key job entry)))))))
     (nreverse events)))
+
+(defun ende-recall-text-row (key kind size reader &optional time revision)
+  "Describe a KIND message of SIZE characters using its bounded READER.
+KEY and REVISION are internal; TIME is the optional completion timestamp."
+  (list :key key :kind kind :revision revision
+        :header (list :time time :status "complete" :text_chars size)
+        :read (lambda (_field start count) (funcall reader start count))))
 
 (defun ende-recall--transcript-row (job entry)
   "Describe a completed child JOB's transcript ENTRY without copying its body."
@@ -91,9 +103,12 @@ The final reply has its own editable heading, outside Work."
          (reader (lambda (i n) (ende-transcript-entry-substring entry i (+ i n))))
          (time (plist-get data :completed-at)))
     (pcase (ende-transcript-entry-kind entry)
+      ('text
+       (when (eq (ende-transcript-entry-status entry) 'complete)
+         (ende-recall-text-row (ende-recall--child-key job entry) "assistant" size reader time)))
       ('context-fence
        (when (eq (ende-transcript-entry-status entry) 'complete)
-         (list :key (format "compact-%s:%s" (ende-job-id job) (ende-transcript-entry-id entry)) :kind "compaction"
+         (list :key (ende-recall--child-key job entry) :kind "compaction"
                :header (list :time time :status "complete" :subject (funcall reader 0 (min 96 size))
                              :summary_chars size :samples (ende-tool-store-samples size reader))
                :read (lambda (_field i n) (funcall reader i n)))))
@@ -101,12 +116,13 @@ The final reply has its own editable heading, outside Work."
        (let* ((call (plist-get data :call)) (name (plist-get call :name)) (args (plist-get call :arguments))
               (id (plist-get call :execution-id)) (image (plist-get data :image)) (status (ende-transcript-entry-status entry)))
          (when (and (stringp id) (stringp name) (stringp args) (memq status '(succeeded failed returned))
-                    (not (member name '("about_thinking" "user_guidance"))))
-           (list :key id :kind "tool"
-                 :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
-                                       :subject (substring args 0 (min 96 (length args))))
-                                 (or image (list :result_chars size :samples (ende-tool-store-samples size reader))))
-                 :read (lambda (field i n) (if (equal field "arguments") (substring args i (+ i n)) (funcall reader i n))))))))))
+                    (not (equal name "about_thinking")))
+           (if (equal name "user_guidance") (ende-recall-text-row id "guidance" size reader time)
+             (list :key id :kind "tool"
+                   :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
+                                         :subject (substring args 0 (min 96 (length args))))
+                                   (or image (list :result_chars size :samples (ende-tool-store-samples size reader))))
+                   :read (lambda (field i n) (if (equal field "arguments") (substring args i (+ i n)) (funcall reader i n)))))))))))
 
 (defun ende-recall-scope (job &optional full)
   "Check JOB's own selected history for a committed fence, or return FULL rows."
@@ -118,8 +134,11 @@ The final reply has its own editable heading, outside Work."
                                                     (eq (ende-transcript-entry-status e) 'complete))) entries :from-end t)))
        (if (not full) t
          (let* ((covered (cl-loop for entry in entries collect entry until (eq entry last)))
-                (events (ende-recall--child-events job covered)))
-           (ende-recall-number events (delq nil (mapcar (lambda (entry) (ende-recall--transcript-row job entry)) covered)))))))))
+                (events (ende-recall--child-events job covered))
+                (task (ende-transcript-task transcript))
+                (rows (delq nil (mapcar (lambda (entry) (ende-recall--transcript-row job entry)) covered))))
+           (when task (push (ende-recall-text-row "task" "user" (length task) (lambda (i n) (substring task i (+ i n)))) rows))
+           (ende-recall-number events rows)))))))
 
 (defun ende-recall--call (name function args)
   "Execute history tool NAME with FUNCTION and ARGS only in its owner's scope."
@@ -141,7 +160,7 @@ The final reply has its own editable heading, outside Work."
 
 (defun ende-recall--filters (args)
   "Validate the shared event filters in ARGS."
-  (let ((kind (ende-tools--enum args "kind" '("tool" "compaction")))
+  (let ((kind (ende-tools--enum args "kind" '("tool" "compaction" "user" "guidance" "assistant")))
         (tool (ende-tools--argument args "tool"))
         (status (ende-tools--enum args "status" '("succeeded" "failed" "returned" "complete")))
         (since (ende-recall--utc args "since")) (until (ende-recall--utc args "until")))
@@ -164,7 +183,7 @@ The final reply has its own editable heading, outside Work."
   "Return the length in characters of ENTRY's text FIELD, or nil."
   (let ((h (plist-get entry :header)))
     (pcase field ("arguments" (plist-get h :arguments_chars)) ("result" (plist-get h :result_chars))
-           ("summary" (plist-get h :summary_chars)))))
+           ("summary" (plist-get h :summary_chars)) ("text" (plist-get h :text_chars)))))
 
 (defun ende-recall--excerpt (entry field at count)
   "Read exactly COUNT characters from ENTRY's FIELD at AT."
@@ -184,8 +203,8 @@ The final reply has its own editable heading, outside Work."
   (let* ((id (ende-tools--required-string args "id"))
          (e (or (cl-find id entries :test #'equal :key (lambda (r) (plist-get r :id))) (error "ID is not in selected history")))
          (h (plist-get e :header))
-         (field (ende-tools--enum args "field" '("arguments" "result" "summary")
-                                  (if (equal (plist-get e :kind) "tool") "result" "summary")))
+         (field (ende-tools--enum args "field" '("arguments" "result" "summary" "text")
+                                  (pcase (plist-get e :kind) ("tool" "result") ("compaction" "summary") (_ "text"))))
          (size (ende-recall--entry-length e field)))
     (if (not size)
         (if (and (equal field "result") (plist-get h :media_type))
@@ -203,7 +222,7 @@ The final reply has its own editable heading, outside Work."
 (defun ende-recall--page-state (entries cursor key)
   "Select the original history prefix from ENTRIES for CURSOR and KEY."
   (ende-tools--page-state entries cursor key
-                          (lambda (e) (list (plist-get e :id) (plist-get e :key) (plist-get e :revision))) 3))
+                          (lambda (e) (list (plist-get e :id) (plist-get e :key) (plist-get e :revision))) 4))
 
 (defun ende-recall--header (e preview)
   "Return E's bounded public header with optional PREVIEW samples."
@@ -253,7 +272,7 @@ The final reply has its own editable heading, outside Work."
                  (budget ende-tools--scan-chars) (visits ende-tools--scan-fields)
                  (hits nil) (after nil))
       (while (and (>= i 0) (> budget 0) (> visits 0) (< (length hits) limit))
-        (let* ((e (aref rows i)) (field (aref ["arguments" "result" "summary"] f))
+        (let* ((e (aref rows i)) (field (aref ["arguments" "result" "summary" "text"] f))
                (len (and (ende-recall--matches e filters) (ende-recall--entry-length e field)))
                (window (ende-tools--literal-window (or len 0) at query budget (lambda (i n) (ende-recall--excerpt e field i n))))
                (span (car window)))
@@ -270,7 +289,7 @@ The final reply has its own editable heading, outside Work."
               (cl-decf budget span)))
           (when (or (not len) (> (+ at qlen) len))
             (setq at 0 f (1+ f))
-            (when (= f 3) (setq f 0 i (1- i))))))
+            (when (= f 4) (setq f 0 i (1- i))))))
       (setq hits (nreverse hits) after (nreverse after))
       (let ((n (length hits)) (resume (list i f at)))
         (ende-recall--fit
@@ -281,7 +300,7 @@ The final reply has its own editable heading, outside Work."
                                (list :next_cursor next)))))))))
 
 (defconst ende-recall--filters-schema
-  '((:kind . ((:type . "string") (:enum . ["tool" "compaction"])))
+  '((:kind . ((:type . "string") (:enum . ["tool" "compaction" "user" "guidance" "assistant"])))
     (:tool . ((:type . "string") (:minLength . 1)))
     (:status . ((:type . "string") (:enum . ["succeeded" "failed" "returned" "complete"])))
     (:since . ((:type . "string") (:description . "Inclusive UTC time: YYYY-MM-DDTHH:MM:SSZ; undated entries excluded.")))
@@ -291,7 +310,7 @@ The final reply has its own editable heading, outside Work."
 
 (ende-tool-register
  'list_history
- (concat "Browse selected tools and summaries covered by your own committed context fences. "
+ (concat "Browse selected messages, tools and summaries covered by your own committed context fences. "
          "Omit anchor and cursor for the first page. Use anchor to start beside a known entry ID, "
          "or pass next_cursor as cursor to continue; never send both. Newest first (bottom), or oldest first (top). "
          "Headers include character lengths and result samples unless preview is none. "
@@ -305,7 +324,7 @@ The final reply has its own editable heading, outside Work."
 
 (ende-tool-register
  'search_history
- "Search your selected compacted history, newest first, for a case-sensitive literal in retained arguments, results and summaries. Hits identify a field, zero-based character offsets and a snippet. Resume next_cursor even on an empty page: each search scans bounded windows, not just listing samples."
+ "Search your selected compacted history, newest first, for a case-sensitive literal in retained messages, arguments, results and summaries. Hits identify a field, zero-based character offsets and a snippet. Resume next_cursor even on an empty page: each search scans bounded windows, not just listing samples."
  `((:type . "object")
    (:properties . ((:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query))) ,@ende-recall--filters-schema))
    (:required . ["query"]) (:additionalProperties . :json-false))
@@ -313,10 +332,10 @@ The final reply has its own editable heading, outside Work."
 
 (ende-tool-register
  'read_history
- "Read exact text by ID from your selected compacted history, never rerunning a tool. Field defaults to result for tools or summary for compactions. start is a zero-based character offset (default 0); count caps the excerpt (default 2048). Resume with next_start. A nontext result returns its descriptor, not binary data."
+ "Read exact text by ID from your selected compacted history, never rerunning a tool. Field defaults to result for tools, summary for compactions, text for messages. start is a zero-based character offset (default 0); count caps the excerpt (default 2048). Resume with next_start. A nontext result returns its descriptor, not binary data."
  `((:type . "object")
    (:properties . ((:id . ((:type . "string") (:minLength . 1)))
-                   (:field . ((:type . "string") (:enum . ["arguments" "result" "summary"])))
+                   (:field . ((:type . "string") (:enum . ["arguments" "result" "summary" "text"])))
                    (:start . ((:type . "integer") (:minimum . 0)))
                    (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-read)))))
    (:required . ["id"]) (:additionalProperties . :json-false))
