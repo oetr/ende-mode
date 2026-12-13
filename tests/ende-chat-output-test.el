@@ -97,6 +97,33 @@
 
 
 
+(ert-deftest ende-test/chat-expanded-output-escapes-nuls-only-in-org ()
+  (ende-test--with-project (root)
+    (let ((user-emacs-directory root))
+      (with-temp-buffer
+        (org-mode)
+        (insert "#+ENDE_CHAT_STORAGE: expanded\n* Task\n:PROPERTIES:\n:ENDE_CHAT_ID: q\n:END:\n"
+                (ende-chat--placeholder-text 2 "q" "r" nil))
+        (let* ((job (ende--make-job
+                     :type 'chat :target (ende-target-create :buffer (current-buffer) :review-policy 'ignore)
+                     :instruction (list :request-id "r" :question-id "q" :response-level 2)))
+               (transcript (ende-job-ensure-transcript job))
+               (answer "Answer — E\0F and \\000"))
+          (ende-transcript-append transcript 'progress "A\0B" '(:title "Progress"))
+          (ende-transcript-append transcript 'summary "C\0D")
+          (ende-chat--record-response job (list :content answer :thinking "Reason G\0H") nil nil t)
+          (let ((output (ende-chat--public-transcript job))
+                (file (ende-chat--recovery-file job)))
+            (with-temp-buffer
+              (insert-file-contents-literally file)
+              (should-not (search-forward "\0" nil t)))
+            (should (equal (cadr (ende-chat--read-recovery-file file)) output))
+            (dolist (text '("A\\000B" "C\\000D" "Answer — E\\000F and \\000" "Reason G\\000H"))
+              (should (string-search text output)))
+            (should (equal answer (ende-transcript-entry-content
+                                   (cl-find 'text (ende-transcript-entries transcript)
+                                            :key #'ende-transcript-entry-kind))))))))))
+
 (ert-deftest ende-test/chat-persistence-preserves-unrelated-drawer-folding ()
   (ende-test--reset)
   (let ((ende-llm-function (ende-test--fake-llm '("Answer") t)))

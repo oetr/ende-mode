@@ -3098,7 +3098,8 @@ reference would obscure the inherited source at the reply destination."
     (let ((inhibit-read-only t))
       (erase-buffer)
       (insert "#+COLUMNS: " ende-org-columns-format "\n\n")
-      (dolist (group groups) (insert (ende-chat--archive-original group)))
+      (dolist (group groups)
+        (insert (ende-escape-nuls (ende-chat--archive-original group))))
       (ende-chat-archive-mode)
       (setq-local ende-tool-store--local-file store default-directory directory)
       (goto-char (point-min))
@@ -3638,8 +3639,9 @@ Advance the in-memory list cursor only after its complete batch commits."
 (defun ende-chat--archive-reply (text count cap)
   "Mark editable reply TEXT as the witness to COUNT events, with optional CAP."
   (ende-chat--annotate-transcript-section
-   text (concat (ende-chat--response-property ende-chat-archive-property count)
-                (when cap (ende-chat--response-property ende-chat-archive-capabilities-property cap)))))
+   (ende-escape-nuls text)
+   (concat (ende-chat--response-property ende-chat-archive-property count)
+           (when cap (ende-chat--response-property ende-chat-archive-capabilities-property cap)))))
 
 (defun ende-chat--public-transcript (job)
   "Return JOB's durable Org representation without exposing archived Work."
@@ -3672,12 +3674,13 @@ Advance the in-memory list cursor only after its complete batch commits."
         (unwind-protect
             (progn
               (with-temp-buffer
-                (insert "# ENDE_CHAT_RECOVERY: "
-                        (prin1-to-string
-                         (append metadata (when archive
-                                            (list :reply-only t :archive-count count
-                                                  :archive-capabilities (plist-get instruction :archive-capabilities)
-                                                  :tool-store-file (plist-get instruction :tool-store-file))))) "\n")
+                (let ((print-escape-control-characters t))
+                  (insert "# ENDE_CHAT_RECOVERY: "
+                          (prin1-to-string
+                           (append metadata (when archive
+                                              (list :reply-only t :archive-count count
+                                                    :archive-capabilities (plist-get instruction :archive-capabilities)
+                                                    :tool-store-file (plist-get instruction :tool-store-file))))) "\n"))
                 (insert transcript)
                 (write-region (point-min) (point-max) temporary nil 'silent))
               (set-file-modes temporary #o600)
@@ -3736,7 +3739,7 @@ Advance the in-memory list cursor only after its complete batch commits."
                         (end-of-line)
                         (prog1 (read (buffer-substring start (point))) (forward-line 1))))))
       (if (not (plist-get metadata :reply-only))
-          (list metadata (buffer-substring-no-properties (point) (point-max)))
+          (list metadata (ende-escape-nuls (buffer-substring-no-properties (point) (point-max))))
         (let ((ende-tool-store--local-file (plist-get metadata :tool-store-file))
               (count (plist-get metadata :archive-count)))
           (unless (and (stringp ende-tool-store--local-file) (file-name-absolute-p ende-tool-store--local-file)
@@ -4241,7 +4244,7 @@ ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
   "Return a readable failure body for ERROR."
   (if error
       (format "Ende chat request failed: %s\n"
-              (ende-error-display-message error))
+              (ende-error-display-message error t))
     "Ende chat request was cancelled or skipped.\n"))
 
 (defun ende-chat--append-transcript (job transcript through &optional before-task)
@@ -5147,7 +5150,7 @@ The value `preview' renders only completed exchanges, without caching."
                 (ende-chat--annotate-transcript-section
                  (car last-work)
                  (ende-chat--response-property ende-chat-state-property "pending"))))
-      (when sections (apply #'concat (nreverse sections))))))
+      (when sections (ende-escape-nuls (apply #'concat (nreverse sections)))))))
 
 (defun ende-chat--response-map-positions (positions edits &optional reverse)
   "Map source POSITIONS through EDITS, or backwards when REVERSE is non-nil.

@@ -323,30 +323,29 @@ owned buffer."
         (set (make-local-variable owner-variable) t))
       buffer)))
 
-(defun ende--safe-message-string (value)
-  "Return VALUE as a bounded, single-line diagnostic string."
-  (ende-bounded-single-line value 1000))
+(defun ende-escape-nuls (text)
+  "Render literal NULs in TEXT as printable \\000 escapes."
+  (string-replace "\0" "\\000" text))
 
-(defun ende-error-display-message (error)
-  "Return a displayable message for structured or ordinary ERROR."
-  (cond
-   ((ende-error-p error)
-    (let ((kind (ende-error-kind error))
-          (message (ende--safe-message-string
-                    (or (ende-error-message error) "unknown error"))))
-      (if kind
-          (format "%s: %s" kind message)
-        message)))
-   ((stringp error) (ende--safe-message-string error))
-   ((and (consp error) (symbolp (car error))
-         (memq 'error (get (car error) 'error-conditions)))
-    (condition-case nil
-        (ende--safe-message-string
-         (if (and (stringp (cadr error)) (null (cddr error)))
-             (cadr error)
-           (error-message-string error)))
-      (error (ende--safe-message-string error))))
-   (t (ende--safe-message-string error))))
+(defun ende-error-display-message (error &optional escape-nuls)
+  "Return a bounded, single-line message for structured or ordinary ERROR.
+With ESCAPE-NULS, show NULs as escapes instead of folding them into spaces."
+  (let* ((kind (and (ende-error-p error) (ende-error-kind error)))
+         (value
+          (cond
+           ((ende-error-p error) (or (ende-error-message error) "unknown error"))
+           ((and (consp error) (symbolp (car error))
+                 (memq 'error (get (car error) 'error-conditions)))
+            (condition-case nil
+                (if (and (stringp (cadr error)) (null (cddr error)))
+                    (cadr error)
+                  (error-message-string error))
+              (error error)))
+           (t error)))
+         (message (ende-bounded-single-line
+                   (if (and escape-nuls value) (ende-escape-nuls (format "%s" value)) value)
+                   1000)))
+    (if kind (format "%s: %s" kind message) message)))
 
 (defun ende-plist-merge (base overrides)
   "Return BASE plist with OVERRIDES plist values applied."

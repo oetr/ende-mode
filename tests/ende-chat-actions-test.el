@@ -1444,11 +1444,10 @@
            (ende--handle-llm-event
             job '(:type :reasoning-summary :item "failure"
 			:text "Failure context"))
-           (ende-job-fail job "Injected after the tool round")
+           (ende-job-fail job "Injected\0after the tool round")
            (should (eq (ende-job-state job) 'failed))
            (should (string-match-p "Agent: Work" (buffer-string)))
-           (should (string-match-p "Injected after the tool round"
-                                   (buffer-string)))
+           (should (string-search "Injected\\000after the tool round" (buffer-string)))
            (let* ((document (ende-chat--build-document))
                   (reply (ende-chat--request-state-headline
                           document request-id "failed"))
