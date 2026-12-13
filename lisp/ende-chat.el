@@ -1914,16 +1914,21 @@ Org reader as an expanded turn (including a native item after the reply)."
             (let ((doc (ende-chat--build-document)))
               (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
 
+(defun ende-chat--archive-anchor (document owner id)
+  "Find OWNER's surviving fence ID in DOCUMENT, if any."
+  (when-let* ((id) (fence (ende-chat--find-by-property document :id id))
+              ((ende-chat--context-fence-p document fence))
+              ((eq (ende-chat--parent document fence) (ende-chat--parent document owner)))
+              ((< (org-element-begin fence) (org-element-begin owner))))
+    fence))
+
 (defun ende-chat--archive-insertions (document owner groups)
   "Return (POSITION . WORK) for OWNER first, then its surviving fences in GROUPS."
   (let ((level (org-element-property :level owner)) parts insertions)
     (dolist (group groups)
       (push (ende-chat--archive-move-body (plist-get group :body) (plist-get group :level) level) parts)
-      (when-let* ((id (plist-get group :fence)) ((not (plist-get group :before-task)))
-                  (fence (ende-chat--find-by-property document :id id))
-                  ((and (ende-chat--context-fence-p document fence)
-                        (eq (ende-chat--parent document fence) (ende-chat--parent document owner))
-                        (< (org-element-begin fence) (org-element-begin owner)))))
+      (when-let* (((not (plist-get group :before-task)))
+                  (fence (ende-chat--archive-anchor document owner (plist-get group :fence))))
         (push (cons (org-element-begin fence) (apply #'concat (nreverse parts))) insertions)
         (setq parts nil)))
     (cons (cons (org-element-begin owner) (apply #'concat (nreverse parts))) insertions)))
@@ -2267,6 +2272,42 @@ when all completed entries are already materialized."
         (ende-chat--property doc node :id)
       (concat "compact-" (ende-chat--property doc node :request-id)))))
 
+(defun ende-chat--history-message-key (doc node)
+  "Return the durable identity of a user turn or final reply in DOC at NODE."
+  (unless (or (ende-chat--property doc node :state) (ende-chat--property doc node :context-fence)
+              (ende-chat--property doc node :reasoning-for))
+    (let ((id (ende-chat--property doc node :id)) (request (ende-chat--property doc node :request-id)))
+      (cond ((and id (not request) (eq (ende-chat--effective-role doc node) 'user)) (concat "user-" id))
+            ((and request (ende-chat--assistant-protocol-p doc node) (ende-chat--final-reply-headline-p doc node))
+             (concat "reply-" request))))))
+
+(defun ende-chat--history-events (doc pending)
+  "Return the logical conversation before PENDING, ignoring all visibility.
+Splice archived Work at the same anchors as an expanded DOC without
+materializing any of its stored bodies for the index."
+  (let* ((root (ende-chat--root doc pending))
+         (nodes (cl-loop for h in (memq root (ende-chat--document-headlines doc)) until (eq h pending) collect h))
+         (work (make-hash-table :test #'eq)) events)
+    (dolist (node nodes)
+      (when-let* ((count (ende-chat--property doc node :archive)))
+        (let ((request (ende-chat--property doc node :request-id)) (question (ende-chat--property doc node :reply-to)) parts)
+          (pcase-dolist (`(,keys ,id) (ende-tool-store-archive-events request question (string-to-number count)))
+            (when keys (push (json-parse-string keys :array-type 'list) parts))
+            (when-let* ((anchor (ende-chat--archive-anchor doc node id)))
+              (puthash anchor (apply #'append (nreverse parts)) work)
+              (setq parts nil)))
+          (puthash node (apply #'append (nreverse parts)) work))))
+    (dolist (node nodes)
+      (dolist (key (gethash node work)) (push key events))
+      (when-let* ((key (or (ende-chat--history-fence-id doc node)
+                           (ende-chat--history-message-key doc node)
+                           (and (ende-chat--tool-call-protocol-p doc node) (ende-chat--property doc node :tool-execution-id))
+                           (and (ende-chat--work-section-p doc (ende-chat--parent doc node))
+                                (or (ende-chat--property doc node :role)
+                                    (and (ende-chat--opaque-reference-p doc node) (not (ende-chat--host-reference-p doc node)))) t))))
+        (push key events)))
+    (nreverse events)))
+
 (defun ende-chat--summary-header (text)
   "Return a small browse header for summary TEXT."
   (list :summary_chars (length text) :subject (substring text 0 (min 96 (length text)))
@@ -2363,7 +2404,7 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
                        (list :summary_chars (gethash "summary_chars" stored) :subject (gethash "subject" stored)
                              :samples (vconcat (mapcar (lambda (s) (list :start (gethash "start" s) :text (gethash "text" s)))
                                                       (gethash "samples" stored)))))))
-        (list :id id :kind "compaction" :revision revision
+        (list :key id :kind "compaction" :revision revision
               :header (append (list :status "complete" :time (gethash "time" witness)) header)
               :read (lambda (_field i n)
                       (with-current-buffer buffer
@@ -2422,15 +2463,16 @@ SEEN, VISIT-TOOL and VISIT-FENCE are as in `ende-chat--map-history-nodes'."
 
 (defun ende-chat--history-at (doc pending task full)
   "Return selected fence presence or FULL recall records before PENDING for TASK."
-  (let ((fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) (ende-chat--history-nodes doc pending task))) entries)
+  (let* ((events (and full (ende-chat--history-events doc pending)))
+         (fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) (ende-chat--history-nodes doc pending task))) entries)
     (if (not full) (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) fences)
       (ende-chat--map-history-nodes
        doc fences (make-hash-table :test #'equal)
        (lambda (id owner name file)
          (when-let* ((h (ende-tool-store-history-header id file)) ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
-           (push (list :id id :kind "tool" :header h :read (lambda (field i n) (ende-tool-store-history-window id field i n file))) entries)))
+           (push (list :key id :kind "tool" :header h :read (lambda (field i n) (ende-tool-store-history-window id field i n file))) entries)))
        (lambda (d f witness) (push (ende-chat--summary-row d f witness) entries)))
-      (nreverse entries))))
+      (ende-recall-number events entries))))
 
 (defun ende-chat--cached-history (job key select &optional live-archive)
   "Cache SELECT's result for JOB's committed Org selection under KEY.
@@ -3619,6 +3661,10 @@ Advance the in-memory list cursor only after its complete batch commits."
                                (ende-chat--render-entry job entry))))))
           (when data
             (when (eq kind 'capabilities) (setq cap (plist-get (ende-transcript-entry-data entry) :item-id)))
+            (when-let* ((events (pcase kind
+                                  ('response (ende-recall-response-events entry))
+                                  ((or 'progress 'summary) (list t)))))
+              (setq data (cons :history (cons (vconcat events) data))))
             (when-let* ((text (plist-get data :reply)))
               (setq reply (ende-chat--annotate-transcript-section text (ende-chat--transcript-range-properties index index))
                     data (plist-put (copy-sequence data) :reply reply)))

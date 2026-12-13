@@ -260,6 +260,18 @@ damaged history is an error; a missing database is never created on replay."
                (nreverse events))) filename)
       (error "Missing chat archive: %s" request)))
 
+(defun ende-tool-store-archive-events (request question end)
+  "Return just the logical Work keys and fence anchors through END.
+REQUEST and QUESTION identify the archived turn.  These headers establish
+positions, never authority to access an event."
+  (ende-tool-store--call-with-database
+   nil (lambda (db)
+         (sqlite-select db (concat "SELECT json_extract(payload,'$.history'),json_extract(payload,'$.fence') "
+                                   "FROM chat_events JOIN chat_turns USING(request) WHERE request=? AND question=? AND seq<=? "
+                                   "AND (json_array_length(payload,'$.history') OR "
+                                   "(kind='context-fence' AND NOT coalesce(json_extract(payload,'$.beforeTask'),0))) ORDER BY seq")
+                        (vector request question end)))))
+
 (defun ende-tool-store--evidence-id (db execution-id)
   "Return the decimal ID registered for EXECUTION-ID in DB, or signal an error."
   (or (caar (sqlite-select db "SELECT CAST(number AS TEXT) FROM evidence_numbers WHERE execution_id=?" (vector execution-id)))

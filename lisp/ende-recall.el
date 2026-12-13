@@ -40,6 +40,50 @@
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
 
+(defun ende-recall-number (events rows)
+  "Return selected ROWS in their logical EVENTS order with decimal IDs.
+Each event is a durable key, or t for a gap.  Selection never compresses
+the numbering and readers never see the keys."
+  (let ((selected (make-hash-table :test #'equal)))
+    (dolist (row rows) (puthash (plist-get row :key) row selected))
+    (cl-loop for key in events for position from 1
+             for row = (gethash key selected)
+             when row do (remhash key selected)
+             and collect (cons :id (cons (number-to-string position) row)))))
+
+(defun ende-recall-response-events (entry)
+  "Return logical Work keys for accepted response ENTRY in provider order.
+The final reply has its own editable heading, outside Work."
+  (let* ((data (ende-transcript-entry-data entry)) (items (plist-get data :items))
+         (reply (and (plist-get data :final) (cl-find 'text items :key #'ende-transcript-entry-kind :from-end t))))
+    (cl-loop for item in items unless (eq item reply)
+             collect (if (eq (ende-transcript-entry-kind item) 'tool-call)
+                         (plist-get (plist-get (ende-transcript-entry-data item) :call) :execution-id)
+                       t))))
+
+(defun ende-recall--child-events (job entries)
+  "Return JOB's private event order through the committed ENTRIES."
+  (let ((events (when (ende-transcript-task (ende-job-transcript job)) (list t)))
+        (calls (make-hash-table :test #'equal)))
+    (cl-labels ((event (key)
+                  (unless (and (stringp key) (gethash key calls))
+                    (when (stringp key) (puthash key t calls))
+                    (push key events))))
+      (dolist (entry entries)
+        (let ((data (ende-transcript-entry-data entry)))
+          (pcase (ende-transcript-entry-kind entry)
+            ('response
+             (when (eq (ende-transcript-entry-status entry) 'complete)
+               (mapc #'event (ende-recall-response-events entry))
+               (when (plist-get data :final) (event t))))
+            ('tool-result (event (plist-get (plist-get data :call) :execution-id)))
+            ('tool-call
+             (when (eq (plist-get (plist-get data :call) :host-kind) 'startup)
+               (event (plist-get (plist-get data :call) :execution-id))))
+            ((or 'progress 'summary) (event t))
+            ('context-fence (event (format "compact-%s:%s" (ende-job-id job) (ende-transcript-entry-id entry))))))))
+    (nreverse events)))
+
 (defun ende-recall--transcript-row (job entry)
   "Describe a completed child JOB's transcript ENTRY without copying its body."
   (let* ((data (ende-transcript-entry-data entry))
@@ -49,7 +93,7 @@
     (pcase (ende-transcript-entry-kind entry)
       ('context-fence
        (when (eq (ende-transcript-entry-status entry) 'complete)
-         (list :id (format "compact-%s:%s" (ende-job-id job) (ende-transcript-entry-id entry)) :kind "compaction"
+         (list :key (format "compact-%s:%s" (ende-job-id job) (ende-transcript-entry-id entry)) :kind "compaction"
                :header (list :time time :status "complete" :subject (funcall reader 0 (min 96 size))
                              :summary_chars size :samples (ende-tool-store-samples size reader))
                :read (lambda (_field i n) (funcall reader i n)))))
@@ -58,7 +102,7 @@
               (id (plist-get call :execution-id)) (image (plist-get data :image)) (status (ende-transcript-entry-status entry)))
          (when (and (stringp id) (stringp name) (stringp args) (memq status '(succeeded failed returned))
                     (not (member name '("about_thinking" "user_guidance"))))
-           (list :id id :kind "tool"
+           (list :key id :kind "tool"
                  :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
                                        :subject (substring args 0 (min 96 (length args))))
                                  (or image (list :result_chars size :samples (ende-tool-store-samples size reader))))
@@ -73,13 +117,9 @@
                  (last (cl-find-if (lambda (e) (and (eq (ende-transcript-entry-kind e) 'context-fence)
                                                     (eq (ende-transcript-entry-status e) 'complete))) entries :from-end t)))
        (if (not full) t
-         (let ((seen (make-hash-table :test #'equal)) rows)
-           (catch 'done
-             (dolist (entry entries)
-               (when-let* ((row (ende-recall--transcript-row job entry)) (id (plist-get row :id)) ((not (gethash id seen))))
-                 (puthash id t seen) (push row rows))
-               (when (eq entry last) (throw 'done nil))))
-           (nreverse rows)))))))
+         (let* ((covered (cl-loop for entry in entries collect entry until (eq entry last)))
+                (events (ende-recall--child-events job covered)))
+           (ende-recall-number events (delq nil (mapcar (lambda (entry) (ende-recall--transcript-row job entry)) covered)))))))))
 
 (defun ende-recall--call (name function args)
   "Execute history tool NAME with FUNCTION and ARGS only in its owner's scope."
@@ -162,7 +202,8 @@
 
 (defun ende-recall--page-state (entries cursor key)
   "Select the original history prefix from ENTRIES for CURSOR and KEY."
-  (ende-tools--page-state entries cursor key (lambda (e) (cons (plist-get e :id) (plist-get e :revision))) 3))
+  (ende-tools--page-state entries cursor key
+                          (lambda (e) (list (plist-get e :id) (plist-get e :key) (plist-get e :revision))) 3))
 
 (defun ende-recall--header (e preview)
   "Return E's bounded public header with optional PREVIEW samples."
