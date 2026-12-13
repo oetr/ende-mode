@@ -371,12 +371,13 @@
 
 ;;;###autoload
 (define-minor-mode ende-mode
-  "Minor mode for queueing LLM requests."
+  "Minor mode for queueing LLM requests.
+In Org buffers, refuse to save literal NULs that can disrupt encoding detection."
   :lighter ende--mode-line-string
   :keymap ende-mode-map
   (ende--configure-presentation ende-mode)
   (ende-artifact-configure ende-mode)
-  (ende--configure-org-template)
+  (ende--configure-org)
   (if ende-mode
       (progn
         (ende-tool-store--initialize-buffer)
@@ -400,14 +401,32 @@
       (end-of-line)
       t)))
 
-(defun ende--configure-org-template ()
-  "Configure Org template expansion and columns for the current buffer."
+(defun ende--check-org-save ()
+  "Refuse to save literal NULs, or return nil to continue normal saving."
+  (save-match-data
+    (org-with-wide-buffer
+     (goto-char (point-min))
+     (let (locations)
+       (while (and (< (length locations) 8) (search-forward "\0" nil t))
+         ;; Point just after the NUL gives its one-based character column.
+         (push (format "%d:%d" (line-number-at-pos) (- (point) (line-beginning-position)))
+               locations))
+       (when locations
+         (user-error "Ende: cannot save Org buffer with NULs at %s%s (line:column); widen and run (occur (string 0))"
+                     (string-join (nreverse locations) ", ")
+                     (if (search-forward "\0" nil t) ", …" "")))))))
+
+(defun ende--configure-org ()
+  "Configure Org template expansion, columns and save checks in this buffer."
   (if (and ende-mode (derived-mode-p 'org-mode))
       (progn
         (add-hook 'org-tab-first-hook #'ende--expand-config-template nil t)
+        ;; Errors in `before-save-hook' do not reliably abort a save.
+        (add-hook 'write-contents-functions #'ende--check-org-save -90 t)
         (unless (string-match-p ende-org-duration-property org-columns-default-format)
           (setq-local org-columns-default-format
                       (concat org-columns-default-format " %12ENDE_DURATION_MS(Duration ms)"))))
+    (remove-hook 'write-contents-functions #'ende--check-org-save t)
     (remove-hook 'org-tab-first-hook
                  #'ende--expand-config-template t)))
 
@@ -471,7 +490,7 @@
       (with-current-buffer buffer
         (when ende-mode
           (ende-tool-store--initialize-buffer)
-          (ende--configure-org-template)
+          (ende--configure-org)
           (ende-artifact-configure t))))
     (message "ende: reloaded from %s" dir)))
 
