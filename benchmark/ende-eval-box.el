@@ -665,7 +665,7 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
       (ende-eval-box--fail 'cleanup (format "Cannot confirm removal of %s in the RAM store; stop evaluation" name)))))
 
 (defun ende-eval-box--with-container (box input action)
-  "Call ACTION with a unique container name and optional INPUT file, then tear down."
+  "Call ACTION with a fresh name and optional INPUT file, then clean up."
   (let* ((dir (with-file-modes #o700 (make-temp-file (expand-file-name "io/ende-eval-" (ende-eval-box--root box)) t)))
          (name (file-name-nondirectory dir))
          (file (and input (expand-file-name "input.json" dir))))
@@ -694,7 +694,7 @@ In particular, read-only binds do not prevent connecting to Unix sockets."
       (ende-eval-box--fail 'build (if command "Eval image installation failed" "Offline base image probe failed")))))
 
 (defun ende-eval-box--probe-base (box base deadline)
-  "Pull BASE anonymously and return its pinned ID only after an offline limit check."
+  "Pull BASE anonymously and return its ID after an offline limit check."
   (let* ((root (ende-eval-box--root box))
          ;; A tag like dir:foo must not select a local file transport.
          (pull (list "pull" "--quiet" "--authfile" (expand-file-name "home/.config/containers/auth.json" root)
