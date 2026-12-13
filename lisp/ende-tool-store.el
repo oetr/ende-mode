@@ -444,11 +444,12 @@ READER accepts zero-based start and character count."
             (when captured (list :streams (vconcat (nreverse streams)))))))
 
 (defun ende-tool-store-store-result
-    (execution-id provider-call-id content &optional filename publications owner time status evidence)
+    (execution-id provider-call-id content &optional filename publications owner time status evidence outcome)
   "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME.
 PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata.
 Optional EVIDENCE supplies :completed, :elapsed and :description and, for
-explicit captures only, :capture streams of the form (NAME TEXT CLIPPED)."
+explicit captures only, :capture streams of the form (NAME TEXT CLIPPED).
+For history calls, index only the body-free OUTCOME, not replay samples."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (stringp provider-call-id) (not (string-empty-p provider-call-id)))
     (error "Malformed tool result for execution %s" execution-id))
@@ -473,11 +474,12 @@ explicit captures only, :capture streams of the form (NAME TEXT CLIPPED)."
                        :owner owner :time (or time (when evidence (format-time-string "%FT%TZ" (plist-get evidence :completed) t))
                                               (ende-transcript-utc-now))
                        :status (symbol-name (or status (ende-transcript-result-status content))))
-                 (if (stringp content)
-                     (list :result_chars (length content)
-                           :samples (ende-tool-store-samples (length content) (lambda (i n) (substring content i (+ i n)))))
-                   (let ((part (car content)))
-                     (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
+                 (cond (outcome (list :outcome outcome))
+                       ((stringp content)
+                        (list :result_chars (length content)
+                              :samples (ende-tool-store-samples (length content) (lambda (i n) (substring content i (+ i n))))))
+                       (t (let ((part (car content)))
+                            (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data))))))
                  (when evidence (list :evidence (ende-tool-store--store-evidence db execution-id evidence)))))))))
 
 (defun ende-tool-store--text-window (db id kind path start count &optional owner tool capture)

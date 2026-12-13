@@ -171,6 +171,9 @@ the shared option in new setups."
 (defvar ende-tools--execution-owner nil
   "Ende job ID currently dispatching a tool call.")
 
+(defvar ende-tools--call-entry nil
+  "Host-prepared transcript call currently entering tool dispatch.")
+
 (defvar ende-tools--observe-call-function nil
   "Optional function of decoded arguments returning a one-shot result observer.")
 
@@ -310,6 +313,10 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
 
 (defconst ende-tools-history-names '(list_history search_history read_history)
   "Opt-in tools whose schemas also require a selected, committed fence.")
+
+(defun ende-tools-history-name-p (name)
+  "Whether string NAME identifies a fence-gated history tool."
+  (and (stringp name) (memq (intern-soft name) ende-tools-history-names)))
 
 (defun ende-tools-history-configured-p (policy)
   "Whether POLICY opts in to any fence-gated history tool."

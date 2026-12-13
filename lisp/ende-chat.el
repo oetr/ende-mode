@@ -4861,13 +4861,14 @@ COMPACT marks the completed response as a context fence."
           :publications nil
           :store-file store-file)))
 
-(defun ende-chat--store-tool-result (call content &optional request time status evidence)
-  "Store CONTENT as CALL's exact result with REQUEST, TIME, STATUS and EVIDENCE."
+(defun ende-chat--store-tool-result (call content &optional request time status evidence outcome)
+  "Store CALL's exact CONTENT with REQUEST, TIME, STATUS and EVIDENCE or OUTCOME."
   (let ((execution-id (ende-tools-call-value call :execution-id))
         (id (ende-tools-call-value call :id)))
     (ende-tool-store-store-result
      execution-id id content (ende-tools-call-value call :store-file) (ende-tools-call-value call :publications)
-     request time status evidence)))
+     request time status evidence
+     (when (ende-tools-history-name-p (ende-tools-call-value call :name)) (or outcome '(:unavailable t))))))
 
 (defun ende-chat--tool-section-properties
     (request-id execution-id tool-name kind)
@@ -5084,9 +5085,10 @@ Keep it while another queued compaction still refers to its durable identity."
   "Store and record JOB's exact tool CONTENT before updating any viewer."
   (let* ((transcript (ende-job-ensure-transcript job)) (entry (ende-transcript-tool-call-entry transcript call))
          (time (ende-transcript-utc-now)) (status (ende-transcript-result-status content))
-         (note (when entry (plist-get (ende-transcript-entry-data entry) :observation)))
-         (evidence (ende-evidence-result-snapshot job call content status note)))
-    (ende-chat--store-tool-result call content (plist-get (ende-job-instruction job) :request-id) time status evidence)
+         (data (when entry (ende-transcript-entry-data entry)))
+         (evidence (ende-evidence-result-snapshot job call content status (plist-get data :observation))))
+    (ende-chat--store-tool-result call content (plist-get (ende-job-instruction job) :request-id) time status evidence
+                                  (plist-get data :outcome))
     ;; Captured streams belong only to evidence, not the replay transcript.
     (when entry (setf (plist-get (ende-transcript-entry-data entry) :observation) nil))
     (prog1 (ende-transcript-tool-result transcript call content time status)

@@ -436,7 +436,8 @@ TIME and STATUS may reuse the durable record's completion metadata."
                        :image (when (ende-content-image-result-p content)
                                 (let ((part (car content)))
                                   (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
-                       :observation (plist-get call-data :observation) :duration-ms (plist-get call-data :duration-ms))
+                       :observation (plist-get call-data :observation) :outcome (plist-get call-data :outcome)
+                       :duration-ms (plist-get call-data :duration-ms))
                  (or status (ende-transcript-result-status content)))))
     (when response
       (setf (ende-transcript-entry-response-id entry) (ende-transcript-entry-id response)))

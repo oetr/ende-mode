@@ -56,9 +56,6 @@ TRANSCRIPT-TAIL points to the last entry scanned, even if it yielded no item."
 (defconst ende-evidence--max-read 4096)
 (defconst ende-evidence--max-streams 8)
 
-(defvar ende-evidence--call-entry nil
-  "Host-prepared transcript call currently entering tool dispatch.")
-
 (defun ende-evidence-stored-item (execution-id owner tool filename)
   "Resolve already-selected EXECUTION-ID, OWNER and TOOL in pinned FILENAME.
 Return only a frozen header and its restricted stream reader, or nil."
@@ -92,7 +89,7 @@ Return only a frozen header and its restricted stream reader, or nil."
 (defun ende-evidence--substantive-p (name)
   "Whether a text result from NAME can be an observation."
   (not (or (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"))
-           (cl-find name ende-tools-history-names :key #'symbol-name :test #'equal))))
+           (ende-tools-history-name-p name))))
 
 (defun ende-evidence-reserve-private-id (job &optional tool)
   "Reserve an observation number in JOB's family store, without a payload.
@@ -273,7 +270,7 @@ Spawned agents may capture only when their policy permits delegation.
 The writer accepts streams, receipt metadata and an optional observed window."
   (let* ((job (ende-evidence--caller))
          (generation (or (ende-job-execution-generation job) 0))
-         (entry ende-evidence--call-entry)
+         (entry ende-tools--call-entry)
          (call (and entry (plist-get (ende-transcript-entry-data entry) :call)))
          (file (ende-evidence--call-store job call))
          (registered (plist-get call :evidence-id))

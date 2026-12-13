@@ -40,6 +40,50 @@
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
 
+(defun ende-recall--outcome (name page entries)
+  "Keep only the outcome of NAME's final fitted PAGE over ENTRIES.
+Bind returned public positions to durable keys while this selection is live."
+  (let ((keys (make-hash-table :test #'equal)))
+    (dolist (entry entries) (puthash (plist-get entry :id) (plist-get entry :key) keys))
+    (if (eq name 'read_history)
+        (append (list :key (gethash (plist-get page :id) keys) :field (plist-get page :field))
+                (when-let* ((start (plist-get page :start)))
+                  (list :start start :end (+ start (length (plist-get page :text))))))
+      (list :keys (vconcat (cl-loop for item across (plist-get page (if (eq name 'search_history) :hits :items))
+                                    collect (gethash (plist-get item :id) keys)))
+            :more (if (plist-get page :next_cursor) t :false)))))
+
+(defun ende-recall--project-outcome (header positions)
+  "Describe HEADER's historical result using only currently selected POSITIONS.
+Counts and ranges belong to the original page.  Never follow a reference."
+  (let ((outcome (plist-get header :outcome)) (status (plist-get header :status)))
+    (cond
+     ((equal status "failed") '(:status "failed"))
+     ((not (and (equal status "succeeded") (consp outcome))) nil)
+     ((equal (plist-get header :tool) "read_history")
+      (when-let* ((id (gethash (plist-get outcome :key) positions))
+                  (field (plist-get outcome :field)) ((member field '("arguments" "result" "summary" "text"))))
+        (let ((start (plist-get outcome :start)) (end (plist-get outcome :end)))
+          (cond ((and (natnump start) (natnump end) (<= start end))
+                 (list :id id :field field :start start :end end))
+                ((and (equal field "result") (not start) (not end)) (list :id id :field field))))))
+     (t
+      (when-let* ((keys (plist-get outcome :keys)) ((vectorp keys)) ((<= (length keys) ende-recall--max-page))
+                  (more (plist-get outcome :more)) ((memq more '(t :false))))
+        (list :page_size (length keys) :more more
+              :ids (vconcat (cl-loop for key across keys for id = (gethash key positions) when id collect id))))))))
+
+(defun ende-recall--history-row (row positions)
+  "Replace ROW's replay result and header with its outcome in POSITIONS."
+  (let* ((h (plist-get row :header)) (read (plist-get row :read))
+         (text (json-serialize (or (ende-recall--project-outcome h positions) '(:available :false))))
+         (result (lambda (i n) (substring text i (+ i n)))))
+    (list :key (plist-get row :key) :kind "tool" :revision (secure-hash 'sha256 text)
+          :header (list :tool (plist-get h :tool) :time (plist-get h :time) :status (plist-get h :status)
+                        :arguments_chars (plist-get h :arguments_chars) :subject (plist-get h :subject)
+                        :result_chars (length text) :samples (ende-tool-store-samples (length text) result))
+          :read (lambda (field i n) (if (equal field "arguments") (funcall read field i n) (funcall result i n))))))
+
 (defun ende-recall--seconds (utc)
   "Return integer seconds for a canonical UTC timestamp, otherwise nil."
   (when (and (stringp utc) (= (length utc) 20))
@@ -51,17 +95,20 @@
   "Return selected ROWS in logical EVENTS order, dated from STARTED (UTC).
 Each event is a durable key, or t for a gap.  Selection never compresses
 the numbering and readers never see the keys."
-  (let ((selected (make-hash-table :test #'equal)) (origin (ende-recall--seconds started)))
+  (let ((selected (make-hash-table :test #'equal)) (positions (make-hash-table :test #'equal))
+        (origin (ende-recall--seconds started)) ordered)
     (dolist (row rows) (puthash (plist-get row :key) row selected))
     (cl-loop for key in events for position from 1
              for row = (gethash key selected)
-             when row do (remhash key selected)
-             and collect
-             (let ((time (ende-recall--seconds (plist-get (plist-get row :header) :time))))
-               (unless time (setf (plist-get (plist-get row :header) :time) nil))
-               (when (and origin time)
-                 (setf (plist-get (plist-get row :header) :elapsed) (ende-format-offset (- time origin) t)))
-               (append (list :id (number-to-string position) :origin origin) row)))))
+             when row do (remhash key selected) (puthash key (number-to-string position) positions) (push row ordered))
+    (cl-loop for source in (nreverse ordered)
+             for row = (if (ende-tools-history-name-p (plist-get (plist-get source :header) :tool))
+                           (ende-recall--history-row source positions) source)
+             for time = (ende-recall--seconds (plist-get (plist-get row :header) :time))
+             do (unless time (setf (plist-get (plist-get row :header) :time) nil))
+             when (and origin time) do
+             (setf (plist-get (plist-get row :header) :elapsed) (ende-format-offset (- time origin) t))
+             collect (append (list :id (gethash (plist-get row :key) positions) :origin origin) row))))
 
 (defun ende-recall--child-key (job entry)
   "Return the private transcript identity of JOB's ENTRY."
@@ -133,7 +180,9 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
              (list :key id :kind "tool"
                    :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
                                          :subject (substring args 0 (min 96 (length args))))
-                                   (or image (list :result_chars size :samples (ende-tool-store-samples size reader))))
+                                   (cond ((ende-tools-history-name-p name) (list :outcome (plist-get data :outcome)))
+                                         (image image)
+                                         (t (list :result_chars size :samples (ende-tool-store-samples size reader)))))
                    :read (lambda (field i n) (if (equal field "arguments") (substring args i (+ i n)) (funcall reader i n)))))))))))
 
 (defun ende-recall-scope (job &optional full)
@@ -160,7 +209,12 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
                  (eq ende-tools--request-phase 'work) (memq name (plist-get (ende-job-access-policy job) :active-tools)))
       (error "History tool is not available in this job or phase"))
     (unless (ende-recall-scope job) (error "No committed context fence in selected history"))
-    (funcall function (ende-recall-scope job t) args)))
+    (let* ((entries (ende-recall-scope job t)) (page (funcall function entries args))
+           (entry ende-tools--call-entry) (call (and entry (plist-get (ende-transcript-entry-data entry) :call))))
+      (when (and call (equal (plist-get call :name) (symbol-name name))
+                 (eq entry (ende-transcript-tool-call-entry (ende-job-transcript job) call)))
+        (setf (plist-get (ende-transcript-entry-data entry) :outcome) (ende-recall--outcome name page entries)))
+      page)))
 
 (defun ende-recall--bound (args key origin)
   "Read KEY in ARGS as UTC, resolving positive offsets from ORIGIN.
@@ -260,7 +314,8 @@ An empty scope has no row carrying ORIGIN; keep offsets in seconds."
   "Return E's bounded public header with optional PREVIEW samples."
   (let ((h (plist-get e :header)))
     (append (list :id (plist-get e :id) :kind (plist-get e :kind))
-            (cl-loop for (k v) on h by #'cddr unless (or (eq k :owner) (and (not preview) (eq k :samples))) append (list k v)))))
+            (cl-loop for (k v) on h by #'cddr
+                     unless (or (memq k '(:owner :outcome)) (and (not preview) (eq k :samples))) append (list k v)))))
 
 (defun ende-recall-list (entries args)
   "Browse a page of selected ENTRIES according to ARGS."

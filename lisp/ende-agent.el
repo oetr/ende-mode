@@ -670,7 +670,7 @@ ordered result slots only through the parent's saved scheduler continuation."
   "Execute CALL, retaining its duration before invoking CALLBACK."
   (let* ((transcript (ende-job-transcript job))
          (entry (and transcript (ende-transcript-tool-call-entry transcript call)))
-         (ende-evidence--call-entry entry)
+         (ende-tools--call-entry entry)
          (ende-tools--observe-call-function (when entry (apply-partially #'ende-evidence-observer entry)))
          (ende-tools--model-profile (ende-job-profile job))
          (ende-tools--local-tools (ende-mcp-tools (gethash job ende-agent--mcp-clients) configuration))
