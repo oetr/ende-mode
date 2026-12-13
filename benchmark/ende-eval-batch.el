@@ -45,11 +45,15 @@
   (pcase args
     ('("config") (ende-eval-batch--config))
     ('("plan") (ende-eval-batch--plan (ende-eval-batch--config)))
-    ('("doctor") (ende-eval-batch--doctor (ende-eval-batch--config)))
-    ('("build") (ende-eval-batch--build (ende-eval-batch--config)))
-    ('("preflight") (ende-eval-run-preflight default-directory (ende-eval-batch--config)))
-    ('("smoke") (ende-eval-run-smoke default-directory (ende-eval-batch--config)))
-    ('("live" "RUN-SCORED") (ende-eval-run-live default-directory (ende-eval-batch--config) (cadr args)))
+    ((or '("doctor") '("build") '("preflight") '("smoke") '("live" "RUN-SCORED"))
+     (let ((ende-eval-box-oci-runtime (ende-eval-batch--field "EVAL_OCI_RUNTIME"))
+           (config (ende-eval-batch--config)))
+       (pcase (car args)
+         ("doctor" (ende-eval-batch--doctor config))
+         ("build" (ende-eval-batch--build config))
+         ("preflight" (ende-eval-run-preflight default-directory config))
+         ("smoke" (ende-eval-run-smoke default-directory config))
+         ("live" (ende-eval-run-live default-directory config (cadr args))))))
     (`("live" . ,_) (user-error "Use make eval-live RUN-SCORED to confirm a scored run"))
     ('("packet") (ende-eval-run-packet (ende-eval-batch--session) (ende-eval-batch--field "EVAL_PACKET")))
     ('("report") (ende-eval-run-report (ende-eval-batch--session) (ende-eval-batch--field "EVAL_REVIEW")
@@ -60,6 +64,8 @@
   "Consume one operator and its arguments from `command-line-args-left'.
 Config prints complete validated JSON (EVAL_CONFIG, or the default); plan
 prints pinned revisions and public trials; doctor prints readiness JSON.
+EVAL_OCI_RUNTIME optionally names a trusted absolute runtime executable
+for doctor, build, preflight, smoke and live.  Empty uses Podman's default.
 Build prints the local image ID.  Preflight, smoke and live print the new
 private session directory.  Only `live RUN-SCORED' starts scored trials.
 Packet and report print new or regraded JSON paths in frozen EVAL_SESSION;

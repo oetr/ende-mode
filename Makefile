@@ -155,6 +155,7 @@ benchmark-chat-startup:
 # eval-report writes report.json.  Both commands print the output path.
 # Export literal fields, including any dollar signs, not Make or shell code.
 override export EVAL_CONFIG := $(value EVAL_CONFIG)
+override export EVAL_OCI_RUNTIME := $(value EVAL_OCI_RUNTIME)
 override export EVAL_SESSION := $(value EVAL_SESSION)
 override export EVAL_PACKET := $(value EVAL_PACKET)
 override export EVAL_REVIEW := $(value EVAL_REVIEW)

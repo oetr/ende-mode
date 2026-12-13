@@ -40,9 +40,10 @@
       (delete-file file))))
 
 (ert-deftest ende-eval-batch-doctor-produces-json-prerequisites-not-an-image-probe ()
-  (let ((process-environment nil))
+  (let ((process-environment '("EVAL_OCI_RUNTIME=")))
     (cl-letf (((symbol-function 'ende-eval-box-doctor)
                (lambda (ram image)
+                 (should-not ende-eval-box-oci-runtime)
                  (should (equal ram "/mnt/ramdisk")) (should (equal image "localhost/ende-eval:1"))
                  '((status . error) (code . cgroup) (message . "Not delegated") (manager . systemd))))
               ((symbol-function 'ende-eval-box-open) (lambda (&rest _) (ert-fail "Doctor opened a store"))))
@@ -52,10 +53,13 @@
 (ert-deftest ende-eval-batch-build-requires-clean-tracked-recipe-before-opening-box ()
   (ende-eval-fixtures--call-with-repo
    (lambda (root _session config _head)
-     (let ((default-directory (file-name-as-directory root)) opened)
+     (let ((default-directory (file-name-as-directory root)) opened
+           (process-environment (cons "EVAL_OCI_RUNTIME=/operator/build $local/crun" process-environment)))
        (cl-letf (((symbol-function 'ende-eval-batch--config) (lambda () config))
                  ((symbol-function 'ende-eval-box-open)
-                  (lambda (ram image) (setq opened (list ram image)) 'private-box))
+                  (lambda (ram image)
+                    (should (equal ende-eval-box-oci-runtime "/operator/build $local/crun"))
+                    (setq opened (list ram image)) 'private-box))
                  ((symbol-function 'ende-eval-box-build)
                   (lambda (box recipe)
                     (should (eq box 'private-box)) (should (equal recipe (expand-file-name "Containerfile" root))) "image-id")))
@@ -85,7 +89,9 @@
 
 (ert-deftest ende-eval-batch-runs-only-the-explicit-mode-and-returns-its-session ()
   (let* ((config (ende-eval-plan-config)) (root default-directory) calls
+         (process-environment '("EVAL_OCI_RUNTIME=/operator/bin/crun"))
          (run (lambda (mode directory plan &rest confirm)
+                (should (equal ende-eval-box-oci-runtime "/operator/bin/crun"))
                 (should (equal directory root)) (should (eq plan config)) (push (cons mode confirm) calls) "private-session")))
     (cl-letf (((symbol-function 'ende-eval-batch--config) (lambda () config))
               ((symbol-function 'ende-eval-run-preflight) (apply-partially run 'preflight))
@@ -112,7 +118,8 @@
                 ((symbol-function 'ende-eval-box-open) deny) ((symbol-function 'ende-eval-box-call) deny)
                 ((symbol-function 'getenv)
                  (lambda (name &optional frame)
-                   (when (or (equal name "EVAL_CONFIG") (string-suffix-p "_KEY" name)) (ert-fail "Unexpected config or key lookup"))
+                   (when (or (member name '("EVAL_CONFIG" "EVAL_OCI_RUNTIME")) (string-suffix-p "_KEY" name))
+                     (ert-fail "Unexpected config or key lookup"))
                    (funcall getenv name frame))))
         (should (equal (ende-eval-batch--dispatch '("packet")) (expand-file-name "review-copy.json" session)))
         (should-error (ende-eval-batch--dispatch '("packet")) :type 'file-already-exists)
