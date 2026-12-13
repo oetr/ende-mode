@@ -73,10 +73,7 @@ Return only a frozen header and its restricted stream reader, or nil."
 
 (defun ende-evidence--offset (job completed)
   "Format COMPLETED as an offset from JOB's creation, to the second."
-  (let* ((seconds (max 0 (floor (- completed (ende-job-enqueued-at job)))))
-         (h (/ seconds 3600)) (m (% (/ seconds 60) 60)) (s (% seconds 60)))
-    (concat "+" (when (> h 0) (format "%dh" h)) (when (> m 0) (format "%dm" m))
-            (when (or (> s 0) (= seconds 0)) (format "%ds" s)))))
+  (ende-format-offset (- completed (ende-job-enqueued-at job))))
 
 (defun ende-evidence--stream-note (streams)
   "Describe only clipping and choices needed to read STREAMS."

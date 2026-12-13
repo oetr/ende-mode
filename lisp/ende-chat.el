@@ -140,6 +140,9 @@ assistant role of its enclosing section."
 (defconst ende-chat-id-property "ENDE_CHAT_ID"
   "Org property storing a durable identity for a chat question or reply.")
 
+(defconst ende-chat-time-property "ENDE_CHAT_TIME"
+  "UTC time of first submission or reply.  The root dates the conversation.")
+
 (defconst ende-chat-reply-to-property "ENDE_CHAT_REPLY_TO"
   "Org property associating a reply with its question.")
 
@@ -234,6 +237,7 @@ assistant role of its enclosing section."
         (cons ende-chat-role-property :role)
         (cons ende-chat-visibility-property :visibility)
         (cons ende-chat-id-property :id)
+        (cons ende-chat-time-property :time)
         (cons ende-chat-generated-title-property :generated-title)
         (cons ende-chat-reply-to-property :reply-to)
         (cons ende-chat-request-id-property :request-id)
@@ -2443,7 +2447,7 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
          (org-with-wide-buffer
           (unless (= tick (buffer-chars-modified-tick)) (error "History selection changed"))
           (if ranges (ende-chat--history-window ranges i n) (substring (ende-chat--history-summary doc node) i (+ i n))))))
-     nil (cdr info))))
+     (ende-chat--property doc node :time) (cdr info))))
 
 (defun ende-chat--history-live-rows (messages)
   "Resolve selected MESSAGES once in the live document, not a projection."
@@ -2571,7 +2575,8 @@ Fences also keep explicit sources from before the context boundary."
                    (list :key id :kind "tool" :header h :read (lambda (field i n) (ende-tool-store-history-window id field i n file))))
                  entries)))
        (lambda (key witness) (unless (gethash key active) (puthash key witness messages))))
-      (ende-recall-number events (nconc entries (ende-chat--history-live-rows messages))))))
+      (ende-recall-number events (nconc entries (ende-chat--history-live-rows messages))
+                          (ende-chat--property doc (ende-chat--root doc pending) :time)))))
 
 (defun ende-chat--cached-history (job key select &optional live-archive)
   "Cache SELECT's result for JOB's committed Org selection under KEY.
@@ -5115,6 +5120,8 @@ Keep it while another queued compaction still refers to its durable identity."
                          question-id request-id
                          ;; Calls own a tool turn's reasoning, even when the text is edited into several roles.
                          (concat (if (plist-get data :calls) properties assistant-properties)
+                                 (when (eq item last-text)
+                                   (ende-chat--response-property ende-chat-time-property (plist-get item-data :completed-at)))
                                  (ende-chat--normalized-response-properties normalized))
                          normalized)))
              (if (eq item last-text)
@@ -6081,6 +6088,7 @@ COMPACT requests a context fence and archives the instruction section."
          (reply-only (and (not compact) (ende-chat--reply-only-p)))
          (type (if compact 'chat-compact 'chat))
          (request-id (ende-chat--new-id "request"))
+         (time (ende-transcript-utc-now))
          (response-level
           (if (and (not compact)
                    (= (org-element-property :level question) 1))
@@ -6109,12 +6117,16 @@ COMPACT requests a context fence and archives the instruction section."
                   (org-entry-put nil ende-chat-role-property "user"))
                 (unless (ende-chat--property document question :id)
                   (org-entry-put nil ende-chat-id-property question-id))
+                (unless (or source-fence (ende-chat--property document question :time))
+                  (org-entry-put nil ende-chat-time-property time))
                 (setq question-marker (ende-chat--make-question-marker question))
-                (when (and conversation-id
-                           (null (ende-chat--local-property root ende-chat-id-property)))
+                (unless (eq root question)
                   (save-excursion
                     (goto-char (org-element-property :begin root))
-                    (org-entry-put nil ende-chat-id-property conversation-id)))
+                    (unless (ende-chat--property document root :id)
+                      (org-entry-put nil ende-chat-id-property conversation-id))
+                    (unless (ende-chat--property document root :time)
+                      (org-entry-put nil ende-chat-time-property time))))
                 (setq position
                       (ende-chat--insert-placeholder
                        (+ (ende-chat--placeholder-position

@@ -190,6 +190,14 @@ Loopback requests always bypass proxies."
   (when started
     (max 0 (round (* 1000 (- (or finished (float-time)) started))))))
 
+(defun ende-format-offset (elapsed &optional days)
+  "Format ELAPSED seconds as a short positive offset, optionally using DAYS."
+  (let* ((seconds (max 0 (floor elapsed))) (hours (/ seconds 3600))
+         (d (if days (/ hours 24) 0)) (h (- hours (* d 24)))
+         (m (% (/ seconds 60) 60)) (s (% seconds 60)))
+    (concat "+" (when (> d 0) (format "%dd" d)) (when (> h 0) (format "%dh" h))
+            (when (> m 0) (format "%dm" m)) (when (or (> s 0) (= seconds 0)) (format "%ds" s)))))
+
 (defun ende-trim-trailing (text)
   "Remove trailing newlines from TEXT, preserving inline trailing spaces."
   (string-trim-right text "[\n\r]+"))

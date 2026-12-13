@@ -40,16 +40,28 @@
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
 
-(defun ende-recall-number (events rows)
-  "Return selected ROWS in their logical EVENTS order with decimal IDs.
+(defun ende-recall--seconds (utc)
+  "Return integer seconds for a canonical UTC timestamp, otherwise nil."
+  (when (and (stringp utc) (= (length utc) 20))
+    (ignore-errors
+      (let ((time (date-to-time utc)))
+        (when (equal utc (format-time-string "%FT%TZ" time t)) (time-convert time 'integer))))))
+
+(defun ende-recall-number (events rows started)
+  "Return selected ROWS in logical EVENTS order, dated from STARTED (UTC).
 Each event is a durable key, or t for a gap.  Selection never compresses
 the numbering and readers never see the keys."
-  (let ((selected (make-hash-table :test #'equal)))
+  (let ((selected (make-hash-table :test #'equal)) (origin (ende-recall--seconds started)))
     (dolist (row rows) (puthash (plist-get row :key) row selected))
     (cl-loop for key in events for position from 1
              for row = (gethash key selected)
              when row do (remhash key selected)
-             and collect (cons :id (cons (number-to-string position) row)))))
+             and collect
+             (let ((time (ende-recall--seconds (plist-get (plist-get row :header) :time))))
+               (unless time (setf (plist-get (plist-get row :header) :time) nil))
+               (when (and origin time)
+                 (setf (plist-get (plist-get row :header) :elapsed) (ende-format-offset (- time origin) t)))
+               (append (list :id (number-to-string position) :origin origin) row)))))
 
 (defun ende-recall--child-key (job entry)
   "Return the private transcript identity of JOB's ENTRY."
@@ -139,7 +151,7 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
                 (rows (cl-loop for entry in covered until (eq entry last)
                                unless (and retained (eql retained (ende-transcript-entry-response-id entry)))
                                collect (ende-recall--transcript-row job entry))))
-           (ende-recall-number events (delq nil rows))))))))
+           (ende-recall-number events (delq nil rows) (format-time-string "%FT%TZ" (ende-job-enqueued-at job) t))))))))
 
 (defun ende-recall--call (name function args)
   "Execute history tool NAME with FUNCTION and ARGS only in its owner's scope."
@@ -150,22 +162,35 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
     (unless (ende-recall-scope job) (error "No committed context fence in selected history"))
     (funcall function (ende-recall-scope job t) args)))
 
-(defun ende-recall--utc (args key)
-  "Read an optional UTC timestamp from ARGS at KEY."
+(defun ende-recall--bound (args key origin)
+  "Read KEY in ARGS as UTC, resolving positive offsets from ORIGIN.
+An empty scope has no row carrying ORIGIN; keep offsets in seconds."
   (when-let* ((value (ende-tools--argument args key)))
-    (unless (and (stringp value) (= (length value) 20)
-                 (equal value (ignore-errors (format-time-string "%FT%TZ" (date-to-time value) t))))
-      (error "%s must be a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)" key))
-    value))
+    (let ((case-fold-search nil))
+      (cond
+       ((ende-recall--seconds value) value)
+       ((and (stringp value) (<= 3 (length value) 48)
+             (string-match (rx string-start "+" (? (group (+ (in "0-9"))) "d") (? (group (+ (in "0-9"))) "h")
+                               (? (group (+ (in "0-9"))) "m") (? (group (+ (in "0-9"))) "s") string-end) value))
+        (let ((seconds (cl-loop for unit in '(86400 3600 60 1) for i from 1
+                                sum (* unit (string-to-number (or (match-string i value) "0"))))))
+          (when (> (+ (or origin 0) seconds) (ende-recall--seconds "9999-12-31T23:59:59Z"))
+            (error "%s exceeds year 9999" key))
+          (if origin (format-time-string "%FT%TZ" (+ origin seconds) t) seconds)))
+       (t (error "%s must be a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or offset such as +2h30m" key))))))
 
-(defun ende-recall--filters (args)
-  "Validate the shared event filters in ARGS."
-  (let ((kind (ende-tools--enum args "kind" '("tool" "compaction" "user" "guidance" "assistant")))
-        (tool (ende-tools--argument args "tool"))
-        (status (ende-tools--enum args "status" '("succeeded" "failed" "returned" "complete")))
-        (since (ende-recall--utc args "since")) (until (ende-recall--utc args "until")))
+(defun ende-recall--filters (args entries)
+  "Validate shared event filters in ARGS against ENTRIES' conversation clock."
+  (let* ((kind (ende-tools--enum args "kind" '("tool" "compaction" "user" "guidance" "assistant")))
+         (tool (ende-tools--argument args "tool"))
+         (status (ende-tools--enum args "status" '("succeeded" "failed" "returned" "complete")))
+         (origin (plist-get (car entries) :origin))
+         (since (ende-recall--bound args "since" origin)) (until (ende-recall--bound args "until" origin)))
     (when tool (ende-tools--required-string args "tool"))
-    (when (and since until (not (string< since until))) (error "since must precede until"))
+    (when (and entries (or (numberp since) (numberp until))) (error "Missing conversation start time"))
+    (when (or (and (numberp since) (numberp until) (>= since until))
+              (and (stringp since) (stringp until) (not (string< since until))))
+      (error "since must precede until"))
     (list kind tool status since until)))
 
 (defun ende-recall--matches (entry filters &optional ignore-time)
@@ -197,6 +222,11 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
     (or (ende-tools--fit-window low high build (lambda (page) (<= (ende-tools--browse-response-bytes tool page) limit)))
         (error "Browse byte limit too small for a history response"))))
 
+(defun ende-recall--field (entry field)
+  "Identify ENTRY's FIELD and its conversation time for reads and hits."
+  (append (list :id (plist-get entry :id) :field field)
+          (when-let* ((elapsed (plist-get (plist-get entry :header) :elapsed))) (list :elapsed elapsed))))
+
 (defun ende-recall-read (entries args)
   "Read a bounded field window in one of ENTRIES, selected by ARGS."
   (ende-tools--assert-properties args '("id" "field" "start" "count") "read_history")
@@ -209,20 +239,22 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
     (if (not size)
         (if (and (equal field "result") (plist-get h :media_type))
             (ende-recall--fit 'read_history 0 0
-                              (lambda (_) (list :id id :field field :media_type (plist-get h :media_type) :bytes (plist-get h :bytes))))
+                              (lambda (_) (append (ende-recall--field e field)
+                                                  (list :media_type (plist-get h :media_type) :bytes (plist-get h :bytes)))))
           (error "No such text field in this history entry"))
       (let* ((at (ende-tools--bounded-integer args "start" 0 size 0))
              (n (min (- size at) (ende-tools--bounded-integer args "count" 2048 ende-recall--max-read)))
              (text (ende-recall--excerpt e field at n)))
         (ende-recall--fit
          'read_history (min 1 n) n
-         (lambda (k) (append (list :id id :field field :length_chars size :start at :text (substring text 0 k))
+         (lambda (k) (append (ende-recall--field e field) (list :length_chars size :start at :text (substring text 0 k))
                              (when (< (+ at k) size) (list :next_start (+ at k))))))))))
 
 (defun ende-recall--page-state (entries cursor key)
   "Select the original history prefix from ENTRIES for CURSOR and KEY."
   (ende-tools--page-state entries cursor key
-                          (lambda (e) (list (plist-get e :id) (plist-get e :key) (plist-get e :revision))) 4))
+                          (lambda (e) (list (plist-get e :id) (plist-get e :key) (plist-get e :revision)
+                                            (plist-get e :origin) (plist-get (plist-get e :header) :time))) 4))
 
 (defun ende-recall--header (e preview)
   "Return E's bounded public header with optional PREVIEW samples."
@@ -235,7 +267,7 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
   (ende-tools--assert-properties args '("order" "anchor" "cursor" "max_results" "preview" "kind" "tool" "status" "since" "until") "list_history")
   (let* ((order (ende-tools--enum args "order" '("top" "bottom") "bottom"))
          (preview (equal "samples" (ende-tools--enum args "preview" '("samples" "none") "samples")))
-         (filters (ende-recall--filters args)) (cursor (ende-tools--argument args "cursor"))
+         (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor"))
          (anchor (ende-tools--argument args "anchor"))
          (limit (ende-tools--bounded-integer args "max_results" 12 ende-recall--max-page))
          (step (if (equal order "top") 1 -1)))
@@ -266,7 +298,7 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
   (ende-tools--assert-properties args '("query" "cursor" "max_results" "kind" "tool" "status" "since" "until") "search_history")
   (let* ((query (ende-tools--literal-query args t)) (qlen (length query))
          (limit (ende-tools--bounded-integer args "max_results" 8 ende-recall--max-page))
-         (filters (ende-recall--filters args)) (cursor (ende-tools--argument args "cursor")))
+         (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor")))
     (pcase-let* ((`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'search filters query)))
                  (size (length rows)) (i (or (car pos) (1- size))) (f (or (cadr pos) 0)) (at (or (caddr pos) 0))
                  (budget ende-tools--scan-chars) (visits ende-tools--scan-fields)
@@ -281,8 +313,9 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
             (let* ((start at) (text (cdr window)) (p 0) hit)
               (while (and (< (length hits) limit) (setq hit (string-search query text p)))
                 (let* ((from (max 0 (- hit 40))) (end (min (length text) (+ hit qlen 40))))
-                  (push (list :id (plist-get e :id) :field field :start (+ start hit) :end (+ start hit qlen)
-                              :snippet_start (+ start from) :snippet (substring text from end)) hits))
+                  (push (append (ende-recall--field e field)
+                                (list :start (+ start hit) :end (+ start hit qlen)
+                                      :snippet_start (+ start from) :snippet (substring text from end))) hits))
                 (setq p (+ hit qlen))
                 (push (list i f (+ start p)) after))
               (setq at (+ start (if (= (length hits) limit) p span)))
@@ -303,8 +336,8 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
   '((:kind . ((:type . "string") (:enum . ["tool" "compaction" "user" "guidance" "assistant"])))
     (:tool . ((:type . "string") (:minLength . 1)))
     (:status . ((:type . "string") (:enum . ["succeeded" "failed" "returned" "complete"])))
-    (:since . ((:type . "string") (:description . "Inclusive UTC time: YYYY-MM-DDTHH:MM:SSZ; undated entries excluded.")))
-    (:until . ((:type . "string") (:description . "Exclusive UTC time in the same format.")))
+    (:since . ((:type . "string") (:description . "Inclusive UTC time YYYY-MM-DDTHH:MM:SSZ or elapsed since first request (+0s, +2h30m, +3d); undated entries excluded.")))
+    (:until . ((:type . "string") (:description . "Exclusive UTC time or elapsed offset in the same formats.")))
     (:cursor . ((:type . "string") (:description . "Resume next_cursor with the same filters and order/query.")))
     (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . 32)))))
 

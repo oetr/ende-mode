@@ -348,7 +348,8 @@ one final reply; accepting the current response again does not duplicate it."
                   (ende-transcript--response transcript))))
     (when (eq (ende-transcript-entry-status entry) 'streaming)
       (ende-transcript--flush-thinking entry)
-      (let ((items (if (plist-member data :items) (plist-get data :items)
+      (let ((time (ende-transcript-utc-now))
+            (items (if (plist-member data :items) (plist-get data :items)
                      (ende-transcript-items transcript result calls synthetic))))
         (setf (ende-transcript-entry-content entry) (or (plist-get result :content) "")
               (ende-transcript-entry-data entry)
@@ -371,6 +372,8 @@ one final reply; accepting the current response again does not duplicate it."
         (dolist (item items)
           (setf (ende-transcript-entry-response-id item) (ende-transcript-entry-id entry)
                 (ende-transcript-entry-status item) 'complete)
+          (when (eq (ende-transcript-entry-kind item) 'text)
+            (setf (plist-get (ende-transcript-entry-data item) :completed-at) time))
           (unless (memq item (ende-transcript-entries transcript))
             (ende-transcript--append-entry transcript item))
           (ende-transcript-notify transcript item

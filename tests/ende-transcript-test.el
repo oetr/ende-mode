@@ -271,6 +271,7 @@
                           (lambda (prefix)
                             (format "%s-%d" prefix (cl-incf ende-chat--next-id))))
                          ((symbol-function 'ende-duration-ms) (lambda (&rest _) 5))
+                         ((symbol-function 'ende-transcript-utc-now) (lambda () "2026-01-01T00:00:00Z"))
                          ((symbol-function 'ende-tool-store--new-execution-id)
                           (lambda ()
                             (format "execution-%d" (cl-incf ende-tool-store--next-id)))))
