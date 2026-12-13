@@ -110,7 +110,8 @@
 
 (ert-deftest ende-eval-provider-chatgpt-plan-round-uses-only-host-bearer ()
   (ende-eval-provider-test--private
-    (let ((request (ende-eval-provider-test--request "preflight" "openai-codex" "gpt-6.3-astra" "openai-responses"
+    (let ((ende-builtin-provider-settings nil)
+          (request (ende-eval-provider-test--request "preflight" "openai-codex" "gpt-6.3-astra" "openai-responses"
                                                     '(auth_method . "chatgpt-plan-oauth") '(effort . "max")))
           (lookups 0) headers)
       (cl-letf (((symbol-function 'ende-codex-auth-lookup) (lambda (&rest _) (cl-incf lookups) (error "No account")))

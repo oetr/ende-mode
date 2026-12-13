@@ -17,8 +17,8 @@
          (deny (lambda (&rest _) (ert-fail "Preview attempted runtime or session preparation"))))
     (unwind-protect
         (progn
-          (setf (alist-get 'repetitions config) 1 (alist-get 'active_workflows config) ["bash"]
-                (alist-get 'profiles config) (vector (aref (alist-get 'profiles config) 1)))
+          (setf (alist-get 'repetitions config) 1
+                (alist-get 'profiles config) (vector (aref (alist-get 'profiles config) 2)))
           (write-region (json-serialize config) nil file nil 'silent)
           (cl-letf (((symbol-function 'ende-eval-plan-revisions) (lambda (_root plan) (should (equal plan config)) pins))
                     ((symbol-function 'ende-eval-plan-schedule)
@@ -31,12 +31,12 @@
             (let* ((preview (ende-eval-batch--dispatch '("plan"))) (rows (alist-get 'schedule preview)))
               (ende-eval-plan--object preview 'preview '(revisions trial_count schedule))
               (should (equal (alist-get 'revisions preview) pins))
-              (should (= (length rows) (alist-get 'trial_count preview) (length ende-eval-pilot-tasks)))
-              (cl-loop for row across rows for task across ende-eval-pilot-tasks do
+              (should (= (length rows) (alist-get 'trial_count preview) 10))
+              (cl-loop for row across rows for i from 0 for task = (aref ende-eval-pilot-tasks (/ i 2)) do
                        (ende-eval-plan--object row 'public '(id block task family profile workflow repeat position))
                        (should (equal (alist-get 'task row) (alist-get 'id task)))
-                       (should (equal (alist-get 'profile row) "openai-high"))
-                       (should (equal (alist-get 'workflow row) "bash"))))))
+                       (should (equal (alist-get 'profile row) "astra-low"))
+                       (should (member (alist-get 'workflow row) '("native" "restricted")))))))
       (delete-file file))))
 
 (ert-deftest ende-eval-batch-doctor-produces-json-prerequisites-not-an-image-probe ()
@@ -110,7 +110,7 @@
           (alist-get 'profiles config) (vector (aref (alist-get 'profiles config) 0)))
     (let* ((session (ende-eval-fixtures--create-session config revisions box "fixture")) (default-directory session)
            (process-environment (list (concat "EVAL_SESSION=" session) "EVAL_PACKET=review-copy.json" "EVAL_PRICES=rates.json"))
-           (prices [((profile . "openai-low") (date . "2025-01-02") (cache_policy . "flat") (usd_per_million (input . 2) (output . 3)))])
+           (prices [((profile . "astra-max") (date . "2025-01-02") (cache_policy . "flat") (usd_per_million (input . 2) (output . 3)))])
            (getenv (symbol-function 'getenv))
            (deny (lambda (&rest _) (ert-fail "Offline operator entered launch preparation"))))
       (ende-eval-session-write session "rates.json" prices)

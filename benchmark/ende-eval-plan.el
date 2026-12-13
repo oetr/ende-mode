@@ -30,12 +30,12 @@
                   ((id . "restricted") (tools . ["rg" "line_read"]))
                   ((id . "bash") (tools . ["bash"]))])
     (active_workflows . ["native" "restricted"])
-    (profiles . [((id . "openai-low") (provider . "openai") (model . "gpt-5")
-                  (api . "openai-responses") (effort . "low") (output_tokens . 4096) (key_env . "OPENAI_API_KEY"))
-                 ((id . "openai-high") (provider . "openai") (model . "gpt-5")
-                  (api . "openai-responses") (effort . "high") (output_tokens . 4096) (key_env . "OPENAI_API_KEY"))
-                 ((id . "deepseek-default") (provider . "deepseek") (model . "deepseek-flash")
-                  (api . "openai-chat-completions") (output_tokens . 4096) (key_env . "DEEPSEEK_API_KEY"))])
+    (profiles . ,(vconcat
+                  (cl-loop for (name model) in '(("astra" "gpt-6.3-astra") ("sol" "gpt-6.2-sol") ("luna" "gpt-6-luna"))
+                           append (cl-loop for effort in '("max" "high" "low")
+                                           collect `((id . ,(concat name "-" effort)) (provider . "openai-codex")
+                                                     (model . ,model) (api . "openai-responses")
+                                                     (auth_method . "chatgpt-plan-oauth") (effort . ,effort))))))
     (limits (rounds . 12) (calls . 24) (seconds . 600) (round_seconds . 90)
             (tool_seconds . 15) (tool_bytes . 16384) (context_bytes . 262144)))
   "Complete, nonsecret v1 example; print with `json-serialize'.

@@ -126,7 +126,8 @@
 (ert-deftest ende-eval-run-subscription-binds-refreshes-and-stops-on-refusal ()
   (ende-eval-run-test--store
    (lambda (config)
-     (let ((auth (list :auth-method 'chatgpt-plan-oauth :account 'default :registration-id "fixture"
+     (let ((ende-builtin-provider-settings nil)
+           (auth (list :auth-method 'chatgpt-plan-oauth :account 'default :registration-id "fixture"
                        :access-token "expired-access" :expires-at 0 :refresh-token "private-refresh"
                        :scope "offline_access chatgpt.tokens.use.direct"))
            (catalog '((:id "fixture-model" :efforts ("high")))) (probes 0) calls)

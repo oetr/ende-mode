@@ -213,7 +213,7 @@
            (usage (alist-get 'usage (aref (alist-get 'events missing) 0)))
            (first (alist-get 'id (aref (alist-get 'schedule manifest) 0)))
            (loader (lambda (id) (if (equal id first) (ende-eval-report-test--trace) missing)))
-           (price '((profile . "openai-low") (date . "2025-03-01") (cache_policy . "included")
+           (price '((profile . "astra-max") (date . "2025-03-01") (cache_policy . "included")
                     (usd_per_million (input . 10) (output . 20) (cached . 1) (cache_write . 3))))
            (prices (vector (copy-tree price))))
       (setf (alist-get 'cached usage) :null (alist-get 'total usage) :null)
