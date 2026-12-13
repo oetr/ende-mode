@@ -69,7 +69,7 @@ private CHILD transcript where accepted text items are the source."
 
 (defun ende-recall--child-events (job entries)
   "Return JOB's private event order through the committed ENTRIES."
-  (let ((events (when (ende-transcript-task (ende-job-transcript job)) (list "task")))
+  (let ((events (when (ende-transcript-task (ende-job-transcript job)) (list t)))
         (calls (make-hash-table :test #'equal)))
     (cl-labels ((event (key)
                   (unless (and (stringp key) (gethash key calls))
@@ -135,10 +135,11 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
        (if (not full) t
          (let* ((covered (cl-loop for entry in entries collect entry until (eq entry last)))
                 (events (ende-recall--child-events job covered))
-                (task (ende-transcript-task transcript))
-                (rows (delq nil (mapcar (lambda (entry) (ende-recall--transcript-row job entry)) covered))))
-           (when task (push (ende-recall-text-row "task" "user" (length task) (lambda (i n) (substring task i (+ i n)))) rows))
-           (ende-recall-number events rows)))))))
+                (retained (plist-get (ende-transcript-entry-data last) :retained-response))
+                (rows (cl-loop for entry in covered until (eq entry last)
+                               unless (and retained (eql retained (ende-transcript-entry-response-id entry)))
+                               collect (ende-recall--transcript-row job entry))))
+           (ende-recall-number events (delq nil rows))))))))
 
 (defun ende-recall--call (name function args)
   "Execute history tool NAME with FUNCTION and ARGS only in its owner's scope."
@@ -146,9 +147,8 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
     (unless (and job (ende-job-current-p job) (eq (ende-job-request-phase job) 'work)
                  (eq ende-tools--request-phase 'work) (memq name (plist-get (ende-job-access-policy job) :active-tools)))
       (error "History tool is not available in this job or phase"))
-    (let ((rows (ende-recall-scope job t)))
-      (unless rows (error "No committed context fence in selected history"))
-      (funcall function rows args))))
+    (unless (ende-recall-scope job) (error "No committed context fence in selected history"))
+    (funcall function (ende-recall-scope job t) args)))
 
 (defun ende-recall--utc (args key)
   "Read an optional UTC timestamp from ARGS at KEY."

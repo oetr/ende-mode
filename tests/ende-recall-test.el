@@ -48,6 +48,18 @@
       (should (equal (plist-get (ende-recall-read rows '(:id "6")) :text) "Focus here"))
       (should-error (ende-recall-read rows '(:id "first"))))))
 
+(ert-deftest ende-test/recall-empty-history-still-requires-a-committed-fence-and-work-phase ()
+  (let* ((job (ende--make-job :id 12 :type 'agent :state 'running :request-phase 'work
+                              :access-policy '(:active-tools (list_history search_history))))
+         (ende--active-jobs (list job)) (ende--retained-jobs (make-hash-table :test #'eql))
+         (ende-tools--execution-owner 12) (ende-tools--request-phase 'work))
+    (puthash 12 job ende--retained-jobs)
+    (should-not (plist-get (ende-tool-call 'list_history nil) :ok))
+    (ende-transcript-record-context-fence (ende-job-ensure-transcript job) "Active checkpoint")
+    (should (equal (plist-get (plist-get (ende-tool-call 'list_history nil) :result) :items) []))
+    (should (equal (plist-get (plist-get (ende-tool-call 'search_history '(:query "checkpoint")) :result) :hits) []))
+    (let ((ende-tools--request-phase 'compact)) (should-not (plist-get (ende-tool-call 'list_history nil) :ok)))))
+
 (ert-deftest ende-test/recall-search-resumes-a-split-match-and-reads-exact-characters ()
   (let* ((text (concat (make-string 20 ?δ) "needle" (make-string 200 ?x)))
          (rows (list (ende-test--recall-item "id" text))) (ende-tools--scan-chars 12)

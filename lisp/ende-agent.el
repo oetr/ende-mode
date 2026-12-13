@@ -528,15 +528,15 @@ A non-nil STORED-ID overrides the call ID on replay."
   "Record JOB's RESULT and CALLS and return their continuation data.
 SYNTHETIC records a separate exchange without changing the provider response."
   (let* ((transcript (ende-job-ensure-transcript job))
-         (stored-calls (ende-agent--prepare-calls job calls result)))
+         (stored-calls (ende-agent--prepare-calls job calls result))
+         (message (ende-agent--assistant-tool-turn (or (plist-get result :content) "") calls result)))
     (ende-transcript-accept
      transcript result stored-calls
-     (list :synthetic synthetic
+     (list :synthetic synthetic :continuation-calls (plist-get message :tool-calls)
            :metadata (ende-provider-response-metadata
                       (ende-job-profile job) (ende-transcript-metadata transcript)
                       result (ende-transcript-usage transcript))))
-    (list :message (ende-agent--assistant-tool-turn (or (plist-get result :content) "") calls result)
-          :calls stored-calls)))
+    (list :message message :calls stored-calls)))
 
 (defun ende-agent--tool-result-message (job call content)
   "Record JOB's tool CONTENT for CALL and return its continuation message."
@@ -1136,9 +1136,15 @@ by the following host capability snapshot."
   (unless (and (eq job (plist-get snapshot :job))
                (ende-job-execution-current-p job (plist-get snapshot :generation)))
     (error "Stale child compaction"))
-  (let ((candidate (ende--validate-messages (ende-agent--compaction-messages snapshot summary))))
-    (ende-transcript-record-context-fence (ende-job-ensure-transcript job) summary
-                                          (plist-get snapshot :tokens-before))
+  (let* ((candidate (ende--validate-messages (ende-agent--compaction-messages snapshot summary)))
+         (transcript (ende-job-ensure-transcript job))
+         (calls (plist-get (car (plist-get snapshot :recent)) :tool-calls))
+         ;; A provider may reuse call IDs; the continuation shares the actual call list.
+         (response (when calls (cl-find calls (ende-transcript-entries transcript) :test #'eq
+                                        :key (lambda (e) (plist-get (ende-transcript-entry-data e) :continuation-calls)))))
+         (fence (ende-transcript-record-context-fence transcript summary (plist-get snapshot :tokens-before))))
+    (when response
+      (setf (plist-get (ende-transcript-entry-data fence) :retained-response) (ende-transcript-entry-id response)))
     candidate))
 
 (defun ende-agent-run (job messages configuration callbacks &optional startup-calls)

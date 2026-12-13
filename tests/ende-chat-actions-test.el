@@ -2308,9 +2308,11 @@
                  (when enabled
                    (let* ((items (plist-get (plist-get listed :result) :items))
                           (read (ende-tool-call 'read_history (list :id (plist-get (aref items 0) :id)))))
-                     (should (equal (plist-get (aref items 0) :kind) "compaction"))
-                     (should (equal (plist-get (car (last (append items nil))) :kind) "user"))
-                     (should (equal (plist-get (plist-get read :result) :text) (if (= index 4) "Tool summary" "Repair summary")))))
+                     (should (equal (mapcar (lambda (item) (plist-get item :kind)) items)
+                                    (if (= index 4) '("user") '("compaction" "user"))))
+                     (if (= index 4)
+                         (should (string-search "Old history" (plist-get (plist-get read :result) :text)))
+                       (should (equal (plist-get (plist-get read :result) :text) "Tool summary")))))
                  (pcase index
                    (0 (should (= (length input) 3))
                       (should-not (string-match-p "Old history" (prin1-to-string input))))

@@ -2082,11 +2082,14 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
                              (equal (ende-chat--property document node :protocol-item-kind) "capabilities")))))
                 (ende-chat--document-headlines document) :from-end t)))
 
+(defun ende-chat--retained-sources (document fence)
+  "Read FENCE's retained source identities in DOCUMENT, without payloads."
+  (when-let* ((json (ende-chat--property document fence :context-sources)))
+    (json-parse-string json :object-type 'plist :array-type 'list :null-object nil :false-object nil)))
+
 (defun ende-chat--retained-fence-messages (document fence)
   "Read FENCE's summary and validated task, host context and tool references."
-  (let* ((sources (json-parse-string (ende-chat--property document fence :context-sources)
-                                    :object-type 'plist :array-type 'list
-                                    :null-object nil :false-object nil))
+  (let* ((sources (ende-chat--retained-sources document fence))
          (owners (cl-remove-if-not
                   (lambda (node)
                     (and (ende-chat--property document node :archive)
@@ -2284,13 +2287,13 @@ when all completed entries are already materialized."
             ((and request (ende-chat--assistant-protocol-p doc node) (ende-chat--final-reply-headline-p doc node))
              (concat "reply-" request))))))
 
-(defun ende-chat--history-events (doc pending)
+(defun ende-chat--history-events (doc pending work)
   "Return the logical conversation before PENDING, ignoring all visibility.
-Splice archived Work at the same anchors as an expanded DOC without
+Index archived WORK at the same anchors as an expanded DOC without
 materializing any of its stored bodies for the index."
   (let* ((root (ende-chat--root doc pending))
          (nodes (cl-loop for h in (memq root (ende-chat--document-headlines doc)) until (eq h pending) collect h))
-         (work (make-hash-table :test #'eq)) events)
+         events)
     (dolist (node nodes)
       (when-let* ((count (ende-chat--property doc node :archive)))
         (let ((request (ende-chat--property doc node :request-id)) (question (ende-chat--property doc node :reply-to)) parts)
@@ -2531,22 +2534,43 @@ SEEN, VISIT-TOOL and VISIT-TEXT are as in `ende-chat--map-history-nodes'."
       (puthash id t seen)
       (when visit-text (funcall visit-text id witness)))))
 
+(defun ende-chat--history-active (doc nodes work)
+  "Index identities still live in DOC's selected NODES and archived WORK.
+Fences also keep explicit sources from before the context boundary."
+  (let ((active (make-hash-table :test #'equal)))
+    (cl-flet ((keep (key) (when (stringp key) (puthash key t active))))
+      (dolist (node nodes)
+        (keep (or (ende-chat--history-message-key doc node) (ende-chat--history-fence-id doc node)))
+        (when (ende-chat--property doc node :archive) (mapc #'keep (gethash node work)))
+        (when (ende-chat--work-section-p doc node)
+          (ende-chat--map-complete-calls
+           doc (ende-chat--children doc node)
+           (lambda (call _result) (keep (ende-chat--property doc call :tool-execution-id)))))
+        (when-let* ((sources (ende-chat--retained-sources doc node)))
+          (keep (concat "user-" (plist-get sources :task)))
+          (mapc #'keep (plist-get sources :executions)))))
+    active))
+
 (defun ende-chat--history-at (doc pending task full)
   "Return selected fence presence or FULL recall records before PENDING for TASK."
-  (let* ((events (and full (ende-chat--history-events doc pending)))
+  (let* ((work (and full (make-hash-table :test #'eq)))
+         (events (and full (ende-chat--history-events doc pending work)))
          (messages (and full (make-hash-table :test #'equal)))
-         (fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) (ende-chat--history-nodes doc pending task))) entries)
+         (nodes (ende-chat--history-nodes doc pending task))
+         (active (and full (ende-chat--history-active doc nodes work)))
+         (fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) nodes)) entries)
     (if (not full) (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) fences)
       (ende-chat--map-history-nodes
        doc fences (make-hash-table :test #'equal)
        (lambda (id owner name file)
-         (when-let* ((h (ende-tool-store-history-header id file)) ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
+         (when-let* (((not (gethash id active))) (h (ende-tool-store-history-header id file))
+                     ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
            (push (if (equal name "user_guidance")
                      (ende-recall-text-row id "guidance" (plist-get h :result_chars)
                                            (lambda (i n) (ende-tool-store-history-window id "result" i n file)) (plist-get h :time))
                    (list :key id :kind "tool" :header h :read (lambda (field i n) (ende-tool-store-history-window id field i n file))))
                  entries)))
-       (lambda (key witness) (puthash key witness messages)))
+       (lambda (key witness) (unless (gethash key active) (puthash key witness messages))))
       (ende-recall-number events (nconc entries (ende-chat--history-live-rows messages))))))
 
 (defun ende-chat--cached-history (job key select &optional live-archive)
