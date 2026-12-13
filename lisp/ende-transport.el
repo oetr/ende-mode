@@ -243,6 +243,7 @@ Freeze numeric correlation from optional PROFILE, without retaining it."
      ((string-match-p "data:image/\\|b64_json\\|image_generation_call" text)
       "Provider error contained image data (payload redacted)")
      (t
+      (setq text (replace-regexp-in-string ende-protocol-audio-payload-regexp "[encoded payload redacted]" text t t))
       (replace-regexp-in-string
        (rx word-start "api" (any " _-") "key" (optional " provided")
            (* (any "\"' ")) (any ":=") (* (any "\"' "))

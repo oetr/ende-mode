@@ -628,8 +628,10 @@ disabled."
           (ende-debug--write-file
            (expand-file-name (concat stem "-request.json") directory)
            (let ((safe (json-encode (ende-debug--redact request-body))))
-             (if (equal safe (json-encode request-body)) serialized-body
-               safe)) t)
+             ;; Avoid serializing large audio payloads again after redaction.
+             (if (or (string-search "\"input_audio\"" serialized-body)
+                     (not (equal safe (json-encode request-body))))
+                 safe serialized-body)) t)
           (ende-debug--write-file
            (expand-file-name (concat stem "-messages.el") directory)
            (let ((print-circle t)

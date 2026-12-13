@@ -48,6 +48,13 @@
   "Incremental state for XML-like reasoning tags."
   mode pending)
 
+(defconst ende-protocol-audio-payload-regexp
+  (rx (or (seq "data:audio/" (+ (not (any space "\"'"))))
+          (seq (or (seq (any "\"'") "data" (any "\"'") (* space) ":" (* space) (any "\"'"))
+                   "UklGR" "SUQz" (seq "/" (any "/+") (any "IJKLMNOPopqrstuv")))
+               (>= 12 (any alnum "+/=")))))
+  "Possible encoded media in unstructured provider diagnostics.")
+
 (defun ende-protocol-make-reasoning ()
   "Create an opaque incremental reasoning parser."
   (ende-protocol--make-reasoning :mode 'content :pending ""))
@@ -176,11 +183,12 @@ Thinking and content deltas are emitted through CALLBACKS."
                         (ende-protocol-json-read-string payload)
                       ((error quit)
                        (signal 'error
-                               (list (if (string-match-p
-                                          "data:image/\\|b64_json\\|image_generation_call" payload)
-                                         "Malformed SSE JSON containing image data (payload redacted)"
-                                       (format "malformed SSE JSON: %s"
-                                               (error-message-string err)))))))))
+                               (list (cond
+                                      ((string-match-p ende-protocol-audio-payload-regexp payload)
+                                       "Malformed SSE JSON containing encoded data (payload redacted)")
+                                      ((string-match-p "data:image/\\|b64_json\\|image_generation_call" payload)
+                                       "Malformed SSE JSON containing image data (payload redacted)")
+                                      (t (format "malformed SSE JSON: %s" (error-message-string err))))))))))
           (list :type :json :value json))))))
 
 (defun ende-protocol--sse-handle-line (parser line)

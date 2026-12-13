@@ -83,6 +83,15 @@
           (should-error (ende-artifact-resolve-source source))
           (should-error (ende-artifact-file-part path) :type 'ende-artifact-validation-error))))))
 
+(ert-deftest ende-artifact-audio-diagnostics ()
+  (let* ((encoded (base64-encode-string ende-artifact-test-wav t))
+         (part `((:type . "input_audio") (:input_audio . ((:data . ,encoded) (:format . "wav")))))
+         (echo (concat "Invalid input_audio: " encoded)))
+    (dolist (value (list part (ende-protocol-json-read-string (json-encode part)) echo))
+      (should-not (string-search encoded (json-encode (ende-content-redact value)))))
+    (should (string-prefix-p "Invalid input_audio:" (ende-transport-safe-error-text echo)))
+    (should-not (string-search encoded (ende-transport-safe-error-text echo)))))
+
 (ert-deftest ende-artifact-image-handling ()
   (ende-artifact-test-with-files
     (let ((base (ende-artifact-base))

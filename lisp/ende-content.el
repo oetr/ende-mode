@@ -278,7 +278,7 @@ Tool calls remain after their assistant content and before their results."
           name))))
 
 (defun ende-content-redact (value)
-  "Redact images, encrypted reasoning, and cache identities in VALUE.
+  "Redact media, encrypted reasoning, and cache identities in VALUE.
 This is for diagnostics only; never use the result for protocol replay."
   (cond
    ((and (stringp value)
@@ -296,6 +296,15 @@ This is for diagnostics only; never use the result for protocol replay."
               (ende-content-image-descriptor media (base64-decode-string (substring value start)))
             (error "[invalid image data redacted]")))
       "[image data redacted]"))
+   ((and (stringp value) (string-match-p ende-protocol-audio-payload-regexp value))
+    "[encoded payload redacted]")
+   ((and (consp value) (eq (car value) :type) (consp (cdr value))
+         (or (eq (cadr value) :audio)
+             (and (eq (cadr value) :source) (eq (plist-get value :kind) :audio))))
+    (list :type :audio :media-type (plist-get value :media-type)
+          :bytes (or (plist-get value :bytes) (nth 1 (plist-get value :signature)))))
+   ((and (consp value) (member (car value) '("input_audio" input_audio :input_audio)))
+    (cons (car value) "[audio data redacted]"))
    ((and (listp value) (eq (car value) :type)
          (eq (plist-get value :type) :generated-image))
     (ende-content-image-descriptor (plist-get value :media-type) (plist-get value :bytes)))
@@ -316,6 +325,7 @@ This is for diagnostics only; never use the result for protocol replay."
                            ((ende-content--debug-opaque-key-p key) item)
                            ((ende-content--private-key-p key)
                             "[private provider value redacted]")
+                           ((equal key "input_audio") "[audio data redacted]")
                            ((member key '("b64_json" "result"))
                             (if (stringp item) "[provider payload redacted]"
                               (ende-content-redact item)))
