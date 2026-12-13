@@ -124,7 +124,8 @@ project and Org tool store.  Relative paths are resolved against
 
 (defvar ende-recorder--pending nil)
 (defvar ende-recorder--tail nil)
-(defvar ende-recorder--timer nil)
+(defvar ende-recorder--timer nil "Resume timer after yielding or encountering a lock.")
+(defvar ende-recorder--receive-timer nil "Batch timer that a lifecycle write can preempt.")
 (defvar ende-recorder--draining nil)
 
 (defun ende-recorder--failed (run err)
@@ -140,33 +141,71 @@ project and Org tool store.  Relative paths are resolved against
       (cl-find-if-not #'ende-recorder-run-failed runs)
     (dolist (run runs) (setf (ende-recorder-run-failed run) t))))
 
-(defun ende-recorder--drain ()
-  "Commit ordered records, yielding to Emacs on SQLite contention."
-  (setq ende-recorder--timer nil)
-  (let ((ende-recorder--draining t) (until (+ (float-time) 0.02)) delay)
+(defun ende-recorder--commit (run until)
+  "Commit the queue head for RUN, returning the last committed cell.
+Only adjacent receives with the same failure owners can share a transaction.
+Stop growing the batch at deadline UNTIL, if given."
+  (let ((last ende-recorder--pending))
+    (cl-destructuring-bind (owners write _ &optional receive) (car last)
+      (ende-recorder--transaction
+       (ende-recorder-run-file run)
+       (lambda (db)
+         (funcall write db)
+         (when receive
+           (cl-loop for cell on (cdr last)
+                    for (runs function _ queued-receive) = (car cell)
+                    repeat 63
+                    while (and queued-receive (equal runs owners)
+                               (or (null until) (< (float-time) until)))
+                    do (funcall function db)
+                       (setq last cell))))))
+    last))
+
+(defun ende-recorder--drain (&optional exiting)
+  "Commit ordered records in short slices, yielding on SQLite contention.
+When EXITING, flush all available records without waiting for locks."
+  (when ende-recorder--receive-timer
+    (cancel-timer ende-recorder--receive-timer)
+    (setq ende-recorder--receive-timer nil))
+  (when ende-recorder--timer
+    (cancel-timer ende-recorder--timer)
+    (setq ende-recorder--timer nil))
+  (let ((ende-recorder--draining t) (until (unless exiting (+ (float-time) 0.005))) delay)
     (while (and ende-recorder--pending (not delay))
-      (pcase-let ((`(,runs ,function ,queued) (car ende-recorder--pending)))
+      (pcase-let ((`(,runs ,_ ,queued . ,_) (car ende-recorder--pending)))
         (when-let* ((run (ende-recorder--writable-run runs)))
-          (condition-case err (ende-recorder--transaction (ende-recorder-run-file run) function)
+          (condition-case err
+              ;; Leave the entire batch queued until COMMIT succeeds.
+              (setq ende-recorder--pending (ende-recorder--commit run until))
             (sqlite-locked-error
              (if (< (- (float-time) queued) 30) (setq delay 0.05)
                (dolist (owner runs) (ende-recorder--failed owner err))))
             (error (dolist (owner runs) (ende-recorder--failed owner err)))))
         (unless delay
           (pop ende-recorder--pending)
-          (when (> (float-time) until) (setq delay 0)))))
-    (if ende-recorder--pending
-        (setq ende-recorder--timer (run-at-time delay nil #'ende-recorder--drain))
-      (setq ende-recorder--tail nil))))
+          (when (and until (> (float-time) until)) (setq delay 0.005)))))
+    (cond ((null ende-recorder--pending) (setq ende-recorder--tail nil))
+          ((not exiting) (setq ende-recorder--timer (run-at-time delay nil #'ende-recorder--drain))))))
 
-(defun ende-recorder--write (owners function)
-  "Queue atomic FUNCTION for OWNERS, a run or co-submitted runs in one file."
+(defun ende-recorder--shutdown ()
+  "Flush outstanding activity before normal Emacs exit."
+  (when (and ende-recorder--pending (not ende-recorder--draining))
+    (ende-recorder--drain t)))
+
+(add-hook 'kill-emacs-hook #'ende-recorder--shutdown)
+
+(defun ende-recorder--write (owners function &optional receive)
+  "Queue atomic FUNCTION for OWNERS, a run or co-submitted runs in one file.
+Defer RECEIVE chunks until the first chunk's timer or the next other write."
   (let ((runs (if (ende-recorder-run-p owners) (list owners) owners)))
     (when (ende-recorder--writable-run runs)
-      (let ((cell (list (list runs function (float-time)))))
+      (let ((cell (list (list runs function (float-time) receive))))
         (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
         (setq ende-recorder--tail cell))
-      (unless (or ende-recorder--timer ende-recorder--draining) (ende-recorder--drain)))))
+      (unless (or ende-recorder--timer ende-recorder--draining)
+        (cond ((not receive) (ende-recorder--drain))
+              ((not ende-recorder--receive-timer)
+               (setq ende-recorder--receive-timer (run-at-time 0.1 nil #'ende-recorder--drain))))))))
 
 (defun ende-recorder-start-run (job kind source directory &optional parent-call)
   "If recording is enabled, start a run for JOB of KIND in SOURCE and DIRECTORY."
@@ -233,7 +272,7 @@ project and Org tool store.  Relative paths are resolved against
       (dolist (runs (ende-recorder-submission-owners submission))
         (ende-recorder--write
          runs (lambda (db) (sqlite-execute db "INSERT INTO events(submission,kind,time,payload) VALUES(?,'receive',?,?)"
-                                          (vector id now (ende-recorder--blob db bytes)))))))))
+                                          (vector id now (ende-recorder--blob db bytes)))) t)))))
 
 (defun ende-recorder-delivered (turn)
   "Record local transport acceptance of TURN's prepared application bytes."
@@ -251,7 +290,7 @@ project and Org tool store.  Relative paths are resolved against
       (ende-recorder--write
        (ende-recorder-turn-run turn)
        (lambda (db) (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload) VALUES(?,'receive',?,?)"
-                                    (vector id now (ende-recorder--blob db bytes))))))))
+                                    (vector id now (ende-recorder--blob db bytes)))) t))))
 
 (defun ende-recorder--snapshot (object)
   "Freeze complete Lisp OBJECT, including native items and dotted tool keys."

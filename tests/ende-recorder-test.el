@@ -45,13 +45,30 @@
           (should-not (file-exists-p (file-name-directory ende-dev-database-file))))
       (delete-directory dir t))))
 
+(ert-deftest ende-recorder/burst-commits-in-order-without-waiting-for-settlement ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run nil 'inference nil nil))
+           (turn (ende-recorder--begin run nil nil nil))
+           (chunks (cl-loop for i below 24 collect (format "chunk %d λ" i)))
+           (transaction (symbol-function 'ende-recorder--transaction))
+           (writes 0))
+      (cl-letf (((symbol-function 'ende-recorder--transaction)
+                 (lambda (file function) (cl-incf writes) (funcall transaction file function))))
+        (dolist (chunk chunks) (ende-recorder-received turn chunk))
+        (should (zerop writes))
+        (ende-test--wait-for (lambda () (not ende-recorder--pending)))
+        (should (< writes (length chunks))))
+      (should (equal (mapcar #'car (ende-recorder-test--rows
+                                    "SELECT CAST(bytes AS TEXT) FROM events JOIN blobs ON hash=payload ORDER BY seq"))
+                     chunks)))))
+
 (ert-deftest ende-recorder/disabling-stops-in-flight-writes ()
   (ende-recorder-test--with-archive
     (let* (result
            (callbacks (ende-recorder-callbacks '(("user" . "record this"))
                                                (list :on-done (lambda (value) (setq result value))) nil))
            (turn (plist-get callbacks :recording)))
-      (let ((ende-recorder--draining t)) (ende-recorder-received turn "queued"))
+      (ende-recorder-received turn "queued")
       (should ende-recorder--pending)
       (let ((ende-dev-recording-enabled nil))
         (ende-recorder--drain)
@@ -114,6 +131,7 @@
                         (ende-recorder-prepared turn "offered" nil nil)
                         (ende-recorder-delivered turn)
                         (ende-recorder-received turn "committed child event")
+                        (ende-recorder--drain)
                         (ende-recorder--transaction
                          ende-dev-database-file
                          (lambda (db)

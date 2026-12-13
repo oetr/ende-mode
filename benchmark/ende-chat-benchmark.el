@@ -146,7 +146,7 @@
                (ende-tool-store-file (expand-file-name "tools.sqlite3" directory))
                (ende-dev-database-file (expand-file-name "activity.sqlite3" directory))
                (ende-recorder--pending nil) (ende-recorder--tail nil)
-               (ende-recorder--timer nil) (ende-recorder--draining nil)
+               (ende-recorder--timer nil) (ende-recorder--receive-timer nil) (ende-recorder--draining nil)
                (ende-tool-store--next-id ende-tool-store--next-id)
                (ende-chat--next-id ende-chat--next-id)
                (ende-queue nil) (ende--queue-tail nil)
