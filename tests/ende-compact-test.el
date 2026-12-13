@@ -394,10 +394,14 @@
 
 (ert-deftest ende-compact-child-history-is-private-and-available-only-after-commit ()
   (let* ((ende-agent-auto-compact '(:tokens 1000))
-         (family (ende--make-job-family))
+         ;; A tool round can yield to the scheduler even with synchronous results.
+         (ende-queue nil) (ende--queue-tail nil) (ende--next-dispatch-order 0)
+         (family (ende--make-job-family :parallel t :max-concurrency 3 :policy-frozen-p t :origin (current-buffer)))
          (policy '(:active-tools (about_thinking read_history search_history)))
          (parent (ende--make-job :id 6 :family family :type 'agent :state 'running :access-policy policy))
          (child (ende--make-job :id 7 :family family :parent parent :type 'agent :state 'running :request-phase 'work
+                                :started-at (float-time) :target (ende-target-create :buffer (current-buffer)
+                                                                                  :start (point-min) :end (point-min) :cursor (point-min))
                                 :access-policy policy :profile '(:api openai-chat-completions :model "test" :context-window 20000)))
          (sibling (ende--make-job :id 8 :family family :parent parent :type 'agent :state 'running :access-policy policy))
          (ende--active-jobs (list parent child sibling)) (ende--retained-jobs (make-hash-table :test #'eql))
@@ -407,6 +411,8 @@
                                (:usage (:prompt_tokens 1001) :content "Retained explanation" :tool-calls
                                 ((:id "private" :name "read_file" :arguments "{\"path\":\"only-child-path\"}")
                                  (:id "progress" :name "about_thinking" :arguments "{}"))) "Child summary" "Done") t)))
+    (setf (ende-job-family-root family) parent)
+    (ende--queue-push family)
     (dolist (job ende--active-jobs) (puthash (ende-job-id job) job ende--retained-jobs))
     (dolist (other (list parent sibling))
       (let ((transcript (ende-job-ensure-transcript other)))
