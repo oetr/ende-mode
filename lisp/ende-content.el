@@ -178,7 +178,9 @@ Return MESSAGES itself when no sources need resolution."
 
 (defun ende-content-data-url (part)
   "Encode PART only at the provider boundary."
-  (let ((data (ende-content-image-data part)))
+  (let ((data (if (eq (plist-get part :type) :audio)
+                  (cons (plist-get part :media-type) (ende-artifact-audio-data part))
+                (ende-content-image-data part))))
     (concat "data:" (car data) ";base64," (base64-encode-string (cdr data) t))))
 
 (defun ende-content-assistant-images (content)
@@ -239,10 +241,12 @@ Tool calls remain after their assistant content and before their results."
 (define-error 'ende-content-input-error "Unsupported request input")
 
 (defun ende-content-check-audio-input (profile api)
-  "Require audio support on API unless PROFILE explicitly disables it."
-  (unless (eq api 'openai-chat-completions)
+  "Signal an input error if API or PROFILE forbids audio."
+  (when (eq (plist-get profile :service) 'openai-codex)
+    (setq api 'openai-codex))
+  (unless (memq api '(openai-chat-completions openai-responses))
     (signal 'ende-content-input-error
-            (list (format "%s does not support audio input; remove the file or select an audio-capable Chat Completions profile" api))))
+            (list (format "%s does not support audio input; remove the file or select an audio-capable profile" api))))
   (when (and (plist-member profile :audio-input) (not (eq (plist-get profile :audio-input) t)))
     (signal 'ende-content-input-error
             '("Selected model does not support audio input (:audio-input nil); remove the file or select an audio-capable model"))))
@@ -263,11 +267,14 @@ Tool calls remain after their assistant content and before their results."
                       (cons :text (plist-get part :text))))
          (:audio
           (ende-content-check-audio-input profile (if (eq wire 'chat) 'openai-chat-completions 'openai-responses))
-          (let ((format (car (rassoc (plist-get part :media-type) ende-artifact--audio-media-types))))
+          (let* ((media (plist-get part :media-type))
+                 (format (car (rassoc media ende-artifact--audio-media-types))))
             (unless format (error "Unsupported audio format; use MP3 or WAV"))
-            `((:type . "input_audio")
-              (:input_audio . ((:format . ,format)
-                               (:data . ,(base64-encode-string (ende-artifact-audio-data part) t)))))))
+            (if (eq wire 'chat)
+                `((:type . "input_audio")
+                  (:input_audio . ((:format . ,format)
+                                   (:data . ,(base64-encode-string (ende-artifact-audio-data part) t)))))
+              `((:type . "input_audio") (:audio_url . ,(ende-content-data-url part))))))
          (:image (ende-content-check-image-input profile)
                  (let ((url (ende-content-data-url part)))
                    (if (eq wire 'chat)

@@ -1611,6 +1611,8 @@ Send the resulting wire schema, not a second copy of the raw definitions."
   (let ((template (funcall builder nil profile))
         (copy (copy-sequence profile)))
     (cl-remf copy :tool-definitions)
+    (when (eq builder #'ende-codex--request-body)
+      (setq copy (plist-put copy :service 'openai-codex)))
     (plist-put copy :responses-template template)))
 
 (defun ende-responses-worker-body (messages profile)
@@ -1707,7 +1709,7 @@ Send the resulting wire schema, not a second copy of the raw definitions."
                (ende-codex--json-name key)))))
   (let* ((body (list (cons :model (plist-get profile :model))
                      (cons :input
-                           (ende-codex--request-messages messages profile))
+                           (ende-codex--request-messages messages `(:service openai-codex ,@profile)))
                      (cons :include ["reasoning.encrypted_content"])
                      (cons :store json-false)
                      (cons :stream t)))
