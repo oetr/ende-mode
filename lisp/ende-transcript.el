@@ -173,13 +173,21 @@ REQUEST-ID and QUESTION-ID default to JOB's instruction properties."
                (ende-transcript-sources transcript))
       (ende-transcript-notify transcript response 'metadata))))
 
-(defun ende-transcript-record-context-fence (transcript summary &optional tokens-before)
+(defun ende-transcript-record-context-fence (transcript summary &optional tokens-before response-data)
   "Append a completed context fence containing SUMMARY to TRANSCRIPT.
-TOKENS-BEFORE is the matching work request's reported input count, when known."
+TOKENS-BEFORE is the matching work request's reported input count, when known.
+When supplied, record the summary call's RESPONSE-DATA without starting a
+work round or changing the current work response."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
-  (ende-transcript-append transcript 'context-fence summary
-                          (list :completed-at (ende-transcript-utc-now) :tokens-before tokens-before) 'complete))
+  (let* ((response (when response-data
+                     (ende-transcript-append transcript 'response nil response-data 'complete)))
+         (fence (ende-transcript-new-entry transcript 'context-fence summary
+                                           (list :completed-at (ende-transcript-utc-now)
+                                                 :tokens-before tokens-before) 'complete)))
+    (when response
+      (setf (ende-transcript-entry-response-id fence) (ende-transcript-entry-id response)))
+    (ende-transcript--append-entry transcript fence)))
 
 (defun ende-transcript-utc-now ()
   "Return the UTC completion time in sortable, second-resolution form."

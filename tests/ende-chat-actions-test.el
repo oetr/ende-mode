@@ -2173,17 +2173,11 @@
                                                     (ende-codex--request-messages (plist-get snapshot :recent)))))
                               (json-encode (ende-protocol-json-for-request (vconcat items)))))
                (should (equal candidate (ende-chat-apply-compaction job snapshot "Useful summary")))
-               (let ((viewer (ende-work-buffer-open job)))
-                 (unwind-protect
-                     (save-window-excursion
-                       (set-window-buffer (selected-window) viewer)
-                       (ende-work-buffer--refresh viewer)
-                       (with-current-buffer viewer
-                         (goto-char (point-min))
-                         (search-forward "Agent: Context Fence")
-                         (search-forward "Useful summary")
-                         (should-not (org-invisible-p))))
-                   (kill-buffer viewer)))
+               (ende-test--with-work-viewer job
+                 (search-forward "Agent: Context Fence")
+                 (should-not (org-entry-get nil "ENDE_MODEL"))
+                 (search-forward "Useful summary")
+                 (should-not (org-invisible-p)))
                (cl-letf (((symbol-function 'ende-chat--context-projection)
                           (lambda (&rest _) (ert-fail "Unchanged context was reparsed"))))
                  (should (eq candidate (ende-chat-refresh-context job candidate))))
@@ -2267,12 +2261,14 @@
           (ende-test--fake-llm
            (list '(:content "Title attempt" :usage (:prompt_tokens 999999))
                  "Title retry"
-                 '(:usage (:prompt_tokens 10001) :tool-calls
+                 '(:reported-model "worker" :duration-ms 120 :usage (:prompt_tokens 10001) :tool-calls
                    ((:id "one" :name "about_thinking" :arguments "{}")
                     (:id "two" :name "about_thinking" :arguments "{}")))
-                 "Tool summary"
+                 '(:content "Tool summary" :reported-model "summarizer" :thinking "private-thinking"
+                   :protocol-items (openai-responses (:type "reasoning" :encrypted_content "private-protocol")))
                  (list :content rejected :usage '(:prompt_tokens 10002))
-                 "Repair summary" "Final answer") t)))
+                 "Repair summary"
+                 '(:content "Final answer" :reported-model "resumed" :usage (:prompt_tokens 500) :duration-ms 170)) t)))
     (unwind-protect
         (ende-test--with-buffer
          (concat (ende-test--chat-config-block '((tools list_history read_history)))
@@ -2320,14 +2316,21 @@
                  (pcase index
                    (0 (should (= (length input) 3))
                       (should-not (string-match-p "Old history" (prin1-to-string input))))
-                   (2 (should (string-match-p "Old history" (prin1-to-string input))))
+                   (2 (should (string-match-p "Old history" (prin1-to-string input)))
+                      (ende-test--callback call :on-event
+                                           '(:type :reasoning-summary :item "plan" :text "Work plan")))
                    (3
+                    (ende-test--callback call :on-event '(:type :duration :duration-ms 250))
+                    (ende-test--callback call :on-event
+                                         '(:type :usage :usage (:prompt_tokens 15000 :completion_tokens 50
+                                                                :prompt_tokens_details (:cached_tokens 0))))
                     (let ((work (plist-get (nth 2 ende-test--calls) :messages)))
                       (should (equal (seq-take input (length work)) work))
                       (should (equal (mapcar #'ende-content-role (nthcdr (length work) (butlast input 2)))
                                      '("assistant" "tool" "tool")))))
                    (4
                     (should (string-search "Tool summary" (buffer-string)))
+                    (should-not (string-search "private-" (prin1-to-string input)))
                     (should-not (string-search "Old history" (prin1-to-string input)))
                     (should (equal (mapcar #'ende-content-body (last input 2)) (make-list 2 (make-string 18000 ?t)))))
                    (5
@@ -2344,6 +2347,20 @@
              (should (= (ende-transcript-round (ende-job-transcript job)) 3))
              (should (= (cl-count 'context-fence (ende-transcript-entries (ende-job-transcript job))
                                  :key #'ende-transcript-entry-kind) 2))
+             (ende-test--with-work-viewer job
+               (should (equal (ende-test--work-call-rows)
+                              '(("Agent: Provider call" "worker" "10001" nil nil "120")
+                                ("Agent: Provider call" "summarizer" "15000" "50" "0" "250")
+                                ("Agent: Context Fence" "summarizer" "15000" "50" "0" nil)
+                                ("Agent: Provider call" "fixture" "10002" nil nil nil)
+                                ("Agent: Provider call" "fixture" nil nil nil nil)
+                                ("Agent: Context Fence" "fixture" nil nil nil nil)
+                                ("Agent: Provider call" "resumed" "500" nil nil "170"))))
+               (search-forward "Work plan")
+               (should (equal (org-entry-get nil "ENDE_MODEL") "worker"))
+               (should (= (ende-test--count-matches "Tool summary" (buffer-string)) 1))
+               (should-not (string-search "private-" (buffer-string))))
+             (should-not (string-search "private-" (buffer-string)))
              (dolist (tokens '(10001 10002))
                (should (org-find-property ende-chat-context-tokens-before-property (number-to-string tokens))))
              (should (string-match-p "Old history" (buffer-string)))
@@ -2531,7 +2548,7 @@
                   'work)))))
 
 (ert-deftest ende-test/chat-followup-compacts-only-matching-measured-input ()
-  (dolist (case '(matching edited missing-usage))
+  (dolist (case '(matching matching-expanded edited missing-usage))
     (ende-test--reset)
     (let* ((profile (ende-test--request-profile '(:model "fixture" :context-window 200000)))
            (ende-tools--registry (list (assq 'about_thinking ende-tools--registry)))
@@ -2540,7 +2557,8 @@
             (ende-test--fake-llm
              '((:content "First answer" :usage (:prompt_tokens 59613 :prompt_tokens_details (:cached_tokens 57344)))
                "Second answer" "Done"))))
-      (ende-test--with-buffer (concat "* Root\nOriginal text\n" (make-string 210000 ?x) "\n")
+      (ende-test--with-buffer (concat (when (eq case 'matching-expanded) "#+ENDE_CHAT_STORAGE: expanded\n")
+                                      "* Root\nOriginal text\n" (make-string 210000 ?x) "\n")
         (org-mode)
         (ende-test--chat-goto "* Root")
         (let ((job (ende-ask profile)))
@@ -2564,10 +2582,14 @@
                (job (ende-ask profile)))
           (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
           (should (eq (ende-job-state job) 'completed))
+          (when (memq case '(matching matching-expanded))
+            (should (org-find-property ende-chat-context-fence-property "t"))
+            (should (= (ende-test--count-matches "Agent: Provider call" (buffer-string))
+                       (if (eq case 'matching-expanded) 2 0))))
           (should (equal (mapcar (lambda (call) (plist-get (plist-get call :options) :request-phase))
                                  ende-test--calls)
                          (pcase case
-                           ('matching '(work compact work)) ('edited '(work work))
+                           ((or 'matching 'matching-expanded) '(work compact work)) ('edited '(work work))
                            ('missing-usage '(work work work))))))))))
 
 (ert-deftest ende-test/chat-compaction-rejects-duplicate-identities-in-another-root ()

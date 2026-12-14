@@ -359,7 +359,9 @@
              '((:usage (:prompt_tokens 1001) :tool-calls
                 ((:id "one" :name "about_thinking" :arguments "{}")
                  (:id "two" :name "about_thinking" :arguments "{}")))
-               (:content "Tool summary" :usage (:prompt_tokens 99999)) "Done") t))
+               (:content "Tool summary" :model "summary" :duration-ms 456 :duration-kind batch
+                :usage (:prompt_tokens 99999 :completion_tokens 37 :prompt_tokens_details (:cached_tokens 901)))
+               "Done") t))
       (ende-agent-run
        job messages '(:active-tools (about_thinking))
        (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
@@ -391,6 +393,12 @@
       (should (eq (ende-transcript-initial-messages (ende-job-transcript job)) messages))
       (should (equal (ende-transcript-task (ende-job-transcript job)) "Verbatim task"))
       (should (= (ende-transcript-round (ende-job-transcript job)) 2))
+      (ende-test--with-work-viewer job
+        (should (equal (ende-test--work-call-rows)
+                       '(("Agent: Provider call" "test" "1001" nil nil nil)
+                         ("Agent: Batch turnaround" "summary" "99999" "37" "901" "456")
+                         ("Agent: Context Fence" "summary" "99999" "37" "901" nil)
+                         ("Agent: Provider call" "test" nil nil nil nil)))))
       (let ((fences (cl-remove-if-not (lambda (entry) (eq (ende-transcript-entry-kind entry) 'context-fence))
                                       (ende-transcript-entries (ende-job-transcript job)))))
         (should (equal (mapcar (lambda (fence) (plist-get (ende-transcript-entry-data fence) :tokens-before)) fences)

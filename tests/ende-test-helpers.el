@@ -67,6 +67,31 @@ Operations in BODY must cancel their own workers before returning."
   "Return the expected tools in a work policy with CONFIGURED tools."
   (append configured '(about_thinking list_evidence read_evidence)))
 
+(defmacro ende-test--with-work-viewer (job &rest body)
+  "Run BODY in JOB's visible Work viewer after rendering pending changes."
+  (declare (indent 1) (debug (form body)))
+  (let ((viewer (gensym)))
+    `(let ((,viewer (ende-work-buffer-open ,job)))
+       (unwind-protect
+           (save-window-excursion
+             (set-window-buffer (selected-window) ,viewer)
+             (ende-work-buffer--refresh ,viewer)
+             (with-current-buffer ,viewer
+               (goto-char (point-min))
+               ,@body))
+         (kill-buffer ,viewer)))))
+
+(defun ende-test--work-call-rows ()
+  "Return the current viewer's provider calls and fences with their provenance."
+  (delq nil
+        (org-map-entries
+         (lambda ()
+           (let ((title (org-get-heading)))
+             (when (member title '("Agent: Provider call" "Agent: Batch turnaround" "Agent: Context Fence"))
+               (cons title (mapcar (lambda (name) (org-entry-get nil name))
+                                   '("ENDE_MODEL" "ENDE_INPUT_TOKENS" "ENDE_OUTPUT_TOKENS"
+                                     "ENDE_CACHED_TOKENS" "ENDE_DURATION_MS")))))))))
+
 (cl-defmacro ende-test--with-capture-job ((job &optional id) &body body)
   "Run BODY in an active tool execution owned by delegating agent JOB with ID."
   (declare (indent 1) (debug ((symbolp &optional form) body)))

@@ -366,9 +366,6 @@ so a directive completed by a later chunk can still be escaped in place."
 
 (defun ende-work-buffer--record-response (entry)
   "Index ENTRY's attribution and displayed metadata."
-  (puthash (ende-transcript-entry-id entry) entry ende-work-buffer--responses)
-  (unless (plist-get (ende-transcript-entry-data entry) :synthetic)
-    (puthash (ende-transcript-entry-round entry) entry ende-work-buffer--rounds))
   (let* ((data (ende-transcript-entry-data entry))
          (profile (ende-job-profile ende-work-buffer--job))
          (metadata
@@ -380,6 +377,9 @@ so a directive completed by a later chunk can still be escaped in place."
                 (or (plist-get data :result) (plist-get data :partial-result))
                 (plist-get data :usage)))))
          (id (ende-transcript-entry-id entry)))
+    (puthash id entry ende-work-buffer--responses)
+    (unless (or (plist-get data :synthetic) (eq (plist-get data :request-phase) 'compact))
+      (puthash (ende-transcript-entry-round entry) entry ende-work-buffer--rounds))
     (when (plist-get data :synthetic)
       (dolist (field '(:input-tokens :output-tokens :cached-tokens))
         (setq metadata (plist-put metadata field nil))))
@@ -389,7 +389,8 @@ so a directive completed by a later chunk can still be escaped in place."
   "Return the originating response for ENTRY."
   (or (and (eq (ende-transcript-entry-kind entry) 'response) entry)
       (gethash (ende-transcript-entry-response-id entry) ende-work-buffer--responses)
-      (gethash (ende-transcript-entry-round entry) ende-work-buffer--rounds)))
+      (unless (eq (ende-transcript-entry-kind entry) 'context-fence)
+        (gethash (ende-transcript-entry-round entry) ende-work-buffer--rounds))))
 
 (defun ende-work-buffer--streaming-p (entry)
   "Whether ENTRY is still receiving output from its owning response."

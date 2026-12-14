@@ -251,7 +251,7 @@ Inspect normalized fields and retained provider items, not just visible text."
   (ende-plist-merge
    (ende-plist-merge metadata (when usage (list :usage usage)))
    (unless (stringp result)
-     (cl-loop for key in '(:thinking :usage :model :provider :duration-ms)
+     (cl-loop for key in '(:thinking :usage :model :provider :duration-ms :duration-kind)
               when (plist-member result key) append (list key (plist-get result key))))))
 
 (defun ende-compact-summarize (job messages on-done on-error &optional instructions)
@@ -279,6 +279,9 @@ metadata, or ON-ERROR with the failure.  Never finish JOB or edit its history."
              (pcase (plist-get event :type)
                (:metadata (setq metadata (ende-plist-merge metadata (plist-get event :metadata))))
                (:usage (setq usage (plist-get event :usage)))
+               (:duration
+                (setf (plist-get metadata :duration-ms) (plist-get event :duration-ms)
+                      (plist-get metadata :duration-kind) (plist-get event :duration-kind)))
                (:status (ende--handle-llm-event job event generation))))
            (plist-get (ende-job-instruction job) :check-input))))
     (condition-case failure
@@ -382,12 +385,17 @@ adds work-time capabilities to the wire input, not to the stored sources."
         (setf (plist-get snapshot :tokens-before) tokens)
         (ende-compact-summarize
          job input
-         (lambda (summary _metadata)
+         (lambda (summary metadata)
            (when (ende-job-execution-current-p job generation)
              (ende--call-with-job-error
               job (lambda ()
                     (unless (ende-protocol-json-equal-p profile (ende-job-profile job))
                       (error "Compaction request changed while summarizing"))
+                    (setf (plist-get snapshot :compact-response)
+                          (list :request-phase 'compact
+                                :metadata (ende-provider-response-metadata profile nil metadata)
+                                :duration-ms (plist-get metadata :duration-ms)
+                                :duration-kind (plist-get metadata :duration-kind)))
                     (funcall send (funcall (plist-get callbacks :apply-compaction) job snapshot summary))))))
          (lambda (failure) (ende-job-fail job failure)))))))
 

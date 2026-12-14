@@ -1143,7 +1143,8 @@ by the following host capability snapshot."
          ;; A provider may reuse call IDs; the continuation shares the actual call list.
          (response (when calls (cl-find calls (ende-transcript-entries transcript) :test #'eq
                                         :key (lambda (e) (plist-get (ende-transcript-entry-data e) :continuation-calls)))))
-         (fence (ende-transcript-record-context-fence transcript summary (plist-get snapshot :tokens-before))))
+         (fence (ende-transcript-record-context-fence transcript summary (plist-get snapshot :tokens-before)
+                                                      (plist-get snapshot :compact-response))))
     (when response
       (setf (plist-get (ende-transcript-entry-data fence) :retained-response) (ende-transcript-entry-id response)))
     candidate))

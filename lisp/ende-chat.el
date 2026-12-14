@@ -2931,7 +2931,7 @@ write.  The latest complete tool batch is retained verbatim."
               (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
-    (ende-chat--insert-context-fence job summary sources (plist-get snapshot :tokens-before) (plist-get snapshot :history))
+    (ende-chat--insert-context-fence job summary sources snapshot)
     (let ((effective (ende-chat-refresh-context job candidate t)))
       (unless (ende-chat--context-equal-p candidate effective)
         (error "Compacted input disagrees with durable context"))
@@ -4536,11 +4536,11 @@ Return its committed entry count.  Do not materialize an active response."
             (setf (plist-get (ende-transcript-entry-data last) :chat-segment-end) old)))))
     (length entries)))
 
-(defun ende-chat--insert-context-fence (job summary &optional sources tokens-before history)
+(defun ende-chat--insert-context-fence (job summary &optional sources snapshot)
   "Append a durable SUMMARY fence after JOB's completed work.
 Work materialization and fence insertion have separate undo boundaries.
-SOURCES records retained source identities; TOKENS-BEFORE is the matching
-work request's input usage.  HISTORY holds selected recall identities."
+SOURCES records retained source identities.  SNAPSHOT supplies the work
+input count, selected recall identities, and summary call provenance."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "A context fence needs a nonblank summary"))
   (ende-chat--materialize-work job)
@@ -4549,7 +4549,9 @@ work request's input usage.  HISTORY holds selected recall identities."
   (let* ((transcript (ende-job-transcript job))
          (tail (ende-transcript-tail transcript))
          (next-id (ende-transcript-next-id transcript))
-         (entry (ende-transcript-record-context-fence transcript summary tokens-before))
+         (history (plist-get snapshot :history))
+         (entry (ende-transcript-record-context-fence transcript summary (plist-get snapshot :tokens-before)
+                                                      (plist-get snapshot :compact-response)))
          committed)
     (unwind-protect
         (progn
@@ -5260,7 +5262,8 @@ Keep it while another queued compaction still refers to its durable identity."
                 (list :work (ende-chat--tool-result-text
                              (1+ level) request-id (plist-get data :call)
                              (plist-get data :duration-ms))))
-               ('response
+               ;; The fence alone represents a summary in stored chat history.
+               ((and 'response (guard (not (eq (plist-get data :request-phase) 'compact))))
                 (let ((parts (when (eq (ende-transcript-entry-status entry) 'complete)
                                (ende-chat--render-response-items job entry))))
                   (plist-put parts :work
