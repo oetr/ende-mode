@@ -92,72 +92,153 @@
     (should (equal id (plist-get (car followup) :codex-session-id)))
     (should-not (equal id (plist-get (car independent) :codex-session-id)))))
 
-(defun ende-codex-session-test--org-body (heading command reply)
-  "Run COMMAND at HEADING, answer with REPLY and return its decoded wire body."
-  (let (calls wire)
+(defun ende-codex-session-test--org-wires (heading command &rest exchanges)
+  "Run COMMAND at HEADING and return wire bytes for (PHASE . RESULT) EXCHANGES."
+  (let ((remaining exchanges) calls wires)
     ;; Intercept the bytes offered to HTTP, not the pre-encoding message list.
     (cl-letf (((symbol-function 'ende-request-start-http)
                (lambda (lifecycle data &rest options)
                  (let ((profile (plist-get options :profile)))
                    (push (list (plist-get profile :job-id)
-                               (plist-get profile :request-phase)) calls))
-                 (setq wire (if (stringp data) data
-                              (ende-artifact--read-bytes (plist-get data :file))))
-                 (ende-transport-session-settle lifecycle 'success (list :content reply)))))
+                               (plist-get profile :request-phase)
+                               (cl-find-if (lambda (h) (string-prefix-p "session-id: " h))
+                                           (plist-get options :internal-headers))) calls))
+                 (push (if (stringp data) data
+                         (ende-artifact--read-bytes (plist-get data :file))) wires)
+                 (ende-transport-session-settle lifecycle 'success (cdr (pop remaining))))))
       (ende-test--chat-goto heading)
       (let ((job (funcall command (ende-codex-auth-test--profile 'personal))))
         (ende-test--wait-for (lambda () (ende-job-terminal-p job)) :description heading)
         (should (eq (ende-job-state job) 'completed))
-        (should (equal calls (list (list (ende-job-id job)
-                                         (if (eq command #'ende-compact) 'compact 'work)))))
-        (ende-protocol-json-read-string (decode-coding-string wire 'utf-8))))))
+        (let ((header (concat "session-id: " (plist-get (ende-job-profile job) :codex-session-id))))
+          (should (equal (nreverse calls)
+                         (mapcar (lambda (exchange) (list (ende-job-id job) (car exchange) header))
+                                 exchanges))))
+        (nreverse wires)))))
+
+(defmacro ende-codex-session-test--with-org (&rest body)
+  "Run BODY with isolated Codex credentials and the normal request encoder."
+  (declare (indent 0) (debug t))
+  `(progn
+     (ende-test--reset)
+     (unwind-protect
+         (ende-codex-auth-test--with-store
+           (ende-codex-auth--register 'chatgpt-plan-oauth 'personal (ende-codex-auth-test--credentials))
+           (let ((ende-llm-function #'ende-llm-default)
+                 (ende-credentials--bindings (make-hash-table :test #'eq))
+                 (ende-provider-discovery-enabled nil)
+                 (ende-dev-recording-enabled nil) (ende-debugging-enabled nil)
+                 (ende-test--title-prelude nil) (ende-auto-compact nil) (ende-agent-auto-compact nil)
+                 (default-directory (file-name-as-directory root)))
+             ,@body))
+       (ende-test--reset))))
+
+(defun ende-codex-session-test--decode (wire)
+  "Decode the UTF-8 request bytes in WIRE."
+  (ende-protocol-json-read-string (decode-coding-string wire 'utf-8)))
+
+(defun ende-codex-session-test--suffix (first next)
+  "Check that NEXT preserves FIRST's cache prefix and return the new input."
+  (let ((key (gethash "prompt_cache_key" first))
+        (prefix (gethash "input" first)) (input (gethash "input" next)))
+    (should (stringp key))
+    (should-not (string-empty-p key))
+    (should (equal key (gethash "prompt_cache_key" next)))
+    (should (> (length input) (length prefix)))
+    (should (ende-protocol-json-equal-p prefix (cl-subseq input 0 (length prefix))))
+    (should (> (length (gethash "tools" first)) 0))
+    (dolist (field '("model" "instructions" "tools" "tool_choice"))
+      (should (ende-protocol-json-equal-p (gethash field first :absent)
+                                          (gethash field next :absent))))
+    (cl-subseq input (length prefix))))
+
+(defun ende-codex-session-test--has-text (items role text)
+  "Whether any of the input ITEMS contains TEXT under ROLE."
+  (cl-some (lambda (item)
+             (and (equal (gethash "role" item) role)
+                  (cl-some (lambda (part) (string-search text (gethash "text" part)))
+                           (gethash "content" item)))) items))
 
 (defun ende-codex-session-test--check-org-prefix (command task)
   "Check the Codex wire prefix for an Org ask followed by COMMAND on TASK."
-  (ende-test--reset)
-  (unwind-protect
-      (ende-codex-auth-test--with-store
-        (ende-codex-auth--register 'chatgpt-plan-oauth 'personal (ende-codex-auth-test--credentials))
-        (let ((ende-llm-function #'ende-llm-default)
-              (ende-credentials--bindings (make-hash-table :test #'eq))
-              (ende-provider-discovery-enabled nil)
-              (ende-dev-recording-enabled nil) (ende-debugging-enabled nil)
-              (ende-test--title-prelude nil) (ende-auto-compact nil) (ende-agent-auto-compact nil)
-              (default-directory (file-name-as-directory root))
-              (question "Remember the blue door.") (reply "I noted the door color."))
-          (with-temp-buffer
-            (org-mode)
-            (insert "* Conversation\n** First\n" question "\n** Next\n" task "\n")
-            (let* ((first (ende-codex-session-test--org-body "** First" #'ende-ask reply))
-                   (next (ende-codex-session-test--org-body "** Next" command "Blue."))
-                   (key (gethash "prompt_cache_key" first))
-                   (prefix (gethash "input" first)) (input (gethash "input" next)))
-              (should (stringp key))
-              (should-not (string-empty-p key))
-              (should (equal key (gethash "prompt_cache_key" next)))
-              (should (> (length input) (length prefix)))
-              (should (ende-protocol-json-equal-p prefix (cl-subseq input 0 (length prefix))))
-              (should (> (length (gethash "tools" first)) 0))
-              (dolist (field '("model" "instructions" "tools" "tool_choice"))
-                (should (ende-protocol-json-equal-p (gethash field first :absent)
-                                                    (gethash field next :absent))))
-              (cl-flet ((has-text (items role text)
-                          (cl-some (lambda (item)
-                                     (and (equal (gethash "role" item) role)
-                                          (cl-some (lambda (part) (string-search text (gethash "text" part)))
-                                                   (gethash "content" item)))) items)))
-                (should (has-text prefix "developer" ende-chat--system))
-                (should (has-text prefix "user" question))
-                (let ((suffix (cl-subseq input (length prefix))))
-                  (should (has-text suffix "assistant" reply))
-                  (should (has-text suffix "user" task))))))))
-    (ende-test--reset)))
+  (ende-codex-session-test--with-org
+    (with-temp-buffer
+      (org-mode)
+      (let ((question "Remember the blue door.") (reply "I noted the door color."))
+        (insert "* Conversation\n** First\n" question "\n** Next\n" task "\n")
+        (cl-flet ((body (heading action text)
+                    (ende-codex-session-test--decode
+                     (car (ende-codex-session-test--org-wires
+                           heading action `(,(if (eq action #'ende-compact) 'compact 'work) :content ,text))))))
+          (let* ((first (body "** First" #'ende-ask reply))
+                 (next (body "** Next" command "Blue."))
+                 (prefix (gethash "input" first)) (suffix (ende-codex-session-test--suffix first next)))
+            (should (ende-codex-session-test--has-text prefix "developer" ende-chat--system))
+            (should (ende-codex-session-test--has-text prefix "user" question))
+            (should (ende-codex-session-test--has-text suffix "assistant" reply))
+            (should (ende-codex-session-test--has-text suffix "user" task))))))))
 
 (ert-deftest ende-codex-session-org-followup-wire-prefix ()
   (ende-codex-session-test--check-org-prefix #'ende-ask "What color was the door?"))
 
 (ert-deftest ende-codex-session-org-manual-compaction-wire-prefix ()
   (ende-codex-session-test--check-org-prefix #'ende-compact "Keep only the door color."))
+
+(defun ende-codex-session-test--archive-wires (native unrelated)
+  "Auto-compact NATIVE, reopen and ask again with UNRELATED text in another root."
+  (ende-codex-session-test--with-org
+    (let ((ende-auto-compact '(:tokens 10000))
+          ;; Temporary buffer names vary between otherwise identical requests.
+          (ende-source-name-disclosure nil)
+          wires saved)
+      (cl-letf (((symbol-function 'ende-tools-call-async)
+                 (lambda (_call _policy done) (funcall done "Tool result λ")))
+                ((symbol-function 'ende-skills-capture)
+                 (lambda (_policy text) (when (string-search "$review" text) "Captured review skill."))))
+        (with-temp-buffer
+          (org-mode)
+          (insert "#+ENDE_CHAT_STORAGE: reply-only\n" (ende-test--chat-config-block '((skills t)))
+                  "* Elsewhere\n" unrelated "\n* Conversation\n:PROPERTIES:\n:ENDE_CHAT_ID: stable-root\n:END:\n"
+                  "Older context.\n** Task\nUse $review.\n** Next\nContinue.\n* Other root\n")
+          (setq wires (ende-codex-session-test--org-wires
+                       "** Task" #'ende-ask `(work :usage (:input_tokens 10001) ,@native)
+                       '(compact :content "Useful summary.") '(work :content "Final reply.")))
+          (ende-test--chat-goto "** Agent: Reply")
+          (should (org-entry-get nil ende-chat-archive-property))
+          (setq saved (buffer-string)))
+        (with-temp-buffer
+          (org-mode)
+          (insert saved)
+          (append wires (ende-codex-session-test--org-wires "** Next" #'ende-ask '(work :content "Done."))))))))
+
+(ert-deftest ende-codex-session-org-archived-auto-compaction-wire ()
+  (let* ((native (ende-test--native-tool-result 'openai-responses))
+         ;; A quoted identity forces conservative whole-document resolution without
+         ;; introducing a second Org property or changing the active conversation.
+         (reference (ende-codex-session-test--archive-wires
+                     native "#+begin_example\n:ENDE_CHAT_ID: stable-root\n#+end_example"))
+         (wires (ende-codex-session-test--archive-wires native "Unrelated edit.")))
+    (should (equal wires reference))
+    (pcase-let* ((`(,first ,compact ,resumed ,next) (mapcar #'ende-codex-session-test--decode wires))
+                 (batch (ende-codex-session-test--suffix first compact))
+                 (input (gethash "input" resumed))
+                 (suffix (ende-codex-session-test--suffix resumed next)))
+      (dolist (body (list first resumed))
+        (should (equal (gethash "prompt_cache_key" body)
+                       (ende-codex--session-id-for-identity "stable-root" 'personal))))
+      (should (ende-protocol-json-equal-p (cl-subseq batch 0 2) (vconcat (cdr (plist-get native :protocol-items)))))
+      (should (equal (gethash "call_id" (aref batch 2)) "one"))
+      (should (equal (gethash "output" (aref batch 2)) "Tool result λ"))
+      (should (ende-protocol-json-equal-p (cl-subseq batch 0 3) (cl-subseq input -3)))
+      (should (ende-codex-session-test--has-text input "assistant" "Useful summary."))
+      (should-not (ende-codex-session-test--has-text input "user" "Older context."))
+      (should (ende-codex-session-test--has-text input "user" "Use $review."))
+      (should (ende-codex-session-test--has-text input "user" "Captured review skill."))
+      (should (ende-codex-session-test--has-text input "developer"
+                                                (ende-chat-config-capabilities
+                                                 (list :access-policy (list :active-tools (ende-test--work-tools))))))
+      (should (ende-codex-session-test--has-text suffix "assistant" "Final reply."))
+      (should (ende-codex-session-test--has-text suffix "user" "Continue.")))))
 
 (ert-deftest ende-codex-session-explicit-key-preserves-header ()
   (let* ((profile (append (ende-codex-auth-test--profile 'personal)

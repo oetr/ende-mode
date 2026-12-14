@@ -57,6 +57,20 @@
 
 ;;;; Org-backed chat
 
+(defun ende-test--native-tool-result (backend)
+  "Return a tool call with the original replay data supplied by BACKEND."
+  (append
+   '(:tool-calls ((:key (tool-call . 0) :name "about_thinking" :arguments "{}" :id "one")))
+   (pcase backend
+     ('deepseek '(:reasoning-content "Native reasoning, not display text."))
+     ((or 'openai-responses 'anthropic-messages)
+      (let ((items (if (eq backend 'openai-responses)
+                       '("{\"type\":\"reasoning\",\"encrypted_content\":\"ciphertext\",\"summary\":[]}"
+                         "{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"one\",\"name\":\"about_thinking\",\"arguments\":\"{}\",\"status\":\"completed\"}")
+                     '("{\"type\":\"thinking\",\"thinking\":\"Checking\",\"signature\":\"signed\"}"
+                       "{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"about_thinking\",\"input\":{}}"))))
+        (list :protocol-items (cons backend (mapcar #'ende-protocol-json-read-string items))))))))
+
 (defun ende-test--stored-tool-history (entries &optional normalized)
   "Insert completed tool ENTRIES with optional NORMALIZED assistant content."
   (let* ((question-id "question-tool-store")
