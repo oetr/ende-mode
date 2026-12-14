@@ -95,6 +95,16 @@
              (should (>= (plist-get sample :timer-lateness) 0))
              (should (>= (plist-get sample :elapsed) 0)))))))))
 
+(ert-deftest ende-chat-benchmark-stream-uses-the-requested-view ()
+  (let ((editor (window-buffer)) (windows (window-list)))
+    (dolist (work '(hidden visible))
+      (let* ((sample (ende-chat-benchmark--projection-sample 7 3 work))
+             (timings (plist-get sample :timings)))
+        (should (= (cadr (assq 'projection timings)) 1))
+        (should (eq (> (cadr (assq 'render timings)) 0) (eq work 'visible)))
+        (should (eq (window-buffer) editor))
+        (should (equal (window-list) windows))))))
+
 (provide 'ende-chat-benchmark-test)
 
 ;;; ende-chat-benchmark-test.el ends here

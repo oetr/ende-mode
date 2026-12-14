@@ -587,64 +587,99 @@ lateness in seconds.  Fixture construction and explicit GC precede timing."
             (ende-chat--work-text 2 "task" "request"))
     job))
 
-(defun ende-chat-benchmark--projection-sample (size rounds)
-  "Measure one projection with SIZE unrelated roots and ROUNDS archived tools."
+(defun ende-chat-benchmark--stream (job work project)
+  "Run PROJECT between streaming edits with JOB's WORK viewer visible or hidden."
+  (save-window-excursion
+    (with-temp-buffer
+      (delete-other-windows)
+      (set-window-buffer (selected-window) (current-buffer))
+      (let* ((pane (and (eq work 'visible) (split-window-below)))
+             (transcript (ende-job-transcript job)) (start (float-time))
+             (viewer (ende-work-buffer-open job)) opened result)
+        (unwind-protect
+            (progn
+              (when pane
+                (set-window-buffer pane viewer)
+                (ende-work-buffer--refresh viewer))
+              (setq opened (- (float-time) start))
+              (dotimes (index 12)
+                (ende-transcript-event transcript '(:type :delta :channel :content :text "text "))
+                (ende-transcript-event transcript '(:type :reasoning-summary :item "plan" :text "thought "))
+                (insert "edit\n")
+                (when (= index 5) (setq result (funcall project)))
+                (accept-process-output nil 0.01))
+              (unless (and (eq (current-buffer) (window-buffer)) (eq viewer (ende-job-work-buffer job)))
+                (error "Stream interrupted the editor or lost the viewer")))
+          (setq start (float-time))
+          (when (buffer-live-p viewer) (kill-buffer viewer)))
+        (append result (list :open-seconds opened :close-seconds (- (float-time) start)))))))
+
+(defun ende-chat-benchmark--project (doc at groups)
+  "Count headings and standard property reads while expanding GROUPS at AT in DOC."
+  (let ((build (symbol-function 'ende-chat--build-document-from-tree))
+        (properties (symbol-function 'org-entry-properties))
+        (reads 0) (headings 0))
+    (cl-letf (((symbol-function 'ende-chat--build-document-from-tree)
+               (lambda (tree)
+                 (let ((parsed (funcall build tree)))
+                   (cl-incf headings (length (ende-chat--document-headlines parsed)))
+                   parsed)))
+              ((symbol-function 'org-entry-properties)
+               (lambda (&rest args)
+                 (when (eq (cadr args) 'standard) (cl-incf reads))
+                 (apply properties args))))
+      (ende-chat--expanded-projection
+       doc nil at
+       (lambda (_projected target)
+         (unless (equal (org-element-property :raw-value target) (org-element-property :raw-value at))
+           (error "Projection changed destination")))
+       groups))
+    (list :headings headings :property-reads reads)))
+
+(defun ende-chat-benchmark--projection-sample (size rounds &optional work)
+  "Measure a projection with SIZE unrelated roots, ROUNDS tools and optional WORK."
   (ende-chat-benchmark--call-isolated
-   (lambda (_buffer)
+   (lambda (buffer)
      (insert "* Conversation\n")
-     (let* ((job (if (zerop rounds) (progn (insert "** Current\n") nil)
-                   (ende-chat-benchmark--archive-fixture rounds)))
+     (when (zerop rounds) (insert "** Current\n"))
+     (let* ((job (when (> rounds 0) (ende-chat-benchmark--archive-fixture rounds)))
             (groups (when job (ende-chat--archive-groups
                                "request" "task" (plist-get (ende-job-instruction job) :archive-count))))
             (position (save-excursion (org-back-to-heading t) (point))))
        (dotimes (index size) (insert (format "* Unrelated %d\n" index)))
        (goto-char position)
        (let* ((doc (ende-chat--conversation-document)) (at (ende-chat--headline-at-point doc))
-              (build (symbol-function 'ende-chat--build-document-from-tree))
-              (properties (symbol-function 'org-entry-properties))
-              (reads 0) (headings 0))
+              (project (lambda () (with-current-buffer buffer (ende-chat-benchmark--project doc at groups)))))
          (garbage-collect)
          (ende-chat-benchmark--timings
-          '((projection . ende-chat--expanded-projection))
+          '((projection . ende-chat--expanded-projection) (render . ende-work-buffer--render-pending))
           (lambda ()
-            (let ((started (float-time)) (count gcs-done) (gc gc-elapsed))
-              (cl-letf (((symbol-function 'ende-chat--build-document-from-tree)
-                         (lambda (tree)
-                           (let ((parsed (funcall build tree)))
-                             (cl-incf headings (length (ende-chat--document-headlines parsed)))
-                             parsed)))
-                        ((symbol-function 'org-entry-properties)
-                         (lambda (&rest args)
-                           (when (eq (cadr args) 'standard) (cl-incf reads))
-                           (apply properties args))))
-                (ende-chat--expanded-projection
-                 doc nil at
-                 (lambda (_projected target)
-                   (unless (equal (org-element-property :raw-value target)
-                                  (org-element-property :raw-value at))
-                     (error "Projection changed destination")))
-                 groups))
-              (list :elapsed (- (float-time) started) :gc-count (- gcs-done count)
-                    :gc-seconds (- gc-elapsed gc) :headings headings :property-reads reads)))))))))
+            (let* ((started (float-time)) (count gcs-done) (gc gc-elapsed)
+                   (result (if work (ende-chat-benchmark--stream job work project) (funcall project))))
+              (append result (list :elapsed (- (float-time) started) :gc-count (- gcs-done count)
+                                   :gc-seconds (- gc-elapsed gc)))))))))))
 
-(defun ende-chat-benchmark-projection-run (&optional sizes rounds samples)
+(defun ende-chat-benchmark-projection-run (&optional sizes rounds samples work)
   "Benchmark private projections in a clean batch Emacs.
 SIZES defaults to (0 100 1000 5000) unrelated roots.  ROUNDS is zero for
 the two-heading control or at least three for an archived tool transcript.
+With tools, WORK can be `visible' or `hidden' to include streaming while
+editing a separate buffer.  Opening includes the first render when visible.
 Report SAMPLES measurements (default five) after a warm-up, in seconds."
   (let ((rounds (or rounds 0)) (samples (or samples 5)))
     (unless (and noninteractive (not (or (ende-all-live-jobs) (process-list))))
       (error "Use a clean batch Emacs for the projection benchmark"))
-    (unless (and (or (zerop rounds) (>= rounds 3)) (integerp rounds)
+    (unless (and (integerp rounds) (or (and (zerop rounds) (not work)) (>= rounds 3))
+                 (memq work '(nil visible hidden))
                  (integerp samples) (> samples 0) (cl-every #'natnump sizes))
-      (error "Expected nonnegative sizes, zero or at least three rounds and positive samples"))
+      (error "Expected nonnegative sizes and positive samples; Work requires at least three rounds"))
     (cl-loop for size in (or sizes '(0 100 1000 5000)) collect
              (progn
-               (ende-chat-benchmark--projection-sample size rounds)
-               (let* ((raw (cl-loop repeat samples collect (ende-chat-benchmark--projection-sample size rounds)))
+               (ende-chat-benchmark--projection-sample size rounds work)
+               (let* ((raw (cl-loop repeat samples collect (ende-chat-benchmark--projection-sample size rounds work)))
                       (summary (ende-chat-benchmark--timing-summary raw)))
-                 (princ (format "roots=%d rounds=%d %S samples=%S\n" size rounds summary raw))
-                 (list :size size :rounds rounds :summary summary :samples raw))))))
+                 (princ (format "roots=%d rounds=%d work=%s %S samples=%S\n" size rounds work summary raw))
+                 (list :size size :rounds rounds :work work :summary summary :samples raw))))))
 
 (provide 'ende-chat-benchmark)
 
