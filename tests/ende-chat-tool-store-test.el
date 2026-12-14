@@ -507,6 +507,25 @@
           (should-not (ende-test--chat-evidence-ids job))
           (ende-test--complete-call sent) (should (eq (ende-job-state job) 'completed)))))))
 
+(defun ende-test--snapshot-with-folded-reply (job input)
+  "Snapshot JOB's INPUT while reading the folded reply in its source window."
+  (save-window-excursion
+    (save-excursion
+      (let ((window (selected-window)) (source (current-buffer)))
+        (set-window-buffer window source)
+        (ende-test--chat-goto "** Agent: Reply")
+        (org-fold-hide-subtree)
+        (set-window-start window (point))
+        (let ((start (point)) (body (save-excursion (forward-line) (point)))
+              (tick (buffer-chars-modified-tick)))
+          (should (org-invisible-p body))
+          (prog1 (ende-chat-compaction-context job input)
+            (should (eq (selected-window) window))
+            (should (eq (window-buffer window) source))
+            (should (= (point) (window-start window) start))
+            (should (org-invisible-p body))
+            (should (= (buffer-chars-modified-tick) tick))))))))
+
 (ert-deftest ende-test/chat-reply-only-fences-retain-an-archived-batch-after-reopen ()
   (ende-test--reset)
   (ende-test--with-project (root)
@@ -550,9 +569,10 @@
             (should (eq (ende-job-state job) 'completed))
             (let ((roadmap (buffer-string)))
               (with-temp-buffer
-                (org-mode) (insert roadmap "** Next\nContinue\n") (ende-test--chat-goto "** Next")
+                (org-mode) (insert roadmap "** Next\nContinue\n* Another topic\nUnrelated.\n")
+                (ende-test--chat-goto "** Next")
                 (let* ((next (ende-ask)) (sent (ende-test--wait-for (lambda () (cadr ende-test--calls))))
-                       (input (plist-get sent :messages)) (again (ende-chat-compaction-context next input)))
+                       (input (plist-get sent :messages)) (again (ende-test--snapshot-with-folded-reply next input)))
                   (should (= (cl-count "Exact result" input :key #'ende-content-body :test #'equal) 1))
                   (should (= (cl-count-if #'ende-content-capabilities-p input) 1))
                   (should (equal (ende-content-body (car (last (plist-get again :recent)))) "Exact result"))
