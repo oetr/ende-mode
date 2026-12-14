@@ -222,7 +222,7 @@ With PORTABLE-ONLY, do the same for images instead of native tool outputs."
 
 (defun ende-content-provider-messages (messages &optional portable-only)
   "Place media in explicitly identified, valid input positions in MESSAGES.
-Keep native protocol items and tool images intact unless PORTABLE-ONLY is non-nil.
+When PORTABLE-ONLY is nil, keep native protocol items and tool images.
 Tool calls remain after their assistant content and before their results."
   (cl-mapcan
    (lambda (message)
