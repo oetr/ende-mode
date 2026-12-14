@@ -83,6 +83,26 @@
           (should-error (ende-artifact-resolve-source source))
           (should-error (ende-artifact-file-part path) :type 'ende-artifact-validation-error))))))
 
+(ert-deftest ende-artifact-audio-snapshot-is-bounded-and-independent-of-source ()
+  (ende-artifact-test-with-files
+    (cl-loop for name in '("song.MP3" "beat.wav")
+             for media in '("audio/mpeg" "audio/wav")
+             for bytes in (list ende-artifact-test-mp3 ende-artifact-test-wav)
+             for path = (expand-file-name name directory) do
+             (let ((ende-audio-input-byte-limit (length bytes)))
+               (ende-file-write-new path bytes 'no-conversion)
+               (let ((part (ende-artifact-capture-audio path))
+                     (description (ende-content-readable (list (ende-artifact-file-part path)))))
+                 (let ((ende-audio-input-byte-limit (1- (length bytes))))
+                   (should-error (ende-artifact-capture-audio path))
+                   (should-error (ende-artifact-audio-part name media bytes)))
+                 (delete-file path)
+                 (should-not (plist-get part :path))
+                 (should (equal (ende-artifact-audio-data part) bytes))
+                 (should (equal (ende-content-readable (list part)) description))
+                 (should-error (ende-artifact-audio-part name media (substring bytes 0 -1))
+                               :type 'ende-artifact-validation-error))))))
+
 (ert-deftest ende-artifact-audio-diagnostics ()
   (let* ((encoded (base64-encode-string ende-artifact-test-wav t))
          (part `((:type . "input_audio") (:input_audio . ((:data . ,encoded) (:format . "wav")))))

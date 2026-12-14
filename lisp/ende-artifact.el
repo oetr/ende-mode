@@ -42,7 +42,7 @@
 (defgroup ende-artifact nil "Conversation media." :group 'ende)
 
 (defcustom ende-audio-input-byte-limit (* 50 1024 1024)
-  "Maximum bytes per injected MP3 or WAV before base64 encoding."
+  "Maximum bytes per MP3 or WAV input before base64 encoding."
   :type 'natnum
   :group 'ende-artifact)
 
@@ -783,9 +783,9 @@ Ordinary file links are prose.  No files are read or written."
     (insert-file-contents-literally path nil offset (+ offset count))
     (buffer-string)))
 
-(defun ende-artifact--mp3-p (path size)
-  "Check for a complete MPEG Layer III frame after optional ID3v2 in PATH of SIZE."
-  (let* ((head (ende-artifact--header path 0 10))
+(defun ende-artifact--mp3-p (read-header size)
+  "Use READ-HEADER to check for a complete Layer III frame in SIZE bytes."
+  (let* ((head (funcall read-header 0 10))
          (offset (if (not (string-prefix-p "ID3" head)) 0
                    (and (= (length head) 10) (<= 2 (aref head 3) 4)
                         (cl-loop for i from 6 to 9 always (< (aref head i) 128))
@@ -793,7 +793,7 @@ Ordinary file links are prose.  No files are read or written."
                            (ash (aref head 8) 7) (aref head 9)
                            (if (and (= (aref head 3) 4) (/= 0 (logand 16 (aref head 5)))) 10 0))))))
     (when (and offset (<= (+ offset 4) size))
-      (let* ((frame (if (zerop offset) head (ende-artifact--header path offset 4)))
+      (let* ((frame (if (zerop offset) head (funcall read-header offset 4)))
              (flags (aref frame 1)) (rates (aref frame 2))
              (version (logand 3 (ash flags -3)))
              (kbps (aref (if (= version 3)
@@ -806,14 +806,14 @@ Ordinary file links are prose.  No files are read or written."
              (<= (+ offset (/ (* (if (= version 0) 288000 144000) kbps) hz)
                     (logand 1 (ash rates -1))) size))))))
 
-(defun ende-artifact--wav-p (path size)
-  "Check RIFF chunk boundaries and require format and sample data in PATH of SIZE."
-  (let ((header (ende-artifact--header path 0 12)) (offset 12) format-seen data-seen)
+(defun ende-artifact--wav-p (read-header size)
+  "Use READ-HEADER to check RIFF boundaries, format and sample data in SIZE bytes."
+  (let ((header (funcall read-header 0 12)) (offset 12) format-seen data-seen)
     (and (= (length header) 12) (string-prefix-p "RIFF" header) (string-suffix-p "WAVE" header)
          (= (+ 8 (ende-artifact--u32be (reverse header) 4)) size)
          (progn
            (while (<= (+ offset 8) size)
-             (let* ((chunk (ende-artifact--header path offset 8))
+             (let* ((chunk (funcall read-header offset 8))
                     (bytes (ende-artifact--u32be (reverse chunk) 0)))
                (cond ((string-prefix-p "fmt " chunk)
                       (setq format-seen (>= bytes 16)))
@@ -822,14 +822,45 @@ Ordinary file links are prose.  No files are read or written."
                (cl-incf offset (+ 8 bytes (mod bytes 2)))))
            (and data-seen (= offset size))))))
 
+(defun ende-artifact--validate-audio (name media size read-header)
+  "Validate NAME as MEDIA of SIZE bytes.
+READ-HEADER takes a byte offset and count, returning up to that many bytes."
+  (unless (pcase media
+            ("audio/mpeg" (ende-artifact--mp3-p read-header size))
+            ("audio/wav" (ende-artifact--wav-p read-header size)))
+    (signal 'ende-artifact-validation-error
+            (list (format "Invalid or truncated %s attachment: %s" media name)))))
+
+(defun ende-artifact-audio-part (name media data)
+  "Make a bounded audio input from DATA of MEDIA, labelled NAME.
+NAME is display metadata only, never a path to resolve."
+  (unless (and (stringp name) (not (string-empty-p name))
+               (rassoc media ende-artifact--audio-media-types)
+               (stringp data) (not (multibyte-string-p data))
+               (<= (length data) ende-audio-input-byte-limit))
+    (error "Invalid or oversized audio input"))
+  (let ((size (length data)))
+    (ende-artifact--validate-audio
+     name media size (lambda (offset count) (substring data offset (min size (+ offset count)))))
+    (list :type :audio :name name :media-type media :bytes size :data data)))
+
+(defun ende-artifact-capture-audio (path)
+  "Capture an already authorized MP3 or WAV at PATH as a self-contained part."
+  (let* ((extension (downcase (or (file-name-extension path) "")))
+         (media (or (cdr (assoc extension ende-artifact--audio-media-types))
+                    (error "Unsupported audio format; use MP3 or WAV"))))
+    (ende-artifact-audio-part (file-name-nondirectory path) media
+                              (ende-artifact--read-bytes path ende-audio-input-byte-limit))))
+
 (defun ende-artifact-audio-data (part)
-  "Read validated audio PART unchanged, bound by its captured identity and size."
-  (let ((path (plist-get part :path)) (signature (plist-get part :signature)))
-    (ende-artifact--check-signature path signature)
-    (let ((bytes (ende-artifact--read-bytes path (nth 1 signature))))
+  "Return validated audio PART's captured bytes or read its unchanged file."
+  (if-let* ((data (plist-get part :data))) data
+    (let ((path (plist-get part :path)) (signature (plist-get part :signature)))
       (ende-artifact--check-signature path signature)
-      (when ende-artifact--observe-original (funcall ende-artifact--observe-original path bytes))
-      bytes)))
+      (let ((bytes (ende-artifact--read-bytes path (nth 1 signature))))
+        (ende-artifact--check-signature path signature)
+        (when ende-artifact--observe-original (funcall ende-artifact--observe-original path bytes))
+        bytes))))
 
 (defun ende-artifact--text-part (path target &optional expected)
   "Read and validate text attachment PATH named TARGET, checking EXPECTED."
@@ -857,11 +888,7 @@ Ordinary file links are prose.  No files are read or written."
          (plist-put part :signature signature)))
       (:audio
        (let ((media (plist-get source :media-type)) (size (nth 1 signature)))
-         (unless (pcase media
-                   ("audio/mpeg" (ende-artifact--mp3-p path size))
-                   ("audio/wav" (ende-artifact--wav-p path size)))
-           (signal 'ende-artifact-validation-error
-                   (list (format "Invalid or truncated %s attachment: %s" media path))))
+         (ende-artifact--validate-audio path media size (apply-partially #'ende-artifact--header path))
          (ende-artifact--check-signature path signature)
          (list :type :audio :path path :media-type media :bytes size :signature signature)))
       (:text (ende-artifact--text-part path (plist-get source :target) signature))

@@ -122,8 +122,8 @@ Return MESSAGES itself if BLOCK is nil or there is no user task."
                          (/ (or (plist-get part :bytes) 0) 1024.0)))
          ((or :audio (and :source (guard (eq (plist-get part :kind) :audio))))
           (format "\n[%s: %s, %.1f KB]\n" (plist-get part :media-type)
-                  (file-name-nondirectory (plist-get part :path))
-                  (/ (nth 1 (plist-get part :signature)) 1024.0)))
+                  (or (plist-get part :name) (file-name-nondirectory (plist-get part :path)))
+                  (/ (or (plist-get part :bytes) (nth 1 (plist-get part :signature))) 1024.0)))
          (:source
           (if (eq (plist-get part :kind) :image)
               (format "\n[%s: %s, ?×?, %.1f KB]\n"
