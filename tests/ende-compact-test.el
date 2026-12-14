@@ -112,12 +112,17 @@
         (should (equal (ende-compact-input-tokens input protocol) expected))))))
 
 (ert-deftest ende-compact-summary-preserves-prefix-and-host-gate ()
-  (let* ((profile '(:model "test" :output-tokens 200 :job-id 7
-                   :codex-session-id "session" :request-phase work
-                   :tool-definitions
-                   (((:type . "function")
-                     (:function . ((:name . "read_file") (:description . "Read")
-                                   (:parameters . ((:type . "object")))))))))
+  (let* ((names (list 'read_file (ende-chat-config--mcp-alias 'docs "lookup")
+                      'list_history (ende-chat-config--mcp-alias 'docs "search/index")))
+         (profile (list :model "test" :output-tokens 200 :job-id 7
+                        :codex-session-id "session" :request-phase 'work
+                        :tool-definitions
+                        (mapcar (lambda (name)
+                                  `((:type . "function")
+                                    (:function . ((:name . ,(symbol-name name)) (:description . "Read")
+                                                  (:parameters . ((:type . "object")))))))
+                                names)))
+         (original-profile (copy-tree profile))
          (messages (list '("system" . "Stable root")
                          (cons "user" (make-string 3000 ?x))
                          (ende-content-capabilities "(capabilities (self (tools read_file)))")
@@ -133,7 +138,7 @@
          (ende-llm-function
           (lambda (input callbacks &optional options)
             (setq request input sent-profile options)
-            (dolist (name (cons 'unknown (mapcar #'car ende-tools--registry)))
+            (dolist (name (append names '(unknown) (mapcar #'car ende-tools--registry)))
               (should-not (ende-tools-phase-allows-p name ende-tools--request-phase)))
             (should-not (plist-get (ende-tool-call 'about_thinking '(:title "No" :status "No")) :ok))
             (funcall (plist-get callbacks :on-done) '(:content "Useful summary" :finish-reason "stop")))))
@@ -148,7 +153,8 @@
     (should (eq (ende-job-profile job) profile))
     (should (eq (ende-job-request-phase job) 'work))
     (should (eq (plist-get sent-profile :request-phase) 'compact))
-    (should (equal (plist-put (copy-sequence sent-profile) :request-phase 'work) profile))
+    (should (equal profile original-profile))
+    (should (equal (plist-put (copy-sequence sent-profile) :request-phase 'work) original-profile))
     (should (equal (ende-content-role (car (last request 2))) "user"))
     (should (equal (car (last request))
                    (ende-content-capabilities

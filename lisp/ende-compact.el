@@ -257,7 +257,7 @@ Inspect normalized fields and retained provider items, not just visible text."
 (defun ende-compact-summarize (job messages on-done on-error &optional instructions)
   "Summarize JOB's complete native MESSAGES in one request.
 Append INSTRUCTIONS (default `ende-chat-compact-instruction') and a capability
-snapshot denying all tools.  Preserve work schemas except fence-gated history.
+snapshot denying all tools.  Keep JOB's tool schemas in order for continuity.
 Only status events reach JOB.  Call ON-DONE with the summary and its private
 metadata, or ON-ERROR with the failure.  Never finish JOB or edit its history."
   (let* ((generation (or (ende-job-execution-generation job) 0))
@@ -285,15 +285,6 @@ metadata, or ON-ERROR with the failure.  Never finish JOB or edit its history."
         (let ((request (append messages (ende-compact--controls instructions)))
               (profile (plist-put (ende-provider-config-copy (ende-job-profile job)) :request-phase 'compact))
               (llm-function ende-llm-function))
-          (setf (plist-get profile :tool-definitions)
-                (cl-remove-if (lambda (definition)
-                                (when-let* ((name (and (consp definition) (alist-get :name (alist-get :function definition)))))
-                                  (let ((tool (intern-soft name)))
-                                    (or (memq tool ende-tools-history-names)
-                                        ;; Both alias formats include dynamically discovered tools.
-                                        (string-prefix-p "mcp__" name)
-                                        (string-prefix-p "mcpx_" name)))))
-                              (plist-get profile :tool-definitions)))
           (ende--validate-messages request)
           (ende--handle-llm-event job '(:type :status :status "Summarizing context") generation)
           (when (ende-job-execution-current-p job generation)
