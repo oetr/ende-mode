@@ -184,7 +184,7 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
                :read (lambda (_field i n) (funcall reader i n)))))
       ('tool-result
        (let* ((call (plist-get data :call)) (name (plist-get call :name)) (args (plist-get call :arguments))
-              (id (plist-get call :execution-id)) (image (plist-get data :image)) (status (ende-transcript-entry-status entry))
+              (id (plist-get call :execution-id)) (media (plist-get data :media)) (status (ende-transcript-entry-status entry))
               (note (plist-get data :observation)))
          (when (and (stringp id) (stringp name) (stringp args) (memq status '(succeeded failed returned))
                     (not (equal name "about_thinking")))
@@ -193,7 +193,7 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
                    :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)
                                          :subject (when (consp note) (ende-observation-detail note status)))
                                    (cond ((ende-tools-history-name-p name) (list :outcome (plist-get data :outcome)))
-                                         (image image)
+                                         (media media)
                                          (t (list :result_chars size))))
                    :read (lambda (field i n) (if (equal field "arguments") (substring args i (+ i n)) (funcall reader i n)))))))))))
 

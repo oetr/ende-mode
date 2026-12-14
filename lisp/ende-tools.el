@@ -533,7 +533,7 @@ ALLOW-PENDING permits one extra offset for a hit awaiting another field."
 
 (defun ende-tools-call-async (call configuration callback)
   "Execute normalized CALL under CONFIGURATION.
-Pass captured image parts or a JSON result string to CALLBACK."
+Pass captured media or a JSON result string to CALLBACK."
   (let ((id (ende-tools-call-value call :id))
         (name (ende-tools-call-value call :name))
         (arguments (ende-tools-call-value call :arguments)))
@@ -568,7 +568,7 @@ Pass captured image parts or a JSON result string to CALLBACK."
            (deliver (result)
              (record (if (plist-get result :ok) 'tool-done 'tool-failed))
              (let* ((value (plist-get result :result))
-                    (content (if (and (plist-get result :ok) (ende-content-image-result-p value)) value
+                    (content (if (and (plist-get result :ok) (ende-content-tool-media value)) value
                                (ende-tools--json-encode-tool-result result limit))))
                (when (and observe (stringp content)) (funcall observe result))
                (ende-recorder-finish-tool execution content (plist-get result :error))

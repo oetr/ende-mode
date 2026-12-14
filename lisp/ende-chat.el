@@ -3269,7 +3269,7 @@ Press r on a tool call or result to see its contents."
 
 ;;;###autoload
 (defun ende-chat-inspect-tool-at-point ()
-  "Inspect the tool result or request at point without displaying image bytes."
+  "Inspect the tool result or request at point without displaying media bytes."
   (interactive)
   (let* ((document (ende-chat--build-document))
          (headline (ende-chat--headline-at-point document))

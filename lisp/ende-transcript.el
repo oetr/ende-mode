@@ -416,13 +416,13 @@ Return the prepared call used for execution and result attribution."
                  :test #'eq)))))
 
 (defun ende-transcript-result-status (content)
-  "Classify CONTENT by its outer JSON boolean `ok', or its image type."
-  (if (ende-content-image-result-p content) 'succeeded
+  "Classify CONTENT by its outer JSON boolean `ok' or captured media."
+  (if (ende-content-tool-media content) 'succeeded
     (pcase (ignore-errors (ende-protocol-json-get "ok" (ende-protocol-json-read-string content)))
       ('t 'succeeded) (:false 'failed) (_ 'returned))))
 
 (defun ende-transcript-tool-result (transcript call content &optional time status)
-  "Record tool CONTENT for CALL, displaying a descriptor for an image result.
+  "Record tool CONTENT for CALL, displaying a descriptor for a media result.
 TIME and STATUS may reuse the durable record's completion metadata."
   (let* ((response (cl-find-if
                     (lambda (entry)
@@ -433,9 +433,7 @@ TIME and STATUS may reuse the durable record's completion metadata."
          (entry (ende-transcript-new-entry
                  transcript 'tool-result (ende-content-readable content)
                  (list :call call :text-result (stringp content) :completed-at (or time (ende-transcript-utc-now))
-                       :image (when (ende-content-image-result-p content)
-                                (let ((part (car content)))
-                                  (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
+                       :media (ende-content-tool-media-header content)
                        :observation (plist-get call-data :observation) :outcome (plist-get call-data :outcome)
                        :duration-ms (plist-get call-data :duration-ms))
                  (or status (ende-transcript-result-status content)))))

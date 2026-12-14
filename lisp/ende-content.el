@@ -41,10 +41,17 @@
   "Return MESSAGE's string or ordered content parts."
   (if (stringp (car-safe message)) (cdr message) (plist-get message :content)))
 
-(defun ende-content-image-result-p (content)
-  "Whether CONTENT is a tool result carrying one captured image, not a path."
-  (and (consp content) (null (cdr content)) (consp (car content))
-       (eq (plist-get (car content) :type) :image) (stringp (plist-get (car content) :data))))
+(defun ende-content-tool-media (content)
+  "Return the single captured media part in tool CONTENT, never a file reference."
+  (let ((part (car-safe content)))
+    (and (consp part) (null (cdr content))
+         (memq (plist-get part :type) '(:image :audio))
+         (stringp (plist-get part :data)) part)))
+
+(defun ende-content-tool-media-header (content)
+  "Return the payload-free history fields for captured media in CONTENT."
+  (when-let* ((part (ende-content-tool-media content)))
+    (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data)))))
 
 (defun ende-content-capabilities (text)
   "Return a host-typed capability snapshot containing TEXT."

@@ -347,26 +347,28 @@ For requests, return the evidence ID allocated at registration."
       (error "Provider tool call item disagrees with its normalized call"))))
 
 (defun ende-tool-store--pack-result (content)
-  "Return exact text or a self-contained JSON image record for CONTENT."
-  (cond
-   ((stringp content) content)
-   ((ende-content-image-result-p content)
-    (let* ((part (car content)) (name (plist-get part :name))
-           (media (plist-get part :media-type)) (data (plist-get part :data)))
-      (ende-artifact-raster-part name media data)
-      `((type . "image") (name . ,name) (media_type . ,media) (data . ,(base64-encode-string data t)))))
-   (t (error "Malformed tool result content"))))
+  "Return exact text or a self-contained JSON media record for CONTENT."
+  (if (stringp content) content
+    (let* ((part (or (ende-content-tool-media content) (error "Malformed tool result content")))
+           (name (plist-get part :name)) (media (plist-get part :media-type)) (data (plist-get part :data))
+           (type (pcase (plist-get part :type)
+                   (:image (ende-artifact-raster-part name media data) "image")
+                   (:audio (ende-artifact-audio-part name media data) "audio"))))
+      `((type . ,type) (name . ,name) (media_type . ,media) (data . ,(base64-encode-string data t))))))
 
 (defun ende-tool-store--unpack-result (content)
   "Restore tool result CONTENT without resolving any file references."
   (if (stringp content) content
-    (unless (and (hash-table-p content) (equal (gethash "type" content) "image"))
-      (error "Malformed stored tool result"))
-    (let ((data (gethash "data" content)))
-      (unless (and (stringp data) (<= (length data) (* 4 (ceiling ende-artifact-snapshot-byte-limit 3))))
-        (error "Missing or oversized stored image data"))
-      (list (ende-artifact-raster-part (gethash "name" content) (gethash "media_type" content)
-                                       (base64-decode-string data))))))
+    (pcase-let* ((`(,limit . ,constructor)
+                  (pcase (and (hash-table-p content) (gethash "type" content))
+                    ("image" (cons ende-artifact-snapshot-byte-limit #'ende-artifact-raster-part))
+                    ("audio" (cons ende-audio-input-byte-limit #'ende-artifact-audio-part))
+                    (_ (error "Malformed stored tool result"))))
+                 (data (gethash "data" content)))
+      (unless (and (stringp data) (<= (length data) (* 4 (ceiling limit 3))))
+        (error "Missing or oversized stored media data"))
+      (list (funcall constructor (gethash "name" content) (gethash "media_type" content)
+                     (base64-decode-string data))))))
 
 (defun ende-tool-store--decode-payload (payload execution-id kind)
   "Decode and validate PAYLOAD for EXECUTION-ID and KIND."
@@ -477,8 +479,7 @@ For history calls, index only the body-free OUTCOME, not replay samples."
                        ((stringp content)
                         (list :result_chars (length content)
                               :samples (ende-tool-store-samples (length content) (lambda (i n) (substring content i (+ i n))))))
-                       (t (let ((part (car content)))
-                            (list :media_type (plist-get part :media-type) :bytes (length (plist-get part :data))))))
+                       (t (ende-content-tool-media-header content)))
                  (when evidence (list :evidence (ende-tool-store--store-evidence db execution-id evidence)))))))))
 
 (defun ende-tool-store--text-window (db id kind path start count &optional owner tool capture)
@@ -506,7 +507,7 @@ last zero of a literal backslash-u0000.  No complete field leaves SQLite."
 
 (defun ende-tool-store-history-window (id field start count &optional filename)
   "Read COUNT characters at START in ID's text FIELD in FILENAME.
-The caller must select ID first.  Never unpack native items or image data."
+The caller must select ID first.  Never unpack native items or media data."
   (pcase-let ((`(,kind ,path) (pcase-exhaustive field
                                 ("arguments" '("request" "$.arguments")) ("result" '("result" "$.content")))))
     (ende-tool-store--call-with-database
