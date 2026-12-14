@@ -161,28 +161,48 @@ for line in sys.stdin:
   `(mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server "--cwd")
                ,@(when cwd `((cwd ,cwd)))))
 
+(defun ende-mcp-test--job-cwd (policy)
+  "Start a job under POLICY and return its server's observed working directory."
+  (let* ((job (ende--make-job :type 'agent :state 'running :access-policy policy :request-phase 'work))
+         (ende--active-jobs (list job)) ready)
+    (unwind-protect
+        (progn
+          (ende-agent--with-work-tools job policy (lambda () (setq ready t)))
+          (ende-test--wait-for (lambda () ready))
+          (let ((clients (gethash job ende-agent--mcp-clients)))
+            (ende-tool-description (cdar (ende-mcp-tools clients policy)))))
+      (ende-job-emit-event job '(:type :settled)))))
+
+(ert-deftest ende-test/mcp-stdio-cwd-follows-each-project-root ()
+  (skip-unless (executable-find "python3"))
+  (ende-test--with-project (project)
+    (ende-test--with-project (other)
+      (ende-mcp-test--with-catalog (list (ende-mcp-test--cwd-server "."))
+        (let ((env (ende-mcp-test--environment
+                    `((tools (mcp docs "lookup")) (root ,project)
+                      (agent-config worker (root ,other) (tools (mcp docs "lookup")))))))
+          (should (file-equal-p project (ende-mcp-test--job-cwd (plist-get env :access-policy))))
+          (should (file-equal-p other (ende-mcp-test--job-cwd (alist-get 'worker (plist-get env :registry))))))))))
+
 (ert-deftest ende-test/mcp-stdio-launches-in-the-selected-local-directory ()
   (skip-unless (executable-find "python3"))
   (ende-test--with-project (home)
     (let ((process-environment (copy-sequence process-environment))
-          (music (expand-file-name "Music" home)))
+          (music (expand-file-name "Music" home))
+          (literal (expand-file-name "src/$HOME" home)))
       (setenv "HOME" home)
       (make-directory music)
+      (make-directory literal t)
       (pcase-dolist (`(,cwd ,root ,expected) `((nil ,home ,temporary-file-directory)
                                                (,music nil ,music)
                                                ("~/Music" nil ,music)
+                                               ("src/$HOME" ,home ,literal)
                                                (".." ,music ,home)))
         (ende-mcp-test--with-catalog (list (ende-mcp-test--cwd-server cwd)
                                            '(mcp-server unused (stdio "/bin/server") (cwd "missing")))
-          (let* ((env (ende-mcp-test--environment '((tools (mcp docs "lookup")))))
-                 (policy (plist-get env :access-policy))
-                 (clients (ende-mcp-clients (plist-get policy :mcp-tools) root)) ready)
-            (unwind-protect
-                (progn
-                  (ende-mcp-prepare clients (lambda (error) (setq ready (or error t))))
-                  (should (eq t (ende-test--wait-for (lambda () ready))))
-                  (should (file-equal-p expected (ende-tool-description (cdar (ende-mcp-tools clients policy))))))
-              (mapc #'ende-mcp-close clients))))))))
+          (let ((env (ende-mcp-test--environment
+                      `((tools (mcp docs "lookup")) ,@(when root `((root ,root)))))))
+            (should (file-equal-p expected (ende-mcp-test--job-cwd (plist-get env :access-policy))))))))))
 
 (ert-deftest ende-test/mcp-wildcard-discovers-pages-and-calls-by-name ()
   (skip-unless (executable-find "python3"))

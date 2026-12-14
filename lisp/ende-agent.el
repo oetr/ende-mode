@@ -738,7 +738,8 @@ scheduler when asynchronous children have settled."
   (let ((grants (plist-get configuration :mcp-tools)))
     (if (not (and grants (eq (ende-job-request-phase job) 'work))) (funcall continue)
       (let ((clients (or (gethash job ende-agent--mcp-clients)
-                         (puthash job (ende-mcp-clients grants) ende-agent--mcp-clients)))
+                         (puthash job (ende-mcp-clients grants (plist-get configuration :root))
+                                  ende-agent--mcp-clients)))
             (generation (or (ende-job-execution-generation job) 0)))
         (ende-mcp-prepare
          clients (lambda (failure)
