@@ -95,6 +95,14 @@
              (should (>= (plist-get sample :timer-lateness) 0))
              (should (>= (plist-get sample :elapsed) 0)))))))))
 
+(ert-deftest ende-chat-benchmark-projection-skips-unrelated-roots ()
+  (dolist (rounds '(0 3))
+    (let ((alone (ende-chat-benchmark--projection-sample 0 rounds))
+          (shared (ende-chat-benchmark--projection-sample 7 rounds)))
+      (should (>= (plist-get alone :headings) 2))
+      (dolist (key '(:headings :property-reads))
+        (should (= (plist-get alone key) (plist-get shared key)))))))
+
 (ert-deftest ende-chat-benchmark-stream-uses-the-requested-view ()
   (let ((editor (window-buffer)) (windows (window-list)))
     (dolist (work '(hidden visible))

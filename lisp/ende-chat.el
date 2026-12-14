@@ -323,10 +323,13 @@ assistant role of its enclosing section."
     (goto-char (org-element-property :begin headline))
     (org-entry-get nil property nil)))
 
+(defconst ende-chat--roles '("user" "assistant"))
+(defconst ende-chat--visibilities '("normal" "hidden" "reasoning" "reasoning_summary"))
+
 (defun ende-chat--normalize-role (value headline)
   "Return normalized role VALUE, or signal for an invalid property."
   (let ((role (and value (downcase (string-trim value)))))
-    (unless (or (null role) (member role '("user" "assistant")))
+    (unless (or (null role) (member role ende-chat--roles))
       (error "Invalid %s on headline: %s"
              ende-chat-role-property
              (org-element-property :raw-value headline)))
@@ -335,9 +338,7 @@ assistant role of its enclosing section."
 (defun ende-chat--normalize-visibility (value headline)
   "Return normalized visibility VALUE, or signal for an invalid property."
   (let ((visibility (and value (downcase (string-trim value)))))
-    (unless (or (null visibility)
-                (member visibility
-                        '("normal" "hidden" "reasoning" "reasoning_summary")))
+    (unless (or (null visibility) (member visibility ende-chat--visibilities))
       (error "Invalid %s on headline: %s"
              ende-chat-visibility-property
              (org-element-property :raw-value headline)))
@@ -1966,8 +1967,7 @@ Only insert archived Work; never restore a deleted fence or the original reply."
               (goto-char (car edit)) (insert (cdr edit)))
             (dolist (pos removals) (goto-char pos) (org-entry-delete nil ende-chat-archive-property))
             (goto-char marker)
-            (let ((projected (ende-chat--build-document)))
-              (funcall function projected (ende-chat--headline-at-point projected)))))))))
+            (apply function (ende-chat--projection-target source document owners at))))))))
 
 (defun ende-chat--context-source (document fence property value &optional following)
   "Resolve one in-scope PROPERTY VALUE preceding FENCE.
@@ -2166,9 +2166,23 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
           "\\(\\+\\)?:[ \t]*\\(.*?\\)[ \t]*$")
   "Literal Org properties used in cross-document chat identity checks.")
 
-(defun ende-chat--external-identities-p (document)
+(defconst ende-chat--external-metadata-regexp
+  (concat "^[ \t]*:" (regexp-opt (list ende-chat-role-property ende-chat-visibility-property) t)
+          "\\(\\+\\)?:[ \t]*\\(.*?\\)[ \t]*$"))
+
+(defun ende-chat--uncertain-metadata-p (end)
+  "Check for possibly invalid role or visibility properties before END.
+Only a full Org parse can distinguish real properties from quoted examples."
+  (cl-loop while (re-search-forward ende-chat--external-metadata-regexp end t)
+           thereis (or (match-beginning 2)
+                       (not (member (downcase (match-string-no-properties 3))
+                                    (if (equal (upcase (match-string-no-properties 1)) ende-chat-role-property)
+                                        ende-chat--roles ende-chat--visibilities))))))
+
+(defun ende-chat--external-identities-p (document &optional validate)
   "Check whether identities in DOCUMENT's root may also occur outside it.
 A textual match or additive identity property requires full Org resolution.
+With VALIDATE also preserve document-wide role and visibility checks.
 Quoted examples can produce a conservative match."
   (let* ((root (car (ende-chat--document-headlines document)))
          (begin (org-element-begin root))
@@ -2184,9 +2198,36 @@ Quoted examples can produce a conservative match."
         (cl-some
          (lambda (region)
            (goto-char (car region))
-           (cl-loop while (re-search-forward ende-chat--external-identity-regexp (cdr region) t)
-                    thereis (or (match-beginning 1) (gethash (match-string-no-properties 2) ids))))
+           (or (and validate (save-excursion (ende-chat--uncertain-metadata-p (cdr region))))
+               (cl-loop while (re-search-forward ende-chat--external-identity-regexp (cdr region) t)
+                        thereis (or (match-beginning 1) (gethash (match-string-no-properties 2) ids)))))
          (list (cons (point-min) begin) (cons end (point-max))))))))
+
+(defun ende-chat--projection-target (source document owners at)
+  "Resolve DOCUMENT's AT and expanded OWNERS from SOURCE at the projected point.
+Return (DOCUMENT HEADLINE).  Unlike a snapshot, the target can be a question
+or fence.  Check for collisions after insertion, including archived Work IDs."
+  (or (condition-case nil
+          (when (and (org-at-heading-p) (not (with-current-buffer source (buffer-narrowed-p))))
+            (let* ((root (ende-chat--root document at))
+                   (scoped (ende-chat--conversation-document))
+                   (target (ende-chat--headline-at-point scoped))
+                   (projected (ende-chat--root scoped target)))
+              (when (and (eq projected (car (ende-chat--document-headlines scoped)))
+                         (= (org-element-begin root) (org-element-begin projected))
+                         (= (- (point-max) (org-element-end projected))
+                            (with-current-buffer source (- (point-max) (org-element-end root))))
+                         (cl-every (lambda (owner) (eq root (ende-chat--root document owner))) owners)
+                         (= (point) (org-element-begin target))
+                         (equal (org-element-property :raw-value at) (org-element-property :raw-value target))
+                         (cl-every (lambda (key) (equal (ende-chat--property document at key)
+                                                       (ende-chat--property scoped target key)))
+                                   '(:id :request-id :reply-to :state))
+                         (not (ende-chat--external-identities-p scoped t)))
+                (list scoped target))))
+        (user-error nil))
+      (let ((full (ende-chat--build-document)))
+        (list full (ende-chat--headline-at-point full)))))
 
 (defvar ende-chat--snapshot-documents nil
   "Parsed documents reused during one synchronous compaction commit.")
