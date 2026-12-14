@@ -3117,15 +3117,19 @@ defaults to the inline character limit for each stream."
          (kill-group)
          (finish nil (error-message-string caught)))))))
 
-(defun ende-tools--host-command-cwd (cwd root)
-  "Resolve host command CWD relative to ROOT and require a local directory."
+(defun ende-tools-validate-host-cwd (cwd)
+  "Validate and return literal host CWD without resolving a relative path."
   (unless (and (stringp cwd) (not (string-empty-p cwd)))
     (error "cwd must be a non-empty string"))
   (when (string-match-p (string 0) cwd)
     (error "cwd must not contain NUL characters"))
   (when (file-remote-p cwd)
     (error "remote/TRAMP working directories are not supported"))
-  (let ((directory (expand-file-name cwd root)))
+  cwd)
+
+(defun ende-tools-resolve-host-cwd (cwd root)
+  "Resolve host CWD relative to ROOT and require an existing local directory."
+  (let ((directory (expand-file-name (ende-tools-validate-host-cwd cwd) root)))
     (when (file-remote-p directory)
       (error "remote/TRAMP working directories are not supported"))
     (unless (file-directory-p directory)
@@ -3164,7 +3168,7 @@ defaults to the inline character limit for each stream."
         (error "host command is not allowed by restrict-host-commands"))
       (when (cl-some (lambda (part) (string-match-p (string 0) part)) argv)
         (error "command must not contain NUL characters"))
-      (let ((directory (ende-tools--host-command-cwd cwd root))
+      (let ((directory (ende-tools-resolve-host-cwd cwd root))
             (dest (ende-tools--capture-destination arguments)))
         (apply #'ende-tools--run-host-command-process argv directory timeout
                (ende-tools--command-callback dest callback) ende-tools--register-cancellation-function

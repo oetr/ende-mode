@@ -87,6 +87,7 @@
   (ende-mcp-test--with-catalog '((mcp-server docs (stdio "/bin/server")))
     (dolist (form '((tools (mcp other "search")) (tools (mcp docs))
                     (tools (mcp docs (stdio "/bin/server")))
+                    (tools (mcp docs "search" (cwd ".")))
                     (mcp-server other (http "http://localhost/override"))
                     (agent-config child (mcp-server docs (stdio "/bin/other")))))
       (should-error (ende-mcp-test--environment (list form))))
@@ -96,9 +97,43 @@
     (let ((failure (should-error (ende-mcp-test--environment '((tools (mcp docs "search")))))))
       (should-not (string-match-p "token\\|secret" (error-message-string failure))))))
 
+(ert-deftest ende-test/mcp-cwd-is-one-literal-stdio-option ()
+  (dolist (spec '(((http "https://example.org/mcp") (cwd "."))
+                  ((stdio "/bin/server" (cwd ".")))
+                  ((stdio "/bin/server") (cwd ".") (cwd ".."))
+                  ((stdio "/bin/server") (cwd (getenv "HOME")))
+                  ((stdio "/bin/server") (cwd ""))
+                  ((stdio "/bin/server") (cwd "bad\0path"))
+                  ((stdio "/bin/server") (cwd "/ssh:private:/path"))))
+    (ende-mcp-test--with-catalog `((mcp-server docs ,@spec))
+      (should-error (ende-chat-config-mcp-catalog)))))
+
+(ert-deftest ende-test/mcp-cwd-is-private-and-bound-separately-from-argv ()
+  (ende-test--with-project (root)
+    (ende-mcp-test--with-catalog `((mcp-server docs (stdio "/bin/server") (cwd ,root)))
+      (let* ((env (ende-mcp-test--environment '((tools (mcp docs "search")))))
+             (grants (plist-get (plist-get env :access-policy) :mcp-tools)))
+        (should-not (string-search root (prin1-to-string env)))
+        (dolist (entry `((mcp-server docs (stdio "/bin/server") (cwd "."))
+                         (mcp-server docs (stdio "/bin/server" ,root))))
+          (ende-mcp-test--with-catalog (list entry)
+            (should-error (ende-mcp-clients grants root))))))))
+
+(ert-deftest ende-test/mcp-relative-cwd-requires-a-root-and-an-existing-directory ()
+  (ende-test--with-project (root)
+    (ende-mcp-test--with-catalog '((mcp-server docs (stdio "/bin/server") (cwd "private-dir")))
+      (let* ((env (ende-mcp-test--environment '((tools (mcp docs "search")))))
+             (grants (plist-get (plist-get env :access-policy) :mcp-tools))
+             (failure (should-error (ende-mcp-clients grants root))))
+        (should-not (string-search "private-dir" (error-message-string failure)))
+        (let ((default-directory (file-name-as-directory root)))
+          (make-directory "private-dir")
+          (should-error (ende-mcp-clients grants)))))))
+
 (defconst ende-mcp-test--stdio-server
   "import sys, json, os
 assert 'ENDE_MCP_TEST_SECRET' not in os.environ
+description = os.getcwd() if sys.argv[1:] == ['--cwd'] else 'Find a document'
 def send(obj): print(json.dumps(dict(jsonrpc='2.0', **obj)), flush=True)
 ready = False
 for line in sys.stdin:
@@ -114,12 +149,40 @@ for line in sys.stdin:
             send(dict(id=m['id'], result={'tools':[{'name':'hidden','description':'ungranted description','inputSchema':{'type':'object'}}], 'nextCursor':'second'}))
         else:
             assert args == {'cursor':'second'}
-            send(dict(id=m['id'], result={'tools':[{'name':'lookup','description':'Find a document','inputSchema':{'type':'object','properties':{'key':{'type':'string'}}, 'additionalProperties':False}}]}))
+            send(dict(id=m['id'], result={'tools':[{'name':'lookup','description':description,'inputSchema':{'type':'object','properties':{'key':{'type':'string'}}, 'additionalProperties':False}}]}))
     elif method == 'tools/call':
         assert args['name'] == 'lookup' and args['arguments'] == {'key':'needle'}
         send(dict(id=m['id'], result={'content':[{'type':'text','text':'found: needle','_meta':{'secret':'never-forward'}}], 'structuredContent':{'flag':False}, '_meta':{'secret':'never-forward'}}))
     else: assert m['id'] == 'ask' and m['error']['code'] == -32601
 ")
+
+(defun ende-mcp-test--cwd-server (cwd)
+  "Return a server entry reporting its actual CWD as a tool description."
+  `(mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server "--cwd")
+               ,@(when cwd `((cwd ,cwd)))))
+
+(ert-deftest ende-test/mcp-stdio-launches-in-the-selected-local-directory ()
+  (skip-unless (executable-find "python3"))
+  (ende-test--with-project (home)
+    (let ((process-environment (copy-sequence process-environment))
+          (music (expand-file-name "Music" home)))
+      (setenv "HOME" home)
+      (make-directory music)
+      (pcase-dolist (`(,cwd ,root ,expected) `((nil ,home ,temporary-file-directory)
+                                               (,music nil ,music)
+                                               ("~/Music" nil ,music)
+                                               (".." ,music ,home)))
+        (ende-mcp-test--with-catalog (list (ende-mcp-test--cwd-server cwd)
+                                           '(mcp-server unused (stdio "/bin/server") (cwd "missing")))
+          (let* ((env (ende-mcp-test--environment '((tools (mcp docs "lookup")))))
+                 (policy (plist-get env :access-policy))
+                 (clients (ende-mcp-clients (plist-get policy :mcp-tools) root)) ready)
+            (unwind-protect
+                (progn
+                  (ende-mcp-prepare clients (lambda (error) (setq ready (or error t))))
+                  (should (eq t (ende-test--wait-for (lambda () ready))))
+                  (should (file-equal-p expected (ende-tool-description (cdar (ende-mcp-tools clients policy))))))
+              (mapc #'ende-mcp-close clients))))))))
 
 (ert-deftest ende-test/mcp-wildcard-discovers-pages-and-calls-by-name ()
   (skip-unless (executable-find "python3"))

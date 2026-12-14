@@ -59,10 +59,14 @@
 
 (defcustom ende-mcp-catalog-file (expand-file-name "ende/mcp-servers.ende" user-emacs-directory)
   "User-owned local data file defining MCP servers, never an Org setting.
-Each form is (mcp-server NAME (stdio PROGRAM ARG...)) or (mcp-server NAME
-(http URL)).  Use an absolute local executable and literal arguments, or
-an HTTPS endpoint (HTTP is allowed on loopback).  Do not put credentials in
-arguments or URLs.  In a chat or role, (tools (mcp NAME \"TOOL\" ...)) grants
+Each form is (mcp-server NAME (stdio PROGRAM ARG...) (cwd PATH)) or
+(mcp-server NAME (http URL)).  Use an absolute local executable and literal
+arguments, or an HTTPS endpoint (HTTP is allowed on loopback).
+The optional stdio (cwd PATH) names an existing local directory.  Relative
+paths require an explicit project root; \".\" uses that root.  Absolute paths
+and ~/ paths need no root.  Omit cwd to run in `temporary-file-directory'.
+Do not put credentials in arguments or URLs.
+In a chat or role, (tools (mcp NAME \"TOOL\" ...)) grants
 only those tools; use \"*\" for all current and future tools on NAME.
 The same selectors work with clear-tools."
   :type 'file :risky t :group 'ende)
@@ -211,9 +215,21 @@ PARENT identifies the importing form, if any."
      (list 'http (ende-curl--validated-url (list :url url))))
     (_ (error "Invalid MCP transport"))))
 
+(defun ende-chat-config--mcp-entry (name spec options)
+  "Bind NAME to transport SPEC and literal OPTIONS without resolving paths."
+  (let* ((transport (ende-chat-config--mcp-transport spec))
+         (cwd (pcase options
+                ('nil nil)
+                ((and `((cwd ,path)) (guard (eq (car transport) 'stdio)))
+                 (ende-tools-validate-host-cwd path))
+                (_ (error "Invalid MCP server options"))))
+         (launch (vconcat (list (symbol-name (car transport))) (cdr transport)))
+         (binding (secure-hash 'sha256 (json-serialize (if cwd (vector launch cwd) launch)))))
+    (list name transport binding cwd)))
+
 (defun ende-chat-config-mcp-catalog ()
-  "Read trusted server definitions as (NAME TRANSPORT BINDING) entries.
-BINDING identifies the transport without copying launch data into a policy."
+  "Read trusted server definitions as (NAME TRANSPORT BINDING CWD) entries.
+BINDING identifies TRANSPORT and CWD without copying launch data into a policy."
   (let ((file (default-value 'ende-mcp-catalog-file)))
     (unless (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file)))
       (error "The MCP catalog must be an absolute local file"))
@@ -227,15 +243,11 @@ BINDING identifies the transport without copying launch data into a policy."
         (let ((ende-chat-config--import-bytes-left (* 256 1024)) entries)
           (dolist (source (ende-chat-config--read-config-file file))
             (pcase (ende-chat-config--form-value source)
-              (`(mcp-server ,name ,spec)
+              (`(mcp-server ,name ,spec . ,options)
                (unless (and name (not (eq name t)) (ende-chat-config--name name "MCP server")
                             (not (assq name entries)))
                  (error "Invalid MCP server name"))
-               (let ((transport (ende-chat-config--mcp-transport spec)))
-                 (push (list name transport
-                             (secure-hash 'sha256 (json-serialize
-                                                   (vconcat (list (symbol-name (car transport))) (cdr transport)))))
-                       entries)))
+               (push (ende-chat-config--mcp-entry name spec options) entries))
               (_ (error "Not an MCP server definition"))))
           (nreverse entries))
       (error (error "Invalid MCP catalog; check its server definitions")))))

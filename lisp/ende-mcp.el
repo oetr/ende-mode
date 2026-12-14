@@ -26,12 +26,22 @@
 (defconst ende-mcp--max-pages 32)
 
 (cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
-  name transport grants version ready tools closed
+  name transport cwd grants version ready tools closed
   (sequence 0) pending timer callback (received 0)
   process stderr input http-session http-requests)
 
-(defun ende-mcp-clients (grants)
-  "Create independent, unstarted clients for exactly the frozen GRANTS."
+(defun ende-mcp--resolve-cwd (cwd root)
+  "Resolve an optional stdio CWD against job ROOT without disclosing paths."
+  (when cwd
+    (unless (or (file-name-absolute-p cwd)
+                (and root (file-name-absolute-p root) (not (file-remote-p root))))
+      (error "Relative MCP cwd requires an explicit local project root"))
+    (condition-case nil
+        (ende-tools-resolve-host-cwd cwd root)
+      (error (error "MCP cwd must be an existing local directory")))))
+
+(defun ende-mcp-clients (grants &optional root)
+  "Create unstarted clients for frozen GRANTS under explicit project ROOT."
   (let ((catalog (ende-chat-config-mcp-catalog)) clients)
     (dolist (grant grants)
       (pcase-let* ((`(,_ ,server ,_ ,binding . ,_) grant)
@@ -40,7 +50,8 @@
           (error "MCP catalog binding for %s changed; resolve policy again" server))
         (let ((client (or (alist-get server clients)
                           (setf (alist-get server clients)
-                                (ende-mcp--client :name server :transport (cadr entry))))))
+                                (ende-mcp--client :name server :transport (cadr entry)
+                                                  :cwd (ende-mcp--resolve-cwd (nth 3 entry) root))))))
           (push grant (ende-mcp-client-grants client)))))
     (mapcar #'cdr (nreverse clients))))
 
@@ -127,7 +138,7 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
 
 (defun ende-mcp--stdio-open (client)
   "Start CLIENT's local server directly, without a shell or chat environment."
-  (let ((default-directory (ende-curl-local-directory))
+  (let ((default-directory (or (ende-mcp-client-cwd client) (ende-curl-local-directory)))
         (process-environment
          (cl-remove-if-not (lambda (entry) (member (substring entry 0 (string-search "=" entry))
                                                   '("HOME" "PATH" "USER" "LOGNAME" "LANG" "TMPDIR" "TMP" "TEMP"
