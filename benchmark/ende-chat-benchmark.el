@@ -71,25 +71,29 @@
      (format "A response with *strong text* and \"quoted\" prose. Turn %d.\n" index)
      ":NOTES:\nA drawer that is not Ende metadata.\n:END:\n")))
 
+(defun ende-chat-benchmark--tool-round (job index)
+  "Record one tool round numbered INDEX in JOB and start the next response."
+  (let ((call (ende-chat--prepare-tool-call
+                (list :id (format "benchmark-call-%d" index)
+                      :name "read_file"
+                      :arguments (format "{\"path\":\"src/%d.el\"}" index))))
+        (work '(:content "Inspecting a source file.")))
+    (ende-chat--record-response job work (list call) (list :normalized work))
+    (ende-chat--record-tool-result job call "Source contents for the benchmark.")
+    (ende-transcript-begin-response (ende-job-transcript job))))
+
 (defun ende-chat-benchmark--tool-section (index)
   "Return one generated tool-protocol sequence numbered INDEX."
   (let* ((question-id (format "benchmark-tool-question-%d" index))
          (request-id (format "benchmark-tool-request-%d" index))
-         (call (ende-chat--prepare-tool-call
-                (list :id (format "benchmark-call-%d" index)
-                      :name "read_file"
-                      :arguments (format "{\"path\":\"src/%d.el\"}" index))))
          (job (ende--make-job
                :type 'chat :profile ende-chat-benchmark--profile
                :instruction (list :response-level 2 :question-id question-id
                                   :request-id request-id
                                   :tool-store-file (ende-tool-store--filename))))
-         (work '(:content "Inspecting a source file."))
          (reply '(:content "The source check is complete.")))
     (cl-letf (((symbol-function 'ende-chat--checkpoint-transcript) #'ignore))
-      (ende-chat--record-response job work (list call) (list :normalized work))
-      (ende-chat--record-tool-result job call "Source contents for the benchmark.")
-      (ende-transcript-begin-response (ende-job-transcript job))
+      (ende-chat-benchmark--tool-round job index)
       (ende-chat--record-response job reply nil (list :normalized reply) t))
     (replace-regexp-in-string
      ":ENDE_CHAT_STATE: pending\n" "" (ende-chat--render-transcript job))))
@@ -380,10 +384,9 @@ inside synchronous callbacks does not count toward the limit."
           (setq previous next remaining ende-chat-benchmark--idle-wait-limit))))
     result))
 
-(defun ende-chat-benchmark--startup-timings (function)
-  "Time FUNCTION and the operations it invokes, including nested calls.
-Report total seconds per operation and the worst lateness of a 10 ms timer.
-Keep the probe armed through the first work dispatch."
+(defun ende-chat-benchmark--timings (operations function)
+  "Time OPERATIONS invoked by FUNCTION, including nested calls.
+Report total seconds per operation and the worst lateness of a 10 ms timer."
   (let ((interval 0.01) (maximum 0.0) deadline timer sampled advice timings)
     (cl-labels ((arm ()
                   (setq deadline (+ (float-time) interval)
@@ -393,13 +396,7 @@ Keep the probe armed through the first work dispatch."
                   (arm)))
       (unwind-protect
           (progn
-            (dolist (entry '((submit . ende-ask)
-                             (title . ende-chat--set-question-generated-title)
-                             (refresh . ende-chat--refresh-work-context)
-                             (gate . ende-compact-before-send)
-                             (snapshot . ende-chat-compaction-context)
-                             (projection . ende-chat--context-projection)
-                             (record . ende-recorder--begin)))
+            (dolist (entry operations)
               (let* ((total (list (car entry) 0 0.0))
                      (wrapper (lambda (original &rest args)
                                 (let ((start (float-time)))
@@ -413,7 +410,7 @@ Keep the probe armed through the first work dispatch."
             (let ((result (funcall function)))
               (setq sampled nil)
               (unless (ende-chat-benchmark--wait (lambda () sampled))
-                (error "First work request dispatched but the benchmark latency timer did not run"))
+                (error "Benchmark latency timer did not run"))
               (append result (list :timer-lateness maximum :timings (nreverse timings)))))
         (when timer (cancel-timer timer))
         (dolist (entry advice) (advice-remove (car entry) (cdr entry)))))))
@@ -432,7 +429,14 @@ Keep the probe armed through the first work dispatch."
             (fixture (ende-chat-benchmark--startup-fixture size scenario variant profile))
             started gc-count-before gc-time-before job phases elapsed)
        (garbage-collect)
-       (ende-chat-benchmark--startup-timings
+       (ende-chat-benchmark--timings
+        '((submit . ende-ask)
+          (title . ende-chat--set-question-generated-title)
+          (refresh . ende-chat--refresh-work-context)
+          (gate . ende-compact-before-send)
+          (snapshot . ende-chat-compaction-context)
+          (projection . ende-chat--context-projection)
+          (record . ende-recorder--begin))
         (lambda ()
           (let ((ende-llm-function
                  (lambda (messages callbacks options)
@@ -566,6 +570,81 @@ lateness in seconds.  Fixture construction and explicit GC precede timing."
                              size scenario variant summary)))))))
     (list :emacs-version emacs-version :org-version (org-version)
           :cases (nreverse cases))))
+
+(defun ende-chat-benchmark--archive-fixture (rounds)
+  "Insert a pending turn with ROUNDS archived tool exchanges and two fences."
+  (let ((job (ende--make-job
+              :id 1 :type 'chat :state 'running :profile ende-chat-benchmark--profile
+              :instruction (list :response-level 2 :question-id "task" :request-id "request"
+                                 :reply-only t :tool-store-file (ende-tool-store--filename)))))
+    (cl-letf (((symbol-function 'ende-chat--checkpoint-transcript) #'ignore))
+      (dotimes (index rounds)
+        (ende-chat-benchmark--tool-round job index)
+        (when (memq (1+ index) (list (/ rounds 3) (/ (* 2 rounds) 3)))
+          (ende-transcript-append (ende-job-transcript job) 'context-fence "Summary." nil 'complete))))
+    (insert "** Task\n:PROPERTIES:\n:ENDE_CHAT_ID: task\n:END:\nInspect the files.\n"
+            (ende-chat--public-transcript job)
+            (ende-chat--work-text 2 "task" "request"))
+    job))
+
+(defun ende-chat-benchmark--projection-sample (size rounds)
+  "Measure one projection with SIZE unrelated roots and ROUNDS archived tools."
+  (ende-chat-benchmark--call-isolated
+   (lambda (_buffer)
+     (insert "* Conversation\n")
+     (let* ((job (if (zerop rounds) (progn (insert "** Current\n") nil)
+                   (ende-chat-benchmark--archive-fixture rounds)))
+            (groups (when job (ende-chat--archive-groups
+                               "request" "task" (plist-get (ende-job-instruction job) :archive-count))))
+            (position (save-excursion (org-back-to-heading t) (point))))
+       (dotimes (index size) (insert (format "* Unrelated %d\n" index)))
+       (goto-char position)
+       (let* ((doc (ende-chat--conversation-document)) (at (ende-chat--headline-at-point doc))
+              (build (symbol-function 'ende-chat--build-document-from-tree))
+              (properties (symbol-function 'org-entry-properties))
+              (reads 0) (headings 0))
+         (garbage-collect)
+         (ende-chat-benchmark--timings
+          '((projection . ende-chat--expanded-projection))
+          (lambda ()
+            (let ((started (float-time)) (count gcs-done) (gc gc-elapsed))
+              (cl-letf (((symbol-function 'ende-chat--build-document-from-tree)
+                         (lambda (tree)
+                           (let ((parsed (funcall build tree)))
+                             (cl-incf headings (length (ende-chat--document-headlines parsed)))
+                             parsed)))
+                        ((symbol-function 'org-entry-properties)
+                         (lambda (&rest args)
+                           (when (eq (cadr args) 'standard) (cl-incf reads))
+                           (apply properties args))))
+                (ende-chat--expanded-projection
+                 doc nil at
+                 (lambda (_projected target)
+                   (unless (equal (org-element-property :raw-value target)
+                                  (org-element-property :raw-value at))
+                     (error "Projection changed destination")))
+                 groups))
+              (list :elapsed (- (float-time) started) :gc-count (- gcs-done count)
+                    :gc-seconds (- gc-elapsed gc) :headings headings :property-reads reads)))))))))
+
+(defun ende-chat-benchmark-projection-run (&optional sizes rounds samples)
+  "Benchmark private projections in a clean batch Emacs.
+SIZES defaults to (0 100 1000 5000) unrelated roots.  ROUNDS is zero for
+the two-heading control or at least three for an archived tool transcript.
+Report SAMPLES measurements (default five) after a warm-up, in seconds."
+  (let ((rounds (or rounds 0)) (samples (or samples 5)))
+    (unless (and noninteractive (not (or (ende-all-live-jobs) (process-list))))
+      (error "Use a clean batch Emacs for the projection benchmark"))
+    (unless (and (or (zerop rounds) (>= rounds 3)) (integerp rounds)
+                 (integerp samples) (> samples 0) (cl-every #'natnump sizes))
+      (error "Expected nonnegative sizes, zero or at least three rounds and positive samples"))
+    (cl-loop for size in (or sizes '(0 100 1000 5000)) collect
+             (progn
+               (ende-chat-benchmark--projection-sample size rounds)
+               (let* ((raw (cl-loop repeat samples collect (ende-chat-benchmark--projection-sample size rounds)))
+                      (summary (ende-chat-benchmark--timing-summary raw)))
+                 (princ (format "roots=%d rounds=%d %S samples=%S\n" size rounds summary raw))
+                 (list :size size :rounds rounds :summary summary :samples raw))))))
 
 (provide 'ende-chat-benchmark)
 
