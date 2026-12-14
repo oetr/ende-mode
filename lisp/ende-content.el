@@ -201,9 +201,28 @@ Return MESSAGES itself when no sources need resolution."
                                          (format "Image from the preceding assistant response (part %d):"
                                                  (cl-incf index))) part))))))
 
+(defun ende-content--lower-tool-media (messages portable-only)
+  "Move captured audio in MESSAGES to labelled inputs after each tool group.
+With PORTABLE-ONLY, do the same for images instead of native tool outputs."
+  (let (projected inputs)
+    (dolist (message messages)
+      (if (equal (ende-content-role message) "tool")
+          (when-let* ((part (ende-content-tool-media (ende-content-body message)))
+                      (label (pcase (plist-get part :type)
+                               (:audio "Audio") (:image (and portable-only "Image")))))
+            (push (list :role "user" :content
+                        (list (list :type :text :text
+                                    (format "%s returned by tool call %s:" label (plist-get message :tool-call-id)))
+                              part)) inputs)
+            (setq message (plist-put (copy-sequence message) :content
+                                     (format "%s returned in the labelled input following these tool results." label))))
+        (setq projected (nconc inputs projected) inputs nil))
+      (push message projected))
+    (nreverse (nconc inputs projected))))
+
 (defun ende-content-provider-messages (messages &optional portable-only)
-  "Place assistant images in explicitly identified, valid user input positions.
-Keep native protocol items intact unless PORTABLE-ONLY is non-nil.
+  "Place media in explicitly identified, valid input positions in MESSAGES.
+Keep native protocol items and tool images intact unless PORTABLE-ONLY is non-nil.
 Tool calls remain after their assistant content and before their results."
   (cl-mapcan
    (lambda (message)
@@ -237,7 +256,7 @@ Tool calls remain after their assistant content and before their results."
                          ((eq part carrier) (plist-put (copy-sequence message) :content (plist-get part :text)))
                          (t (cons "assistant" (plist-get part :text)))) result))
            (when calls (push (plist-put (copy-sequence message) :content "") result))
-           (nreverse result)))))) messages))
+           (nreverse result)))))) (ende-content--lower-tool-media messages portable-only)))
 
 (defun ende-content-check-image-input (profile)
   "Signal an error if PROFILE explicitly disables image input."
