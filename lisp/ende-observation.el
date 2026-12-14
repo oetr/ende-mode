@@ -98,7 +98,7 @@
       ("copy_from_sandbox" (string-join (delq nil (list (field "source") (field "destination"))) " → "))
       ("list_project_files" (when-let* ((glob (field "glob"))) (concat "glob=" glob)))
       ((or "read_evidence" "read_history") (string-join (delq nil (list (field "id") (field "stream") (field "field"))) "/"))
-      ((or "read_file" "file_info" "edit_file" "create_file" "delete_file" "view_image") (field "path")))))
+      ((or "read_file" "file_info" "edit_file" "create_file" "delete_file" "view_image" "listen_audio") (field "path")))))
 
 (defun ende-observation--read-window (target value)
   "Describe the actual returned source window in VALUE, falling back to TARGET."

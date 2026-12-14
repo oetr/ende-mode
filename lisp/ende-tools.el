@@ -1476,23 +1476,37 @@ line counting uses the bounded browsing decoder with the host's CODING."
     (error "read_file does not support a capture destination"))
   (ende-tools--read-source (ende-tools--resolve-disk-source arguments root) arguments))
 
-(defun ende-tools--capture-image (path identity)
-  "Capture authorized PATH in a worker only if it still has IDENTITY."
+(defun ende-tools--capture-media (path identity capture)
+  "Run CAPTURE on authorized PATH in a worker only if it still has IDENTITY."
   (ende-tools--with-disk-file
    (list :path path :expected-identity identity)
-   (lambda (checked attributes)
-     (when (> (file-attribute-size attributes) ende-artifact-snapshot-byte-limit)
-       (error "Image exceeds the size limit"))
-     (list (ende-artifact-capture-image checked)))))
+   (lambda (checked _attributes) (list (funcall capture checked)))))
+
+(defun ende-tools--inspect-media (arguments root callback capture limit bindings)
+  "Authorize ARGUMENTS under ROOT and return captured media to CALLBACK.
+Check LIMIT before starting the worker that runs CAPTURE with BINDINGS."
+  (unless ende-tools--access-config
+    (error "%s requires an explicit file resource grant" ende-tools--access-tool))
+  (let* ((source (ende-tools--resolve-disk-source arguments root))
+         (path (plist-get source :path)) (attributes (file-attributes path)))
+    (when (> (file-attribute-size attributes) limit)
+      (error "%s exceeds the size limit (%d bytes)" ende-tools--access-tool limit))
+    (ende-worker-run 'ende-tools #'ende-tools--capture-media
+                     (list path (ende-tools--file-identity attributes) capture)
+                     bindings callback ende-tools--register-cancellation-function)))
 
 (defun ende-tools--view-image (arguments root callback)
   "Return a captured image from authorized ARGUMENTS under ROOT to CALLBACK."
   (ende-content-check-image-input ende-tools--model-profile)
-  (unless ende-tools--access-config (error "view_image requires an explicit file resource grant"))
-  (let* ((source (ende-tools--resolve-disk-source arguments root)) (path (plist-get source :path)))
-    (ende-worker-run 'ende-tools #'ende-tools--capture-image
-                     (list path (ende-tools--file-identity (file-attributes path)))
-                     (list (cons 'exec-path exec-path)) callback ende-tools--register-cancellation-function)))
+  (ende-tools--inspect-media arguments root callback #'ende-artifact-capture-image
+                             ende-artifact-snapshot-byte-limit (list (cons 'exec-path exec-path))))
+
+(defun ende-tools--listen-audio (arguments root callback)
+  "Return captured audio from authorized ARGUMENTS under ROOT to CALLBACK."
+  (ende-content-check-audio-input ende-tools--model-profile (plist-get ende-tools--model-profile :api))
+  (ende-tools--assert-properties arguments '("path") "listen_audio")
+  (ende-tools--inspect-media arguments root callback #'ende-artifact-capture-audio
+                             ende-audio-input-byte-limit (list (cons 'ende-audio-input-byte-limit ende-audio-input-byte-limit))))
 
 (defun ende-tools--list-project-buffers (arguments root)
   "List a page of allowed live visiting buffers below ROOT."
@@ -3577,14 +3591,20 @@ defaults to the inline character limit for each stream."
    (:additionalProperties . :json-false))
  #'ende-tools--read-file)
 
+(defconst ende-tools--media-path-schema
+  (ende-tools--schema-object
+   '((:path . ((:type . "string") (:minLength . 1)
+               (:description . "Project-relative path or explicitly authorized absolute path"))))))
+
 (ende-tool-register
  'view_image
  "Inspect an authorized local PNG, JPEG, or static SVG with an image-capable model. SVG requires a local rasterizer. Source and raster are limited to 4 MiB, 8192 pixels per side, and 16 Mi pixels."
- '((:type . "object")
-   (:properties . ((:path . ((:type . "string") (:minLength . 1)
-                             (:description . "Project-relative path or explicitly authorized absolute path")))))
-   (:required . ("path")) (:additionalProperties . :json-false))
- #'ende-tools--view-image '(:async t))
+ ende-tools--media-path-schema #'ende-tools--view-image '(:async t))
+
+(ende-tool-register
+ 'listen_audio
+ "Listen to an authorized local MP3 or WAV with an audio-capable model. Sends the entire recording as audio, not a transcript. The default limit is 50 MiB per file."
+ ende-tools--media-path-schema #'ende-tools--listen-audio '(:async t))
 
 (ende-tool-register
  'list_project_buffers

@@ -47,8 +47,8 @@ Entries have the form (NAME KEY VALUE ...).  Named instances require
 :provider.  Ende tries images by default, and audio on Chat Completions
 and Responses.
 Set :image-input or :audio-input to nil for a profile or in
-:model-settings to disable that input.  `view_image' requires an
-explicit file grant.
+:model-settings to disable that input.  `view_image' and `listen_audio'
+each require an explicit file grant.
 API keys belong in auth-source, never in these settings."
   :type 'sexp
   :group 'ende)
@@ -61,7 +61,7 @@ its first entry is the initial model.  Without it, select a discovered or
 manually entered model.  :model-settings refines shared model defaults.
 Ende tries images by default, and audio on Chat Completions and Responses.
 Set :image-input or :audio-input to nil to disable that input.
-`view_image' requires an explicit file grant."
+`view_image' and `listen_audio' each require an explicit file grant."
   :type 'sexp
   :group 'ende)
 
