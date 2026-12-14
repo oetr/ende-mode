@@ -507,6 +507,16 @@
           (should-not (ende-test--chat-evidence-ids job))
           (ende-test--complete-call sent) (should (eq (ende-job-state job) 'completed)))))))
 
+(ert-deftest ende-test/chat-projection-rejects-invalid-metadata-outside-the-root ()
+  (dolist (line '(":ENDE_ROLE: unknown" ":ENDE_VISIBILITY: hidden\n:ENDE_VISIBILITY+: normal"))
+    (with-temp-buffer
+      (org-mode)
+      (insert "* Other\n:PROPERTIES:\n" line "\n:END:\n* Topic\n** Task\n")
+      (ende-test--chat-goto "** Task")
+      (let* ((doc (ende-chat--conversation-document)) (at (ende-chat--headline-at-point doc))
+             (failure (should-error (ende-chat--expanded-projection doc nil at #'ignore))))
+        (should (string-match-p "Invalid ENDE_.* on headline: Other" (error-message-string failure)))))))
+
 (defun ende-test--snapshot-with-folded-reply (job input)
   "Snapshot JOB's INPUT while reading the folded reply in its source window."
   (save-window-excursion
@@ -576,6 +586,14 @@
                   (should (= (cl-count "Exact result" input :key #'ende-content-body :test #'equal) 1))
                   (should (= (cl-count-if #'ende-content-capabilities-p input) 1))
                   (should (equal (ende-content-body (car (last (plist-get again :recent)))) "Exact result"))
+                  ;; This Work ID is absent from the source Org until the private expansion.
+                  (let ((work (plist-get (plist-get again :sources) :work)))
+                    (should (stringp work))
+                    (ende-test--chat-goto "* Another topic")
+                    (org-entry-put nil ende-chat-id-property work)
+                    (should (string-search (concat "Missing, ambiguous or out-of-scope context source: " work)
+                                           (error-message-string (should-error (ende-chat-compaction-context next input)))))
+                    (org-entry-delete nil ende-chat-id-property))
                   (should (ende-chat-apply-compaction next again "Next summary"))
                   (should (equal (ende-test--chat-evidence-ids next) ids))
                   (let ((rows (ende-chat-history next t)))
