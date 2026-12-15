@@ -4187,14 +4187,30 @@ Advance the in-memory list cursor only after its complete batch commits."
           (ende-chat--hide-control-drawers-in-region
            start-marker end-marker))))))
 
+(defun ende-chat--replace-placeholder (pending text start end &optional subtree)
+  "Insert TEXT before deleting PENDING, leaving markers START and END around it.
+With SUBTREE, find the full extent of a header-only parse in the buffer."
+  (goto-char (org-element-begin pending))
+  (let ((old-start (copy-marker (point) t))
+        (old-end (copy-marker (if subtree (save-excursion (org-end-of-subtree t t) (point))
+                                (org-element-end pending)) t)))
+    (unwind-protect
+        (progn
+          (set-marker start (point))
+          (insert text)
+          (set-marker end (point))
+          (delete-region old-start old-end))
+      (set-marker old-start nil)
+      (set-marker old-end nil))))
+
 (defun ende-chat--persist-ordinary-reply (job text &optional allow-edited)
   "Replace JOB's pending placeholder with ordinary reply TEXT."
   (let* ((instruction (ende-job-instruction job))
          (request-id (plist-get instruction :request-id))
          (question-id (plist-get instruction :question-id))
          (buffer (ende-target-buffer (ende-job-target job)))
-         (inserted-start nil)
-         (inserted-end nil)
+         (inserted-start (make-marker))
+         (inserted-end (make-marker))
          (reply-marker nil)
          (reasoning-marker nil)
          (insertion-info nil)
@@ -4216,19 +4232,8 @@ Advance the in-memory list cursor only after its complete batch commits."
                             (and anchor (org-element-property :level anchor))))
                       (unless anchor
                         (error "Chat response destination no longer exists"))
-                      (let* ((begin (org-element-property :begin anchor))
-                             (end (org-element-property :end anchor))
-                             (old-start (copy-marker begin t))
-                             (old-end (copy-marker end t)))
-                        (unwind-protect
-                            (progn
-                              (goto-char begin)
-                              (setq inserted-start (copy-marker begin))
-                              (insert text)
-                              (setq inserted-end (copy-marker (point) t))
-                              (delete-region old-start old-end))
-                          (set-marker old-start nil)
-                          (set-marker old-end nil)))
+                      (set-marker-insertion-type inserted-end t)
+                      (ende-chat--replace-placeholder anchor text inserted-start inserted-end)
                       (let* ((updated
                               (ende-chat--build-document-in-region
                                inserted-start inserted-end))
@@ -5619,120 +5624,37 @@ FINAL includes retained tool images and trims compaction output."
                  (response (ende-escape-nuls (concat answer reasoning)))
                  (buffer (ende-target-buffer (ende-job-target job)))
                  (question-pair (ende-chat--marked-question-document job))
-                 (question-document (car question-pair))
-                 (question (cadr question-pair))
-                 (insertion-info nil))
+                 (destination (ende-target-cursor-marker (ende-job-target job)))
+                 (start (make-marker))
+                 (end (make-marker))
+                 (reasoning-marker (make-marker)))
             (when (string-blank-p (plist-get normalized :content))
               (error "Chat completion was empty"))
-            (when (and (not (plist-get instruction :source-fence))
-                       (null question))
-              (error "Chat question no longer exists"))
             (unwind-protect
                 (progn
                   (with-current-buffer buffer
-                    (save-excursion
-                      (save-restriction
-                        (widen)
-                        (atomic-change-group
-                          (let ((start-marker nil)
-                                (end-marker nil)
-                                (destination-marker
-                                 (ende-target-cursor-marker
-                                  (ende-job-target job))))
-                            (unwind-protect
-                                (progn
-                                  (when (and question
-                                             (not (plist-get instruction
-                                                             :source-fence)))
-                                    (ende-chat--finish-compact-instructions
-                                     question-document question job))
-                                  (let* ((pending-pair
-                                          (ende-chat--adjacent-request-header
-                                           buffer destination-marker
-                                           request-id))
-                                         (pending-document
-                                          (car pending-pair))
-                                         (pending (cadr pending-pair))
-                                         (begin (and pending
-                                                     (org-element-property
-                                                      :begin pending)))
-                                         (old-start (and begin
-                                                         (copy-marker begin t)))
-                                         (old-end (and begin
-                                                       (copy-marker
-                                                        (save-excursion
-                                                          (goto-char begin)
-                                                          (org-end-of-subtree t t)
-                                                          (point))
-                                                        t))))
-                                    (unless (and pending
-                                                 (equal
-                                                  (ende-chat--property
-                                                   pending-document pending
-                                                   :request-id)
-                                                  request-id)
-                                                 (equal
-                                                  (ende-chat--property
-                                                   pending-document pending
-                                                   :state)
-                                                  "pending"))
-                                      (error "Chat response destination no longer exists"))
-                                    (unwind-protect
-                                        (progn
-                                          ;; Insert the response first and
-                                          ;; delete the old fence second.
-                                          ;; A marker sitting exactly on the
-                                          ;; old fence's end boundary (the
-                                          ;; next queued request's
-                                          ;; destination) then lands on the
-                                          ;; new fence start rather than on
-                                          ;; the deletion start.
-                                          (goto-char begin)
-                                          (set-marker destination-marker
-                                                      begin buffer)
-                                          (setq start-marker
-                                                (copy-marker begin))
-                                          (insert response)
-                                          (setq end-marker
-                                                (copy-marker (point)))
-                                          (delete-region old-start old-end))
-                                      (when old-start
-                                        (set-marker old-start nil))
-                                      (when old-end
-                                        (set-marker old-end nil))))
-                                  (ende-chat--hide-control-drawers-in-region
-                                   start-marker end-marker)
-                                  (let* ((updated-response
-                                          (ende-chat--build-document-in-region
-                                           start-marker end-marker))
-                                         (section (ende-chat--linked-reasoning
-                                                   updated-response request-id)))
-                                    (setq insertion-info
-                                          (list :section-start
-                                                (copy-marker start-marker)
-                                                :section-end
-                                                (copy-marker end-marker)
-                                                :reasoning
-                                                (when section
-                                                  (copy-marker
-                                                   (org-element-property :begin section)))))))
-                              (when start-marker
-                                (set-marker start-marker nil))
-                              (when end-marker
-                                (set-marker end-marker nil))))))))
-                  (when-let* ((reasoning-marker
-                               (plist-get insertion-info :reasoning)))
-                    (with-current-buffer buffer
-                      (ende-chat--hide-reasoning-section-at-marker
-                       reasoning-marker)))
-                  (with-current-buffer buffer
+                    (org-with-wide-buffer
+                     (atomic-change-group
+                       (unless (plist-get instruction :source-fence)
+                         (ende-chat--finish-compact-instructions (car question-pair) (cadr question-pair) job))
+                       (pcase-let ((`(,document ,pending)
+                                    (ende-chat--adjacent-request-header buffer destination request-id)))
+                         (unless (and pending (equal (ende-chat--property document pending :state) "pending"))
+                           (error "Chat response destination no longer exists"))
+                         (set-marker destination (org-element-begin pending))
+                         (ende-chat--replace-placeholder pending response start end t))
+                       (ende-chat--hide-control-drawers-in-region start end)
+                       (when-let* ((updated (ende-chat--build-document-in-region start end))
+                                   (section (ende-chat--linked-reasoning updated request-id)))
+                         (set-marker reasoning-marker (org-element-begin section)))))
+                    (ende-chat--hide-reasoning-section-at-marker reasoning-marker)
                     (setq ende-compact--last-chat-observation nil)
                     (when (bound-and-true-p ende-mode)
-                      (when insertion-info
-                        (ende-artifact-refresh (plist-get insertion-info :section-start)
-                                               (plist-get insertion-info :section-end)))))
+                      (ende-artifact-refresh start end)))
                   (ende-job-finish job result))
-              (ende-chat--release-insertion-info insertion-info))))
+              (set-marker start nil)
+              (set-marker end nil)
+              (set-marker reasoning-marker nil))))
       ((error quit)
        (ende-job-fail job (ende--application-error failure))))))
 
