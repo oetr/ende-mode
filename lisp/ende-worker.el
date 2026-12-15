@@ -168,13 +168,21 @@ same path, but a newly resolved target must receive its own decision."
                            '(".el" ".elc" ".el.gz")))
                (list file))))))
 
-(defun ende-worker--cancel-timer (worker)
-  "Release WORKER's startup or expiry timer."
-  (when-let* ((timer (ende-worker--worker-timer worker)))
-    (cancel-timer timer)
-    (setf (ende-worker--worker-timer worker) nil)))
+(defun ende-worker--sources-current-p (worker)
+  "Return non-nil if WORKER's sources and loaded dependencies are unchanged."
+  (let ((dependencies (ende-worker--worker-dependencies worker)))
+    (ignore-errors
+      (and (equal (ende-worker--worker-signature worker) (ende-worker--source-signature))
+           (equal dependencies (ende-worker--file-signature (mapcar #'car dependencies)))))))
 
-(defun ende-worker--finish (worker value error)
+(defun ende-worker--set-timeout (worker seconds)
+  "Replace WORKER's timeout with SECONDS, or cancel it when SECONDS is nil."
+  (when-let* ((timer (ende-worker--worker-timer worker)))
+    (cancel-timer timer))
+  (setf (ende-worker--worker-timer worker)
+        (when seconds (run-at-time seconds nil #'ende-worker--finish worker))))
+
+(defun ende-worker--finish (worker &optional value error)
   "Dispose of WORKER and deliver VALUE or ERROR at most once."
   (unless (eq (ende-worker--worker-phase worker) 'finished)
     (let ((callback (ende-worker--worker-callback worker))
@@ -186,7 +194,7 @@ same path, but a newly resolved target must receive its own decision."
             (ende-worker--worker-register-cancellation worker) nil)
       (when (eq worker ende-worker--standby)
         (setq ende-worker--standby nil))
-      (ende-worker--cancel-timer worker)
+      (ende-worker--set-timeout worker nil)
       (dolist (process (list (ende-worker--worker-process worker)
                              (ende-worker--worker-stderr worker)))
         (when (and (processp process) (process-live-p process))
@@ -247,27 +255,21 @@ The worker waits for each answer on PROCESS before emitting its next frame."
     (with-current-buffer (ende-worker--worker-output worker)
       (goto-char (point-max))
       (insert text)
-      (when (save-excursion (goto-char (point-min)) (search-forward "\n" nil t))
+      (when (string-search "\n" text)
+        (goto-char (point-min))
         (condition-case nil
-            (progn
-              (goto-char (point-min))
-              (let ((reply (read (current-buffer))))
-                (skip-chars-forward " \t\r\n")
-                (unless (and (eobp) (proper-list-p reply) (= (length reply) 2)
-                             (eq (car reply) :ready) (consp (cadr reply))
-                             (cl-every (lambda (entry)
-                                         (and (consp entry) (stringp (car entry))))
-                                       (cadr reply)))
-                  (error "invalid worker readiness handshake"))
-                (setf (ende-worker--worker-dependencies worker) (cadr reply)))
+            (let ((dependencies (pcase (read (current-buffer))
+                                  (`(:ready ,entries) entries))))
+              (skip-chars-forward " \t\r\n")
+              (unless (and (eobp) (consp dependencies) (proper-list-p dependencies)
+                           (cl-every (lambda (entry) (stringp (car-safe entry))) dependencies))
+                (error "Invalid worker readiness handshake"))
               (erase-buffer)
               (set-process-filter process nil)
-              (ende-worker--cancel-timer worker)
-              (setf (ende-worker--worker-phase worker) 'ready
-                    (ende-worker--worker-timer worker)
-                    (run-at-time ende-worker--idle-timeout nil
-                                 #'ende-worker--finish worker nil "worker expired")))
-          (error (ende-worker--finish worker nil "invalid worker readiness handshake")))))))
+              (setf (ende-worker--worker-dependencies worker) dependencies
+                    (ende-worker--worker-phase worker) 'ready)
+              (ende-worker--set-timeout worker ende-worker--idle-timeout))
+          (error (ende-worker--finish worker)))))))
 
 (defun ende-worker--start (worker &optional preload)
   "Start WORKER, optionally preloading project code before accepting input."
@@ -298,7 +300,7 @@ The worker waits for each answer on PROCESS before emitting its next frame."
 Assigned workers remain owned by their requests' cancellation lifecycles."
   (cl-incf ende-worker--generation)
   (when ende-worker--standby
-    (ende-worker--finish ende-worker--standby nil "worker shutdown")))
+    (ende-worker--finish ende-worker--standby)))
 
 (add-hook 'kill-emacs-hook #'ende-worker-shutdown)
 
@@ -308,33 +310,24 @@ Startup failure or expiry never schedules a replacement."
   (unless ende-worker--standby
     (let ((worker (ende-worker--create :phase 'starting)))
       (setq ende-worker--standby worker)
-      (condition-case caught
+      (condition-case nil
           (progn
-            (setf (ende-worker--worker-signature worker) (ende-worker--source-signature)
-                  (ende-worker--worker-timer worker)
-                  (run-at-time ende-worker--startup-timeout nil
-                               #'ende-worker--finish worker nil "worker startup timed out"))
+            (setf (ende-worker--worker-signature worker) (ende-worker--source-signature))
+            (ende-worker--set-timeout worker ende-worker--startup-timeout)
             (ende-worker--start worker t))
-        ((error quit) (ende-worker--finish worker nil (error-message-string caught)))))))
+        ((error quit) (ende-worker--finish worker))))))
 
 (defun ende-worker--checkout ()
   "Detach a ready, live, source-compatible standby, or return nil immediately."
   (when-let* ((worker ende-worker--standby))
-    (cond
-     ((not (and (process-live-p (ende-worker--worker-process worker))
-                (condition-case nil
-                    (and (equal (ende-worker--worker-signature worker)
-                                (ende-worker--source-signature))
-                         (equal (ende-worker--worker-dependencies worker)
-                                (ende-worker--file-signature
-                                 (mapcar #'car (ende-worker--worker-dependencies worker)))))
-                  (error nil))))
-      (ende-worker--finish worker nil "worker sources changed")
-      nil)
-     ((eq (ende-worker--worker-phase worker) 'ready)
-      (setq ende-worker--standby nil)
-      (ende-worker--cancel-timer worker)
-      worker))))
+    (if (and (process-live-p (ende-worker--worker-process worker))
+             (ende-worker--sources-current-p worker))
+        (when (eq (ende-worker--worker-phase worker) 'ready)
+          (setq ende-worker--standby nil)
+          (ende-worker--set-timeout worker nil)
+          worker)
+      (ende-worker--finish worker)
+      nil)))
 
 (defun ende-worker--run
     (library function arguments bindings callback register-cancellation &optional worker filename-decider)

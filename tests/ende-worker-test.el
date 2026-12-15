@@ -189,6 +189,22 @@
                  '(list (emacs-pid) (boundp 'ende-worker-test-secret) case-fold-search))
                 (list next-pid nil t)))))))
 
+(ert-deftest ende-worker/readiness-requires-one-complete-handshake ()
+  (pcase-dolist (`(,line ,ending ,expected)
+                 '(("(:ready ((\"file\")))" "\n" ready)
+                   ("(:ready ((\"file\")))" "\njunk" finished)
+                   ("(:ready ())" "\n" finished)
+                   ("(:ready ((1)))" "\n" finished)))
+    (ende-worker-test--with-standby
+      (let* ((process (make-pipe-process :name "test-standby" :buffer nil :noquery t))
+             (worker (ende-worker--create :phase 'starting :process process
+                                          :output (generate-new-buffer " *test-standby*" t))))
+        (setq ende-worker--standby worker)
+        (ende-worker--ready-filter worker process line)
+        (should (eq (ende-worker--worker-phase worker) 'starting))
+        (ende-worker--ready-filter worker process ending)
+        (should (eq (ende-worker--worker-phase worker) expected))))))
+
 (ert-deftest ende-worker/starting-standby-falls-back-without-waiting ()
   :tags '(integration)
   (ende-worker-test--with-standby
