@@ -3805,14 +3805,6 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
           (when (> (point) begin)
             (ende-chat--build-document-in-region begin (point))))))))
 
-(defun ende-chat--request-markers-live-p
-    (buffer question-marker destination-marker)
-  "Return non-nil when request markers are live in BUFFER."
-  (and (markerp question-marker)
-       (eq (marker-buffer question-marker) buffer)
-       (markerp destination-marker)
-       (eq (marker-buffer destination-marker) buffer)))
-
 (defun ende-chat--reasoning-summary-heading (text)
   "Return an Org-safe headline for provider summary TEXT."
   (concat "Agent: "
@@ -4159,34 +4151,6 @@ Advance the in-memory list cursor only after its complete batch commits."
 
 (add-hook 'ende-job-event-functions #'ende-chat--release-recovery 90)
 
-(defun ende-chat--release-insertion-info (information)
-  "Detach temporary markers carried in response insertion INFORMATION."
-  (dolist (property '(:section-start :section-end :reply :reasoning))
-    (when-let* ((marker (plist-get information property)))
-      (set-marker marker nil))))
-
-(defun ende-chat--finish-request (job insertion-info)
-  "Remove JOB's pending marker using validated INSERTION-INFO."
-  (let ((buffer (ende-target-buffer (ende-job-target job)))
-        (reply-marker (plist-get insertion-info :reply))
-        (start-marker (plist-get insertion-info :section-start))
-        (end-marker (plist-get insertion-info :section-end)))
-    (unless (and (buffer-live-p buffer)
-                 (ende-chat--request-markers-live-p
-                  buffer reply-marker start-marker)
-                 (markerp end-marker)
-                 (eq (marker-buffer end-marker) buffer))
-      (error "Chat response insertion markers are no longer live"))
-    (with-current-buffer buffer
-      (save-excursion
-        (save-restriction
-          (widen)
-          (goto-char (marker-position reply-marker))
-          (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
-            (org-entry-delete nil ende-chat-state-property))
-          (ende-chat--hide-control-drawers-in-region
-           start-marker end-marker))))))
-
 (defun ende-chat--replace-placeholder (pending text start end &optional subtree)
   "Insert TEXT before deleting PENDING, leaving markers START and END around it.
 With SUBTREE, find the full extent of a header-only parse in the buffer."
@@ -4209,71 +4173,47 @@ With SUBTREE, find the full extent of a header-only parse in the buffer."
          (request-id (plist-get instruction :request-id))
          (question-id (plist-get instruction :question-id))
          (buffer (ende-target-buffer (ende-job-target job)))
-         (inserted-start (make-marker))
-         (inserted-end (make-marker))
-         (reply-marker nil)
-         (reasoning-marker nil)
-         (insertion-info nil)
-         (completed nil))
+         (start (make-marker)) (end (make-marker))
+         (reply-marker (make-marker)) (reasoning-marker (make-marker)))
     (unless (buffer-live-p buffer)
       (error "Chat response destination no longer exists"))
     (unwind-protect
-        (progn
-          (with-current-buffer buffer
-            (save-excursion
-              (save-restriction
-                (widen)
-                (let ((inhibit-read-only t))
-                  (atomic-change-group
-                    (let* ((placeholder
-                            (ende-chat--resolve-request-destination job allow-edited))
-                           (anchor (cadr placeholder))
-                           (anchor-level
-                            (and anchor (org-element-property :level anchor))))
-                      (unless anchor
-                        (error "Chat response destination no longer exists"))
-                      (set-marker-insertion-type inserted-end t)
-                      (ende-chat--replace-placeholder anchor text inserted-start inserted-end)
-                      (let* ((updated
-                              (ende-chat--build-document-in-region
-                               inserted-start inserted-end))
-                             (replies (ende-chat--request-final-replies updated request-id))
-                             (reply (car replies)))
-                        (unless (and (= (length replies) 1)
-                                     (equal (ende-chat--property
-                                             updated reply :role)
-                                            "assistant")
-                                     (equal (ende-chat--property
-                                             updated reply :reply-to)
-                                            question-id)
-                                     (= (org-element-property :level reply)
-                                        anchor-level))
-                          (error "Generated final Agent: Reply was not inserted"))
-                        (let ((reasoning (ende-chat--linked-reasoning updated request-id)))
-                          (setq reply-marker (copy-marker (org-element-property :begin reply))
-                                reasoning-marker
-                                (and reasoning
-                                     (copy-marker (org-element-property :begin reasoning)))))
-                        (goto-char reply-marker)
-                        (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
-                          (org-entry-put nil ende-chat-state-property "pending")))
-                      (ende-chat--hide-control-drawers-in-region
-                       inserted-start inserted-end)
-                      (setq insertion-info
-                            (list :section-start (copy-marker inserted-start)
-                                  :section-end (copy-marker inserted-end)
-                                  :reply (copy-marker reply-marker)
-                                  :reasoning
-                                  (and reasoning-marker
-                                       (copy-marker reasoning-marker))))))))))
-          (setq completed t))
-      (when inserted-start (set-marker inserted-start nil))
-      (when inserted-end (set-marker inserted-end nil))
-      (when reply-marker (set-marker reply-marker nil))
-      (when reasoning-marker (set-marker reasoning-marker nil))
-      (unless completed
-        (ende-chat--release-insertion-info insertion-info)))
-    insertion-info))
+        (with-current-buffer buffer
+          (org-with-wide-buffer
+           (let ((inhibit-read-only t))
+             (atomic-change-group
+               (let ((pending (cadr (ende-chat--resolve-request-destination job allow-edited))))
+                 (unless pending (error "Chat response destination no longer exists"))
+                 (set-marker-insertion-type end t)
+                 (ende-chat--replace-placeholder pending text start end)
+                 (let* ((document (ende-chat--build-document-in-region start end))
+                        (replies (ende-chat--request-final-replies document request-id))
+                        (reply (car replies)))
+                   (unless (and (length= replies 1)
+                                (equal (ende-chat--property document reply :role) "assistant")
+                                (equal (ende-chat--property document reply :reply-to) question-id)
+                                (= (org-element-property :level reply) (org-element-property :level pending)))
+                     (error "Generated final Agent: Reply was not inserted"))
+                   (set-marker reply-marker (org-element-begin reply))
+                   (when-let* ((reasoning (ende-chat--linked-reasoning document request-id)))
+                     (set-marker reasoning-marker (org-element-begin reasoning))))
+                 (goto-char reply-marker)
+                 (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
+                   (org-entry-put nil ende-chat-state-property "pending"))
+                 (ende-chat--hide-control-drawers-in-region start end)
+                 (set-marker-insertion-type end nil)))))
+          (unless (and (buffer-live-p buffer) (eq (marker-buffer start) buffer)
+                       (eq (marker-buffer end) buffer) (eq (marker-buffer reply-marker) buffer))
+            (error "Chat response insertion markers are no longer live"))
+          (org-with-point-at reply-marker
+            (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
+              (org-entry-delete nil ende-chat-state-property))
+            (ende-chat--hide-control-drawers-in-region start end))
+          (ende-chat--hide-reasoning-section-at-marker reasoning-marker)
+          (when (bound-and-true-p ende-mode)
+            (ende-artifact-refresh start end)))
+      (dolist (marker (list start end reply-marker reasoning-marker))
+        (set-marker marker nil)))))
 
 (defun ende-chat--request-marker-header (buffer marker)
   "Return the parsed header at MARKER in BUFFER, or nil."
@@ -4690,27 +4630,14 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
             (ende-chat--check-archive-store (ende-job-instruction job))))
         (when (and frontier (> frontier 0))
           (setq document (car (ende-chat--resolve-request-destination job 'snapshot))))
-        (prog1
-          (if (or (ende-chat--request-work-sections
-                   document (plist-get (ende-job-instruction job) :request-id))
-                  (string-match-p (concat "\\`\\*+ " (regexp-quote ende-chat--work-title) "[ \n]") transcript))
-              (ende-chat--commit-work-transcript job transcript allow-edited)
-            (let ((information (ende-chat--persist-ordinary-reply job transcript allow-edited))
-                  (buffer (ende-target-buffer (ende-job-target job))))
-              (unwind-protect
-                  (progn
-                    (ende-chat--finish-request job information)
-                    (with-current-buffer buffer
-                      (ende-chat--hide-reasoning-section-at-marker (plist-get information :reasoning))
-                      (when (bound-and-true-p ende-mode)
-                        (ende-artifact-refresh (plist-get information :section-start)
-                                               (plist-get information :section-end))))
-                    (setf (ende-job-instruction job)
-                          (plist-put (ende-job-instruction job) :transcript-materialized t))
-                    t)
-                (ende-chat--release-insertion-info information))))
+        (if (or (ende-chat--request-work-sections document (plist-get (ende-job-instruction job) :request-id))
+                (string-match-p (concat "\\`\\*+ " (regexp-quote ende-chat--work-title) "[ \n]") transcript))
+            (ende-chat--commit-work-transcript job transcript allow-edited)
+          (ende-chat--persist-ordinary-reply job transcript allow-edited))
+        (setf (plist-get (ende-job-instruction job) :transcript-materialized) t)
         (ende-job-emit-event job (list :type :chat-saved
-                                       :state (if (eq allow-edited 'snapshot) 'failed 'complete)))))
+                                       :state (if (eq allow-edited 'snapshot) 'failed 'complete)))
+        t)
     ((error quit)
      (ende-job-emit-event job '(:type :chat-save-failed))
      (signal (car failure) (cdr failure)))))
@@ -4835,10 +4762,7 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
               (when (bound-and-true-p ende-mode)
 		(ende-artifact-refresh inserted-start inserted-end)))))
       (when inserted-start (set-marker inserted-start nil))
-      (when inserted-end (set-marker inserted-end nil)))
-    (setf (ende-job-instruction job)
-          (plist-put (ende-job-instruction job) :transcript-materialized t))
-    t))
+      (when inserted-end (set-marker inserted-end nil)))))
 
 (defun ende-chat--mark-failed (job &optional error)
   "Mark JOB's pending reply as failed, if it still exists."
