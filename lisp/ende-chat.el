@@ -1479,15 +1479,11 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
        ((equal (ende-chat--property document child :visibility)
                "reasoning_summary")
         (unless (and (equal (ende-chat--property document child :role) "assistant")
-                     (= (org-element-property :level child)
-                        (1+ (org-element-property :level work)))
                      (null (ende-chat--children document child))
                      (string-blank-p (ende-chat--protocol-body-string child)))
           (error "Malformed reasoning summary in Agent: Work")))
        ((and (ende-chat--assistant-protocol-p document child)
              (equal (org-element-property :raw-value child) "Agent: Reply"))
-        (unless (equal (ende-chat--property document child :role) "assistant")
-          (error "Malformed generated assistant protocol role"))
         (ende-chat--protocol-body-string child))
        ((ende-chat--host-reference-p document child)
         (ende-chat--validate-host-reference document work child))
@@ -1587,51 +1583,27 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
 (defun ende-chat--protocol-body-start (headline)
   "Return the start position of HEADLINE's body after its property drawer.
 If an edited drawer is malformed, fall back to the line after the heading."
-  (let ((drawer
-         (cl-find-if
-          (lambda (element)
-            (eq (ende-chat--lineage-headline element) headline))
-          (org-element-map headline 'property-drawer #'identity))))
-    (if drawer
-        (save-excursion
-          (goto-char (org-element-property :begin drawer))
-          (if (re-search-forward "^[ \t]*:END:[ \t]*$"
-                                 (org-element-property :end drawer) t)
-              (progn
-                (forward-line 1)
-                ;; The renderer places one blank line between properties and body.
-                (when (looking-at "\n")
-                  (forward-char 1))
-                (point))
-            (goto-char (org-element-property :begin headline))
-            (forward-line 1)
-            (point)))
-      (save-excursion
-        (goto-char (org-element-property :begin headline))
-        (forward-line 1)
-        (point)))))
+  (save-excursion
+    (let* ((drawer (org-element-map headline 'property-drawer
+                     (lambda (node) (and (eq (ende-chat--lineage-headline node) headline) node))
+                     nil t))
+           (closed (when drawer
+                     (goto-char (org-element-begin drawer))
+                     (re-search-forward "^[ \t]*:END:[ \t]*$" (org-element-end drawer) t))))
+      (unless closed (goto-char (org-element-begin headline)))
+      (forward-line 1)
+      (when (and closed (eq (char-after) ?\n)) (forward-char))
+      (point))))
 
 (defun ende-chat--protocol-unescape-org-blocks (text)
   "Undo comma escapes added inside Org blocks in TEXT."
   (with-temp-buffer
     (insert text)
-    (let ((open-block nil))
-      (goto-char (point-min))
-      (while (not (eobp))
-        (let* ((line (buffer-substring-no-properties
-                      (line-beginning-position) (line-end-position)))
-               (directive (ende-org--block-directive line)))
-          (if open-block
-              (if (and directive (eq (car directive) 'end)
-                       (equal (cdr directive) open-block))
-                  (setq open-block nil)
-                (skip-chars-forward " \t")
-                (when (looking-at ",\\(?:\\*\\|#\\+\\|,\\)")
-                  (delete-char 1)))
-            (when (and directive (eq (car directive) 'begin))
-              (setq open-block (cdr directive))))
-          (forward-line 1)))
-      (buffer-string))))
+    (dolist (range (nreverse (plist-get (ende-org--scan-blocks) :ranges)))
+      (goto-char (cdr range))
+      (while (re-search-backward "^[ \t]*\\(,\\)\\(?:\\*\\|#\\+\\|,\\)" (car range) t)
+        (delete-region (match-beginning 1) (match-end 1))))
+    (buffer-string)))
 
 (defun ende-chat--protocol-reverse-headline-shift (text shift)
   "Reverse the generated Org heading SHIFT in TEXT."
@@ -1654,19 +1626,11 @@ If an edited drawer is malformed, fall back to the line after the heading."
                   edits)))
         (ende-org--apply-edits text edits)))))
 
-(defun ende-chat--protocol-safe-body (headline)
-  "Read HEADLINE's whole safe Org body without the trailing separator."
-  (let* ((start (ende-chat--protocol-body-start headline))
-         (end (org-element-property :end headline))
-         (text (buffer-substring-no-properties start end)))
-    (when (string-suffix-p "\n\n" text)
-      (setq text (substring text 0 -2)))
-    text))
-
 (defun ende-chat--protocol-body-string (headline)
   "Restore HEADLINE's text presentation without interpreting decoded text."
   (ende-chat--restore-response-parts
-   (ende-chat--protocol-safe-body headline)
+   (string-remove-suffix "\n\n" (buffer-substring-no-properties
+                                (ende-chat--protocol-body-start headline) (org-element-end headline)))
    (ende-chat--protocol-transform headline)))
 
 (defun ende-chat--protocol-tool-call (document assistant call execution)
@@ -1727,23 +1691,14 @@ Decoded text is never sent back to artifact discovery."
   "Restore HEADLINE's assistant TEXT in DOCUMENT.
 COMPLETE means TEXT reaches the wrapper's end.  A CONTINUATION after an
 edited role boundary does not own a second copy of its native reasoning."
-  (let ((request-id (ende-chat--property document headline :request-id))
-        (role (ende-chat--property document headline :role)))
-    (unless (and (equal role "assistant")
-                 (stringp request-id) (not (string-empty-p request-id)))
-      (error "Malformed generated assistant protocol section: %s needs %s and %s"
-             (org-element-property :raw-value headline)
-             ende-chat-role-property ende-chat-request-id-property))
-    (let ((transform (ende-chat--protocol-transform headline)))
-      (if complete
-          (when (string-suffix-p "\n\n" text)
-            (setq text (substring text 0 -2)))
-        (setq transform (plist-put transform :synthetic-end nil)))
-      (let ((content (ende-chat--restore-response-parts
-                      (ende-chat--content text) transform)))
-        (if-let* ((ref (and (not continuation) (ende-chat--reasoning-reference document headline))))
-            (list :role "assistant" :content content :reasoning-ref ref)
-          (ende-chat--message 'assistant content))))))
+  (let ((transform (ende-chat--protocol-transform headline)))
+    (if complete
+        (setq text (string-remove-suffix "\n\n" text))
+      (setf (plist-get transform :synthetic-end) nil))
+    (let ((content (ende-chat--restore-response-parts (ende-chat--content text) transform)))
+      (if-let* ((ref (and (not continuation) (ende-chat--reasoning-reference document headline))))
+          (list :role "assistant" :content content :reasoning-ref ref)
+        (ende-chat--message 'assistant content)))))
 
 (defun ende-chat--protocol-opaque-message (document headline)
   "Reconstruct opaque ITEM represented by HEADLINE, or omit it if missing."

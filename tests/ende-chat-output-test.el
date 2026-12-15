@@ -333,7 +333,9 @@
                   "#+end_src\n"
                   "** Second active heading\n"
                   "#+begin_quote\n*** Literal quote heading\n"))
-         (normalized (ende-chat--normalize-response source 2)))
+         (normalized (ende-chat--normalize-response source 2))
+         (stored (ende-chat--normalize-response source 2 t)))
+    (should (equal source (ende-chat--restore-response-parts (plist-get stored :content) stored)))
     (should-not (plist-get normalized :title))
     (should
      (equal (plist-get normalized :content)
