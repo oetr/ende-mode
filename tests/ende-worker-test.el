@@ -87,6 +87,24 @@
             (should (= calls 1)))
         (when cancel (funcall cancel))))))
 
+(ert-deftest ende-worker/reports-exit-and-pipe-failures-without-payloads ()
+  :tags '(integration)
+  (dolist (case '(exit pipe))
+    (let ((send (symbol-function 'ende-worker-send)) failure cancel)
+      (unwind-protect
+          (cl-letf (((symbol-function 'ende-worker-send)
+                     (lambda (process text eof)
+                       (if (eq case 'pipe)
+                           (ende-worker--drain-pipe process (list (list text)))
+                         (funcall send process text eof)))))
+            (setq cancel (ende-worker-run
+                          'cl-lib 'eval '((progn (message "private payload") (kill-emacs 17))) nil
+                          (lambda (_result error) (setq failure error))))
+            (ende-test--wait-for (lambda () failure))
+            (should (string-search (if (eq case 'pipe) "write to worker pipe" "status 17") failure))
+            (should-not (string-search "private payload" failure)))
+        (when cancel (funcall cancel))))))
+
 (ert-deftest ende-worker/project-loading-keeps-dependencies-small ()
   :tags '(integration)
   (let (done value failure)

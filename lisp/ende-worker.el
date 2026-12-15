@@ -55,7 +55,7 @@
 
 (defun ende-worker--drain-pipe (process queue)
   "Write QUEUE to PROCESS without running editor timers on the writer."
-  (condition-case nil
+  (condition-case failure
       (let ((timer-list nil) (timer-idle-list nil))
         (while queue
           (if (eq (car queue) :eof)
@@ -64,6 +64,8 @@
           (setq queue (cdr queue))))
     ((error quit)
      (when (process-live-p process)
+       ;; The condition data can include the entire string being sent.
+       (process-put process :ende-write-error (car failure))
        (run-at-time 0 nil #'delete-process process))))
   (process-put process :ende-write-tail nil))
 
@@ -219,9 +221,14 @@ same path, but a newly resolved target must receive its own decision."
                                    (plist-member value :error))
                          (error "invalid worker result"))
                        value))
-                 (error "worker failed: %s"
-                        (with-current-buffer (ende-worker--worker-errors worker)
-                          (string-trim (buffer-string)))))
+                 ;; A backtrace on stderr may contain the request itself.
+                 (let ((write-error (process-get process :ende-write-error)))
+                   (list :error
+                         (cond ((eq write-error 'quit) "Quit")
+                               (write-error (format "Could not write to worker pipe (%s)" write-error))
+                               ((eq (process-status process) 'signal)
+                                (format "Worker terminated by signal %d" (process-exit-status process)))
+                               (t (format "Worker exited with status %d" (process-exit-status process)))))))
              (error (list :error (error-message-string caught))))))
       (ende-worker--finish worker (plist-get reply :value) (plist-get reply :error)))))
 
