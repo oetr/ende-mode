@@ -408,6 +408,30 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
           (setq tree (apply #'org-element-adopt-elements preamble (org-element-contents tree))))
         (ende-chat--build-document-from-tree tree)))))
 
+(defun ende-chat--headline-properties (headline)
+  "Read HEADLINE's local Ende properties without resolving inherited CATEGORY."
+  (when-let* ((bounds (org-get-property-block (org-element-begin headline))))
+    (save-excursion
+      (goto-char (car bounds))
+      (let (properties bases)
+        (while (re-search-forward org-property-re (cdr bounds) t)
+          (let* ((name (upcase (match-string-no-properties 2)))
+                 (extend (string-suffix-p "+" name))
+                 (base (if extend (substring name 0 -1) name))
+                 (key (cdr (assoc base ende-chat--parsed-property-descriptors))))
+            ;; As in `org-entry-properties', the first base precedes all
+            ;; additions, even when it occurs later in the drawer.
+            (when (and key (or extend (not (memq key bases)))
+                       (not (member-ignore-case base org-special-properties)))
+              (unless extend (push key bases))
+              (let ((value (match-string-no-properties 3)))
+                (if-let* ((old (assq key properties)))
+                    (setcdr old (if extend (concat (cdr old) " " value)
+                                  (concat value " " (cdr old))))
+                  (push (cons key value) properties))))))
+        (cl-loop for (key . value) in properties
+                 when (org-not-nil value) append (list key value))))))
+
 (defun ende-chat--build-document-from-tree (tree)
   "Build a chat document from Org element TREE."
   (let ((headlines (org-element-map tree 'headline #'identity))
@@ -426,14 +450,7 @@ OUTLINE reads only headlines for enqueueing, without historical bodies."
           (puthash (car stack)
                    (cons headline (gethash (car stack) children))
                    children))
-        (let* ((local-properties
-                (save-excursion
-                  (goto-char (org-element-property :begin headline))
-                  (org-entry-properties nil 'standard)))
-               (values
-                (cl-loop for (name . key) in ende-chat--parsed-property-descriptors
-                         for value = (org-not-nil (cdr (assoc name local-properties)))
-                         when value append (list key value))))
+        (let ((values (ende-chat--headline-properties headline)))
           (when-let* ((role (plist-get values :role)))
             (setf (plist-get values :role) (ende-chat--normalize-role role headline)))
           (when-let* ((visibility (plist-get values :visibility)))

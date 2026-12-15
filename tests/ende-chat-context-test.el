@@ -48,7 +48,18 @@
           (should (equal (ende-chat--property document headline (cdr descriptor))
                          (org-entry-get nil (car descriptor)))))))))
 
-
+(ert-deftest ende-test/chat-drawer-additions-keep-the-first-base ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Root\n** Task\nSCHEDULED: <2026-01-08 Thu>\n:PROPERTIES:\n"
+            ":ende_chat_id+: early\n:ENDE_CHAT_ID: first\n:ENDE_CHAT_ID: ignored\n"
+            ":ENDE_CHAT_ID+: late\n:ende_role+: User\n:END:\n")
+    (org-back-to-heading t)
+    (dolist (outline '(t nil))
+      (let* ((document (ende-chat--conversation-document outline))
+             (task (ende-chat--headline-at-point document)))
+        (should (equal (ende-chat--property document task :id) "first early late"))
+        (should (equal (ende-chat--property document task :role) "user"))))))
 
 (defun ende-test--chat-unpartitioned-text (document question)
   "Return the selected Org content for QUESTION without message boundaries."
