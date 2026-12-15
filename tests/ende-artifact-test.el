@@ -1093,6 +1093,19 @@
           (should (equal (car data) "image/png"))
           (should (eq (image-type-from-data (cdr data)) 'png)))))))
 
+(ert-deftest ende-artifact-active-keywords-preserve-source-spans ()
+  (let* ((linked (concat "  #+eNdE_Artifact:  first.png  \n  #+cApTiOn:\n"
+                         "  file:./first.png   \n\t \n\n"))
+         (bare "#+ENDE_ARTIFACT: second.png\n#+CAPTION: λ\n")
+         (text (concat "* Ω\n\\begin{verbatim}\n#+ENDE_ARTIFACT: literal.png\n\\end{verbatim}\n"
+                       "** Images\n- list\n" linked "** Notes\n:details:\n" bare ":END:\n")))
+    (should (equal (mapcar (lambda (ref)
+                             (list (plist-get ref :name) (plist-get ref :caption) (plist-get ref :path)
+                                   (substring text (1- (plist-get ref :begin)) (1- (plist-get ref :end)))))
+                           (ende-artifact--references text t))
+                   (list (list "first.png" "" "./first.png" linked)
+                         (list "second.png" "λ" nil bare))))))
+
 (ert-deftest ende-artifact-generated-svg-exclusions ()
   (let* ((literal (concat "#+begin_example\n" ende-artifact-test-svg "\n#+end_example\n"
                           "~literal\n" ende-artifact-test-svg "\nend~\n"

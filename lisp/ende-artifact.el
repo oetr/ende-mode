@@ -667,61 +667,58 @@ Use a plain file link relative to ORG-FILE, or absolute without ORG-FILE."
                  (string-blank-p (buffer-substring-no-properties end (line-end-position))))
         link))))
 
-(cl-defun ende-artifact--references (text &optional generated)
-  "Discover active references in TEXT, using source buffer coordinates.
-GENERATED includes standalone SVG and bare generation-time names.
-Ordinary file links are prose.  No files are read or written."
-  (let ((case-fold-search t))
-    (unless (or generated (string-match-p (rx "#+ENDE_ARTIFACT:") text))
-      (cl-return-from ende-artifact--references nil)))
+(defconst ende-artifact--keyword-regexp "^[ \t]*#\\+ENDE_ARTIFACT:")
+(defconst ende-artifact--svg-regexp "^[ \t]*<svg[ \t\n>]")
+
+(defun ende-artifact--keyword-reference (element)
+  "Read the reference starting at artifact keyword ELEMENT."
+  (save-excursion
+    (let* ((begin (org-element-property :begin element))
+           (name (string-trim (org-element-property :value element)))
+           (reference (list :part nil :begin begin :name name)))
+      (goto-char begin)
+      (forward-line 1)
+      ;; CAPTION is affiliated metadata, not an ordinary keyword node.
+      (when (looking-at "[ \t]*#\\+CAPTION:[ \t]*\\(.*\\)$")
+        (setq reference (plist-put reference :caption (match-string-no-properties 1)))
+        (forward-line 1))
+      (when-let* ((link (ende-artifact--plain-file-link)))
+        (setq reference
+              (append reference
+                      (list :path (org-link-unescape (org-element-property :path link))
+                            :link-begin (org-element-property :begin link)
+                            :link-end (- (org-element-property :end link)
+                                         (org-element-property :post-blank link)))))
+        (forward-line 1))
+      (while (and (< (point) (point-max)) (looking-at "[ \t]*$"))
+        (forward-line 1))
+      (plist-put reference :end (point)))))
+
+(defun ende-artifact--parse-references (masked &optional source)
+  "Resolve candidates in block-MASKED text with Org's local parser.
+For generated SVGs, SOURCE supplies the original, unmasked XML."
   (with-temp-buffer
     (org-mode)
-    (insert (plist-get (ende-org--blocks text) :parse-content))
-    (let ((tree (org-element-parse-buffer)) references)
-      (org-element-map tree 'keyword
-        (lambda (element)
-          (when (equal (upcase (org-element-property :key element)) "ENDE_ARTIFACT")
-            (save-excursion
-              (let* ((begin (org-element-property :begin element))
-                     (name (string-trim (org-element-property :value element)))
-                     (reference (list :part nil :begin begin :name name)))
-                (goto-char begin)
-                (forward-line 1)
-                ;; CAPTION is affiliated metadata, not an ordinary keyword node.
-                (let ((case-fold-search t))
-                  (when (looking-at "[ \t]*#\\+CAPTION:[ \t]*\\(.*\\)$")
-                    (setq reference (plist-put reference :caption (match-string-no-properties 1)))
-                    (forward-line 1)))
-                (let ((link (ende-artifact--plain-file-link)))
-                  (when link
-                    (setq reference
-                          (append reference
-                                  (list :path (org-link-unescape (org-element-property :path link))
-                                        :link-begin (org-element-property :begin link)
-                                        :link-end (- (org-element-property :end link)
-                                                     (org-element-property :post-blank link)))))
-                    (forward-line 1)))
-                (while (and (< (point) (point-max)) (looking-at "[ \t]*$"))
-                  (forward-line 1))
-                (push (plist-put reference :end (point)) references))))))
-      (when generated
+    (insert masked)
+    (goto-char (point-min))
+    (let ((case-fold-search t) references)
+      (while (re-search-forward ende-artifact--keyword-regexp nil t)
+        (let ((element (org-element-at-point)))
+          (when (and (eq (org-element-type element) 'keyword)
+                     (equal (upcase (org-element-property :key element)) "ENDE_ARTIFACT"))
+            (push (ende-artifact--keyword-reference element) references))))
+      (when source
         (goto-char (point-min))
-        (let ((case-fold-search nil)
-              (excluded (org-element-map tree '(fixed-width code verbatim)
-                          (lambda (element)
-                            (cons (org-element-property :begin element)
-                                  (org-element-property :end element)))))
-              xml-buffer)
+        (let (xml-buffer)
           (unwind-protect
-              (while (re-search-forward "^[ \t]*<svg[ \t\n>]" nil t)
+              (while (let ((case-fold-search nil))
+                       (re-search-forward ende-artifact--svg-regexp nil t))
                 (let ((begin (match-beginning 0)))
-                  (while (and excluded (<= (cdar excluded) (point)))
-                    (pop excluded))
-                  (unless (and excluded (<= (caar excluded) (point)))
+                  (unless (memq (org-element-type (org-element-context)) '(fixed-width code verbatim))
                     (unless xml-buffer
                       (setq xml-buffer (generate-new-buffer " *ende-svg*"))
                       (with-current-buffer xml-buffer
-                        (insert text)
+                        (insert source)
                         (let ((nxml-auto-insert-xml-declaration-flag nil)
                               (inhibit-message t))
                           (nxml-mode))))
@@ -740,7 +737,7 @@ Ordinary file links are prose.  No files are read or written."
                       (when (looking-at "[ \t]*$")
                         (let ((finish (min (point-max) (1+ (line-end-position)))))
                           (push (list :part nil :begin begin :end finish
-                                      :svg (string-trim (substring text (1- begin) (1- end))))
+                                      :svg (string-trim (substring source (1- begin) (1- end))))
                                 references))
                         (forward-line 1))))))
             (when xml-buffer (kill-buffer xml-buffer)))))
@@ -751,6 +748,16 @@ Ordinary file links are prose.  No files are read or written."
             (push reference active)
             (when (plist-get reference :svg) (setq end (plist-get reference :end)))))
         (nreverse active)))))
+
+(defun ende-artifact--references (text &optional generated)
+  "Discover active references in TEXT, using source buffer coordinates.
+GENERATED includes standalone SVG and bare generation-time names.
+Ordinary file links are prose.  No files are read or written."
+  (let* ((case-fold-search t)
+         (svg (and generated (string-match-p ende-artifact--svg-regexp text))))
+    (when (or svg (string-match-p ende-artifact--keyword-regexp text))
+      (ende-artifact--parse-references (plist-get (ende-org--blocks text) :parse-content)
+                                       (and svg text)))))
 
 (defun ende-artifact--parts (text references)
   "Split TEXT at resolved REFERENCES without rediscovering them."
