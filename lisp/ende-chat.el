@@ -3717,36 +3717,44 @@ An additive Org property needs the full lookup to resolve its value."
   "Return one Org property line for NAME and VALUE."
   (format ":%s: %s\n" name value))
 
+(defun ende-chat--section-header (level title &rest properties)
+  "Render TITLE at LEVEL with pre-rendered PROPERTIES and a blank line."
+  (concat (make-string level ?*) " " title "\n:PROPERTIES:\n"
+          (apply #'concat properties) ":END:\n\n"))
+
 (defun ende-chat--context-tokens-before-property (tokens)
   "Render the matching work request's reported input TOKENS, when known."
   (when tokens (ende-chat--response-property ende-chat-context-tokens-before-property tokens)))
 
+(defun ende-chat--reply-header (level question-id request-id state &optional compact properties)
+  "Render a reply header at LEVEL for QUESTION-ID and REQUEST-ID.
+STATE is \"pending\", \"failed\" or nil for a completed reply with PROPERTIES.
+COMPACT selects the fence title and marks only completed fences."
+  (ende-chat--section-header
+   level (if compact ende-chat--context-fence-title "Agent: Reply")
+   (ende-chat--response-property ende-chat-role-property "assistant")
+   (when (equal state "pending")
+     (ende-chat--response-property ende-chat-visibility-property "hidden"))
+   (ende-chat--response-property ende-chat-reply-to-property question-id)
+   (ende-chat--response-property ende-chat-request-id-property request-id)
+   (cond (state (ende-chat--response-property ende-chat-state-property state))
+         (compact (ende-chat--response-property ende-chat-context-fence-property "t")))
+   properties))
+
 (defun ende-chat--placeholder-text (level question-id request-id &optional compact)
   "Return a hidden pending response section at LEVEL.
 COMPACT selects the context-fence title."
-  (let ((stars (make-string level ?*)))
-    (concat stars " " (if compact ende-chat--context-fence-title "Agent: Reply")
-            "\n"
-            ":PROPERTIES:\n"
-            (ende-chat--response-property ende-chat-role-property "assistant")
-            (ende-chat--response-property ende-chat-visibility-property "hidden")
-            (ende-chat--response-property ende-chat-reply-to-property question-id)
-            (ende-chat--response-property ende-chat-request-id-property request-id)
-            (ende-chat--response-property ende-chat-state-property "pending")
-            ":END:\n\n")))
+  (ende-chat--reply-header level question-id request-id "pending" compact))
 
 (defun ende-chat--work-text (level question-id request-id &optional properties)
   "Return a generated Agent: Work container at LEVEL.
 PROPERTIES identifies a completed segment; otherwise render a pending Work."
-  (concat (make-string level ?*) " " ende-chat--work-title
-          " :ignore:noexport:\n"
-          ":PROPERTIES:\n"
-          (ende-chat--response-property ende-chat-work-property "t")
-          (ende-chat--response-property ende-chat-reply-to-property question-id)
-          (ende-chat--response-property ende-chat-request-id-property request-id)
-          (or properties
-              (ende-chat--response-property ende-chat-state-property "pending"))
-          ":END:\n\n"))
+  (ende-chat--section-header
+   level (concat ende-chat--work-title " :ignore:noexport:")
+   (ende-chat--response-property ende-chat-work-property "t")
+   (ende-chat--response-property ende-chat-reply-to-property question-id)
+   (ende-chat--response-property ende-chat-request-id-property request-id)
+   (or properties (ende-chat--response-property ende-chat-state-property "pending"))))
 
 (defun ende-chat--insertion-position (document question question-id &optional compact)
   "Return the position after QUESTION and its consecutive replies in DOCUMENT.
@@ -3814,16 +3822,12 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                       "\n" nil)
                      " ↵ ")))
 
-
-(defun ende-chat--reasoning-summary-text (entry level)
-  "Return SUMMARY as a bodyless Org heading at LEVEL."
-  (concat (make-string level ?*) " "
-          (ende-chat--reasoning-summary-heading
-           (ende-transcript-entry-content entry))
+(defun ende-chat--reasoning-summary-text (level text)
+  "Render summary or progress TEXT as a bodyless Org heading at LEVEL."
+  (concat (make-string level ?*) " " (ende-chat--reasoning-summary-heading text)
           "\n:PROPERTIES:\n"
           (ende-chat--response-property ende-chat-role-property "assistant")
-          (ende-chat--response-property
-           ende-chat-visibility-property "reasoning_summary")
+          (ende-chat--response-property ende-chat-visibility-property "reasoning_summary")
           ":END:\n"))
 
 (defun ende-chat--release-request-markers (job)
@@ -3986,19 +3990,8 @@ Advance the in-memory list cursor only after its complete batch commits."
              (level (plist-get instruction :response-level))
              (request-id (plist-get instruction :request-id))
              (question-id (plist-get instruction :question-id))
-             (reply
-              (concat (make-string level ?*) " Agent: Reply\n"
-                      ":PROPERTIES:\n"
-                      (ende-chat--response-property ende-chat-role-property
-                                                    "assistant")
-                      (ende-chat--response-property ende-chat-reply-to-property
-                                                    question-id)
-                      (ende-chat--response-property ende-chat-request-id-property
-                                                    request-id)
-                      (ende-chat--response-property ende-chat-state-property
-                                                    "failed")
-                      ":END:\n\n"
-                      (ende-chat--failure-text error)))
+             (reply (concat (ende-chat--reply-header level question-id request-id "failed")
+                            (ende-chat--failure-text error)))
              (reply (if-let* ((count (plist-get instruction :archive-count)) ((> count 0)))
                         (ende-chat--archive-reply reply count (plist-get instruction :archive-capabilities)) reply)))
         (ende-chat--commit-transcript
@@ -4758,22 +4751,16 @@ When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
     (level question-id request-id result-properties normalized)
   "Return a linked reasoning section at LEVEL from NORMALIZED.
 RESULT-PROPERTIES are the request's durable metadata lines."
-  (let ((body (plist-get normalized :content))
-        (stars (make-string level ?*)))
+  (let ((body (plist-get normalized :content)))
     (unless (string-empty-p body)
-      (concat stars " Agent: Reasoning\n"
-              ":PROPERTIES:\n"
-              (ende-chat--response-property ende-chat-role-property "assistant")
-              (ende-chat--response-property
-               ende-chat-visibility-property "reasoning")
-              (ende-chat--response-property
-               ende-chat-reply-to-property question-id)
-              (ende-chat--response-property
-               ende-chat-reasoning-for-property request-id)
-              result-properties
-              ":END:\n\n"
-              body
-              "\n\n"))))
+      (concat (ende-chat--section-header
+               level "Agent: Reasoning"
+               (ende-chat--response-property ende-chat-role-property "assistant")
+               (ende-chat--response-property ende-chat-visibility-property "reasoning")
+               (ende-chat--response-property ende-chat-reply-to-property question-id)
+               (ende-chat--response-property ende-chat-reasoning-for-property request-id)
+               result-properties)
+              body "\n\n"))))
 
 (defun ende-chat--assistant-text
     (level question-id request-id result-properties normalized
@@ -4781,23 +4768,8 @@ RESULT-PROPERTIES are the request's durable metadata lines."
   "Return the host-owned assistant reply wrapper for NORMALIZED.
 RESULT-PROPERTIES are the request's durable metadata lines.
 COMPACT marks the completed response as a context fence."
-  (let* ((body (plist-get normalized :content))
-         (stars (make-string level ?*)))
-    (concat stars " " (if compact ende-chat--context-fence-title "Agent: Reply")
-            "\n"
-            ":PROPERTIES:\n"
-            (ende-chat--response-property
-             ende-chat-role-property "assistant")
-            (ende-chat--response-property
-             ende-chat-reply-to-property question-id)
-            (ende-chat--response-property
-             ende-chat-request-id-property request-id)
-            (when compact
-              (ende-chat--response-property ende-chat-context-fence-property "t"))
-            result-properties
-            ":END:\n\n"
-            body
-            "\n\n")))
+  (concat (ende-chat--reply-header level question-id request-id nil compact result-properties)
+          (plist-get normalized :content) "\n\n"))
 
 (defun ende-chat--prepare-tool-call (call &optional store-file protocol-items)
   "Store CALL and its matching PROTOCOL-ITEMS entry in STORE-FILE."
@@ -4905,14 +4877,13 @@ COMPACT marks the completed response as a context fence."
          (kind (plist-get event :kind))
          (item-id (plist-get event :item-id)))
     (unless item-id (error "Opaque item has not been stored"))
-    (concat (make-string level ?*) " Agent: Opaque BS\n"
-            ":PROPERTIES:\n"
-            (ende-chat--response-property ende-chat-request-id-property request-id)
-            (ende-chat--response-property ende-chat-protocol-item-kind-property kind)
-            (ende-chat--response-property ende-chat-protocol-provider-property provider)
-            (ende-chat--response-property ende-chat-protocol-item-id-property item-id)
-            result-properties
-            ":END:\n\n")))
+    (ende-chat--section-header
+     level "Agent: Opaque BS"
+     (ende-chat--response-property ende-chat-request-id-property request-id)
+     (ende-chat--response-property ende-chat-protocol-item-kind-property kind)
+     (ende-chat--response-property ende-chat-protocol-provider-property provider)
+     (ende-chat--response-property ende-chat-protocol-item-id-property item-id)
+     result-properties)))
 
 (defun ende-chat--tool-result-text (level request-id call &optional duration-ms)
   "Render CALL's already stored result as a compact sibling reference."
@@ -5095,10 +5066,11 @@ Keep it while another queued compaction still refers to its durable identity."
                  (progn
                    (setq reply text)
                    (when reference
-                     (push (concat (make-string (1+ level) ?*) " Agent: Reply reference\n:PROPERTIES:\n"
-                                   (ende-chat--response-property ende-chat-request-id-property request-id)
-                                   (ende-chat--response-property ende-chat-reply-reference-property "t")
-                                   properties ":END:\n\n") work)))
+                     (push (ende-chat--section-header
+                            (1+ level) "Agent: Reply reference"
+                            (ende-chat--response-property ende-chat-request-id-property request-id)
+                            (ende-chat--response-property ende-chat-reply-reference-property "t")
+                            properties) work)))
                (push text work))))
           ('tool-call
            (push (ende-chat--tool-call-text
@@ -5118,13 +5090,13 @@ Keep it while another queued compaction still refers to its durable identity."
                        (ende-provider-response-metadata
                         profile (plist-get data :response-metadata)
                         (plist-get data :partial-result) (plist-get data :usage)))))
-    (concat (make-string level ?*) " " (ende-org--provider-call-title data) "\n:PROPERTIES:\n"
-            (ende-chat--response-property ende-chat-request-id-property request-id)
-            (ende-chat--response-property ende-chat-response-id-property (ende-transcript-entry-id entry))
-            (ende-chat--response-property ende-chat-visibility-property "hidden")
-            (ende-org--metadata-properties metadata)
-            (ende-org--duration-property (plist-get data :duration-ms))
-            ":END:\n\n")))
+    (ende-chat--section-header
+     level (ende-org--provider-call-title data)
+     (ende-chat--response-property ende-chat-request-id-property request-id)
+     (ende-chat--response-property ende-chat-response-id-property (ende-transcript-entry-id entry))
+     (ende-chat--response-property ende-chat-visibility-property "hidden")
+     (ende-org--metadata-properties metadata)
+     (ende-org--duration-property (plist-get data :duration-ms)))))
 
 (defun ende-chat--invalidate-rendering (transcript entry _change)
   "Invalidate ENTRY's rendering and its completed response owner."
@@ -5162,24 +5134,22 @@ Keep it while another queued compaction still refers to its durable identity."
                              (stringp (plist-get data :item-id)))
                   (error "Cannot render an incomplete host %s record" kind))
                 (list :work
-                      (concat (make-string (1+ level) ?*) " Agent: " (capitalize (symbol-name kind)) "\n:PROPERTIES:\n"
-                              (ende-chat--response-property ende-chat-request-id-property request-id)
-                              (ende-chat--response-property ende-chat-reply-to-property question-id)
-                              (ende-chat--response-property ende-chat-protocol-provider-property "ende")
-                              (ende-chat--response-property ende-chat-protocol-item-kind-property (symbol-name kind))
-                              (ende-chat--response-property ende-chat-protocol-item-id-property
-                                                            (plist-get data :item-id))
-                              ":END:\n\n")))
-               ((or 'summary 'progress)
-                (unless (string-blank-p (or (ende-transcript-entry-content entry) ""))
-                  (list :work
-                        (if (eq (ende-transcript-entry-kind entry) 'summary)
-                            (ende-chat--reasoning-summary-text entry (1+ level))
-                          (concat (make-string (1+ level) ?*) " "
-                                  (ende-chat--reasoning-summary-heading
-                                   (concat (plist-get data :title) " — "
-                                           (ende-transcript-entry-content entry)))
-                                  "\n:PROPERTIES:\n:ENDE_ROLE: assistant\n:ENDE_VISIBILITY: reasoning_summary\n:END:\n")))))
+                      (ende-chat--section-header
+                       (1+ level) (concat "Agent: " (capitalize (symbol-name kind)))
+                       (ende-chat--response-property ende-chat-request-id-property request-id)
+                       (ende-chat--response-property ende-chat-reply-to-property question-id)
+                       (ende-chat--response-property ende-chat-protocol-provider-property "ende")
+                       (ende-chat--response-property ende-chat-protocol-item-kind-property (symbol-name kind))
+                       (ende-chat--response-property ende-chat-protocol-item-id-property (plist-get data :item-id)))))
+               ((and (or 'summary 'progress) kind)
+                (let ((text (ende-transcript-entry-content entry)))
+                  (unless (string-blank-p (or text ""))
+                    (list :work
+                          (ende-chat--reasoning-summary-text
+                           (1+ level)
+                           (if (eq kind 'progress)
+                               (concat (plist-get data :title) " — " text)
+                             text))))))
                ('tool-result
                 (list :work (ende-chat--tool-result-text
                              (1+ level) request-id (plist-get data :call)
