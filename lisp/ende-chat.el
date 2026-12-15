@@ -1105,20 +1105,6 @@ Otherwise OMIT-P prunes subtrees before applying fences."
       (flush)
       (nreverse messages))))
 
-(defun ende-chat--prefix-messages
-    (document root question &optional reasoning-ancestors-only)
-  "Read history before QUESTION within ROOT, bounded by context fences.
-Reasoning ancestors are included even when ordinary reasoning is disabled.
-REASONING-ANCESTORS-ONLY limits selection to those ancestors."
-  (let ((ancestors (ende-chat--reasoning-ancestors document question)))
-    (ende-chat--section-messages
-     document root (ende-chat--context-start document root question)
-     (org-element-property :begin question)
-     (lambda (headline)
-       (or (memq headline ancestors)
-           (and (not reasoning-ancestors-only)
-                (ende-chat--eligible-p document headline)))))))
-
 (defun ende-chat--current-headlines
     (document question &optional instructions include-reasoning)
   "Return QUESTION and eligible unmarked descendants in source order.
@@ -2659,11 +2645,17 @@ Unmaterialized transcript fences are not authority, including after Org undo."
               ((equal file (with-current-buffer buffer (ende-tool-store--filename)))))
     (ende-chat--cached-history job :prior-evidence #'ende-chat--prior-evidence-at)))
 
+(defun ende-chat--root-prefix-p ()
+  "Whether the context policy includes ordinary history before the task."
+  (pcase ende-chat-context-policy
+    ('root-prefix t)
+    ('current-section-only nil)
+    (_ (error "Invalid ende-chat-context-policy: %s" ende-chat-context-policy))))
+
 (defun ende-chat--request-context (document task destination &optional through)
   "Read TASK's request history up to DESTINATION, including it if THROUGH."
-  (unless (memq ende-chat-context-policy '(root-prefix current-section-only))
-    (error "Invalid ende-chat-context-policy: %s" ende-chat-context-policy))
-  (let* ((ende-chat--continuation-task (ende-chat--property document task :id))
+  (let* ((include-prefix (ende-chat--root-prefix-p))
+         (ende-chat--continuation-task (ende-chat--property document task :id))
          (request-id (ende-chat--answer-id document destination))
          (root (ende-chat--root document task))
          (ancestors (ende-chat--reasoning-ancestors document task))
@@ -2684,7 +2676,7 @@ Unmaterialized transcript fences are not authority, including after Org undo."
         (org-element-property (if through :end :begin) destination)
         (lambda (node)
           (or (memq node selected) (memq node ancestors)
-              (and (or (eq ende-chat-context-policy 'root-prefix)
+              (and (or include-prefix
                        (>= (org-element-property :begin node) (org-element-property :begin task))
                        (equal (ende-chat--property document node :request-id) request-id))
                    (ende-chat--eligible-p document node))))
@@ -3052,39 +3044,35 @@ sources are selected by the same builders used for work and manual compaction."
       (setf (plist-get (ende-job-instruction job) :work-source) source
             (plist-get (ende-job-instruction job) :context-stamp) stamp))))
 
-(defun ende-chat--context-prefix (document section &optional root)
-  "Read SECTION's preceding context according to the configured policy.
-ROOT overrides the section's enclosing root."
-  (unless (memq ende-chat-context-policy '(root-prefix current-section-only))
-    (error "Invalid ende-chat-context-policy: %s" ende-chat-context-policy))
-  (when (or (eq ende-chat-context-policy 'root-prefix)
-            (ende-chat--reasoning-ancestors document section))
-    (ende-tool-store-call-with-replay
-     (lambda ()
-       (ende-chat--prefix-messages
-        document (or root (ende-chat--root document section)) section
-        (eq ende-chat-context-policy 'current-section-only))))))
+(cl-defun ende-chat--context-prefix
+    (document section &key root (ancestors (ende-chat--reasoning-ancestors document section)))
+  "Read history before SECTION within ROOT, bounded by context fences.
+Include reasoning ANCESTORS even under the current-section-only policy."
+  (let ((include-prefix (ende-chat--root-prefix-p)))
+    (when (or include-prefix ancestors)
+      (ende-tool-store-call-with-replay
+       (lambda ()
+         (let ((root (or root (ende-chat--root document section))))
+           (ende-chat--section-messages
+            document root (ende-chat--context-start document root section) (org-element-begin section)
+            (lambda (node)
+              (or (memq node ancestors) (and include-prefix (ende-chat--eligible-p document node)))))))))))
 
-(defun ende-chat--serialize (document question &optional current-text root)
-  "Serialize QUESTION's active root into ordered role-tagged messages.
-CURRENT-TEXT, when supplied, replaces the final user message.
-ROOT supplies the source scope when the destination is a new root sibling."
-  (let ((ende-chat--expired-history-in-request nil))
-    (let* ((reasoning-ancestors
-            (ende-chat--reasoning-ancestors document question))
-           (prefix (ende-chat--context-prefix document question root)))
-      (let* ((current-text (or current-text
-                               (ende-chat--current-text
-                                document question nil reasoning-ancestors)))
-             (content (ende-chat--content current-text))
-             (messages
-              (append prefix
-                      (unless (ende-content-empty-p content)
-                        (list (ende-chat--message 'user content)))))
-             (expired ende-chat--expired-history-in-request))
-        (when expired
-          (message "Some protocol payloads are unavailable; omitting affected history"))
-        messages))))
+(defmacro ende-chat--with-history-notice (&rest body)
+  "Report omitted history once after BODY succeeds."
+  (declare (indent 0) (debug t))
+  `(let ((ende-chat--expired-history-in-request nil))
+     (prog1 (progn ,@body)
+       (when ende-chat--expired-history-in-request
+         (message "Some protocol payloads are unavailable; omitting affected history")))))
+
+(defun ende-chat--serialize (document question)
+  "Serialize QUESTION and its preceding context as ordered role-tagged messages."
+  (ende-chat--with-history-notice
+    (let* ((ancestors (ende-chat--reasoning-ancestors document question))
+           (prefix (ende-chat--context-prefix document question :ancestors ancestors))
+           (content (ende-chat--content (ende-chat--current-text document question nil ancestors))))
+      (append prefix (unless (ende-content-empty-p content) (list (ende-chat--message 'user content)))))))
 
 (defun ende-chat--live-request (document owner)
   "Return the live chat for pending OWNER, including a suspended parent."
@@ -3129,18 +3117,15 @@ ROOT supplies the source scope when the destination is a new root sibling."
 
 (defun ende-chat--stored-messages (document headline owner)
   "Read selected DOCUMENT messages at HEADLINE, optionally within generated OWNER."
-  (let ((ende-chat--expired-history-in-request nil))
-    (prog1
-        (ende-tool-store-call-with-replay
-         (lambda ()
-           (if-let* ((task (ende-chat--answer-task document owner)))
-               (if-let* ((job (ende-chat--live-request document owner)))
-                   (ende-chat--context-projection
-                    job (lambda (projected pending) (ende-chat--pending-context job projected pending)) t)
-                 (ende-chat--request-context document task owner t))
-             (ende-chat--read-context-messages document headline owner))))
-      (when ende-chat--expired-history-in-request
-        (message "Some protocol payloads are unavailable; omitting affected history")))))
+  (ende-chat--with-history-notice
+    (ende-tool-store-call-with-replay
+     (lambda ()
+       (if-let* ((task (ende-chat--answer-task document owner)))
+           (if-let* ((job (ende-chat--live-request document owner)))
+               (ende-chat--context-projection
+                job (lambda (projected pending) (ende-chat--pending-context job projected pending)) t)
+             (ende-chat--request-context document task owner t))
+         (ende-chat--read-context-messages document headline owner))))))
 
 (defun ende-chat--read-context-messages (document headline owner)
   "Read HEADLINE's stored roles within the current replay scope."
@@ -5415,11 +5400,9 @@ SOURCE-FENCE means QUESTION is an earlier summary, not instructions."
         (error "Compaction source fence is no longer eligible"))
     (unless (equal (ende-chat--property document question :visibility) "hidden")
       (error "Compaction instructions are no longer hidden")))
-  (let ((messages (ende-chat--serialize
-                   document destination "" (ende-chat--root document question))))
-    (unless messages
-      (error "No chat context to compact"))
-    messages))
+  (or (ende-chat--with-history-notice
+        (ende-chat--context-prefix document destination :root (ende-chat--root document question)))
+      (error "No chat context to compact")))
 
 (defun ende-chat--compact-instructions (document question source-fence)
   "Return manual instructions at QUESTION in DOCUMENT.
