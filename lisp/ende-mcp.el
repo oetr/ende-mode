@@ -54,7 +54,7 @@
                                 (ende-mcp--client :name server :transport (cadr entry)
                                                   :cwd (ende-mcp--resolve-cwd (nth 3 entry) root))))))
           (push grant (ende-mcp-client-grants client)))))
-    (mapcar #'cdr (nreverse clients))))
+    (mapcar #'cdr (cl-sort clients #'string< :key #'car))))
 
 (defun ende-mcp--settle (client value failure)
   "Settle CLIENT's current exchange once with VALUE or FAILURE."
@@ -299,7 +299,8 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                            (funcall callback "Invalid MCP pagination")))
                    ((and (not (equal (caddr (car grants)) "*")) (/= (length tools) (length grants)))
                     (funcall callback "MCP server did not offer every selected tool"))
-                   (t (setf (ende-mcp-client-tools client) (nreverse tools) (ende-mcp-client-ready client) t)
+                   (t (setf (ende-mcp-client-tools client) (cl-sort tools #'string< :key #'car)
+                            (ende-mcp-client-ready client) t)
                       (funcall callback nil)))))))))
       (page nil))))
 
