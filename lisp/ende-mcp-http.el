@@ -11,6 +11,7 @@
 
 (require 'cl-lib)
 (require 'ende-stream)
+(require 'ende-worker)
 
 (cl-defstruct (ende-mcp-http (:constructor ende-mcp-http--create))
   lifecycle id session deleting mode text parser (bytes 0) limit
@@ -127,8 +128,7 @@ VERSION is the negotiated protocol.  TIMEOUT and LIMIT bound the exchange."
                (process (plist-get resources :process)))
           (ende-transport-session-set-resources life resources)
           (set-process-coding-system process 'utf-8-unix 'utf-8-unix)
-          (when body (process-send-string process body))
-          (process-send-eof process))
+          (if body (ende-worker-send process body t) (process-send-eof process)))
       ((error quit) (ende-mcp-http--end request nil "Could not start MCP HTTP request")))
     request))
 

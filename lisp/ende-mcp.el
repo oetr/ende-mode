@@ -13,6 +13,7 @@
 (require 'ende-chat-config)
 (require 'ende-stream)
 (require 'ende-mcp-http)
+(require 'ende-worker)
 
 (defcustom ende-mcp-request-timeout 30
   "Maximum seconds to wait for one MCP exchange."
@@ -185,7 +186,7 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
     (pcase (car (ende-mcp-client-transport client))
       ('stdio
        (unless (ende-mcp-client-process client) (ende-mcp--stdio-open client))
-       (process-send-string (ende-mcp-client-process client) (concat json "\n"))
+       (ende-worker-send (ende-mcp-client-process client) (concat json "\n"))
        (when ack (funcall ack)))
       ('http (ende-mcp--http-write client object json ack))
       (_ (error "Unsupported MCP transport")))))
