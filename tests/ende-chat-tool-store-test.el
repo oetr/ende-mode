@@ -589,8 +589,11 @@
                   ;; This Work ID is absent from the source Org until the private expansion.
                   (let ((work (plist-get (plist-get again :sources) :work)))
                     (should (stringp work))
+                    (setq input (ende-chat-refresh-context next input))
                     (ende-test--chat-goto "* Another topic")
                     (org-entry-put nil ende-chat-id-property work)
+                    (should (string-search (concat "Missing, ambiguous or out-of-scope context source: " work)
+                                           (error-message-string (should-error (ende-chat-refresh-context next input)))))
                     (should (string-search (concat "Missing, ambiguous or out-of-scope context source: " work)
                                            (error-message-string (should-error (ende-chat-compaction-context next input)))))
                     (org-entry-delete nil ende-chat-id-property))

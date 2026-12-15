@@ -422,7 +422,7 @@ BOUNDS, if supplied, are the already resolved conversation bounds."
   (append ende-chat--projection-options
           '(major-mode enable-multibyte-characters case-fold-search search-spaces-regexp tab-width
             org-property-drawer-re org-property-re org-special-properties org-drawer-regexp
-            org-dblock-start-re org-dblock-end-re org-element-planning-line-re
+            org-dblock-start-re org-dblock-end-re org-planning-line-re org-element-planning-line-re
             org-element-affiliated-keywords org-element-keyword-translation-alist
             org-list-allow-alphabetical org-plain-list-ordered-item-terminator
             org-list-full-item-re org-list-end-re org-footnote-section org-archive-tag))
@@ -2246,6 +2246,11 @@ Only a full Org parse can distinguish real properties from quoted examples."
                                     (if (equal (upcase (match-string-no-properties 1)) ende-chat-role-property)
                                         ende-chat--roles ende-chat--visibilities))))))
 
+(defun ende-chat--possible-identity-p (end ids)
+  "Check for additive properties or members of IDS between point and END."
+  (cl-loop while (re-search-forward ende-chat--external-identity-regexp end t)
+           thereis (or (match-beginning 1) (gethash (match-string-no-properties 2) ids))))
+
 (defun ende-chat--external-identities-p (document &optional validate)
   "Check whether identities in DOCUMENT's root may also occur outside it.
 A textual match or additive identity property requires full Org resolution.
@@ -2266,8 +2271,7 @@ Quoted examples can produce a conservative match."
          (lambda (region)
            (goto-char (car region))
            (or (and validate (save-excursion (ende-chat--uncertain-metadata-p (cdr region))))
-               (cl-loop while (re-search-forward ende-chat--external-identity-regexp (cdr region) t)
-                        thereis (or (match-beginning 1) (gethash (match-string-no-properties 2) ids)))))
+               (ende-chat--possible-identity-p (cdr region) ids)))
          (list (cons (point-min) begin) (cons end (point-max))))))))
 
 (defun ende-chat--projection-target (source document owners at)
@@ -2296,16 +2300,17 @@ or fence.  Check for collisions after insertion, including archived Work IDs."
       (let ((full (ende-chat--snapshot-parse #'ende-chat--build-document)))
         (list full (ende-chat--headline-at-point full)))))
 
-(defun ende-chat--snapshot-document (request-id position)
+(defun ende-chat--snapshot-document (request-id position &optional validate)
   "Parse the root near POSITION when it contains REQUEST-ID's pending reply.
-Preserve full-document lookup for a displaced marker or an ambiguous ID."
+Preserve full-document lookup for a displaced marker or an ambiguous ID.
+With VALIDATE also resolve uncertain role or visibility declarations."
   (save-excursion
     (let ((scoped (when (and position (or (not (markerp position)) (eq (marker-buffer position) (current-buffer))))
                     (goto-char position)
                     (unless (org-before-first-heading-p)
                       (condition-case nil (ende-chat--snapshot-conversation) (user-error nil))))))
       (if (and scoped (ende-chat--request-state-headline scoped request-id "pending")
-               (not (ende-chat--external-identities-p scoped)))
+               (not (ende-chat--external-identities-p scoped validate)))
           scoped
         (ende-chat--snapshot-parse #'ende-chat--build-document)))))
 
@@ -2325,7 +2330,7 @@ when all completed entries are already materialized."
   (unless preview (ende-chat--completed-entries job))
   (with-current-buffer (ende-target-buffer (ende-job-target job))
     (org-with-wide-buffer
-     (pcase-let* ((`(,document ,pending) (ende-chat--resolve-request-destination job 'snapshot))
+     (pcase-let* ((`(,document ,pending) (ende-chat--resolve-request-destination job 'context))
                   (instruction (ende-job-instruction job)) (archive (plist-get instruction :reply-only))
                   (frontier (ende-chat--materialized-through document pending))
                   (suffix (unless archive (ende-chat--transcript-suffix
@@ -2801,11 +2806,73 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
       document (ende-chat--context-source document pending :id (plist-get (ende-job-instruction job) :question-id))
       pending)) bind-input))
 
+(defun ende-chat--selection-preamble (begin)
+  "Identify the preamble unless a block crosses the root at BEGIN."
+  ;; Configuration and file slots read block state from the document start,
+  ;; with different treatment of drawers and dynamic blocks.
+  (save-restriction
+    (goto-char begin)
+    (narrow-to-region (point-min) (line-end-position))
+    (let ((discovery (ende-org--scan-blocks nil t)))
+      (unless (cl-loop for scan in (list discovery (ende-org--scan-blocks))
+                       for last = (car (last (plist-get scan :ranges)))
+                       thereis (and last (> (cdr last) begin)))
+        (secure-hash 'sha256 (current-buffer) (point-min) (plist-get discovery :preamble-end) t)))))
+
+(defun ende-chat--selection-text (begin end)
+  "Identify the root BEGIN..END and its dependencies, or nil when ambiguous."
+  (let ((case-fold-search t) (coding-system-for-write 'utf-8-emacs)
+        (ids (make-hash-table :test #'equal)) drawers previous)
+    (catch 'uncertain
+      ;; An ID may collide only after archived Work is inserted.  Track all
+      ;; external identity drawers, not just IDs visible in the selected root.
+      (dolist (span (list (cons (point-min) begin) (cons end (point-max))))
+        (goto-char (car span))
+        (when (save-excursion (ende-chat--uncertain-metadata-p (cdr span))) (throw 'uncertain nil))
+        (while (re-search-forward ende-chat--external-identity-regexp (cdr span) t)
+          (when (match-beginning 1) (throw 'uncertain nil))
+          (puthash (match-string-no-properties 2) t ids)
+          (let ((position (match-beginning 0)))
+            (unless (and previous (< position (cdr previous)))
+              (save-excursion
+                (when (org-before-first-heading-p) (throw 'uncertain nil))
+                (org-back-to-heading t)
+                (setq previous (org-get-property-block (point)))
+                (unless (and previous (<= (car previous) position) (< position (cdr previous)))
+                  (throw 'uncertain nil))
+                (push (secure-hash 'sha256 (current-buffer) (point) (cdr previous) t) drawers))))))
+      (goto-char begin)
+      (unless (and drawers (ende-chat--possible-identity-p end ids))
+        (when-let* ((preamble (ende-chat--selection-preamble begin)))
+          (list (secure-hash 'sha256 (current-buffer) begin end t) preamble drawers))))))
+
+(defun ende-chat--selection-key (job)
+  "Identify JOB's conversation text, leaving displaced markers to projection."
+  (org-with-wide-buffer
+   (let* ((instruction (ende-job-instruction job))
+          (question (plist-get instruction :question-marker))
+          (pending (ende-target-cursor-marker (ende-job-target job))))
+     (when (and (markerp pending) (eq (marker-buffer pending) (current-buffer))
+                (markerp question) (eq (marker-buffer question) (current-buffer)))
+       (goto-char pending)
+       (when-let* (((org-at-heading-p))
+                   (bounds (condition-case nil (ende-chat--conversation-bounds) (user-error nil)))
+                   ((< (car bounds) question pending (cdr bounds)))
+                   ((equal (org-entry-get pending ende-chat-request-id-property) (plist-get instruction :request-id)))
+                   ((equal (org-entry-get question ende-chat-id-property) (plist-get instruction :question-id))))
+         (ende-chat--selection-text (car bounds) (cdr bounds)))))))
+
 (defun ende-chat--source-stamp (job)
   "Return a cheap invalidation stamp for JOB's Org selection and consent."
   (with-current-buffer (ende-target-buffer (ende-job-target job))
-    (let ((instruction (ende-job-instruction job)))
-      (list :tick (buffer-chars-modified-tick) :policy ende-chat-context-policy
+    (let* ((instruction (ende-job-instruction job))
+           (cached (plist-get instruction :source-selection))
+           (tick (buffer-chars-modified-tick))
+           (settings (ende-chat--parse-settings (cadr cached)))
+           (text (if (and (eql tick (car cached)) (eq settings (cadr cached))) (nth 2 cached)
+                   (or (ende-chat--selection-key job) tick))))
+      (setf (plist-get (ende-job-instruction job) :source-selection) (list tick settings text))
+      (list :text text :settings settings :store (ende-tool-store--filename) :policy ende-chat-context-policy
             :reasoning ende-chat-include-reasoning :opaque ende-chat-replay-opaque-reasoning
             :files (ende-injection-permitted (plist-get instruction :injection-scope)
                                              (plist-get instruction :injection-included))))))
@@ -3608,7 +3675,7 @@ hooks inhibited are detected, without parsing the surrounding conversation."
           ;; Other stamp fields, especially consent, still describe the input
           ;; that was prepared before the title.  Refresh checks them at send.
           (setf (plist-get (ende-job-instruction job) :work-source)
-                (plist-put (copy-sequence source) :tick (buffer-chars-modified-tick))))))))
+                (plist-put (copy-sequence source) :text (plist-get (ende-chat--source-stamp job) :text))))))))
 
 (defun ende-chat--property-outside-p (property value begin end)
   "Check for a possible local PROPERTY with VALUE outside BEGIN..END.
@@ -3807,6 +3874,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
           instruction (plist-put instruction :injection-included nil)
           instruction (plist-put instruction :check-input nil)
           instruction (plist-put instruction :work-documents nil)
+          instruction (plist-put instruction :source-selection nil)
           instruction (plist-put instruction :work-source nil)
           instruction (plist-put instruction :context-stamp nil)
           instruction (plist-put instruction :history-records nil)
@@ -4335,7 +4403,8 @@ exact durable request ID and pending state."
 
 (defun ende-chat--resolve-request-destination (job &optional allow-edited)
   "Return JOB's pending reply from its live markers, or nil.
-ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure."
+ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
+For `context', additionally check metadata outside the selected root."
   (let* ((instruction (ende-job-instruction job))
          (buffer (ende-target-buffer (ende-job-target job)))
          (request-id (plist-get instruction :request-id))
@@ -4349,13 +4418,14 @@ ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
           (save-restriction
             (widen)
             (if allow-edited
-                (let* ((document (if (eq allow-edited 'snapshot)
-                                     (ende-chat--snapshot-document request-id destination-marker)
+                (let* ((snapshot (memq allow-edited '(snapshot context)))
+                       (document (if snapshot
+                                     (ende-chat--snapshot-document request-id destination-marker (eq allow-edited 'context))
                                    (ende-chat--build-document)))
                        (headline (ende-chat--request-state-headline
                                   document request-id "pending")))
                   (when headline
-                    (when (eq allow-edited 'snapshot)
+                    (when snapshot
                       (ende-chat--validate-pending-placeholder
                        job document headline))
                     (list document headline)))

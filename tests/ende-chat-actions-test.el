@@ -2592,6 +2592,34 @@
                            ((or 'matching 'matching-expanded) '(work compact work)) ('edited '(work work))
                            ('missing-usage '(work work work))))))))))
 
+(ert-deftest ende-test/chat-live-context-skips-unrelated-edits-not-active-or-ambiguous-ones ()
+  (ende-test--reset)
+  (let ((ende-auto-compact '(:tokens 1000000))
+        (ende-llm-function (ende-test--fake-llm nil t)))
+    (ende-test--with-buffer
+        (concat "#+ENDE_CHAT_STORAGE: expanded\n* Earlier\n:PROPERTIES:\n:ENDE_CHAT_ID: other\n:END:\nFirst body\n"
+                "* Topic\n** Task\nOriginal question\n* Later\n")
+      (org-mode)
+      (ende-test--chat-goto "** Task")
+      (let* ((job (ende-ask)) (input (plist-get (car ende-test--calls) :messages)))
+        (goto-char (point-min)) (search-forward "First body") (insert " updated")
+        (goto-char (point-max)) (insert "Another note\n")
+        (save-restriction
+          (narrow-to-region (line-beginning-position 0) (point-max))
+          (let ((start (point-min)))
+            (should (eq input (ende-chat--refresh-work-context job input)))
+            (should (= (point-min) start))))
+        (goto-char (point-min)) (search-forward "Original question")
+        (let ((inhibit-modification-hooks t)) (replace-match "Reworded question" t t))
+        (let ((updated (ende-chat--refresh-work-context job input)))
+          (should (string-search "Reworded question" (ende-test--chat-context-text (cdr updated))))
+          (ende-test--chat-goto "* Later") (forward-line)
+          (insert ":PROPERTIES:\n:ENDE_VISIBILITY: hidden\n:ende_visibility+: normal\n:END:\n")
+          (should (string-search "Invalid ENDE_VISIBILITY on headline: Later"
+                                 (error-message-string (should-error (ende-chat-refresh-context job updated)))))
+          (org-entry-delete nil "ENDE_VISIBILITY+"))
+        (ende-queue-cancel-ids (list (ende-job-id job)))))))
+
 (ert-deftest ende-test/chat-compaction-reuses-only-matching-org-input ()
   (ende-test--reset)
   (let ((ende-auto-compact '(:tokens 1000000))
@@ -2616,6 +2644,7 @@
        ;; keyword changes the task sent to the model without any source edit.
        (let ((org-todo-keywords '((sequence "CHECK" "|" "FIN")))) (org-set-regexps-and-options))
        (should (= tick (buffer-chars-modified-tick)))
+       (should (string-search "** CHECK " (ende-test--chat-context-text (cdr (ende-chat-refresh-context job input)))))
        (should (string-match-p "compaction sources changed"
                                (error-message-string (should-error (ende-chat-apply-compaction job snapshot "Stale")))))
        (should (equal source (buffer-substring-no-properties (point-min) (point-max))))
