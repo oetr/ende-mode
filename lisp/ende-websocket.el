@@ -1,6 +1,7 @@
 ;;; ende-websocket.el --- Bounded WebSocket transport -*- lexical-binding: t; -*-
 
 (require 'cl-lib)
+(require 'ccl)
 (require 'subr-x)
 (require 'gnutls)
 (require 'nsm)
@@ -80,10 +81,21 @@
       (error "Secure random source returned insufficient data"))
     (buffer-string)))
 
-(defun ende-websocket--mask! (bytes key offset)
-  (dotimes (i (length bytes))
-    (aset bytes i (logxor (aref bytes i) (aref key (logand (+ offset i) 3)))))
-  bytes)
+(define-ccl-program ende-websocket--mask-program
+  '(1 ((loop
+        (read r4) (write (r4 ^ r0))
+        (read r4) (write (r4 ^ r1))
+        (read r4) (write (r4 ^ r2))
+        (read r4) (write (r4 ^ r3))
+        (repeat))))
+  "XOR input bytes with the repeating four-byte mask in registers r0 to r3.")
+
+(defun ende-websocket--mask (bytes key offset)
+  "Return BYTES masked with KEY starting at OFFSET in the frame payload."
+  (let ((status (make-vector 9 nil)))
+    (dotimes (i 4)
+      (aset status i (aref key (logand (+ offset i) 3))))
+    (ccl-execute-on-string 'ende-websocket--mask-program status bytes nil t)))
 
 (defun ende-websocket--uint (bytes start count)
   (let ((value 0))
@@ -134,7 +146,7 @@
     (when (> extended 0) (ende-websocket--put-uint header 2 extended length))
     (when masked
       (store-substring header (+ 2 extended) key)
-      (setq payload (ende-websocket--mask! (copy-sequence payload) key 0)))
+      (setq payload (ende-websocket--mask payload key 0)))
     (concat header payload)))
 
 (defconst ende-websocket--guid "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
@@ -756,8 +768,8 @@ Completion is asynchronous and bounded by the closing timeout."
                               (max 0 (- (ende-websocket--limit connection :drain-bytes) bytes)))))
               (when (> count 0)
                 (let ((chunk (buffer-substring-no-properties cursor (+ cursor count))))
-                  (when (ende-websocket--frame-mask frame)
-                    (ende-websocket--mask! chunk (ende-websocket--frame-mask frame) (ende-websocket--frame-offset frame)))
+                  (when-let* ((key (ende-websocket--frame-mask frame)))
+                    (setq chunk (ende-websocket--mask chunk key (ende-websocket--frame-offset frame))))
                   (if (>= (ende-websocket--frame-opcode frame) 8)
                       (push chunk (ende-websocket--frame-chunks frame))
                     (let ((message (ende-websocket--connection-message connection)))

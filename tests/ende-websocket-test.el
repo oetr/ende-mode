@@ -31,8 +31,8 @@
          (header (ende-websocket--frame-header wire 'server 1024))
          (frame (cdr header)))
     (should (= (car header) 6))
-    (should (equal (ende-websocket--mask! (substring wire 6)
-                                    (ende-websocket--frame-mask frame) 0) "Hello"))
+    (should (equal (ende-websocket--mask (substring wire 6)
+                                         (ende-websocket--frame-mask frame) 0) "Hello"))
     (should-error (ende-websocket--frame-header wire 'client 1024)
                   :type 'ende-websocket-protocol-error))
   (dolist (bytes (list (unibyte-string #x81 #x7e 0 1)
@@ -152,6 +152,21 @@
       (ende-websocket-test--drain connection)
       (should (equal (nreverse messages) '("x" "abcdefg"))))))
 
+(ert-deftest ende-websocket-split-masked-frame ()
+  (let ((wire (unibyte-string #x82 #x88 #x10 #x20 #x40 #x80
+                              0 0 0 0 #xff #xff #xff #xff))
+        (payload (unibyte-string #x10 #x20 #x40 #x80 #xef #xdf #xbf #x7f)))
+    (dotimes (split (1+ (length wire)))
+      (ende-websocket-test--connection connection
+        (let (messages)
+          (setf (ende-websocket--connection-role connection) 'server
+                (ende-websocket--connection-callbacks connection)
+                (list :on-message (lambda (_ type message) (push (list type message) messages))))
+          (dolist (chunk (list (substring wire 0 split) (substring wire split)))
+            (ende-websocket--filter process chunk)
+            (ende-websocket-test--drain connection))
+          (should (equal messages (list (list 'binary payload)))))))))
+
 (ert-deftest ende-websocket-message-semantics ()
   (let* ((payload (fillarray (make-string 200000 0) 255))
          (wire (concat (unibyte-string #x82 127 0 0 0 0 0 3 #x0d #x40) payload)))
@@ -220,7 +235,7 @@
                          (frame (cdr header)))
                     (list (ende-websocket--frame-opcode frame)
                           (ende-websocket--frame-final frame)
-                          (ende-websocket--mask! (substring wire (car header))
+                          (ende-websocket--mask (substring wire (car header))
                                                 (ende-websocket--frame-mask frame) 0))))
                 (nreverse writes))
         (list '(1 nil "cl") '(10 t "*") '(0 nil "ea") '(0 t "r") '(2 t "")
@@ -241,8 +256,8 @@
       (let* ((header (ende-websocket--frame-header reply 'server 125))
              (frame (cdr header)))
         (should (= (ende-websocket--frame-opcode frame) 8))
-        (should (equal (ende-websocket--mask! (substring reply (car header))
-                                        (ende-websocket--frame-mask frame) 0)
+        (should (equal (ende-websocket--mask (substring reply (car header))
+                                             (ende-websocket--frame-mask frame) 0)
                        (unibyte-string 3 #xf2))))))
   (ende-websocket-test--connection connection
     (setf (ende-websocket--connection-role connection) 'server)
@@ -470,7 +485,7 @@
                        (apply #'concat
                               (mapcar (lambda (wire)
                                         (let ((header (ende-websocket--frame-header wire 'server 2)))
-                                          (ende-websocket--mask!
+                                          (ende-websocket--mask
                                            (substring wire (car header))
                                            (ende-websocket--frame-mask (cdr header)) 0)))
                                       (nreverse writes))))))
