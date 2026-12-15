@@ -519,14 +519,11 @@ Archive expansion and destination validation happen outside this lookup."
     (maphash (lambda (request-id value)
                (puthash request-id (nreverse value) requests))
              requests)
-    (let ((document
-           (ende-chat--make-document
-            :tree tree :headlines headlines :parent parent :children children
-            :properties properties :requests requests
-            :exclusions (make-hash-table :test #'eq)
-            :config-blocks (ende-chat-config--local-blocks tree))))
-      (ende-chat--collect-section-exclusions document)
-      document)))
+    (let ((blocks (ende-chat-config--local-blocks tree)))
+      (ende-chat--make-document
+       :tree tree :headlines headlines :parent parent :children children
+       :properties properties :requests requests :config-blocks blocks
+       :exclusions (ende-chat--index-section-exclusions tree blocks)))))
 
 (defun ende-chat--property-key (property)
   "Return the parsed-document key corresponding to PROPERTY."
@@ -753,12 +750,6 @@ OMIT-P excludes subtrees belonging to a different selection."
   (member (upcase (or (org-element-property :key property) ""))
           ende-chat--reserved-properties))
 
-(defun ende-chat--reserved-drawer-p (drawer)
-  "Return non-nil when DRAWER belongs to the reserved chat metadata namespace."
-  (string-prefix-p
-   "ENDE_CHAT_"
-   (upcase (or (org-element-property :drawer-name drawer) ""))))
-
 (defun ende-chat--hide-control-drawers ()
   "Hide Ende control property drawers in the current Org buffer."
   (when (derived-mode-p 'org-mode)
@@ -856,60 +847,38 @@ validated REASONING section, if supplied."
   (let ((headline (org-element-lineage element '(headline) t)))
     (and (eq (org-element-type headline) 'headline) headline)))
 
-(defun ende-chat--add-section-exclusion (exclusions headline begin end)
-  "Add source interval (BEGIN . END) to EXCLUSIONS for HEADLINE."
-  (when headline
-    (puthash headline
-             (cons (cons begin end) (gethash headline exclusions))
-             exclusions)))
-
-(defun ende-chat--collect-section-exclusions (document)
-  "Collect host-metadata ranges for every headline in DOCUMENT."
-  (let ((tree (ende-chat--document-tree document))
-        (exclusions (ende-chat--document-exclusions document)))
-    (maphash
-     (lambda (node blocks)
-       (when (eq (org-element-type node) 'headline)
-         (dolist (block blocks)
-           (ende-chat--add-section-exclusion
-            exclusions node (org-element-property :begin block)
-            (org-element-property :end block)))))
-     (ende-chat--document-config-blocks document))
-    (org-element-map
-     tree 'property-drawer
-     (lambda (drawer)
-       (when-let* ((headline (ende-chat--lineage-headline drawer)))
-         (let (reserved has-custom)
-           ;; Org only parses node properties as direct property-drawer children.
-           (dolist (property (org-element-contents drawer))
-             (if (ende-chat--reserved-property-p property)
-                 (push property reserved)
-               (setq has-custom t)))
-           (dolist (element (if has-custom reserved (list drawer)))
-             (ende-chat--add-section-exclusion
-              exclusions headline (org-element-property :begin element)
-              (org-element-property :end element))))))
-     nil nil nil)
-    (org-element-map
-     tree 'drawer
-     (lambda (drawer)
-       (when (ende-chat--reserved-drawer-p drawer)
-         (ende-chat--add-section-exclusion
-          exclusions (ende-chat--lineage-headline drawer)
-          (org-element-property :begin drawer)
-          (org-element-property :end drawer))))
-     nil nil nil)
-    (org-element-map
-     tree 'keyword
-     (lambda (element)
-       (when (member (upcase (org-element-property :key element))
-                     '("ENDE_TOOL_STORE_FILE" "ENDE_CHAT_STORAGE" "ENDE_ARTIFACTS_BASE_PATH"))
-         (ende-chat--add-section-exclusion
-          exclusions (ende-chat--lineage-headline element)
-          (org-element-property :begin element)
-          (org-element-property :end element))))
-     nil nil nil)
-    document))
+(defun ende-chat--index-section-exclusions (tree config-blocks)
+  "Index host metadata and authored CONFIG-BLOCKS by owning headline in TREE."
+  (let ((exclusions (make-hash-table :test #'eq)))
+    (cl-flet ((exclude (headline node)
+                (push (cons (org-element-begin node) (org-element-end node))
+                      (gethash headline exclusions))
+                nil))
+      (maphash (lambda (owner blocks)
+                 (when (eq (org-element-type owner) 'headline)
+                   (dolist (block blocks) (exclude owner block))))
+               config-blocks)
+      (org-element-map tree '(property-drawer drawer keyword)
+        (lambda (node)
+          (when-let* ((headline (ende-chat--lineage-headline node)))
+            (pcase (org-element-type node)
+              ('property-drawer
+               (let (reserved mixed)
+                 (dolist (property (org-element-contents node))
+                   (if (ende-chat--reserved-property-p property)
+                       (push property reserved)
+                     (setq mixed t)))
+                 (if mixed
+                     (dolist (property reserved) (exclude headline property))
+                   (exclude headline node))))
+              ('drawer
+               (when (string-prefix-p "ENDE_CHAT_" (or (org-element-property :drawer-name node) "") t)
+                 (exclude headline node)))
+              ('keyword
+               (when (member (upcase (org-element-property :key node))
+                             '("ENDE_TOOL_STORE_FILE" "ENDE_CHAT_STORAGE" "ENDE_ARTIFACTS_BASE_PATH"))
+                 (exclude headline node))))))))
+    exclusions))
 
 (defun ende-chat--section-exclusions (document headline start)
   "Return ranges to omit from HEADLINE's own section."
@@ -3526,8 +3495,7 @@ level of text. Users hate AI-speak and in general prefer short but correct text.
 			     (push (cons begin (min (point-max) (1+ (line-end-position))))
 				   ranges))))
 			((and (eq (org-element-type element) 'node-property)
-			      (member (upcase (or (org-element-property :key element) ""))
-				      ende-chat--reserved-properties))
+			      (ende-chat--reserved-property-p element))
 			 (push (cons (org-element-property :begin element)
 				     (org-element-property :end element))
 			       ranges))))
