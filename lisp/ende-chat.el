@@ -3748,51 +3748,23 @@ PROPERTIES identifies a completed segment; otherwise render a pending Work."
               (ende-chat--response-property ende-chat-state-property "pending"))
           ":END:\n\n"))
 
-(defun ende-chat--reply-sibling-p (document headline question-id)
-  "Return non-nil when HEADLINE is an Ende reply to QUESTION-ID."
-  (equal (ende-chat--property document headline :reply-to) question-id))
-
-(defun ende-chat--insertion-position (document question question-id)
-  "Return the position where a new response placeholder belongs."
-  (let ((end (org-element-property :end question)))
-    (if (= (org-element-property :level question) 1)
-        end
-      (let ((parent (ende-chat--parent document question)))
-        (catch 'stop
-          (dolist (sibling
-                   (cdr (memq question
-                              (ende-chat--children document parent))))
-            (if (ende-chat--reply-sibling-p document sibling question-id)
-                (setq end (org-element-property :end sibling))
-              (throw 'stop nil))))
-        end))))
-
-(defun ende-chat--compact-insertion-position (document question question-id)
-  "Return the position immediately after QUESTION and its compact replies."
+(defun ende-chat--insertion-position (document question question-id &optional compact)
+  "Return the position after QUESTION and its consecutive replies in DOCUMENT.
+With COMPACT, count only context fences for QUESTION-ID, including pending ones."
   (let* ((parent (ende-chat--parent document question))
-         (siblings (if parent
-                       (ende-chat--children document parent)
-                     (cl-remove-if-not
-                      (lambda (headline)
-                        (= (org-element-property :level headline) 1))
-                      (ende-chat--document-headlines document))))
-         (end (org-element-property :end question)))
-    (catch 'stop
-      (dolist (sibling
-               (cdr (memq question siblings)))
-        (if (and (string= (org-element-property :raw-value sibling)
-                          ende-chat--context-fence-title)
-                 (equal (ende-chat--property document sibling :reply-to)
-                        question-id))
-            (setq end (org-element-property :end sibling))
-          (throw 'stop nil))))
-    end))
-
-(defun ende-chat--placeholder-position (document question question-id compact)
-  "Return the position where QUESTION's pending placeholder belongs."
-  (if compact
-      (ende-chat--compact-insertion-position document question question-id)
-    (ende-chat--insertion-position document question question-id)))
+         (siblings (cond (parent (ende-chat--children document parent))
+                         (compact
+                          (cl-loop for node in (ende-chat--document-headlines document)
+                                   when (= (org-element-property :level node) 1)
+                                   collect node))))
+         (last question))
+    (cl-loop for sibling in (cdr (memq question siblings))
+             while (and (equal (ende-chat--property document sibling :reply-to) question-id)
+                        (or (not compact)
+                            (string= (org-element-property :raw-value sibling)
+                                     ende-chat--context-fence-title)))
+             do (setq last sibling))
+    (org-element-end last)))
 
 (defun ende-chat--insert-placeholder (position level question-id request-id compact)
   "Insert a pending reply at POSITION and return its heading position.
@@ -6312,7 +6284,7 @@ COMPACT requests a context fence and archives the instruction section."
                       (org-entry-put nil ende-chat-time-property time))))
                 (setq position
                       (ende-chat--insert-placeholder
-                       (+ (ende-chat--placeholder-position
+                       (+ (ende-chat--insertion-position
                            document question question-id compact)
                           (- (buffer-size) before))
                        response-level question-id request-id compact)))

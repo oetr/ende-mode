@@ -13,3 +13,4 @@
 {"path":"tests/ende-tools-test.el","digest":"8fbb417b85c06971ff502a1ae41443bc6b835b1ed70f5925ee4dbab84f2e7891","outcome":"findings"}
 {"path":"lisp/ende-evidence.el","digest":"6b44b0001ed427c8175e6adcf775aaff356c2d8d21be7be3d10d7773a07d93b6","outcome":"findings"}
 {"path":"lisp/ende-evidence.el","digest":"249f535d1631ad467784eddfa8a36467e5093bdad60d7c44e249f6775e9eefeb","outcome":"findings"}
+{"path":"lisp/ende-chat.el","digest":"1e017622726e511ec5a718bc8d6adbfae609b0b297351596c02943d86ab3bcde","outcome":"findings"}
