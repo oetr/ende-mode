@@ -42,7 +42,7 @@
 
 (cl-defstruct (ende-worker--worker (:constructor ende-worker--create))
   process output stderr timer phase signature dependencies
-  callback register-cancellation registered filename-decider)
+  callback register-cancellation filename-decider)
 
 (defvar ende-worker--standby nil
   "The sole starting or ready project worker, never an assigned worker.")
@@ -179,13 +179,11 @@ same path, but a newly resolved target must receive its own decision."
   (unless (eq (ende-worker--worker-phase worker) 'finished)
     (let ((callback (ende-worker--worker-callback worker))
           (register (ende-worker--worker-register-cancellation worker))
-          (registered (ende-worker--worker-registered worker))
           (output (ende-worker--worker-output worker)))
       (setf (ende-worker--worker-phase worker) 'finished
             (ende-worker--worker-callback worker) nil
             (ende-worker--worker-filename-decider worker) nil
-            (ende-worker--worker-register-cancellation worker) nil
-            (ende-worker--worker-registered worker) nil)
+            (ende-worker--worker-register-cancellation worker) nil)
       (when (eq worker ende-worker--standby)
         (setq ende-worker--standby nil))
       (ende-worker--cancel-timer worker)
@@ -194,8 +192,7 @@ same path, but a newly resolved target must receive its own decision."
         (when (and (processp process) (process-live-p process))
           (delete-process process)))
       (when (buffer-live-p output) (kill-buffer output))
-      (when registered
-        (ignore-errors (funcall register nil)))
+      (when register (ignore-errors (funcall register nil)))
       (when callback (funcall callback value error)))))
 
 (defun ende-worker--sentinel (worker process)
@@ -346,14 +343,13 @@ Startup failure or expiry never schedules a replacement."
          (cancel (lambda () (ende-worker--finish worker nil "worker cancelled"))))
     (setf (ende-worker--worker-phase worker) 'running
           (ende-worker--worker-callback worker) callback
-          (ende-worker--worker-filename-decider worker) filename-decider
-          (ende-worker--worker-register-cancellation worker) register-cancellation)
+          (ende-worker--worker-filename-decider worker) filename-decider)
     (condition-case caught
         (progn
           (unless (ende-worker--worker-process worker)
             (ende-worker--start worker))
           (when register-cancellation
-            (setf (ende-worker--worker-registered worker) t)
+            (setf (ende-worker--worker-register-cancellation worker) register-cancellation)
             (funcall register-cancellation cancel))
           (unless (eq (ende-worker--worker-phase worker) 'finished)
             (let ((process (ende-worker--worker-process worker)))
