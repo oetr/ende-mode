@@ -266,9 +266,10 @@
                       (current-buffer) (point) (point))))
         (ende-ui-update-overlay overlay :status "Thinking")
         (should-not ende-ui--spinner-timer)
-        (should (equal (substring-no-properties
-                        (overlay-get overlay 'after-string))
-                       "◴ \nThinking\n"))
+        (let ((badge (overlay-get overlay 'after-string)))
+          (should (equal-including-properties (substring badge 0 1)
+                                              (aref (ende-ui--spinner-frames) 0)))
+          (should (equal (substring-no-properties badge 1) " \nThinking\n")))
         (ende-ui-delete-overlay overlay)
         (should-not ende-ui--spinner-timer)))))
 
