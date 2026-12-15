@@ -370,6 +370,18 @@
   "Return the public generated schema for tool NAME from DEFINITIONS."
   (gethash "parameters" (ende-test--public-tool-function definitions name)))
 
+(ert-deftest ende-test/tool-definitions-follow-name-order-after-reregistration ()
+  (dolist (order '((gamma alpha beta) (beta gamma alpha)))
+    (let ((ende-tools--registry nil))
+      (dolist (name order)
+        (ende-tool-register name "Original" ende-tools--empty-object-schema #'ignore))
+      (ende-tool-register 'beta "Updated" ende-tools--empty-object-schema #'ignore)
+      (let ((definitions (ende-tool-definitions)))
+        (should (equal (ende-test--tool-definition-names definitions)
+                       '("alpha" "beta" "gamma")))
+        (should (equal (gethash "description" (ende-test--public-tool-function definitions "beta"))
+                       "Updated"))))))
+
 (ert-deftest ende-test/responses-tool-schemas-preserve-choices ()
   (let* ((ordinary (ende-tool-definitions))
          (original (json-encode ordinary))

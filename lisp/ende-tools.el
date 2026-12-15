@@ -288,7 +288,15 @@ chat configuration cannot disable them."
                    (ende-tool-mutates-local tool)))
       (error "always-available tool must be resource-free and non-mutating: %s"
              name))
-    (setf (alist-get name ende-tools--registry) tool)
+    (let ((entry (cons name tool))
+          (tail ende-tools--registry)
+          previous)
+      (while (and tail (string< (caar tail) name))
+        (setq previous tail
+              tail (cdr tail)))
+      (cond ((and tail (string= (caar tail) name)) (setcar tail entry))
+            (previous (setcdr previous (cons entry tail)))
+            (t (push entry ende-tools--registry))))
     tool))
 
 (defun ende-tool-read-only (tool)
