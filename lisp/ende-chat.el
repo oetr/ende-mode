@@ -5457,31 +5457,25 @@ FINAL includes retained tool images and trims compaction output."
              (setf (ende-job-instruction job) (plist-put instruction :generated-artifacts nil))
              prepared)))))))
 
-(defun ende-chat--apply-compact-result (job result &optional prepared)
-  "Persist JOB's compaction RESULT, reusing PREPARED output when available."
+(defun ende-chat--apply-compact-result (job result)
+  "Persist JOB's compaction RESULT as a context fence."
   (when (ende-job-current-p job)
     (condition-case failure
-        (let* ((thinking (and (listp result) (plist-get result :thinking)))
+        (let* ((thinking (plist-get result :thinking))
                (instruction (ende-job-instruction job))
                (question-id (plist-get instruction :question-id))
                (request-id (plist-get instruction :request-id))
                (result-properties (ende-chat--result-properties job result))
-               (placeholder (ende-chat--resolve-request-destination job)))
+               (placeholder (cadr (ende-chat--resolve-request-destination job))))
           (unless placeholder
             (error "Chat response destination no longer exists"))
-          (let* ((old-headline (cadr placeholder))
-                 (level (org-element-property :level old-headline))
-                 (prepared (or prepared (ende-chat--prepare-response job result level t)))
-                 (normalized (plist-get prepared :normalized))
-                 (normalized-thinking
-                  (and (stringp thinking)
-                       (not (string-blank-p thinking))
-                       (ende-chat--normalize-response thinking (1+ level))))
+          (let* ((level (org-element-property :level placeholder))
+                 (normalized (plist-get (ende-chat--prepare-response job result level t) :normalized))
                  (reasoning
-                  (and normalized-thinking
-                       (ende-chat--reasoning-text
-                        (1+ level) question-id request-id result-properties
-                        normalized-thinking)))
+                  (when (and (stringp thinking) (not (string-blank-p thinking)))
+                    (ende-chat--reasoning-text
+                     (1+ level) question-id request-id result-properties
+                     (ende-chat--normalize-response thinking (1+ level)))))
                  (answer
                   (ende-chat--assistant-text
                    level question-id request-id
@@ -5530,24 +5524,19 @@ FINAL includes retained tool images and trims compaction output."
 
 ;;;; Queue execution and commands
 
-(defun ende-chat--apply-result (job result &optional prepared)
-  "Finalize JOB's structured RESULT and commit its durable Org rendering."
-  (if (eq (ende-job-type job) 'chat-compact)
-      (ende-chat--apply-compact-result job result prepared)
-    (when (ende-job-current-p job)
-      (condition-case failure
-          (let* ((prepared (or prepared
-                               (ende-chat--prepare-response
-                                job result (plist-get (ende-job-instruction job) :response-level) t)))
-                 (transcript (ende-job-ensure-transcript job)))
-            (when (and (string-blank-p (plist-get (plist-get prepared :normalized) :content))
-                       (string-empty-p (or (ende-chat--native-reasoning job result) "")))
-              (error "Chat completion was empty"))
-            (ende-chat--record-response job result nil prepared t)
-            (ende-transcript-finish transcript 'completed)
-            (ende-chat--commit-transcript job (ende-chat--public-transcript job))
-            (ende-job-finish job result))
-        ((error quit) (ende-job-fail job (ende--application-error failure)))))))
+(defun ende-chat--apply-result (job result prepared)
+  "Commit JOB's final RESULT using its PREPARED Org rendering."
+  (when (ende-job-current-p job)
+    (condition-case failure
+        (let ((transcript (ende-job-ensure-transcript job)))
+          (when (and (string-blank-p (plist-get (plist-get prepared :normalized) :content))
+                     (string-empty-p (or (ende-chat--native-reasoning job result) "")))
+            (error "Chat completion was empty"))
+          (ende-chat--record-response job result nil prepared t)
+          (ende-transcript-finish transcript 'completed)
+          (ende-chat--commit-transcript job (ende-chat--public-transcript job))
+          (ende-job-finish job result))
+      ((error quit) (ende-job-fail job (ende--application-error failure))))))
 
 (defun ende-chat--compact-messages (document question destination source-fence)
   "Build compaction messages from QUESTION through DESTINATION.
