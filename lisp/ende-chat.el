@@ -3951,46 +3951,27 @@ Advance the in-memory list cursor only after its complete batch commits."
 
 (defun ende-chat--recover-into-buffer (buffer metadata transcript)
   "Materialize recovery METADATA and TRANSCRIPT only at its exact pending ID."
-  (let ((request-id (plist-get metadata :request-id))
-        (question-id (plist-get metadata :question-id)))
-    (with-current-buffer buffer
-      (let* ((document (ende-chat--build-document))
-             (pending (and request-id
-                           (ende-chat--request-state-headline
-                            document request-id "pending"))))
-        (when (and pending
-                   (equal (org-element-property :raw-value pending) "Agent: Reply")
-                   (equal (ende-chat--property document pending :reply-to) question-id))
-          (let* ((question
-                  (ende-chat--find-by-property document ende-chat-id-property
-                                               question-id))
-                 (question-marker
-                  (and question (ende-chat--make-question-marker question)))
-                 (target (ende-target-create
-                          :buffer buffer :start (point-min) :end (point-max)
-                          :cursor (org-element-property :begin pending)
-                          :review-policy 'ignore))
-                 (level (org-element-property :level pending))
-                 (job (ende--make-job
-                       :type 'chat :target target
-                       :instruction (append metadata (list :request-id request-id
-                                          :question-id question-id
-                                          :response-level level
-                                          :question-marker question-marker))))
-                 (recovered nil))
-            (unwind-protect
-                (progn
-                  (unless question
-                    (error "Recovery request's question no longer exists"))
-                  (ende-chat--check-archive-store metadata)
-                  (when (and (not (plist-get metadata :reply-only)) (ende-chat--reply-only-p))
-                    (error "Inspect the expanded recovery file separately from this reply-only document"))
-                  (setq recovered
-                        (ende-chat--materialize-failure job nil transcript))
-                  recovered)
-              (ende-target-release target)
-              (when question-marker
-                (set-marker question-marker nil)))))))))
+  (with-current-buffer buffer
+    (let* ((request-id (plist-get metadata :request-id))
+           (question-id (plist-get metadata :question-id))
+           (document (ende-chat--build-document))
+           (pending (and request-id (ende-chat--request-state-headline document request-id "pending"))))
+      (when (and pending
+                 (equal (org-element-property :raw-value pending) "Agent: Reply")
+                 (equal (ende-chat--property document pending :reply-to) question-id))
+        (unless (ende-chat--find-by-property document ende-chat-id-property question-id)
+          (error "Recovery request's question no longer exists"))
+        (ende-chat--check-archive-store metadata)
+        (when (and (not (plist-get metadata :reply-only)) (ende-chat--reply-only-p))
+          (error "Inspect the expanded recovery file separately from this reply-only document"))
+        (let ((instruction (append metadata (list :response-level (org-element-property :level pending))))
+              (target (ende-target-create :buffer buffer :start (point-min) :end (point-max)
+                                          :cursor (org-element-property :begin pending)
+                                          :review-policy 'ignore)))
+          (unwind-protect
+              (ende-chat--materialize-failure
+               (ende--make-job :type 'chat :target target :instruction instruction) nil transcript)
+            (ende-target-release target)))))))
 
 (defun ende-chat--recover-one-file (file)
   "Recover or inspect one snapshot FILE without resuming its agent."
