@@ -53,6 +53,32 @@
 (defvar ende-worker--generation 0
   "Shutdown generation preventing old requests from replenishing a standby.")
 
+(defun ende-worker--drain-pipe (process queue)
+  "Write QUEUE to PROCESS without running editor timers on the writer."
+  (condition-case nil
+      (let ((timer-list nil) (timer-idle-list nil))
+        (while queue
+          (if (eq (car queue) :eof)
+              (process-send-eof process)
+            (process-send-string process (car queue)))
+          (setq queue (cdr queue))))
+    ((error quit)
+     (when (process-live-p process)
+       (run-at-time 0 nil #'delete-process process))))
+  (process-put process :ende-write-tail nil))
+
+(defun ende-worker-send (process text &optional eof)
+  "Queue TEXT for PROCESS in order, optionally followed by EOF.
+Only one writer waits for pipe space.  The process sentinel handles failure."
+  (let ((tail (process-get process :ende-write-tail))
+        (queue (if eof (list text :eof) (list text))))
+    (process-put process :ende-write-tail (last queue))
+    (if tail (setcdr tail queue)
+      (let ((writer (make-thread (lambda () (ende-worker--drain-pipe process queue))
+                                 "ende-pipe-writer")))
+        (when (fboundp 'thread-set-buffer-disposition)
+          (thread-set-buffer-disposition writer 'silently))))))
+
 (defun ende-worker--print (value &optional ascii-only)
   "Serialize VALUE as one complete line, independent of caller printer settings.
 With ASCII-ONLY, escape non-ASCII filename characters for the batch terminal."
@@ -338,9 +364,8 @@ Startup failure or expiry never schedules a replacement."
               (when filename-decider
                 (push '(ende-worker--filename-channel . t) bindings)
                 (set-process-filter process (lambda (proc text) (ende-worker--filename-filter worker proc text))))
-              (process-send-string
-               process (ende-worker--print (list library function arguments bindings)))
-              (unless filename-decider (process-send-eof process)))))
+              (ende-worker-send process (ende-worker--print (list library function arguments bindings))
+                                (not filename-decider)))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))
     cancel))
 
