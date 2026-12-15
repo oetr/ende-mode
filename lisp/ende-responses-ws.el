@@ -42,6 +42,9 @@
 (defconst ende-responses-ws--response-history-limit 256
   "Maximum completed response identities retained before retiring a socket.")
 
+(defconst ende-responses-ws--reuse-age-limit (* 59 60)
+  "Retire idle sockets at this age in seconds, one minute before expiry.")
+
 (cl-defstruct ende-responses-ws-connection
   owner identity socket active chain closed closing key url headers properties
   header-limit output-limit diagnostics diagnostic-limits
@@ -205,6 +208,11 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
           (ende-responses-ws-request-lifecycle request) nil
           (ende-responses-ws-request-connection request) nil)))
 
+(defun ende-responses-ws--age (connection)
+  "Return the age of CONNECTION's socket in seconds, or nil if absent."
+  (when-let* ((created (ende-responses-ws-connection-created connection)))
+    (max 0 (- (float-time) created))))
+
 (defun ende-responses-ws--details (request)
   "Return allowlisted diagnostics for REQUEST, never dependency error data."
   (let* ((connection (ende-responses-ws-request-connection request))
@@ -216,8 +224,7 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
                                 ('sending 'sending) ('accepted 'generation) (_ 'preparing)))
            :delivery (ende-responses-ws-request-delivery request)
            :reused (and (ende-responses-ws-request-reused request) t)
-           :connection-age (when-let* ((created (ende-responses-ws-connection-created connection)))
-                             (max 0 (- (float-time) created)))
+           :connection-age (ende-responses-ws--age connection)
            :last-data-age (when-let* ((socket (ende-responses-ws-connection-socket connection))
                                      (received (ende-websocket-last-data-time socket)))
                             (max 0 (- (float-time) received)))
@@ -292,6 +299,7 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
       (error "A Responses connection already has an active request"))
     (when (and connection
                (or (not (ende-responses-ws--eligible-p connection))
+                   (>= (or (ende-responses-ws--age connection) 0) ende-responses-ws--reuse-age-limit)
                    (not (equal identity (ende-responses-ws-connection-identity connection)))
                    (not (equal headers (ende-responses-ws-connection-headers connection)))))
       (ende-responses-ws--discard connection)

@@ -314,9 +314,10 @@
               (should (= (length (gethash "input" changed)) 3)))))))))
 
 (ert-deftest ende-responses-ws-request-isolation ()
-  (dolist (boundary '(buffered unread replay history-limit))
+  (dolist (boundary '(buffered unread replay history-limit age-limit))
     (ende-responses-ws-test--with-server
       (let ((profile (ende-responses-ws-test--profile 1))
+            (ende-responses-ws-max-retries 0)
             (ende-responses-ws--response-history-limit
              (if (eq boundary 'history-limit) 1 256))
             (done 0) errors)
@@ -330,6 +331,9 @@
                        profile)))
           (submit)
           (ende-test--wait-for (lambda () wires))
+          (when (memq boundary '(replay age-limit))
+            (setf (ende-responses-ws-connection-created (gethash 1 ende-responses-ws--connections))
+                  (- (float-time) (* 60 (if (eq boundary 'age-limit) 59 58)))))
           (if (memq boundary '(buffered unread))
               (let ((client (car clients)))
                 (when (eq boundary 'unread)
@@ -359,6 +363,7 @@
                 (should (eq (ende-error-kind (car errors)) 'protocol)))
             (should (= (length sockets) 2))
             (should-not (gethash "previous_response_id" (cdar wires)))
+            (should (ende-protocol-json-equal-p (gethash "input" (cdar wires)) (gethash "input" (cdadr wires))))
             (ende-responses-ws-test--complete (car sockets) "new")
             (ende-test--wait-for (lambda () (or errors (= done 2))))
             (should-not errors)
