@@ -4373,84 +4373,60 @@ exact durable request ID and pending state."
       (string-blank-p
        (buffer-substring-no-properties body-start end)))))
 
+(defun ende-chat--pending-header-p (job document headline question)
+  "Whether HEADLINE in DOCUMENT is JOB's pending header for the resolved QUESTION."
+  (let ((instruction (ende-job-instruction job))
+        (compact (eq (ende-job-type job) 'chat-compact))
+        (start (org-element-begin headline))
+        (question-start (org-element-begin question)))
+    (and (equal (ende-chat--property document headline :request-id) (plist-get instruction :request-id))
+         (equal (ende-chat--property document headline :reply-to) (plist-get instruction :question-id))
+         (equal (ende-chat--property document headline :state) "pending")
+         (equal (org-element-property :raw-value headline)
+                (if compact ende-chat--context-fence-title "Agent: Reply"))
+         (= (org-element-property :level headline) (plist-get instruction :response-level))
+         (< question-start start)
+         (eql (ende-chat--headline-parent-position start)
+              (if (and (not compact) (= (org-element-property :level question) 1))
+                  question-start
+                (ende-chat--headline-parent-position question-start)))
+         (null (ende-chat--property document headline :work))
+         (equal (ende-chat--property document headline :role) "assistant")
+         (equal (ende-chat--property document headline :visibility) "hidden"))))
+
 (defun ende-chat--resolve-request-destination (job &optional allow-edited)
   "Return JOB's pending reply from its live markers, or nil.
 ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
 For `context', additionally check metadata outside the selected root."
   (let* ((instruction (ende-job-instruction job))
-         (buffer (ende-target-buffer (ende-job-target job)))
          (request-id (plist-get instruction :request-id))
-         (question-id (plist-get instruction :question-id))
-         (question-marker (plist-get instruction :question-marker))
-         (destination-marker (ende-target-cursor-marker (ende-job-target job)))
-         (compact (eq (ende-job-type job) 'chat-compact)))
+         (target (ende-job-target job))
+         (buffer (ende-target-buffer target))
+         (destination (ende-target-cursor-marker target)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (save-excursion
-          (save-restriction
-            (widen)
-            (if allow-edited
-                (let* ((snapshot (memq allow-edited '(snapshot context)))
-                       (document (if snapshot
-                                     (ende-chat--snapshot-document request-id destination-marker (eq allow-edited 'context))
-                                   (ende-chat--build-document)))
-                       (headline (ende-chat--request-state-headline
-                                  document request-id "pending")))
-                  (when headline
-                    (when snapshot
-                      (ende-chat--validate-pending-placeholder
-                       job document headline))
-                    (list document headline)))
-              (unless (and (markerp destination-marker)
-                           (eq (marker-buffer destination-marker) buffer))
-                (error "Chat response destination no longer exists"))
-              (let* ((question-pair
-                      (ende-chat--resolve-question-marker
-                       buffer question-marker question-id))
-                     (_question-marker
-                      (setf (ende-job-instruction job)
-                            (plist-put (ende-job-instruction job)
-                                       :question-marker
-                                       (nth 2 question-pair))))
-                     (destination-pair
-                      (ende-chat--adjacent-request-header
-                       buffer destination-marker request-id))
-                     (question-document (car-safe question-pair))
-                     (question (cadr question-pair))
-                     (document (car-safe destination-pair))
-                     (headline (cadr destination-pair))
-                     (level (and question (org-element-property :level question)))
-                     (response-level (plist-get instruction :response-level)))
-                (unless (and question headline
-                             (equal (ende-chat--property question-document question :id)
-                                    question-id)
-                             (equal (ende-chat--property document headline :request-id)
-                                    request-id)
-                             (equal (ende-chat--property document headline :state)
-                                    "pending")
-                             (equal (ende-chat--property document headline :reply-to)
-                                    question-id)
-                             (equal (org-element-property :raw-value headline)
-                                    (if compact ende-chat--context-fence-title
-                                      "Agent: Reply"))
-                             (= (org-element-property :level headline)
-                                response-level)
-                             (< (org-element-property :begin question)
-                                (org-element-property :begin headline))
-                             (eql (ende-chat--headline-parent-position
-                                   (org-element-property :begin headline))
-                                  (if (and (= level 1) (not compact))
-                                      (org-element-property :begin question)
-                                    (ende-chat--headline-parent-position
-                                     (org-element-property :begin question))))
-                             (null (ende-chat--property document headline :work))
-                             (equal (ende-chat--property document headline :role)
-                                    "assistant")
-                             (equal (ende-chat--property document headline :visibility)
-                                    "hidden")
-                             (ende-chat--pending-placeholder-empty-p headline))
-                  (error "Chat response destination was edited or moved"))
-                (list document headline)))))))))
+        (org-with-wide-buffer
+         (if allow-edited
+             (let* ((snapshot (memq allow-edited '(snapshot context)))
+                    (document (if snapshot
+                                  (ende-chat--snapshot-document request-id destination (eq allow-edited 'context))
+                                (ende-chat--build-document)))
+                    (headline (ende-chat--request-state-headline document request-id "pending")))
+               (when headline
+                 (when snapshot (ende-chat--validate-pending-placeholder job document headline))
+                 (list document headline)))
+           (unless (and (markerp destination) (eq (marker-buffer destination) buffer))
+             (error "Chat response destination no longer exists"))
+           (pcase-let ((`(,_ ,question ,marker)
+                        (ende-chat--resolve-question-marker
+                         buffer (plist-get instruction :question-marker) (plist-get instruction :question-id))))
+             (setf (plist-get (ende-job-instruction job) :question-marker) marker)
+             (let* ((pair (ende-chat--adjacent-request-header buffer destination request-id))
+                    (headline (cadr pair)))
+               (unless (and headline (ende-chat--pending-header-p job (car pair) headline question)
+                            (ende-chat--pending-placeholder-empty-p headline))
+                 (error "Chat response destination was edited or moved"))
+               pair))))))))
 
 (defun ende-chat--materialized-through (document headline)
   "Read HEADLINE's durable materialization frontier in DOCUMENT."
@@ -4472,45 +4448,18 @@ For `context', additionally check metadata outside the selected root."
   "Validate that HEADLINE is JOB's exact safe pending destination in DOCUMENT."
   (let* ((instruction (ende-job-instruction job))
          (request-id (plist-get instruction :request-id))
-         (question-id (plist-get instruction :question-id))
          (request-headlines (ende-chat--request-headlines document request-id))
          (frontier (ende-chat--materialized-through document headline))
-         (question (ende-chat--find-by-property
-                    document ende-chat-id-property question-id))
-         (compact (eq (ende-job-type job) 'chat-compact))
-         (response-level (plist-get instruction :response-level))
-         (expected-parent
-          (and question
-               (if (and (not compact)
-                        (= (org-element-property :level question) 1))
-                   (org-element-property :begin question)
-                 (ende-chat--headline-parent-position
-                  (org-element-property :begin question)))))
+         (question (ende-chat--find-by-property document ende-chat-id-property
+                                                (plist-get instruction :question-id)))
          (text (ende-chat--section-text document headline))
          (newline (string-match "\n" text)))
     (unless (and question
                  (or (and (= (length request-headlines) 1)
                           (eq headline (car request-headlines)))
-                     (and (not compact) (> frontier 0)))
-                 (eq headline
-                     (ende-chat--request-state-headline
-                      document request-id "pending"))
-                 (equal (ende-chat--property document headline :request-id)
-                        request-id)
-                 (equal (ende-chat--property document headline :reply-to)
-                        question-id)
-                 (equal (ende-chat--property document headline :state) "pending")
-                 (equal (org-element-property :raw-value headline)
-                        (if compact ende-chat--context-fence-title "Agent: Reply"))
-                 (= (org-element-property :level headline) response-level)
-                 (< (org-element-property :begin question)
-                    (org-element-property :begin headline))
-                 (eql (ende-chat--headline-parent-position
-                       (org-element-property :begin headline))
-                      expected-parent)
-                 (null (ende-chat--property document headline :work))
-                 (equal (ende-chat--property document headline :role) "assistant")
-                 (equal (ende-chat--property document headline :visibility) "hidden")
+                     (and (not (eq (ende-job-type job) 'chat-compact)) (> frontier 0)))
+                 (eq headline (ende-chat--request-state-headline document request-id "pending"))
+                 (ende-chat--pending-header-p job document headline question)
                  (null (ende-chat--children document headline))
                  newline
                  (string-blank-p (substring text (1+ newline))))
@@ -4521,11 +4470,9 @@ For `context', additionally check metadata outside the selected root."
           (ende-chat--validate-generated-work-section document (car works)))
         (dolist (section request-headlines)
           (unless (eq section headline)
-            (unless (and (or (< (org-element-property :begin question)
-                                (org-element-property :begin section))
+            (unless (and (or (< (org-element-begin question) (org-element-begin section))
                              (ende-chat--initial-fence-p document section question))
-                         (< (org-element-property :begin section)
-                            (org-element-property :begin headline))
+                         (< (org-element-begin section) (org-element-begin headline))
                          (or (memq section works)
                              (memq (ende-chat--parent document section) works)
                              (and (ende-chat--property document section :context-fence)
