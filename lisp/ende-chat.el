@@ -385,28 +385,82 @@ assistant role of its enclosing section."
              (not (equal (plist-get instruction :tool-store-file) (ende-tool-store--filename))))
     (error "Reply archive no longer matches the document's tool store")))
 
-(defun ende-chat--conversation-document (&optional outline)
-  "Parse the conversation at point, including document configuration.
-OUTLINE reads only headlines for enqueueing, without historical bodies."
+(defun ende-chat--conversation-bounds ()
+  "Return the bounds of the level-one conversation at point."
   (unless (ende-chat--org-buffer-p)
     (user-error "Chat commands require an Org buffer"))
-  (save-excursion
-    (save-restriction
-      (widen)
-      (org-back-to-heading t)
-      (while (org-up-heading-safe))
-      (unless (= (org-outline-level) 1)
-        (user-error "Question must be under a level-one Org heading"))
-      (let* ((begin (point))
-             (end (save-excursion (org-end-of-subtree t t) (point)))
-             (tree (if outline
-                       (save-restriction
-                         (narrow-to-region begin end)
-                         (org-element-parse-buffer 'headline))
-                     (ende-chat--parse-complete-sections begin end))))
-        (when-let* (((not outline)) (preamble (ende-chat--preamble-tree begin)))
-          (setq tree (apply #'org-element-adopt-elements preamble (org-element-contents tree))))
-        (ende-chat--build-document-from-tree tree)))))
+  (org-with-wide-buffer
+   (org-back-to-heading t)
+   (while (org-up-heading-safe))
+   (unless (= (org-outline-level) 1)
+     (user-error "Question must be under a level-one Org heading"))
+   (cons (point) (progn (org-end-of-subtree t t) (point)))))
+
+(defun ende-chat--conversation-document (&optional outline bounds)
+  "Parse the conversation at point, including document configuration.
+OUTLINE reads only headlines for enqueueing, without historical bodies.
+BOUNDS, if supplied, are the already resolved conversation bounds."
+  (org-with-wide-buffer
+   (pcase-let* ((`(,begin . ,end) (or bounds (ende-chat--conversation-bounds)))
+                (tree (if outline
+                          (save-restriction
+                            (narrow-to-region begin end)
+                            (org-element-parse-buffer 'headline))
+                        (ende-chat--parse-complete-sections begin end))))
+     (when-let* (((not outline)) (preamble (ende-chat--preamble-tree begin)))
+       (setq tree (apply #'org-element-adopt-elements preamble (org-element-contents tree))))
+     (ende-chat--build-document-from-tree tree))))
+
+(defconst ende-chat--projection-options
+  '(outline-regexp org-odd-levels-only org-inlinetask-min-level org-outline-regexp-bol
+    org-todo-keywords org-todo-keywords-1 org-done-keywords org-todo-regexp
+    org-complex-heading-regexp org-todo-line-regexp org-todo-line-tags-regexp
+    org-priority-regexp org-tag-group-re org-comment-string)
+  "Heading syntax copied from the live document to each private projection.")
+
+(defconst ende-chat--parse-options
+  (append ende-chat--projection-options
+          '(major-mode enable-multibyte-characters case-fold-search search-spaces-regexp tab-width
+            org-property-drawer-re org-property-re org-special-properties org-drawer-regexp
+            org-dblock-start-re org-dblock-end-re org-element-planning-line-re
+            org-element-affiliated-keywords org-element-keyword-translation-alist
+            org-list-allow-alphabetical org-plain-list-ordered-item-terminator
+            org-list-full-item-re org-list-end-re org-footnote-section org-archive-tag))
+  "Settings for parsing headings, local properties and section boundaries.")
+
+(defun ende-chat--parse-settings (&optional previous)
+  "Snapshot the current Org syntax, reusing PREVIOUS if it still matches."
+  (let* ((print-length nil) (print-level nil) (print-circle t)
+         (options (prin1-to-string (mapcar (lambda (var) (when (boundp var) (symbol-value var)))
+                                           ende-chat--parse-options))))
+    ;; Don't keep another copy of the case table for each archived turn.
+    (if (and (equal options (car previous)) (equal (syntax-table) (cadr previous))
+             (equal (current-case-table) (nth 2 previous)))
+        previous
+      (list options (copy-syntax-table (syntax-table)) (copy-sequence (current-case-table))))))
+
+(defvar ende-chat--snapshot-documents nil
+  "Read-only Org parses for a live input or compaction, never serialized inputs.")
+
+(defun ende-chat--snapshot-parse (parse &rest arguments)
+  "Reuse PARSE with ARGUMENTS only at matching coordinates, text and syntax.
+Check the entire buffer: even a scoped parse reads block state from its start.
+Archive expansion and destination validation happen outside this lookup."
+  (if (or (not ende-chat--snapshot-documents) (buffer-narrowed-p))
+      (apply parse arguments)
+    (let* ((coding-system-for-write 'utf-8-emacs)
+           (settings (ende-chat--parse-settings (gethash 'settings ende-chat--snapshot-documents)))
+           (key (list parse arguments (point-max) (secure-hash 'sha256 (current-buffer) nil nil t) settings))
+           (document (or (gethash key ende-chat--snapshot-documents)
+                         (puthash key (apply parse arguments) ende-chat--snapshot-documents))))
+      (puthash 'settings settings ende-chat--snapshot-documents)
+      ;; The Org parser resolves deferred properties before returning.  Share
+      ;; its immutable tree and indexes, but not the lazy injection index.
+      (copy-ende-chat--document document))))
+
+(defun ende-chat--snapshot-conversation ()
+  "Read the conversation at point, reusing a matching compaction parse."
+  (ende-chat--snapshot-parse #'ende-chat--conversation-document nil (ende-chat--conversation-bounds)))
 
 (defun ende-chat--headline-properties (headline)
   "Read HEADLINE's local Ende properties without resolving inherited CATEGORY."
@@ -1934,7 +1988,7 @@ Org reader as an expanded turn (including a native item after the reply)."
               (insert visible)
               (goto-char position)
               (org-entry-delete nil ende-chat-archive-property))
-            (let ((doc (ende-chat--build-document)))
+            (let ((doc (ende-chat--snapshot-parse #'ende-chat--build-document)))
               (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
 
 (defun ende-chat--archive-anchor (document owner id)
@@ -2044,15 +2098,11 @@ FOLLOWING permits only FENCE's immediately following sibling task."
 
 (defun ende-chat--fence-summary-messages (document fence)
   "Read FENCE's editable summary without resolving its retained sources."
-  (let* ((properties (ende-chat--document-properties document))
-         (original (gethash fence properties)))
-    (unwind-protect
-        (progn
-          (puthash fence (plist-put (copy-sequence original) :context-sources nil) properties)
-          (ende-chat--section-messages document fence
-                                       (org-element-property :begin fence)
-                                       (org-element-property :end fence)))
-      (puthash fence original properties))))
+  (let* ((summary (copy-ende-chat--document document))
+         (properties (copy-hash-table (ende-chat--document-properties document))))
+    (puthash fence (plist-put (copy-sequence (gethash fence properties)) :context-sources nil) properties)
+    (setf (ende-chat--document-properties summary) properties)
+    (ende-chat--section-messages summary fence (org-element-begin fence) (org-element-end fence))))
 
 (defun ende-chat--skills-entry (job)
   "Return JOB's initial skills entry, if it captured one."
@@ -2227,7 +2277,7 @@ or fence.  Check for collisions after insertion, including archived Work IDs."
   (or (condition-case nil
           (when (and (org-at-heading-p) (not (with-current-buffer source (buffer-narrowed-p))))
             (let* ((root (ende-chat--root document at))
-                   (scoped (ende-chat--conversation-document))
+                   (scoped (ende-chat--snapshot-conversation))
                    (target (ende-chat--headline-at-point scoped))
                    (projected (ende-chat--root scoped target)))
               (when (and (eq projected (car (ende-chat--document-headlines scoped)))
@@ -2243,30 +2293,21 @@ or fence.  Check for collisions after insertion, including archived Work IDs."
                          (not (ende-chat--external-identities-p scoped t)))
                 (list scoped target))))
         (user-error nil))
-      (let ((full (ende-chat--build-document)))
+      (let ((full (ende-chat--snapshot-parse #'ende-chat--build-document)))
         (list full (ende-chat--headline-at-point full)))))
-
-(defvar ende-chat--snapshot-documents nil
-  "Parsed documents reused during one synchronous compaction commit.")
 
 (defun ende-chat--snapshot-document (request-id position)
   "Parse the root near POSITION when it contains REQUEST-ID's pending reply.
 Preserve full-document lookup for a displaced marker or an ambiguous ID."
-  (let* ((key (list (current-buffer) (buffer-chars-modified-tick) request-id))
-         (cached (and ende-chat--snapshot-documents (gethash key ende-chat--snapshot-documents))))
-    (or cached
-        (save-excursion
-          (let* ((scoped
-                  (when (and position (or (not (markerp position)) (eq (marker-buffer position) (current-buffer))))
+  (save-excursion
+    (let ((scoped (when (and position (or (not (markerp position)) (eq (marker-buffer position) (current-buffer))))
                     (goto-char position)
                     (unless (org-before-first-heading-p)
-                      (condition-case nil (ende-chat--conversation-document) (user-error nil)))))
-                 (document (if (and scoped (ende-chat--request-state-headline scoped request-id "pending")
-                                    (not (ende-chat--external-identities-p scoped)))
-                               scoped
-                             (ende-chat--build-document))))
-            (when ende-chat--snapshot-documents (puthash key document ende-chat--snapshot-documents))
-            document)))))
+                      (condition-case nil (ende-chat--snapshot-conversation) (user-error nil))))))
+      (if (and scoped (ende-chat--request-state-headline scoped request-id "pending")
+               (not (ende-chat--external-identities-p scoped)))
+          scoped
+        (ende-chat--snapshot-parse #'ende-chat--build-document)))))
 
 (defun ende-chat--projection-org-mode (source)
   "Initialize a private Org projection with SOURCE's effective heading syntax."
@@ -2274,13 +2315,7 @@ Preserve full-document lookup for a displaced marker or an ambiguous ID."
   ;; Re-reading file keywords would miss settings established only in SOURCE.
   ;; Copy the parsing options, including the regexps Org derives from them.
   (org-clone-local-variables
-   source (rx string-start
-              (or "outline-regexp"
-                  (seq "org-" (or "odd-levels-only" "inlinetask-min-level" "outline-regexp-bol"
-                                  "todo-keywords" "todo-keywords-1" "done-keywords" "todo-regexp"
-                                  "complex-heading-regexp" "todo-line-regexp" "todo-line-tags-regexp"
-                                  "priority-regexp" "tag-group-re" "comment-string")))
-              string-end)))
+   source (concat "\\`" (regexp-opt (mapcar #'symbol-name ende-chat--projection-options)) "\\'")))
 
 (defun ende-chat--context-projection (job function &optional preview read-only)
   "Call FUNCTION with the document and pending destination of JOB's input.
@@ -2865,8 +2900,12 @@ Return :messages, :retained (system, full task, capabilities and skills),
 :recent (latest complete tool batch or nil), and opaque identity/source fields.
 MESSAGES supplies the stable system prompt and authoritative capability check.
 The snapshot is valid only for this running job, generation and source input."
-  (ende-chat--context-projection
-   job (apply-partially #'ende-chat--compaction-snapshot job messages) nil t))
+  (let ((ende-chat--snapshot-documents (or (plist-get (ende-job-instruction job) :work-documents)
+                                           (make-hash-table :test #'equal))))
+    (setf (plist-get (ende-job-instruction job) :work-documents) nil)
+    (plist-put (ende-chat--context-projection
+                job (apply-partially #'ende-chat--compaction-snapshot job messages) nil t)
+               :documents ende-chat--snapshot-documents)))
 
 (defun ende-chat--render-context-fence
     (level question-id request-id summary sources &optional transcript-properties)
@@ -2929,7 +2968,7 @@ INSPECT receives the temporary document and its pending destination."
   "Validate SNAPSHOT, persist SUMMARY's fence and return its replacement input.
 Reject stale source input, execution generations and cancelled jobs before any
 write.  The latest complete tool batch is retained verbatim."
-  (let ((ende-chat--snapshot-documents (make-hash-table :test #'equal))
+  (let ((ende-chat--snapshot-documents (copy-hash-table (plist-get snapshot :documents)))
         (candidate (ende--validate-messages (ende-chat-compaction-messages snapshot summary)))
         (sources (plist-get snapshot :sources)))
     (when (plist-get snapshot :before-task)
@@ -2956,9 +2995,10 @@ write.  The latest complete tool batch is retained verbatim."
 
 (defun ende-chat--live-input (job messages &optional bind-input)
   "Rebuild JOB's live input with the system prompt from MESSAGES and BIND-INPUT."
-  (ende-chat--context-projection
-   job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending bind-input)))
-   nil t))
+  (let ((ende-chat--snapshot-documents (or ende-chat--snapshot-documents (make-hash-table :test #'equal))))
+    (ende-chat--context-projection
+     job (lambda (document pending) (cons (car messages) (ende-chat--pending-context job document pending bind-input)))
+     nil t)))
 
 (defun ende-chat-refresh-context (job messages &optional bind-input)
   "Return effective live input after source edits, including uncommitted work.
@@ -3766,6 +3806,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
           instruction (plist-put instruction :injection-scope nil)
           instruction (plist-put instruction :injection-included nil)
           instruction (plist-put instruction :check-input nil)
+          instruction (plist-put instruction :work-documents nil)
           instruction (plist-put instruction :work-source nil)
           instruction (plist-put instruction :context-stamp nil)
           instruction (plist-put instruction :history-records nil)
@@ -6033,8 +6074,10 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                  (setq instruction (plist-put instruction :question-marker (nth 2 resolved)))
                  (setf (ende-job-instruction job) instruction)
                  (goto-char (org-element-property :begin (cadr resolved)))))
-             (let* ((document (if compact (ende-chat--build-document)
-                                (ende-chat--conversation-document)))
+             (let* ((documents (when (and (not compact) ende-auto-compact) (make-hash-table :test #'equal)))
+                    (document (if compact (ende-chat--build-document)
+                                (let ((ende-chat--snapshot-documents documents))
+                                  (ende-chat--snapshot-conversation))))
                     (question (ende-chat--find-by-property
                                document ende-chat-id-property question-id)))
                (unless question
@@ -6079,6 +6122,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                    (when reviewed-scope (ende-injection-apply-rows scope reviewed-rows rows))
                    (when compact (setf (plist-get (ende-job-instruction job) :history) (vconcat (delete-dups (nreverse (car capture))))))
                    (setf (plist-get (ende-job-instruction job) :task) task
+                         (plist-get (ende-job-instruction job) :work-documents) documents
                          (plist-get (ende-job-instruction job) :context-source-metadata) metadata
                          (plist-get (ende-job-instruction job) :injection-scope) scope
                          (plist-get (ende-job-instruction job) :injection-included)

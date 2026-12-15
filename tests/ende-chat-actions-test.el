@@ -2592,6 +2592,35 @@
                            ((or 'matching 'matching-expanded) '(work compact work)) ('edited '(work work))
                            ('missing-usage '(work work work))))))))))
 
+(ert-deftest ende-test/chat-compaction-reuses-only-matching-org-input ()
+  (ende-test--reset)
+  (let ((ende-auto-compact '(:tokens 1000000))
+        (ende-llm-function (ende-test--fake-llm nil t)))
+    (ende-test--with-buffer "* Root\n** CHECK Review\n:PROPERTIES:\n:ENDE_CHAT_GENERATED_TITLE: t\n:END:\nOriginal task\n"
+     (org-mode)
+     (ende-test--chat-goto "** CHECK Review")
+     (let* ((job (ende-ask))
+            (input (plist-get (car ende-test--calls) :messages))
+            (source (buffer-substring-no-properties (point-min) (point-max)))
+            (tick (buffer-chars-modified-tick))
+            (parse (symbol-function 'org-element-parse-buffer))
+            (snapshot
+             (cl-letf (((symbol-function 'org-element-parse-buffer)
+                        (lambda (&rest args)
+                          (when (and (eq (car args) 'element)
+                                     (equal source (buffer-substring-no-properties (point-min) (point-max))))
+                            (ert-fail "Reparsed the unchanged conversation"))
+                          (apply parse args))))
+               (ende-chat-compaction-context job input))))
+       ;; Only the presentation title is omitted.  A newly recognized TODO
+       ;; keyword changes the task sent to the model without any source edit.
+       (let ((org-todo-keywords '((sequence "CHECK" "|" "FIN")))) (org-set-regexps-and-options))
+       (should (= tick (buffer-chars-modified-tick)))
+       (should (string-match-p "compaction sources changed"
+                               (error-message-string (should-error (ende-chat-apply-compaction job snapshot "Stale")))))
+       (should (equal source (buffer-substring-no-properties (point-min) (point-max))))
+       (ende-queue-cancel-ids (list (ende-job-id job)))))))
+
 (ert-deftest ende-test/chat-compaction-rejects-duplicate-identities-in-another-root ()
   (dolist (duplicate '(:question-id :request-id))
     (ende-test--reset)
