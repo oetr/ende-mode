@@ -64,7 +64,7 @@
             (should (eq (ende-worker--worker-phase worker) 'finished))
             (should-not (process-live-p (ende-worker--worker-process worker)))
             (should-not (buffer-live-p (ende-worker--worker-output worker)))
-            (should-not (buffer-live-p (ende-worker--worker-errors worker)))
+            (should-not (process-live-p (ende-worker--worker-stderr worker)))
             (should-not (ende-worker--worker-timer worker)))
           (should (= ready-checkouts ready-invocations))
           (should (= ready-invocations
@@ -164,7 +164,7 @@
               (should (eq (ende-worker--worker-phase worker) 'finished))
               (should-not (process-live-p (ende-worker--worker-process worker)))
               (should-not (buffer-live-p (ende-worker--worker-output worker)))
-              (should-not (buffer-live-p (ende-worker--worker-errors worker)))
+              (should-not (process-live-p (ende-worker--worker-stderr worker)))
               (should-not (ende-worker--worker-timer worker)))
             (dolist (entry counter-functions)
               (should (eq (symbol-function (car entry)) (cdr entry))))

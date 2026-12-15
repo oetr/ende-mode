@@ -15,3 +15,4 @@
 {"path":"lisp/ende-evidence.el","digest":"249f535d1631ad467784eddfa8a36467e5093bdad60d7c44e249f6775e9eefeb","outcome":"findings"}
 {"path":"lisp/ende-chat.el","digest":"1e017622726e511ec5a718bc8d6adbfae609b0b297351596c02943d86ab3bcde","outcome":"findings"}
 {"path":"lisp/ende-chat.el","digest":"57ba4defd77c71b31aafb9fc4e9fbd19c6c08d04ba91ba2c21febba08aae55cd","outcome":"findings"}
+{"path":"lisp/ende-worker.el","digest":"30caedff20203456829fd1a88b48fdacbdee17c30745cd1555fdffa64a2d29d4","outcome":"findings"}

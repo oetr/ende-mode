@@ -41,7 +41,7 @@
   "Seconds a ready standby may wait for its only request.")
 
 (cl-defstruct (ende-worker--worker (:constructor ende-worker--create))
-  process output errors timer phase signature dependencies
+  process output stderr timer phase signature dependencies
   callback register-cancellation registered filename-decider)
 
 (defvar ende-worker--standby nil
@@ -180,9 +180,7 @@ same path, but a newly resolved target must receive its own decision."
     (let ((callback (ende-worker--worker-callback worker))
           (register (ende-worker--worker-register-cancellation worker))
           (registered (ende-worker--worker-registered worker))
-          (process (ende-worker--worker-process worker))
-          (output (ende-worker--worker-output worker))
-          (errors (ende-worker--worker-errors worker)))
+          (output (ende-worker--worker-output worker)))
       (setf (ende-worker--worker-phase worker) 'finished
             (ende-worker--worker-callback worker) nil
             (ende-worker--worker-filename-decider worker) nil
@@ -191,17 +189,11 @@ same path, but a newly resolved target must receive its own decision."
       (when (eq worker ende-worker--standby)
         (setq ende-worker--standby nil))
       (ende-worker--cancel-timer worker)
-      (when (and process (process-live-p process))
-        (delete-process process))
-      (when-let* ((stderr (and (buffer-live-p errors) (get-buffer-process errors))))
-        (when (process-live-p stderr) (delete-process stderr)))
-      (dolist (buffer (list output errors))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer
-            (let ((kill-buffer-hook nil)
-                  (kill-buffer-query-functions nil)
-                  (buffer-list-update-hook nil))
-              (kill-buffer buffer)))))
+      (dolist (process (list (ende-worker--worker-process worker)
+                             (ende-worker--worker-stderr worker)))
+        (when (and (processp process) (process-live-p process))
+          (delete-process process)))
+      (when (buffer-live-p output) (kill-buffer output))
       (when registered
         (ignore-errors (funcall register nil)))
       (when callback (funcall callback value error)))))
@@ -284,11 +276,13 @@ The worker waits for each answer on PROCESS before emitting its next frame."
   "Start WORKER, optionally preloading project code before accepting input."
   (let ((default-directory ende-worker--directory))
     (setf (ende-worker--worker-output worker) (generate-new-buffer " *ende-worker*" t)
-          (ende-worker--worker-errors worker) (generate-new-buffer " *ende-worker-errors*" t)
+          (ende-worker--worker-stderr worker)
+          (make-pipe-process :name "ende-worker-stderr" :buffer nil
+                             :filter #'ignore :sentinel #'ignore :noquery t)
           (ende-worker--worker-process worker)
           (make-process
            :name "ende-worker" :buffer (ende-worker--worker-output worker)
-           :stderr (ende-worker--worker-errors worker)
+           :stderr (ende-worker--worker-stderr worker)
            :connection-type 'pipe :coding 'utf-8-unix :noquery t
            :command (list (expand-file-name invocation-name invocation-directory)
                           "-Q" "--batch" "-L" ende-worker--directory
