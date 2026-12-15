@@ -4807,50 +4807,32 @@ COMPACT marks the completed response as a context fence."
      request time status evidence
      (when (ende-tools-history-name-p (ende-tools-call-value call :name)) (or outcome '(:unavailable t))))))
 
-(defun ende-chat--tool-section-properties
-    (request-id execution-id tool-name kind)
-  "Return host-owned properties for one generated tool section."
-  (unless (and (stringp request-id) (not (string-empty-p request-id))
-               (stringp execution-id) (not (string-empty-p execution-id))
-               (stringp tool-name) (not (string-empty-p tool-name))
-               (member kind '("call" "result"))
-               (not (string-match-p "[\r\n]" request-id))
-               (not (string-match-p "[\r\n]" execution-id))
-               (not (string-match-p "[\r\n]" tool-name)))
-    (error "Malformed generated tool protocol metadata"))
-  (concat
-   (ende-chat--response-property ende-chat-request-id-property request-id)
-   (ende-chat--response-property ende-chat-tool-execution-id-property
-                                 execution-id)
-   (ende-chat--response-property ende-chat-tool-name-property tool-name)
-   (ende-chat--response-property ende-chat-tool-kind-property kind)))
-
-(defun ende-chat--tool-argument-summary (call)
-  "Reuse prepared CALL's summary while its immutable arguments are unchanged."
-  (let ((arguments (ende-tools-call-value call :arguments))
-        (summary (ende-tools-call-value call :argument-summary)))
-    (if (and summary (eq (car summary) arguments))
-        (cdr summary)
-      (ende-org--tool-argument-summary arguments))))
-
-(defun ende-chat--tool-call-text (level request-id call &optional result-properties)
-  "Render normalized tool CALL at LEVEL with optional RESULT-PROPERTIES."
+(defun ende-chat--tool-text (kind level request-id call &optional properties)
+  "Render the `call' or `result' reference for stored CALL at LEVEL.
+Include REQUEST-ID and any additional PROPERTIES for this KIND."
   (let ((execution-id (ende-tools-call-value call :execution-id))
         (name (ende-tools-call-value call :name))
         (arguments (ende-tools-call-value call :arguments)))
-    (unless (and (stringp execution-id) (not (string-empty-p execution-id))
-                 (stringp name) (not (string-empty-p name))
-                 (stringp arguments))
-      (error "Tool call has not been stored: %S" call))
-    (let* ((summary (ende-chat--tool-argument-summary call))
-           (title (concat "--> " name (if summary (concat ": " summary) ""))))
-      (concat (make-string level ?*) " "
-              (ende-org--truncate-heading title level) "\n"
-              ":PROPERTIES:\n"
-              (ende-chat--tool-section-properties
-               request-id execution-id name "call")
-              result-properties
-              ":END:\n\n"))))
+    (unless (and (stringp execution-id) (stringp name) (stringp arguments)
+                 (or (eq kind 'result)
+                     (and (not (string-empty-p execution-id)) (not (string-empty-p name)))))
+      (if (eq kind 'call) (error "Tool call has not been stored: %S" call)
+        (error "Malformed generated tool result")))
+    (unless (and (memq kind '(call result)) (stringp request-id)
+                 (cl-every (lambda (value) (not (or (string-empty-p value) (string-match-p "[\r\n]" value))))
+                           (list request-id execution-id name)))
+      (error "Malformed generated tool protocol metadata"))
+    (let* ((cached (ende-tools-call-value call :argument-summary))
+           (summary (if (eq (car cached) arguments) (cdr cached)
+                      (ende-org--tool-argument-summary arguments)))
+           (title (concat (when (eq kind 'call) "--> ") name (when summary (concat ": " summary)))))
+      (ende-chat--section-header
+       level (ende-org--truncate-heading title level)
+       (ende-chat--response-property ende-chat-request-id-property request-id)
+       (ende-chat--response-property ende-chat-tool-execution-id-property execution-id)
+       (ende-chat--response-property ende-chat-tool-name-property name)
+       (ende-chat--response-property ende-chat-tool-kind-property (symbol-name kind))
+       properties))))
 
 (defun ende-chat--normalized-response-properties (normalized)
   "Return reversible Org protocol metadata for NORMALIZED content."
@@ -4884,23 +4866,6 @@ COMPACT marks the completed response as a context fence."
      (ende-chat--response-property ende-chat-protocol-provider-property provider)
      (ende-chat--response-property ende-chat-protocol-item-id-property item-id)
      result-properties)))
-
-(defun ende-chat--tool-result-text (level request-id call &optional duration-ms)
-  "Render CALL's already stored result as a compact sibling reference."
-  (let ((execution-id (ende-tools-call-value call :execution-id))
-        (name (ende-tools-call-value call :name))
-        (arguments (ende-tools-call-value call :arguments)))
-    (unless (and (stringp execution-id) (stringp name) (stringp arguments))
-      (error "Malformed generated tool result"))
-    (let* ((summary (ende-chat--tool-argument-summary call))
-           (title (concat name (if summary (concat ": " summary) ""))))
-      (concat (make-string level ?*) " "
-              (ende-org--truncate-heading title level) "\n"
-              ":PROPERTIES:\n"
-              (ende-chat--tool-section-properties
-               request-id execution-id name "result")
-              (ende-org--duration-property duration-ms)
-              ":END:\n\n"))))
 
 (defun ende-chat--other-compaction-pending-p (job question-id)
   "Return non-nil when another queued compaction still uses QUESTION-ID."
@@ -5073,8 +5038,8 @@ Keep it while another queued compaction still refers to its durable identity."
                             properties) work)))
                (push text work))))
           ('tool-call
-           (push (ende-chat--tool-call-text
-                  (1+ level) request-id (plist-get item-data :call) assistant-properties) work))
+           (push (ende-chat--tool-text 'call (1+ level) request-id (plist-get item-data :call)
+                                       assistant-properties) work))
           ('opaque
            (push (ende-chat--opaque-protocol-text
                   (1+ level) request-id item-data properties) work)))))
@@ -5151,9 +5116,9 @@ Keep it while another queued compaction still refers to its durable identity."
                                (concat (plist-get data :title) " — " text)
                              text))))))
                ('tool-result
-                (list :work (ende-chat--tool-result-text
-                             (1+ level) request-id (plist-get data :call)
-                             (plist-get data :duration-ms))))
+                (list :work (ende-chat--tool-text
+                             'result (1+ level) request-id (plist-get data :call)
+                             (ende-org--duration-property (plist-get data :duration-ms)))))
                ;; The fence alone represents a summary in stored chat history.
                ((and 'response (guard (not (eq (plist-get data :request-phase) 'compact))))
                 (let ((parts (when (eq (ende-transcript-entry-status entry) 'complete)

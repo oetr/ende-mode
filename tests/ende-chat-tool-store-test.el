@@ -388,8 +388,8 @@
         (setq-local ende-tool-store--local-file file)
         (let* ((call (ende-chat--prepare-tool-call '(:id "one" :name "read_file" :arguments "{}") file))
                (reply (ende-chat--assistant-text 2 "q" "r" nil '(:content "Original final")))
-               (work (concat (ende-chat--tool-call-text 3 "r" call ":ENDE_CACHED_TOKENS: 192\n")
-                             (ende-chat--tool-result-text 3 "r" call))))
+               (work (concat (ende-chat--tool-text 'call 3 "r" call ":ENDE_CACHED_TOKENS: 192\n")
+                             (ende-chat--tool-text 'result 3 "r" call))))
           (ende-tool-store-store-result (plist-get call :execution-id) "one" "Exact original result" file)
           (ende-tool-store-append-events "r" "q" 0
                                          (list (list "response" (json-serialize (list :index 1 :level 2 :work work :reply reply)))))
@@ -1528,7 +1528,7 @@
                (call-b (ende-chat--prepare-tool-call
                         '(:id "provider-B" :name "read_file"
                           :arguments "{\"path\":\"b.el\"}")))
-               (call-a-text (ende-chat--tool-call-text 3 request-id call-a)))
+               (call-a-text (ende-chat--tool-text 'call 3 request-id call-a)))
           (ende-chat--store-tool-result call-a "RESULT_A")
           (ende-chat--store-tool-result call-b "RESULT_B")
           (insert (ende-chat--work-text 2 question-id request-id)
@@ -1537,12 +1537,12 @@
                    '(:content "First turn prose"))
                   call-a-text
                   call-a-text
-                  (ende-chat--tool-result-text 3 request-id call-a)
+                  (ende-chat--tool-text 'result 3 request-id call-a)
                   (ende-chat--assistant-text
                    3 question-id request-id ""
                    '(:content "Second turn prose"))
-                  (ende-chat--tool-call-text 3 request-id call-b)
-                  (ende-chat--tool-result-text 3 request-id call-b)
+                  (ende-chat--tool-text 'call 3 request-id call-b)
+                  (ende-chat--tool-text 'result 3 request-id call-b)
                   (ende-chat--assistant-text
                    2 question-id request-id "" '(:content "Final answer.")))
           (save-excursion
@@ -1671,8 +1671,8 @@
                         :arguments "{\"path\":\"empty.el\"}"))))
           (ende-chat--store-tool-result call "EMPTY_RESULT")
           (insert (ende-chat--work-text 2 question-id request-id)
-                  (ende-chat--tool-call-text 3 request-id call)
-                  (ende-chat--tool-result-text 3 request-id call)
+                  (ende-chat--tool-text 'call 3 request-id call)
+                  (ende-chat--tool-text 'result 3 request-id call)
                   (ende-chat--assistant-text
                    2 question-id request-id "" '(:content "Final answer.")))
           (save-excursion
@@ -1749,7 +1749,7 @@
                                               call :execution-id))
                                            calls-to-tools)))
                 (goto-char (point-max))
-                (insert "\n" (ende-chat--tool-call-text
+                (insert "\n" (ende-chat--tool-text 'call
                                3 "request-new" new-call))
                 (goto-char (point-min))
                 (search-forward
