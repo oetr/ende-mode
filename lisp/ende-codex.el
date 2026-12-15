@@ -1909,7 +1909,10 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
             (ende-transport-session-duration-ms (ende-codex--lifecycle session)) nil)
       (ende-codex--emit
        session (list :type :response-restarted :attempt attempt :limit limit
-                     :text (format "Connection interrupted; reconnecting automatically — attempt %d of %d."
+                     :text (format (if (eq (ende-responses-ws-request-retry-reason
+                                            (ende-codex--output-slot session ws-request)) 'preparation)
+                                       "Request preparation failed; retrying automatically — attempt %d of %d."
+                                     "Connection interrupted; reconnecting automatically — attempt %d of %d.")
                                    attempt limit)))
       (unless (ende-codex--terminal-p session)
         (let ((ready (apply-partially #'ende-codex--retry-auth-ready session identity attempt continuation)))

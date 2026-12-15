@@ -68,7 +68,7 @@ Applied when starting a session."
     (:delivery (unsent sending accepted) "delivery")
     (:cause (abort application close policy protocol size timeout transport utf8) "cause")
     (:deadline (handshake assembly close request idle connect) "deadline")
-    (:reason (connect-timeout missing-response connection-limit unsent-replacement connection-lost) "reason")
+    (:reason (preparation connect-timeout missing-response connection-limit unsent-replacement connection-lost) "reason")
     (:last-event (response.created response.in_progress response.completed
                   response.done response.incomplete response.failed error
                   response.output_text.delta response.output_item.added

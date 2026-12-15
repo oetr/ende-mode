@@ -35,7 +35,7 @@
 (require 'ende-provider-config)
 
 (defcustom ende-responses-ws-max-retries 3
-  "Maximum automatic retries after an interrupted Responses attempt."
+  "Maximum automatic retries per Responses request, including preparation."
   :type 'natnum
   :group 'ende)
 
@@ -401,7 +401,11 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
                         (ende-responses-ws-connection-generation connection))
        (ende-responses-ws-finalization request)
        (and baseline (plist-get (ende-request-retained-source baseline) :full-file))
-       nil baseline (apply-partially #'ende-responses-ws--live-p request)))))
+       nil baseline (apply-partially #'ende-responses-ws--live-p request)
+       (lambda (failure)
+         ;; No logical source exists until the first worker succeeds.
+         (ende-responses-ws--retry request 'preparation failure
+                                   (apply-partially #'ende-responses-ws-prepare request builder messages)))))))
 
 (defun ende-responses-ws--initial-prepared (request attempt generation data body record)
   "Publish immutable DATA even if initial wire preparation was superseded."
@@ -520,23 +524,28 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
    (plist-get (ende-responses-ws-request-payload request) :wire-source)
    (ende-responses-ws-request-lifecycle request)))
 
-(defun ende-responses-ws--refinalize (request)
-  "Prepare a fresh wire attempt from REQUEST's unchanged logical source."
+(defun ende-responses-ws--refinalize (request &optional restart)
+  "Prepare REQUEST from retained input, or RESTART a failed initial preparation."
   (let ((generation (ende-responses-ws-connection-generation
                      (ende-responses-ws-request-connection request)))
         (attempt (ende-responses-ws-request-attempt request)))
-    (condition-case nil
-        (ende-request-reprepare
-         (ende-responses-ws-request-lifecycle request) 'ende-responses-ws
-         (ende-responses-ws-request-logical-request request)
-         (ende-responses-ws-request-profile request) (ende-responses-ws-request-debug request)
-         (apply-partially #'ende-responses-ws-send-prepared request attempt generation)
-         (ende-responses-ws-finalization request)
-         (apply-partially #'ende-responses-ws--preparation-live-p request attempt))
+    (condition-case failure
+        (if restart (funcall restart)
+          (ende-request-reprepare
+           (ende-responses-ws-request-lifecycle request) 'ende-responses-ws
+           (ende-responses-ws-request-logical-request request)
+           (ende-responses-ws-request-profile request) (ende-responses-ws-request-debug request)
+           (apply-partially #'ende-responses-ws-send-prepared request attempt generation)
+           (ende-responses-ws-finalization request)
+           (apply-partially #'ende-responses-ws--preparation-live-p request attempt)
+           (apply-partially #'ende-responses-ws--retry request 'preparation)))
       ((error quit)
-       (when (and (ende-responses-ws--live-p request)
-                  (= attempt (ende-responses-ws-request-attempt request)))
-         (ende-responses-ws--fail request 'transport "Responses request preparation failed"))))))
+       (when (ende-responses-ws--preparation-live-p request attempt)
+         (let ((lifecycle (ende-responses-ws-request-lifecycle request)))
+           (funcall (ende-transport-session-callback-error-handler lifecycle)
+                    (ende-request-preparation-error
+                     'ende-responses-ws (ende-responses-ws-request-profile request)
+                     (ende-transport-session-callbacks lifecycle) "Responses preparation" failure))))))))
 
 (defconst ende-responses-ws--connection-limit-message
   (concat "Responses websocket connection limit reached (60 minutes). "
@@ -574,8 +583,9 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
   "Return bounded jittered exponential backoff for RETRY, starting at one."
   (min 4 (* (expt 2 (min 2 (1- retry))) (+ 0.8 (/ (random 401) 1000.0)))))
 
-(defun ende-responses-ws--retry (request reason &optional rejection)
-  "Retry REQUEST for REASON, reporting provider REJECTION if retries run out."
+(defun ende-responses-ws--retry (request reason &optional rejection restart)
+  "Retry REQUEST for REASON, reporting provider or worker REJECTION on exhaustion.
+RESTART rebuilds initial input only if no logical request was prepared."
   (when (ende-responses-ws--live-p request)
     (cond
      ((ende-responses-ws--deadline-expired-p request)
@@ -585,13 +595,16 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
       (setf (ende-transport-session-diagnostic-failure (ende-responses-ws-request-lifecycle request))
             'retries-exhausted)
       (ende-responses-ws--fail
-       request 'transport
-       (or (ende-transport-error-message rejection)
-           "Responses automatic reconnection exhausted; completed work was preserved")
+       request (if (ende-error-p rejection) (ende-error-kind rejection) 'transport)
+       (if (ende-error-p rejection)
+           (format "%s (automatic retries: %d)" (ende-error-message rejection)
+                   (ende-responses-ws-request-retries request))
+         (or (ende-transport-error-message rejection)
+             "Responses automatic reconnection exhausted; completed work was preserved"))
        (when (eq reason 'connect-timeout) 'connect)))
-     ((memq reason '(connect-timeout missing-response connection-limit unsent-replacement connection-lost))
+     ((memq reason '(preparation connect-timeout missing-response connection-limit unsent-replacement connection-lost))
       (let ((connection (ende-responses-ws-request-connection request)))
-        (unless (ende-responses-ws-connection-close-info connection)
+        (unless (or (eq reason 'preparation) (ende-responses-ws-connection-close-info connection))
           (ende-responses-ws--record 'ws-interrupted request :reason reason
                                     :deadline (when (eq reason 'connect-timeout) 'connect)
                                     :timeout-limit (when (eq reason 'connect-timeout)
@@ -600,9 +613,11 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
         (cl-incf (ende-responses-ws-request-retries request))
         (cl-incf (ende-responses-ws-request-attempt request))
         (dolist (timer (list (ende-responses-ws-request-connect-timer request)
+                            (ende-responses-ws-request-retry-timer request)
                             (ende-responses-ws-request-idle-timer request)))
           (when timer (cancel-timer timer)))
         (setf (ende-responses-ws-request-connect-timer request) nil
+              (ende-responses-ws-request-retry-timer request) nil
               (ende-responses-ws-request-idle-timer request) nil
               (ende-responses-ws-request-payload request) nil
               (ende-responses-ws-request-delivery request) 'unsent
@@ -619,14 +634,15 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
           (condition-case nil
               (funcall (ende-responses-ws-request-on-retry request)
                        attempt (ende-responses-ws-request-retry-limit request)
-                       (apply-partially #'ende-responses-ws--retry-ready request attempt))
+                       (lambda (headers)
+                         (ende-responses-ws--retry-ready request attempt headers restart)))
             ((error quit)
              (when (ende-responses-ws--preparation-live-p request attempt)
                (ende-responses-ws--fail request 'callback "Responses retry callback failed")))))))
      (t (ende-responses-ws--fail request 'transport "Responses connection failed")))))
 
-(defun ende-responses-ws--retry-ready (request attempt headers)
-  "Accept validated HEADERS only for REQUEST's current authentication ATTEMPT."
+(defun ende-responses-ws--retry-ready (request attempt headers &optional restart)
+  "Accept HEADERS for REQUEST's current ATTEMPT and schedule optional RESTART."
   (when (and (ende-responses-ws--preparation-live-p request attempt)
              (eq (ende-responses-ws-connection-phase
                   (ende-responses-ws-request-connection request)) 'authenticating))
@@ -639,12 +655,12 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
               (ende-responses-ws-connection-phase connection) 'backoff)
         (let ((delay (ende-responses-ws--retry-delay (ende-responses-ws-request-retries request))))
           (setf (ende-responses-ws-request-retry-timer request)
-                (run-at-time delay nil #'ende-responses-ws--begin-attempt request attempt))
+                (run-at-time delay nil #'ende-responses-ws--begin-attempt request attempt restart))
           (ende-responses-ws--record 'retry-scheduled request :delay delay
                                     :reason (ende-responses-ws-request-retry-reason request)))))))
 
-(defun ende-responses-ws--begin-attempt (request attempt)
-  "Prepare full retained input for REQUEST after ATTEMPT's backoff."
+(defun ende-responses-ws--begin-attempt (request attempt &optional restart)
+  "Prepare REQUEST after ATTEMPT's backoff, using RESTART if needed."
   (when (and (ende-responses-ws--preparation-live-p request attempt)
              (eq (ende-responses-ws-connection-phase
                   (ende-responses-ws-request-connection request)) 'backoff))
@@ -653,8 +669,8 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
         (ende-responses-ws--fail request 'timeout "Responses request deadline exceeded" 'request)
       (setf (ende-responses-ws-connection-phase
              (ende-responses-ws-request-connection request)) 'preparing)
-      (when (ende-responses-ws-request-logical-request request)
-        (ende-responses-ws--refinalize request)))))
+      (when (or restart (ende-responses-ws-request-logical-request request))
+        (ende-responses-ws--refinalize request restart)))))
 
 (defun ende-responses-ws--open (connection socket)
   "Send the prepared request when CONNECTION's current SOCKET opens."
