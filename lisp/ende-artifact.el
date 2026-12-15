@@ -1032,7 +1032,7 @@ The returned :edits retain TEXT coordinates and the resolved reference strings."
     (let* ((old (mapcar (lambda (range) (cons (marker-position (car range))
                                              (marker-position (cdr range))))
                         ende-artifact--literal-regions))
-           (new (plist-get (ende-org--blocks (buffer-substring-no-properties (point-min) (point-max))) :ranges))
+           (new (plist-get (ende-org--scan-blocks) :ranges))
            (known (make-hash-table :test #'equal)) changed)
       (dolist (range old) (puthash range t known))
       (dolist (range new)
@@ -1047,35 +1047,63 @@ The returned :edits retain TEXT coordinates and the resolved reference strings."
         (cons (apply #'min (mapcar #'car changed))
               (apply #'max (mapcar #'cdr changed)))))))
 
-(defun ende-artifact--preview-text (begin end)
-  "Return BEGIN through END with known literal regions masked."
-  (let (ranges)
-    (dolist (range ende-artifact--literal-regions)
-      (when (and (< (car range) end) (> (cdr range) begin))
-        (push (cons (1+ (- (max begin (car range)) begin))
-                    (1+ (- (min end (cdr range)) begin))) ranges)))
-    (ende-org--mask-ranges (buffer-substring-no-properties begin end) ranges)))
+(defun ende-artifact--keyword-in-region-p (begin end)
+  "Return non-nil if BEGIN through END contains a potential artifact keyword."
+  (save-excursion
+    (goto-char begin)
+    (let ((case-fold-search t))
+      (re-search-forward ende-artifact--keyword-regexp end t))))
 
-(defun ende-artifact-refresh (&optional begin end)
+(defun ende-artifact--section-boundary (position &optional backward)
+  "Find the next Org section boundary from POSITION, or previous if BACKWARD.
+Keep multiline Org elements intact even across apparent headings in blocks."
+  (goto-char position)
+  (let ((search (if backward #'re-search-backward #'re-search-forward))
+        (outline (org-get-limited-outline-regexp t))
+        boundary)
+    (while (and (not boundary) (funcall search outline nil t))
+      (let* ((heading (match-beginning 0))
+             (block (cl-find-if (lambda (range) (and (<= (car range) heading) (< heading (cdr range))))
+                                ende-artifact--literal-regions)))
+        (if block (goto-char (if backward (car block) (cdr block)))
+          (setq boundary heading))))
+    (or boundary (if backward (point-min) (point-max)))))
+
+(defun ende-artifact--preview-references (begin end)
+  "Discover references relative to BEGIN through END using known literal regions."
+  (when (ende-artifact--keyword-in-region-p begin end)
+    (let (ranges)
+      (dolist (range ende-artifact--literal-regions)
+        (when (and (< (car range) end) (> (cdr range) begin))
+          (push (cons (1+ (- (max begin (car range)) begin))
+                      (1+ (- (min end (cdr range)) begin))) ranges)))
+      (ende-artifact--parse-references
+       (ende-org--mask-ranges (buffer-substring-no-properties begin end) ranges)))))
+
+(cl-defun ende-artifact-refresh (&optional begin end)
   "Reconcile previews in BEGIN through END, retaining unchanged displays."
   (when (derived-mode-p 'org-mode)
     (save-excursion
       (save-restriction
         (widen)
-        (unless (or begin end) (setq ende-artifact--analysis-valid nil))
+        (unless (or begin end)
+          (ende-artifact--release-analysis)
+          (unless (ende-artifact--keyword-in-region-p (point-min) (point-max))
+            (ende-artifact--clear)
+            (cl-return-from ende-artifact-refresh nil)))
         (let* ((changed (ende-artifact--analyze))
                (begin (min (or begin (point-min)) (or (car changed) (point-max))))
                (end (max (or end (point-max)) (or (cdr changed) (point-min))))
                (bounds (ende-artifact--clear
-                        (progn (goto-char begin) (line-beginning-position -1))
-                        (progn (goto-char end) (line-beginning-position 4)) t))
+                        (ende-artifact--section-boundary begin t)
+                        (ende-artifact--section-boundary end) t))
                (begin (car bounds)) (end (cdr bounds))
                (existing (make-hash-table :test #'eql))
                (kept (make-hash-table :test #'eq)))
           (dolist (overlay ende-artifact--overlays)
             (when (and (<= (overlay-start overlay) end) (>= (overlay-end overlay) begin))
               (puthash (overlay-start overlay) overlay existing)))
-          (dolist (reference (ende-artifact--references (ende-artifact--preview-text begin end)))
+          (dolist (reference (ende-artifact--preview-references begin end))
             (when (plist-get reference :path)
               ;; A bad editor reference must not break unrelated previews.
               (condition-case nil
@@ -1142,8 +1170,10 @@ The returned :edits retain TEXT coordinates and the resolved reference strings."
 
 (defun ende-artifact--structure-at (begin end)
   "Return non-nil if BEGIN through END touches a structural delimiter line."
-  (save-excursion
+  (org-with-wide-buffer
     (goto-char begin)
+    ;; An insertion at a block's advancing end marker follows its closing line.
+    (when (bolp) (forward-line -1))
     (beginning-of-line)
     (let ((limit (save-excursion (goto-char end) (line-end-position)))
           (case-fold-search t))
