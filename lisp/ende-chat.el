@@ -4167,11 +4167,20 @@ With SUBTREE, find the full extent of a header-only parse in the buffer."
       (set-marker old-start nil)
       (set-marker old-end nil))))
 
+(defun ende-chat--rendered-reply (document instruction level)
+  "Return the unique assistant reply to INSTRUCTION at LEVEL in DOCUMENT."
+  (let* ((replies (ende-chat--request-final-replies document (plist-get instruction :request-id)))
+         (reply (car replies)))
+    (and (length= replies 1)
+         (equal (ende-chat--property document reply :role) "assistant")
+         (equal (ende-chat--property document reply :reply-to) (plist-get instruction :question-id))
+         (= (org-element-property :level reply) level)
+         reply)))
+
 (defun ende-chat--persist-ordinary-reply (job text &optional allow-edited)
   "Replace JOB's pending placeholder with ordinary reply TEXT."
   (let* ((instruction (ende-job-instruction job))
          (request-id (plist-get instruction :request-id))
-         (question-id (plist-get instruction :question-id))
          (buffer (ende-target-buffer (ende-job-target job)))
          (start (make-marker)) (end (make-marker))
          (reply-marker (make-marker)) (reasoning-marker (make-marker)))
@@ -4187,13 +4196,8 @@ With SUBTREE, find the full extent of a header-only parse in the buffer."
                  (set-marker-insertion-type end t)
                  (ende-chat--replace-placeholder pending text start end)
                  (let* ((document (ende-chat--build-document-in-region start end))
-                        (replies (ende-chat--request-final-replies document request-id))
-                        (reply (car replies)))
-                   (unless (and (length= replies 1)
-                                (equal (ende-chat--property document reply :role) "assistant")
-                                (equal (ende-chat--property document reply :reply-to) question-id)
-                                (= (org-element-property :level reply) (org-element-property :level pending)))
-                     (error "Generated final Agent: Reply was not inserted"))
+                        (reply (ende-chat--rendered-reply document instruction (org-element-property :level pending))))
+                   (unless reply (error "Generated final Agent: Reply was not inserted"))
                    (set-marker reply-marker (org-element-begin reply))
                    (when-let* ((reasoning (ende-chat--linked-reasoning document request-id)))
                      (set-marker reasoning-marker (org-element-begin reasoning))))
@@ -4642,127 +4646,69 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
      (ende-job-emit-event job '(:type :chat-save-failed))
      (signal (car failure) (cdr failure)))))
 
-(defun ende-chat--commit-work-transcript
-    (job transcript &optional allow-edited)
+(defun ende-chat--finish-work-sections (instruction start end frontier)
+  "Validate INSTRUCTION's Work, including any prefix through FRONTIER.
+Fold only the newly inserted sections between START and END."
+  (let* ((request-id (plist-get instruction :request-id))
+         (question-id (plist-get instruction :question-id))
+         (level (plist-get instruction :response-level))
+         (parse (if (> frontier 0) #'ende-chat--build-document
+                  (lambda () (ende-chat--build-document-in-region start end))))
+         (tick (buffer-chars-modified-tick))
+         (document (funcall parse))
+         (sections (cl-loop for node in (ende-chat--request-headlines document request-id)
+                            when (equal (org-element-property :raw-value node) ende-chat--work-title)
+                            collect node))
+         (work (car sections)))
+    (unless (and work (ende-chat--work-section-p document work)
+                 (equal (ende-chat--property document work :reply-to) question-id)
+                 (member (ende-chat--property document work :state) '(nil "pending")))
+      (error "Malformed rendered Agent: Work"))
+    (dolist (section (nreverse sections))
+      (when (equal (ende-chat--property document section :state) "pending")
+        (goto-char (org-element-begin section))
+        (org-entry-delete nil ende-chat-state-property)))
+    (unless (= tick (buffer-chars-modified-tick))
+      (setq document (funcall parse)
+            work (car (ende-chat--request-work-sections document request-id))))
+    (ende-chat--validate-generated-work-section document work)
+    (let ((reply (ende-chat--rendered-reply document instruction level)))
+      (unless (and reply (member (ende-chat--property document reply :state) '(nil "failed"))
+                   (null (ende-chat--property document reply :visibility)))
+        (error "Malformed rendered final Agent: Reply"))
+      (let ((reasoning (ende-chat--linked-reasoning document request-id)))
+        (when reasoning
+          (unless (and (equal (ende-chat--property document reasoning :role) "assistant")
+                       (equal (ende-chat--property document reasoning :visibility) "reasoning")
+                       (equal (ende-chat--property document reasoning :reply-to) question-id)
+                       (= (org-element-property :level reasoning) level)
+                       (< (org-element-begin work) (org-element-begin reasoning) (org-element-begin reply)))
+            (error "Malformed rendered Agent: Reasoning")))
+        (ende-chat--fold-transcript-sections
+         document (org-element-contents (org-element-parent reply)) start end reasoning)))))
+
+(defun ende-chat--commit-work-transcript (job transcript &optional allow-edited)
   "Replace JOB's pending request with rendered TRANSCRIPT atomically.
 When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
-  (let* ((buffer (ende-target-buffer (ende-job-target job)))
-         (instruction (ende-job-instruction job))
-         (request-id (plist-get instruction :request-id))
-         (question-id (plist-get instruction :question-id))
-         (response-level (plist-get instruction :response-level))
-         (inserted-start nil)
-         (inserted-end nil))
-    (unless (and (buffer-live-p buffer) (stringp transcript)
-                 (not (string-empty-p transcript)))
+  (let ((buffer (ende-target-buffer (ende-job-target job)))
+        (start (make-marker)) (end (make-marker)))
+    (unless (and (buffer-live-p buffer) (stringp transcript) (not (string-empty-p transcript)))
       (error "Rendered agent transcript is unavailable"))
     (unwind-protect
         (with-current-buffer buffer
-          (save-excursion
-            (save-restriction
-              (widen)
-              (let ((inhibit-read-only t))
-                (atomic-change-group
-		  (let* ((pending-pair
-			  (ende-chat--resolve-request-destination job allow-edited))
-			 (pending (cadr pending-pair))
-			 (frontier (and pending (ende-chat--materialized-through (car pending-pair) pending)))
-			 (begin (and pending (org-element-property :begin pending)))
-			 (end (and pending (org-element-property :end pending)))
-			 (old-start (and begin (copy-marker begin t)))
-			 (old-end (and end (copy-marker end t))))
-                    (unwind-protect
-			(progn
-			  (unless pending
-                            (error "Chat response destination no longer exists"))
-			  (goto-char begin)
-			  (setq inserted-start (copy-marker begin))
-			  (insert transcript)
-			  (setq inserted-end (copy-marker (point) t))
-			  (delete-region old-start old-end)
-			  (let* ((parse-document
-                                  (if (> frontier 0) #'ende-chat--build-document
-                                    (lambda () (ende-chat--build-document-in-region
-                                                inserted-start inserted-end))))
-                                 (document-tick (buffer-chars-modified-tick))
-                                 (document (funcall parse-document))
-				 (headlines (ende-chat--request-headlines document request-id))
-				 (work-headlines
-				  (cl-remove-if-not
-				   (lambda (headline)
-                                     (equal (org-element-property :raw-value headline)
-                                            ende-chat--work-title))
-				   headlines))
-				 (work
-				  (car (ende-chat--request-work-sections document request-id))))
-                            (unless (and (>= (length work-headlines) 1)
-					 work
-					 (eq work (car work-headlines))
-					 (equal (ende-chat--property
-						 document work :reply-to)
-						question-id)
-					 (member (ende-chat--property document work :state)
-                                                 '(nil "pending")))
-                              (error "Malformed rendered Agent: Work"))
-                            (dolist (section (reverse work-headlines))
-                              (when (equal (ende-chat--property document section :state) "pending")
-                                (goto-char (org-element-property :begin section))
-                                (org-entry-delete nil ende-chat-state-property)))
-                            (let* ((updated (if (= document-tick (buffer-chars-modified-tick))
-                                                document
-                                              (funcall parse-document)))
-				   (updated-work
-                                    (car (ende-chat--request-work-sections
-                                          updated request-id)))
-				   (replies (ende-chat--request-final-replies updated request-id))
-				   (reply (car replies)))
-                              (ende-chat--validate-generated-work-section
-                               updated updated-work)
-                              (unless (and (= (length replies) 1)
-					   (equal (ende-chat--property
-						   updated reply :role)
-						  "assistant")
-					   (equal (ende-chat--property
-						   updated reply :reply-to)
-						  question-id)
-					   (= (org-element-property :level reply)
-                                              response-level)
-					   (or (null (ende-chat--property
-                                                      updated reply :state))
-                                               (equal (ende-chat--property
-                                                       updated reply :state)
-                                                      "failed"))
-                                           (null (ende-chat--property
-                                                  updated reply :visibility)))
-				(error "Malformed rendered final Agent: Reply"))
-                              (let ((section (ende-chat--linked-reasoning updated request-id)))
-                                (when section
-				  (unless (and
-					   (equal (ende-chat--property
-						   updated section :role)
-						  "assistant")
-					   (equal (ende-chat--property
-						   updated section :visibility)
-						  "reasoning")
-					   (equal (ende-chat--property
-						   updated section :reply-to)
-						  question-id)
-					   (= (org-element-property :level section)
-                                              response-level)
-					   (< (org-element-property :begin updated-work)
-                                              (org-element-property :begin section))
-					   (< (org-element-property :begin section)
-                                              (org-element-property :begin reply)))
-                                    (error "Malformed rendered Agent: Reasoning")))
-                                (ende-chat--fold-transcript-sections
-                                 updated (org-element-contents (org-element-parent reply))
-                                 inserted-start inserted-end section)))))
-                      (when old-start (set-marker old-start nil))
-                      (when old-end (set-marker old-end nil))))))
-              (when (bound-and-true-p ende-mode)
-		(ende-artifact-refresh inserted-start inserted-end)))))
-      (when inserted-start (set-marker inserted-start nil))
-      (when inserted-end (set-marker inserted-end nil)))))
+          (org-with-wide-buffer
+           (let ((inhibit-read-only t))
+             (atomic-change-group
+               (pcase-let ((`(,document ,pending) (ende-chat--resolve-request-destination job allow-edited)))
+                 (unless pending (error "Chat response destination no longer exists"))
+                 (let ((frontier (ende-chat--materialized-through document pending)))
+                   (set-marker-insertion-type end t)
+                   (ende-chat--replace-placeholder pending transcript start end)
+                   (ende-chat--finish-work-sections (ende-job-instruction job) start end frontier)))))
+           (when (bound-and-true-p ende-mode)
+             (ende-artifact-refresh start end))))
+      (set-marker start nil)
+      (set-marker end nil))))
 
 (defun ende-chat--mark-failed (job &optional error)
   "Mark JOB's pending reply as failed, if it still exists."
