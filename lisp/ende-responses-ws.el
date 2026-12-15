@@ -530,19 +530,32 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
                   (= attempt (ende-responses-ws-request-attempt request)))
          (ende-responses-ws--fail request 'transport "Responses request preparation failed"))))))
 
+(defconst ende-responses-ws--connection-limit-message
+  (concat "Responses websocket connection limit reached (60 minutes). "
+          "Create a new websocket connection to continue.")
+  "Exact expiry message for status 400 errors without a provider code.")
+
 (defun ende-responses-ws--recover (request json)
-  "Retry JSON submission rejections before REQUEST's generation starts."
-  (let* ((type (ende-protocol-json-get "type" json))
-         (error (or (ende-protocol-json-get "error" json)
-                    (ende-protocol-json-get "error" (ende-protocol-json-get "response" json))))
-         (code (ende-protocol-json-get "code" error)))
-    (when (and (not (ende-responses-ws-request-response-id request))
-               (equal type "error")
-               (member code '("previous_response_not_found" "websocket_connection_limit_reached")))
-      (ende-responses-ws--retry
-       request (if (equal code "previous_response_not_found")
-                   'missing-response 'connection-limit) error)
-      t)))
+  "Retry REQUEST if validated JSON reports expiry or a rejected continuation."
+  (let ((type (ende-protocol-json-get "type" json)))
+    (when (member type '("error" "response.failed"))
+      (pcase-let* ((`(,error . ,status) (ende-protocol-responses-error json))
+                   (rejection-code (ende-protocol-json-get "code" (ende-protocol-json-get "error" json)))
+                   (code (or (ende-protocol-json-get "code" error) rejection-code
+                             (ende-protocol-json-get "code" json)))
+                   (reason
+                    (cond
+                     ((or (equal code "websocket_connection_limit_reached")
+                          (and (null code) (eql status 400)
+                               (equal (ende-protocol-json-get "message" error)
+                                      ende-responses-ws--connection-limit-message)))
+                      'connection-limit)
+                     ((and (equal rejection-code "previous_response_not_found")
+                           (equal type "error") (not (ende-responses-ws-request-response-id request)))
+                      'missing-response))))
+        (when reason
+          (ende-responses-ws--retry request reason error)
+          t)))))
 
 (defun ende-responses-ws--deadline-expired-p (request)
   "Return non-nil after REQUEST's original logical deadline."

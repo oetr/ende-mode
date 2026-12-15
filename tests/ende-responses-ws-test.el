@@ -364,6 +364,70 @@
             (should-not errors)
             (should (= done 2))))))))
 
+(ert-deftest ende-responses-ws-expiry-replays-completed-input ()
+  :tags '(integration)
+  (ende-responses-ws-test--with-server
+    (let* ((profile (ende-responses-ws-test--profile 1 'work 'codex-oauth))
+           (messages '(("user" . "Summarize")
+                       (:role "assistant" :tool-calls ((:id "read" :name "read_file" :arguments "{}")))
+                       (:role "tool" :tool-call-id "read" :content "Recorded findings")))
+           results failure
+           (callbacks (list :on-done (lambda (value) (push value results))
+                            :on-error (lambda (error) (setq failure error)))))
+      (ende-llm-default (list (car messages)) callbacks profile)
+      (ende-test--wait-for (lambda () wires))
+      (ende-responses-ws-test--complete (car sockets) "baseline")
+      (ende-test--wait-for (lambda () results))
+      (ende-llm-default messages callbacks profile)
+      (ende-test--wait-for (lambda () (cdr wires)))
+      (should (equal (gethash "previous_response_id" (cdar wires)) "baseline"))
+      (setq token "refreshed")
+      (dolist (event '("{\"type\":\"response.created\",\"response\":{\"id\":\"interrupted\"}}"
+                       "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"call\",\"type\":\"function_call\",\"call_id\":\"pending\",\"name\":\"read_file\",\"arguments\":\"\"}}"
+                       "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"call\",\"delta\":\"{\"}"
+                       "{\"type\":\"error\",\"error\":{\"code\":\"websocket_connection_limit_reached\"}}"))
+        (ende-responses-ws-test--event (car sockets) event))
+      (ende-test--wait-for (lambda () (or failure (nth 2 wires))))
+      (should-not failure)
+      (should (= (length sockets) 2))
+      (should (equal (cdr (assoc "authorization" (car headers))) "Bearer refreshed"))
+      (should (equal (cdr (assoc "session-id" (car headers))) (plist-get profile :codex-session-id)))
+      (let* ((wire (cdar wires)) (input (gethash "input" wire))
+             (seed (gethash "input" (cdaddr wires))) (suffix (gethash "input" (cdadr wires))))
+        (should (equal (gethash "prompt_cache_key" wire) (plist-get profile :codex-session-id)))
+        (should-not (gethash "previous_response_id" wire))
+        (should (ende-protocol-json-equal-p input (vconcat seed suffix)))
+        (should (equal (gethash "output" (aref input 2)) "Recorded findings")))
+      (ende-responses-ws-test--complete (car sockets) "replacement")
+      (ende-test--wait-for (lambda () (or failure (cdr results))))
+      (should-not failure)
+      (should (= (length results) 2))
+      (should-not (plist-get (car results) :tool-calls)))))
+
+(ert-deftest ende-responses-ws-expiry-matching ()
+  :tags '(integration)
+  (let ((limit (concat "Responses websocket connection limit reached (60 minutes). "
+                       "Create a new websocket connection to continue.")))
+    (pcase-dolist (`(,expected ,event)
+                  `((retry ((type . "error") (status_code . 400) (error . ((message . ,limit)))))
+                    (retry ((type . "error") (status . 400) (message . ,limit)))
+                    (retry ((type . "response.failed")
+                            (response . ((id . "live") (error . ((code . "websocket_connection_limit_reached")))))))
+                    (provider ((type . "error") (status . 400) (error . ((code . "other") (message . ,limit)))))
+                    (provider ((type . "error") (status . 429) (message . ,limit)))
+                    (provider ((type . "error") (status . 400) (message . ,(concat limit " "))))
+                    (protocol ((type . "error") (response_id . "stale") (status . 400) (message . ,limit)))))
+      (ende-responses-ws-test--with-server
+        (let (failure)
+          (ende-llm-default '(("user" . "Request"))
+                            (list :on-error (lambda (error) (setq failure error)))
+                            (ende-responses-ws-test--profile 1))
+          (ende-test--wait-for (lambda () wires))
+          (ende-responses-ws-test--event (car sockets) "{\"type\":\"response.created\",\"response\":{\"id\":\"live\"}}")
+          (ende-responses-ws-test--event (car sockets) (json-encode event))
+          (ende-test--wait-for (lambda () (or failure (cdr wires))))
+          (should (eq (if failure (ende-error-kind failure) 'retry) expected)))))))
+
 (ert-deftest ende-responses-ws-recovery-and-delivery ()
   :tags '(integration)
   (ende-responses-ws-test--with-server
@@ -413,7 +477,7 @@
         (should (= (cl-count 'prep-ready recovered :key (lambda (event) (plist-get event :kind))) 2))
         (should-not (string-match-p "PRIVATE-PROMPT\\|fixture-api-key\\|resp_seed\\|resp_recovered"
                                     (prin1-to-string events))))
-      ;; A rejection code cannot authorize replay after generation starts.
+      ;; A missing continuation cannot authorize replay after generation starts.
       (ende-llm-default messages callbacks profile)
       (ende-test--wait-for (lambda () (= (length wires) 4)))
       (ende-responses-ws-test--event

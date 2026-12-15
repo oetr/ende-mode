@@ -1352,12 +1352,8 @@ When APPEND is non-nil, append the argument delta to the stored value."
             (if (equal type "response.incomplete") "incomplete" "stop"))
       (setf (ende-codex--session-terminal-event session) json))
      ((member type '("response.failed" "error"))
-      (let ((error (or (ende-protocol-json-get "error" response)
-                       (ende-protocol-json-get "error" json) json)))
-        (ende-codex--fail
-         session (ende-codex--provider-error
-                  'provider error (or (ende-protocol-json-get "status_code" json)
-                                      (ende-protocol-json-get "status" json)))))))))
+      (pcase-let ((`(,error . ,status) (ende-protocol-responses-error json)))
+        (ende-codex--fail session (ende-codex--provider-error 'provider error status)))))))
 
 (defconst ende-codex--error-hints
   '(("invalid_api_key" . "API key is invalid; check the selected connection's credentials")

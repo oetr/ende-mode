@@ -296,6 +296,13 @@ Errors are signaled so the transport can turn them into protocol failures."
   (and (hash-table-p object)
        (gethash key object)))
 
+(defun ende-protocol-responses-error (json)
+  "Return (PAYLOAD . STATUS) from a Responses error event JSON."
+  (cons (or (ende-protocol-json-get "error" (ende-protocol-json-get "response" json))
+            (ende-protocol-json-get "error" json) json)
+        (or (ende-protocol-json-get "status_code" json)
+            (ende-protocol-json-get "status" json))))
+
 (defun ende-protocol-model-limits (entry)
   "Return positive token limits advertised by model catalog ENTRY.
 Normalize context, input, and output limits without inferring model capacity."
