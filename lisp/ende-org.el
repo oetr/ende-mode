@@ -131,7 +131,9 @@ For DISCOVERY, treat dynamic blocks and drawers as opaque too."
                          (lambda (left right) (< (car left) (car right)))))
       (let ((start (1- (car range))) (end (1- (cdr range))))
         (push (substring text offset start) parts)
-        (push (replace-regexp-in-string "[^\n]" " " (substring text start end)) parts)
+        (push (replace-regexp-in-string
+               "[^\n]+" (lambda (line) (make-string (length line) ?\s))
+               (substring text start end) t t) parts)
         (setq offset end)))
     (push (substring text offset) parts)
     (apply #'concat (nreverse parts))))
