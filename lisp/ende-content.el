@@ -258,13 +258,13 @@ Tool calls remain after their assistant content and before their results."
            (when calls (push (plist-put (copy-sequence message) :content "") result))
            (nreverse result)))))) (ende-content--lower-tool-media messages portable-only)))
 
+(define-error 'ende-content-input-error "Unsupported request input")
+
 (defun ende-content-check-image-input (profile)
   "Signal an error if PROFILE explicitly disables image input."
   (when (and (plist-member profile :image-input)
              (not (eq (plist-get profile :image-input) t)))
-    (error "Selected model does not support image input")))
-
-(define-error 'ende-content-input-error "Unsupported request input")
+    (signal 'ende-content-input-error '("Selected model does not support image input"))))
 
 (defun ende-content-check-audio-input (profile api)
   "Signal an input error if API or PROFILE forbids audio."

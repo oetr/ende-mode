@@ -181,7 +181,7 @@ If supplied, CAPTURE-FILE receives the original bytes for recording."
         (write-region data nil file nil 'silent)
         (list :bytes (length data) :body (list (assq :tools body))
               :capture capture :debug-preparation origin :debug-record record))
-    ((ende-request-history-unavailable ende-content-input-error)
+    ((ende-request-history-unavailable ende-content-input-error ende-artifact-validation-error user-error)
      (list :input-error (error-message-string failure)))))
 
 (defconst ende-request--worker-threshold (* 64 1024))
@@ -215,8 +215,33 @@ Bound the estimate by charging for string bytes and traversed structure."
                        (push item pending)) value)))))
       nil)))
 
+(defun ende-request-preparation-error (library profile callbacks step cause)
+  "Describe a failure at STEP for LIBRARY without printing the request.
+Use only public identifiers from PROFILE and CALLBACKS.  CAUSE can be a
+worker message or a local condition; never copy worker stderr into chat."
+  (let* ((job (plist-get profile :job-id))
+         (id (plist-get callbacks :chat-request-id))
+         (model (plist-get profile :model))
+         (text (if (consp cause) (error-message-string cause) cause))
+         (detail (when (stringp text)
+                   (if (string-prefix-p "worker failed:" text)
+                       "Worker process exited unexpectedly"
+                     (ende-bounded-single-line
+                      (ende-transport-safe-error-text (substring text 0 (string-match "[\r\n]" text))) 400 t)))))
+    (ende-error-create
+     :kind 'startup
+     :message
+     (format "%s failed for %s request (%s over %s%s%s%s): %s"
+             step (or (plist-get profile :request-phase) 'work)
+             (or (plist-get profile :api) library) (or (plist-get profile :transport) 'http)
+             (if (ende-valid-model-id-p model) (format ", model %s" (ende-bounded-single-line model 100)) "")
+             (if (natnump job) (format ", job %d" job) "")
+             (if (and (stringp id) (string-match-p "\\`[[:alnum:]_-]+\\'" id))
+                 (format ", %s" (ende-bounded-single-line id 100)) "")
+             (or detail "No error details returned")))))
+
 (cl-defun ende-request-prepare (lifecycle library builder messages profile debug callback
-                                          &optional finalization file-backed retained baseline current-p)
+                                          &optional finalization file-backed retained baseline current-p worker-failed)
   "Prepare MESSAGES for PROFILE and call CALLBACK with data, body and record.
 Media-bearing and large requests use a worker and a file owned by LIFECYCLE.
 DEBUG contains transport, endpoint, and optional OAuth account continuity.
@@ -226,6 +251,8 @@ Finalized data retains :full-body or :full-file separately for recovery.
 FILE-BACKED forces worker preparation.  RETAINED reuses a logical source;
 BASELINE protects the predecessor source while finalization reads it.
 CURRENT-P optionally checks that an asynchronous result still owns its attempt.
+WORKER-FAILED optionally handles a pre-delivery worker failure instead of
+settling LIFECYCLE.  Input errors, quits and CALLBACK errors never use it.
 File attachments enter the worker as source descriptors; media tool results
 carry the already captured bytes, never a path to reopen."
   (unless (ende-transport-session-input-valid-p lifecycle) (cl-return-from ende-request-prepare nil))
@@ -288,29 +315,34 @@ carry the already captured bytes, never a path to reopen."
              (failed (ende-transport-session-callback-error-handler lifecycle))
              cancel finished)
         (cl-labels
-            ((finish (result error)
+            ((finish (result error &optional setup)
                ;; The worker has stopped before any file protection is released.
                (unless finished
                  (setq finished t)
                  (when release-wire (funcall release-wire))
                  (when release-source (funcall release-source))
                  (when release-baseline (funcall release-baseline))
-                 (if (or (and current-p (not (funcall current-p)))
-                         (not (ende-transport-session-input-valid-p lifecycle)))
-                     (progn
-                       (ende-request-retained-release wire lifecycle)
-                       (unless replay (ende-request-retained-release retained lifecycle))
-                       (ende-ignore-errors #'ende-debug-record-completion
-                                           (plist-get result :debug-record) 'discarded nil nil nil))
-                   (condition-case nil
-                       (if (or error (plist-get result :input-error))
-                           (progn
-                             (ende-request-retained-release wire lifecycle)
-                             (unless replay (ende-request-retained-release retained lifecycle))
-                             (funcall failed (ende-error-create
-                                              :kind 'startup :message
-                                              (if error "Request preparation failed"
-                                                (plist-get result :input-error)))))
+                 (let ((stale (or (and current-p (not (funcall current-p)))
+                                  (not (ende-transport-session-input-valid-p lifecycle))))
+                       (input-error (plist-get result :input-error)))
+                   (when (or stale error input-error)
+                     (ende-request-retained-release wire lifecycle)
+                     (unless replay (ende-request-retained-release retained lifecycle)))
+                   (cond
+                    (stale
+                     (ende-ignore-errors #'ende-debug-record-completion
+                                         (plist-get result :debug-record) 'discarded nil nil nil))
+                    (input-error
+                     (funcall failed (ende-error-create :kind 'startup :message input-error)))
+                    (error
+                     (let ((handler (if (or (eq (car-safe error) 'quit)
+                                            (member error '("Quit" "worker cancelled")))
+                                        failed (or worker-failed failed))))
+                       (funcall handler (ende-request-preparation-error
+                                         library profile callbacks
+                                         (if setup "Request worker setup" "Request preparation worker") error))))
+                    (t
+                     (condition-case failure
                          (progn
                            (when (and retained debug (not replay))
                              (setf (ende-request-retained-debug-origin retained)
@@ -325,14 +357,15 @@ carry the already captured bytes, never a path to reopen."
                                                     :wire-source wire :retained retained)
                                               (ende-request-retained-source retained))
                                     (list :file file :bytes (plist-get result :bytes) :wire-source wire))
-                                  (plist-get result :body) (plist-get result :debug-record))))
-                     ((error quit)
-                      (funcall failed (ende-error-create :kind 'startup :message "Request preparation failed"))))))))
+                                  (plist-get result :body) (plist-get result :debug-record)))
+                       ((error quit)
+                        (funcall failed (ende-request-preparation-error
+                                         library profile callbacks "Prepared request handoff" failure))))))))))
           (ende-transport-session-add-canceller
            lifecycle (lambda ()
                        (when cancel (funcall cancel))
                        (when finished (ende-request-retained-release wire lifecycle))))
-          (condition-case nil
+          (condition-case failure
               (progn
                 (setq file (make-temp-file (expand-file-name "ende-request-" (ende-curl-local-directory))))
                 (setq wire (ende-request--retain (list :file file) lifecycle)
@@ -360,9 +393,11 @@ carry the already captured bytes, never a path to reopen."
                    (setq cancel function)
                    (when (and function (ende-transport-session-terminal lifecycle))
                      (funcall function)))))
+            ((ende-request-history-unavailable ende-content-input-error ende-artifact-validation-error user-error)
+             (finish (list :input-error (error-message-string failure)) nil))
             ((error quit)
              (when cancel (funcall cancel))
-             (finish nil t))))))))
+             (finish nil failure t))))))))
 
 (defun ende-request--retained-body (data _profile)
   "Read the complete logical request retained in DATA."
@@ -374,14 +409,16 @@ carry the already captured bytes, never a path to reopen."
         (read (current-buffer)))
     (plist-get data :full-body)))
 
-(defun ende-request-reprepare (lifecycle library retained profile debug callback finalization &optional current-p)
+(defun ende-request-reprepare (lifecycle library retained profile debug callback finalization
+                                        &optional current-p worker-failed)
   "Finalize RETAINED again without rebuilding or changing logical input.
 LIFECYCLE owns any files; LIBRARY provides FINALIZATION.  PROFILE and DEBUG
-scope a fresh capture.  CALLBACK receives the prepared request."
+scope a fresh capture.  CALLBACK, CURRENT-P and WORKER-FAILED are as in
+`ende-request-prepare'."
   (let ((source (ende-request-retained-source retained)))
     (ende-request-prepare lifecycle library #'ende-request--retained-body
                           source profile debug callback finalization
-                          (plist-get source :full-file) retained nil current-p)))
+                          (plist-get source :full-file) retained nil current-p worker-failed)))
 
 (defun ende-request-send (process data)
   "Send prepared DATA to PROCESS, unless curl reads it from a file."

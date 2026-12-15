@@ -312,7 +312,8 @@ Check containment even when intermediate directories are symlinks."
 (defun ende-artifact--file-signature (path)
   "Return PATH's practical file identity and mutable preconditions."
   (let ((attributes (file-attributes path 'integer)))
-    (unless attributes (error "Attachment does not exist: %s" path))
+    (unless attributes
+      (signal 'ende-artifact-validation-error (list (format "Attachment does not exist: %s" path))))
     (list (file-attribute-file-identifier attributes)
           (file-attribute-size attributes)
           (file-attribute-modification-time attributes)
@@ -409,7 +410,7 @@ Check containment even when intermediate directories are symlinks."
 (defun ende-artifact--check-signature (path signature)
   "Require PATH to retain its captured SIGNATURE."
   (unless (equal signature (ende-artifact--file-signature path))
-    (error "Attachment changed while being read: %s" path)))
+    (signal 'ende-artifact-validation-error (list (format "Attachment changed while being read: %s" path)))))
 
 (defun ende-artifact--image-entry (path &optional expected)
   "Return the current validated entry for PATH, checking EXPECTED even on hits."
@@ -876,7 +877,8 @@ NAME is display metadata only, never a path to resolve."
     (when expected (ende-artifact--check-signature path expected))
     (let ((bytes (ende-artifact--read-bytes path)))
       (when (or (image-type-from-data bytes) (string-match-p (string 0) bytes))
-        (error "Unsupported file attachment format; use PNG, JPEG, SVG, MP3, WAV or text: %s" target))
+        (signal 'ende-artifact-validation-error
+                (list (format "Unsupported file attachment format; use PNG, JPEG, SVG, MP3, WAV or text: %s" target))))
       (ende-artifact--check-signature path signature)
       (when ende-artifact--observe-original (funcall ende-artifact--observe-original path bytes))
       (list :type :text :text

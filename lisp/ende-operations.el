@@ -175,6 +175,7 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
         (settled nil)
         cancellation)
     (list
+     :chat-request-id (plist-get (ende-job-instruction job) :request-id)
      :check-input check-input
      :on-start (lambda (cancel-function)
                  (unless settled
@@ -316,7 +317,8 @@ Signal an error if the configured limit is invalid."
 
 (defun ende--validate-messages (messages)
   "Return MESSAGES after enforcing character limits."
-  (when-let* ((reason (ende--request-char-error messages))) (error "%s" reason))
+  (when-let* ((reason (ende--request-char-error messages)))
+    (signal 'ende-content-input-error (list reason)))
   messages)
 
 (defun ende--selected-job-source (job operation &optional writable)

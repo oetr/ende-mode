@@ -180,6 +180,43 @@ Use COMMAND for the process, or a silent sleep process by default."
         (should (eq (ende-request--worker-p payload)
                     (> (string-bytes text) ende-request--worker-threshold)))))))
 
+(ert-deftest ende-test/request-preparation-failures-identify-the-call ()
+  (dolist (case '(setup worker stderr private handoff input))
+    (let* ((job (ende--make-job :instruction '(:request-id "request-123-45")))
+           (profile (append '(:request-phase compact :headers ("private-header"))
+                            ende-test--transport-profile))
+           failures
+           (session (ende-transport-session-create
+                     (ende--llm-callbacks job) (lambda (failure) (push failure failures)))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'ende-worker-run)
+                     (lambda (_library _function _args _bindings finish &optional _register)
+                       (pcase case
+                         ('setup (error "Cannot start subprocess"))
+                         ('worker (funcall finish nil "No space left on device\nprivate-backtrace"))
+                         ('stderr (funcall finish nil "worker failed: private-stderr"))
+                         ('private (funcall finish nil "Authorization: Bearer private-token"))
+                         ('handoff (funcall finish '(:bytes 42) nil))
+                         ('input (funcall finish '(:input-error "Restore history") nil))))))
+            (ende-request-prepare session 'ende-llm #'ende-llm--request-body
+                                  '(("user" . "private-prompt")) profile nil
+                                  (lambda (&rest _) (error "Cannot launch curl")) nil t)
+            (should (= (length failures) 1))
+            (should (eq (ende-error-kind (car failures)) 'startup))
+            (let ((text (ende-error-display-message (car failures))))
+              (if (eq case 'input)
+                  (should (equal text "startup: Restore history"))
+                (dolist (field '("compact request" "openai-chat-completions" "test-model" "job 1" "request-123-45"))
+                  (should (string-search field text)))
+                (should (string-search (pcase case
+                                         ('setup "Cannot start subprocess")
+                                         ('worker "No space left on device")
+                                         ('stderr "exited unexpectedly")
+                                         ('private "redacted")
+                                         ('handoff "Cannot launch curl")) text))
+                (should-not (string-match-p "private-\\|example.test" text)))))
+        (ende-transport-session-cleanup session)))))
+
 (ert-deftest ende-test/request-duration-stops-before-callbacks ()
   (dolist (outcome '(success failure))
     (let ((clock 10) received events)
