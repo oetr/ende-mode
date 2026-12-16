@@ -230,8 +230,7 @@ assistant role of its enclosing section."
 (defconst ende-chat-protocol-item-id-property "ENDE_PROTOCOL_ITEM_ID")
 
 (defconst ende-chat--parsed-property-descriptors
-  (list (cons ende-chat-protocol-history-property :protocol-history)
-        (cons ende-chat-protocol-item-kind-property :protocol-item-kind)
+  (list (cons ende-chat-protocol-item-kind-property :protocol-item-kind)
         (cons ende-chat-protocol-provider-property :protocol-provider)
         (cons ende-chat-protocol-item-id-property :protocol-item-id)
         (cons ende-chat-role-property :role)
@@ -266,7 +265,8 @@ assistant role of its enclosing section."
 
 (defconst ende-chat--reserved-properties
   (append (mapcar #'car ende-chat--parsed-property-descriptors)
-          (list ende-chat-model-property
+          (list ende-chat-protocol-history-property
+                ende-chat-model-property
                 ende-chat-context-tokens-before-property
                 ende-chat-input-tokens-property
                 ende-chat-output-tokens-property
@@ -316,12 +316,6 @@ assistant role of its enclosing section."
 (defun ende-chat--org-buffer-p ()
   "Return non-nil when the current buffer uses Org mode."
   (derived-mode-p 'org-mode))
-
-(defun ende-chat--local-property (headline property)
-  "Return local PROPERTY from HEADLINE, without inheritance."
-  (save-excursion
-    (goto-char (org-element-property :begin headline))
-    (org-entry-get nil property nil)))
 
 (defconst ende-chat--roles '("user" "assistant"))
 (defconst ende-chat--visibilities '("normal" "hidden" "reasoning" "reasoning_summary"))
@@ -1210,7 +1204,7 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
                                '(:reply-reference :response-id :state :work :context-fence)))
                  (not (ende-chat--tool-reference-p document headline))
                  (null (ende-chat--children document headline))
-                 (string-blank-p (ende-chat--protocol-body-string headline)))
+                 (string-blank-p (ende-chat--protocol-body-string document headline)))
       (error "Malformed generated host context reference"))
     kind))
 
@@ -1240,7 +1234,7 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
                  (not (string-match-p "[[:cntrl:]]" kind))
                  (stringp item-id) (not (string-empty-p item-id))
                  (null (ende-chat--children document headline))
-                 (string-blank-p (ende-chat--protocol-body-string headline)))
+                 (string-blank-p (ende-chat--protocol-body-string document headline)))
       (error "Malformed generated opaque protocol item: %s"
              (org-element-property :raw-value headline)))
     headline))
@@ -1350,7 +1344,7 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
                  (equal (ende-chat--property document reply :reply-to)
                         (ende-chat--property document work :reply-to))
                  (not (ende-chat--children document reference))
-                 (string-blank-p (ende-chat--protocol-body-string reference)))
+                 (string-blank-p (ende-chat--protocol-body-string document reference)))
       (error "Malformed generated final reply reference"))
     reply))
 
@@ -1373,7 +1367,7 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
                  (not (ende-chat--property document headline :role))
                  (= (org-element-property :level headline) (1+ (org-element-property :level work)))
                  (null (ende-chat--children document headline))
-                 (string-blank-p (ende-chat--protocol-body-string headline)))
+                 (string-blank-p (ende-chat--protocol-body-string document headline)))
       (error "Malformed generated provider timing row"))))
 
 (defun ende-chat--validate-work-contents (document work)
@@ -1435,11 +1429,11 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
                "reasoning_summary")
         (unless (and (equal (ende-chat--property document child :role) "assistant")
                      (null (ende-chat--children document child))
-                     (string-blank-p (ende-chat--protocol-body-string child)))
+                     (string-blank-p (ende-chat--protocol-body-string document child)))
           (error "Malformed reasoning summary in Agent: Work")))
        ((and (ende-chat--assistant-protocol-p document child)
              (equal (org-element-property :raw-value child) "Agent: Reply"))
-        (ende-chat--protocol-body-string child))
+        (ende-chat--protocol-body-string document child))
        ((ende-chat--host-reference-p document child)
         (ende-chat--validate-host-reference document work child))
        ((ende-chat--opaque-reference-p document child)
@@ -1581,12 +1575,12 @@ If an edited drawer is malformed, fall back to the line after the heading."
                   edits)))
         (ende-org--apply-edits text edits)))))
 
-(defun ende-chat--protocol-body-string (headline)
+(defun ende-chat--protocol-body-string (document headline)
   "Restore HEADLINE's text presentation without interpreting decoded text."
   (ende-chat--restore-response-parts
    (string-remove-suffix "\n\n" (buffer-substring-no-properties
                                 (ende-chat--protocol-body-start headline) (org-element-end headline)))
-   (ende-chat--protocol-transform headline)))
+   (ende-chat--protocol-transform document headline)))
 
 (defun ende-chat--protocol-tool-call (document assistant call execution)
   "Reconstruct CALL under ASSISTANT in DOCUMENT from stored EXECUTION."
@@ -1617,13 +1611,12 @@ Decoded text is never sent back to artifact discovery."
           (setf (plist-get part :text) (ende-chat--protocol-unescape-org-blocks text)))))
     (if stringp (plist-get (car parts) :text) parts)))
 
-(defun ende-chat--protocol-transform (headline)
+(defun ende-chat--protocol-transform (document headline)
   "Return HEADLINE's recorded presentation transformation."
-  (let ((shift (ende-chat--local-property headline ende-chat-content-headline-shift-property)))
+  (let ((shift (ende-chat--property document headline :content-headline-shift)))
     (list :headline-shift (and shift (string-to-number shift))
-          :synthetic-end (ende-chat--local-property headline ende-chat-content-synthetic-end-property)
-          :synthetic-newline (equal "t" (ende-chat--local-property
-                                         headline ende-chat-content-synthetic-newline-property)))))
+          :synthetic-end (ende-chat--property document headline :content-synthetic-end)
+          :synthetic-newline (equal "t" (ende-chat--property document headline :content-synthetic-newline)))))
 
 (defun ende-chat--strict-reference-p (document headline)
   "Whether a missing payload for HEADLINE must abort this history read."
@@ -1646,7 +1639,7 @@ Decoded text is never sent back to artifact discovery."
   "Restore HEADLINE's assistant TEXT in DOCUMENT.
 COMPLETE means TEXT reaches the wrapper's end.  A CONTINUATION after an
 edited role boundary does not own a second copy of its native reasoning."
-  (let ((transform (ende-chat--protocol-transform headline)))
+  (let ((transform (ende-chat--protocol-transform document headline)))
     (if complete
         (setq text (string-remove-suffix "\n\n" text))
       (setf (plist-get transform :synthetic-end) nil))
@@ -2377,7 +2370,7 @@ TASK selects an answer; nil uses the manual compaction prefix."
   (let* ((ende-chat-include-reasoning nil)
          (text (ende-chat--current-text doc fence))
          (body (string-remove-prefix "\n" (substring text (1+ (or (string-match "\n" text) (1- (length text))))))))
-    (ende-chat--restore-response-parts (string-remove-suffix "\n\n" body) (ende-chat--protocol-transform fence))))
+    (ende-chat--restore-response-parts (string-remove-suffix "\n\n" body) (ende-chat--protocol-transform doc fence))))
 
 (defun ende-chat--summary-range (doc fence)
   "Return the contiguous rendered summary interval in DOC for FENCE, if any.
@@ -2434,7 +2427,7 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
   (let* ((buffer (current-buffer)) (tick (buffer-chars-modified-tick))
          (assistant (ende-chat--assistant-protocol-p doc node))
          (ranges (if (not assistant) (ende-chat--history-user-ranges doc node)
-                   (when-let* ((range (ende-chat--summary-range doc node)) (transform (ende-chat--protocol-transform node))
+                   (when-let* ((range (ende-chat--summary-range doc node)) (transform (ende-chat--protocol-transform doc node))
                                ((not (or (plist-get transform :headline-shift) (plist-get transform :synthetic-end)
                                          (save-excursion (goto-char (car range))
                                                          (re-search-forward "^[ \t]*,\\(?:\\*\\|#\\+\\|,\\)" (cdr range) t))))))
@@ -2473,7 +2466,7 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
          (buffer (current-buffer)) (tick (buffer-chars-modified-tick))
          (range (ende-chat--summary-range doc fence))
          (digest (and range (secure-hash 'sha256 buffer (car range) (cdr range))))
-         (stored (and digest (equal (ende-chat--summary-proof digest (ende-chat--protocol-transform fence))
+         (stored (and digest (equal (ende-chat--summary-proof digest (ende-chat--protocol-transform doc fence))
                                     (gethash "rendered" witness)) (gethash "header" witness)))
          (info (if stored
                    (cons (gethash "revision" witness)

@@ -38,7 +38,9 @@
   (with-temp-buffer
     (org-mode)
     (insert "* Root\n:PROPERTIES:\n:ENDE_ROLE: user\n:ENDE_CHAT_ID: root\n:END:\n"
-            "** Child\n:PROPERTIES:\n:ENDE_CHAT_ID: child\n:ENDE_CHAT_ID+: suffix\n:END:\n"
+            "** Child\n:PROPERTIES:\n:ENDE_CHAT_ID: child\n:ENDE_CHAT_ID+: suffix\n"
+            ":ENDE_CHAT_CONTENT_HEADLINE_SHIFT: 2\n:ENDE_CHAT_CONTENT_SYNTHETIC_END: src\n"
+            ":ENDE_CHAT_CONTENT_SYNTHETIC_NEWLINE: t\n:END:\n"
             "*** Unset\n:PROPERTIES:\n:ENDE_CHAT_ID: nil\n:END:\n"
             "*** Inherited\nBody.\n")
     (let ((document (ende-chat--build-document)))

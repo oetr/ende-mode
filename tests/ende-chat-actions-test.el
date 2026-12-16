@@ -1465,7 +1465,7 @@
                (should (equal (org-element-property :raw-value summary)
                               "Agent: Failure context"))
                (should (string-blank-p
-                        (ende-chat--protocol-body-string summary))))
+                        (ende-chat--protocol-body-string document summary))))
              (should (equal (ende-chat--property document reply :reply-to)
                             (plist-get (ende-job-instruction job)
                                        :question-id))))))
@@ -1605,12 +1605,12 @@
                                              (ende-chat--children document work)))
                                      summaries))
                             '("Agent: Before tools" "Agent: After tools")))
-             (should (equal (ende-chat--protocol-body-string reply) "Answer"))
+             (should (equal (ende-chat--protocol-body-string document reply) "Answer"))
              (dolist (summary summaries)
                (should (eq (ende-chat--parent document summary)
                            work))
                (should (string-blank-p
-                        (ende-chat--protocol-body-string summary)))
+                        (ende-chat--protocol-body-string document summary)))
                (should-not (ende-chat--property document summary :id))
                (should (equal (ende-chat--property document summary :role)
                               "assistant")))
@@ -1692,7 +1692,7 @@
           (summary (car (ende-chat--children document work))))
      (should (eq (ende-chat--parent document summary) work))
      (should (string-match-p "Done"
-                             (ende-chat--protocol-body-string reply))))
+                             (ende-chat--protocol-body-string document reply))))
    (dolist (include '(nil t))
      (let* ((ende-chat-include-reasoning include)
             (document (ende-chat--build-document))
