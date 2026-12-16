@@ -2485,8 +2485,11 @@
                   ((symbol-function 'ende-tools-call-async)
                    (lambda (_call _config done) (cl-incf clock 0.065) (funcall done "Small result"))))
           (ende-test--complete-call (car ende-test--calls)))
-        (should (> (ende-job-execution-generation job) generation))
-        (let ((next (cadr ende-test--calls)))
+        ;; Initial dispatch may itself have used its turn.  In that case the
+        ;; tool continuation runs on the scheduler's already pending timer.
+        (let ((next (ende-test--wait-for (lambda () (cadr ende-test--calls))
+                                         :description "compaction after tool yield")))
+          (should (> (ende-job-execution-generation job) generation))
           (should (eq (plist-get (plist-get next :options) :request-phase) 'compact))
           (should (equal (ende-content-body (car (last (plist-get next :messages) 3))) "Small result"))
           (ende-test--complete-call next))
