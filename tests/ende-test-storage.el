@@ -13,12 +13,21 @@
 (setq ende-dev-database-file (expand-file-name "archive.sqlite" ende-test-storage-directory))
 (add-hook 'kill-emacs-hook (lambda () (delete-directory ende-test-storage-directory t)))
 
+(defmacro ende-recorder-test--isolated (&rest body)
+  (declare (indent 0) (debug t))
+  `(let ((ende-recorder--pending nil) (ende-recorder--tail nil)
+         (ende-recorder--timer nil) (ende-recorder--receive-timer nil) (ende-recorder--draining nil)
+         (ende-recorder--stats (ende-recorder--stats)))
+     (unwind-protect (progn ,@body)
+       (when ende-recorder--timer (cancel-timer ende-recorder--timer))
+       (when ende-recorder--receive-timer (cancel-timer ende-recorder--receive-timer)))))
+
 (defmacro ende-recorder-test--with-archive (&rest body)
   (declare (indent 0) (debug t))
   `(let* ((dir (make-temp-file "ende-archive-" t))
           (ende-dev-database-file (expand-file-name "capture.sqlite" dir))
           (ende-dev-recording-enabled t))
-     (unwind-protect (progn ,@body) (delete-directory dir t))))
+     (unwind-protect (ende-recorder-test--isolated ,@body) (delete-directory dir t))))
 
 (defun ende-recorder-test--rows (sql &optional values)
   (let ((db (sqlite-open ende-dev-database-file t)))

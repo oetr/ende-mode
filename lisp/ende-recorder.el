@@ -128,6 +128,22 @@ project and Org tool store.  Relative paths are resolved against
 (defvar ende-recorder--receive-timer nil "Batch timer that a lifecycle write can preempt.")
 (defvar ende-recorder--draining nil)
 
+(cl-defstruct (ende-recorder--stats (:constructor ende-recorder--stats) (:conc-name ende-recorder--s-))
+  (count 0) last-commit)
+
+;; On first load the FIFO may already exist in a running editor.
+(defvar ende-recorder--stats (ende-recorder--stats :count (length ende-recorder--pending)))
+
+(defun ende-recorder-health ()
+  "Return a snapshot of the recorder, without opening the archive.
+Times are Unix seconds and ages are in seconds.  Counts are individual
+writes, including those sharing a transaction."
+  (list :state (if ende-dev-recording-enabled 'healthy 'off)
+        :pending (ende-recorder--s-count ende-recorder--stats)
+        :oldest-age (when ende-recorder--pending
+                      (max 0 (- (float-time) (nth 2 (car ende-recorder--pending)))))
+        :last-commit (ende-recorder--s-last-commit ende-recorder--stats)))
+
 (defun ende-recorder--failed (run err)
   "Mark RUN incomplete once and report ERR outside the provider callbacks."
   (unless (ende-recorder-run-failed run)
@@ -142,10 +158,10 @@ project and Org tool store.  Relative paths are resolved against
     (dolist (run runs) (setf (ende-recorder-run-failed run) t))))
 
 (defun ende-recorder--commit (run until)
-  "Commit the queue head for RUN, returning the last committed cell.
+  "Commit and dequeue the queue head for RUN.
 Only adjacent receives with the same failure owners can share a transaction.
 Stop growing the batch at deadline UNTIL, if given."
-  (let ((last ende-recorder--pending))
+  (let ((last ende-recorder--pending) (size 1) (inhibit-quit t))
     (cl-destructuring-bind (owners write _ &optional receive) (car last)
       (ende-recorder--transaction
        (ende-recorder-run-file run)
@@ -158,8 +174,11 @@ Stop growing the batch at deadline UNTIL, if given."
                     while (and queued-receive (equal runs owners)
                                (or (null until) (< (float-time) until)))
                     do (funcall function db)
+                       (cl-incf size)
                        (setq last cell))))))
-    last))
+    (setq ende-recorder--pending (cdr last))
+    (cl-decf (ende-recorder--s-count ende-recorder--stats) size)
+    (setf (ende-recorder--s-last-commit ende-recorder--stats) (float-time))))
 
 (defun ende-recorder--drain (&optional exiting)
   "Commit ordered records in short slices, yielding on SQLite contention.
@@ -173,17 +192,16 @@ When EXITING, flush all available records without waiting for locks."
   (let ((ende-recorder--draining t) (until (unless exiting (+ (float-time) 0.005))) delay)
     (while (and ende-recorder--pending (not delay))
       (pcase-let ((`(,runs ,_ ,queued . ,_) (car ende-recorder--pending)))
-        (when-let* ((run (ende-recorder--writable-run runs)))
-          (condition-case err
-              ;; Leave the entire batch queued until COMMIT succeeds.
-              (setq ende-recorder--pending (ende-recorder--commit run until))
-            (sqlite-locked-error
-             (if (< (- (float-time) queued) 30) (setq delay 0.05)
-               (dolist (owner runs) (ende-recorder--failed owner err))))
-            (error (dolist (owner runs) (ende-recorder--failed owner err)))))
-        (unless delay
+        (if-let* ((run (ende-recorder--writable-run runs)))
+            (condition-case err
+                (ende-recorder--commit run until)
+              (sqlite-locked-error
+               (if (< (- (float-time) queued) 30) (setq delay 0.05)
+                 (dolist (owner runs) (ende-recorder--failed owner err))))
+              (error (dolist (owner runs) (ende-recorder--failed owner err))))
           (pop ende-recorder--pending)
-          (when (and until (> (float-time) until)) (setq delay 0.005)))))
+          (cl-decf (ende-recorder--s-count ende-recorder--stats)))
+        (when (and (not delay) until (> (float-time) until)) (setq delay 0.005))))
     (cond ((null ende-recorder--pending) (setq ende-recorder--tail nil))
           ((not exiting) (setq ende-recorder--timer (run-at-time delay nil #'ende-recorder--drain))))))
 
@@ -201,7 +219,8 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
     (when (ende-recorder--writable-run runs)
       (let ((cell (list (list runs function (float-time) receive))))
         (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
-        (setq ende-recorder--tail cell))
+        (setq ende-recorder--tail cell)
+        (cl-incf (ende-recorder--s-count ende-recorder--stats)))
       (unless (or ende-recorder--timer ende-recorder--draining)
         (cond ((not receive) (ende-recorder--drain))
               ((not ende-recorder--receive-timer)

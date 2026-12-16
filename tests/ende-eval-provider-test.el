@@ -6,6 +6,7 @@
 
 (require 'ert)
 (require 'ende-eval-provider)
+(require 'ende-test-storage)
 
 (defconst ende-eval-provider-test--key "fixture-only-no-such-api-key")
 
@@ -27,7 +28,8 @@
           (ende-eval-provider-archive-file (expand-file-name "activity.sqlite3" dir))
           (process-environment (copy-sequence process-environment)))
      (unwind-protect
-         (progn (setenv "HOME" dir) (setenv "ENDE_EVAL_API_KEY" ende-eval-provider-test--key) ,@body)
+         (ende-recorder-test--isolated
+           (setenv "HOME" dir) (setenv "ENDE_EVAL_API_KEY" ende-eval-provider-test--key) ,@body)
        (delete-directory dir t))))
 
 (defun ende-eval-provider-test--query (sql &optional params)
