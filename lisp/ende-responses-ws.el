@@ -271,7 +271,8 @@ the endpoint's WebSocket protocol.  LIFECYCLE owns per-request cleanup.
 ON-JSON interprets provider events, ON-COMPLETE validates a terminal event,
 and ON-PREPARED accepts the actual wire body and its debug capture.
 AUTHENTICATION-IDENTITY privately identifies an OAuth registration.
-ON-RETRY resets protocol state and supplies fresh validated handshake headers."
+ON-RETRY receives a physical attempt number, a restart event and a
+continuation to call with fresh validated handshake headers."
   (when (ende-transport-session-terminal lifecycle)
     (cl-return-from ende-responses-ws-create-request nil))
   (when ende-responses-ws--closing (error "Responses connections are shutting down"))
@@ -593,6 +594,14 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
   "Return bounded jittered exponential backoff for RETRY, starting at one."
   (min 4 (* (expt 2 (min 2 (1- retry))) (+ 0.8 (/ (random 401) 1000.0)))))
 
+(defun ende-responses-ws--retry-event (reason retry limit delay)
+  "Describe RETRY of LIMIT for REASON and its scheduled DELAY in seconds."
+  (list :type :response-restarted :reason reason :attempt retry :limit limit :delay delay
+        :text (format (if (eq reason 'preparation)
+                          "Request preparation failed; retrying automatically — attempt %d of %d."
+                        "Connection interrupted; reconnecting automatically — attempt %d of %d.")
+                      retry limit)))
+
 (defun ende-responses-ws--retry (request reason &optional rejection restart)
   "Retry REQUEST for REASON, reporting provider or worker REJECTION on exhaustion.
 RESTART rebuilds initial input only if no logical request was prepared."
@@ -640,19 +649,22 @@ RESTART rebuilds initial input only if no logical request was prepared."
                                              (or rejection reason))
         (setf (ende-responses-ws-request-retry-reason request) reason)
         (setf (ende-responses-ws-connection-phase connection) 'authenticating)
-        (let ((attempt (ende-responses-ws-request-attempt request)))
+        (let* ((attempt (ende-responses-ws-request-attempt request))
+               (retry (ende-responses-ws-request-retries request))
+               (limit (ende-responses-ws-request-retry-limit request))
+               (delay (ende-responses-ws--retry-delay retry)))
           (condition-case nil
-              (funcall (ende-responses-ws-request-on-retry request)
-                       attempt (ende-responses-ws-request-retry-limit request)
+              (funcall (ende-responses-ws-request-on-retry request) attempt
+                       (ende-responses-ws--retry-event reason retry limit delay)
                        (lambda (headers)
-                         (ende-responses-ws--retry-ready request attempt headers restart)))
+                         (ende-responses-ws--retry-ready request attempt headers delay restart)))
             ((error quit)
              (when (ende-responses-ws--preparation-live-p request attempt)
                (ende-responses-ws--fail request 'callback "Responses retry callback failed")))))))
      (t (ende-responses-ws--fail request 'transport "Responses connection failed")))))
 
-(defun ende-responses-ws--retry-ready (request attempt headers &optional restart)
-  "Accept HEADERS for REQUEST's current ATTEMPT and schedule optional RESTART."
+(defun ende-responses-ws--retry-ready (request attempt headers delay &optional restart)
+  "Accept HEADERS for REQUEST's ATTEMPT and schedule RESTART after DELAY."
   (when (and (ende-responses-ws--preparation-live-p request attempt)
              (eq (ende-responses-ws-connection-phase
                   (ende-responses-ws-request-connection request)) 'authenticating))
@@ -663,11 +675,10 @@ RESTART rebuilds initial input only if no logical request was prepared."
           (unless (ende-curl--valid-header-p header) (error "Invalid WebSocket header")))
         (setf (ende-responses-ws-connection-headers connection) (mapcar #'copy-sequence headers)
               (ende-responses-ws-connection-phase connection) 'backoff)
-        (let ((delay (ende-responses-ws--retry-delay (ende-responses-ws-request-retries request))))
-          (setf (ende-responses-ws-request-retry-timer request)
-                (run-at-time delay nil #'ende-responses-ws--begin-attempt request attempt restart))
-          (ende-responses-ws--record 'retry-scheduled request :delay delay
-                                    :reason (ende-responses-ws-request-retry-reason request)))))))
+        (setf (ende-responses-ws-request-retry-timer request)
+              (run-at-time delay nil #'ende-responses-ws--begin-attempt request attempt restart))
+        (ende-responses-ws--record 'retry-scheduled request :delay delay
+                                  :reason (ende-responses-ws-request-retry-reason request))))))
 
 (defun ende-responses-ws--begin-attempt (request attempt &optional restart)
   "Prepare REQUEST after ATTEMPT's backoff, using RESTART if needed."

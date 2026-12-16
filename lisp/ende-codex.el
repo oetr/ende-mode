@@ -1888,8 +1888,8 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
                              (ende-error-create :kind 'startup
                                                 :message "Responses credentials could not be revalidated"))))))))
 
-(defun ende-codex--retry-websocket (session identity attempt limit continuation)
-  "Preserve SESSION's interrupted output, then authenticate replacement ATTEMPT."
+(defun ende-codex--retry-websocket (session identity attempt event continuation)
+  "Preserve SESSION's output and emit EVENT before authenticating ATTEMPT."
   (let* ((stream (ende-codex--session-stream session))
          (duration (ende-transport-session-duration (ende-codex--lifecycle session)))
          (partial (when (ende-stream-has-result-p stream (ende-codex--output-slot session replay-items))
@@ -1907,13 +1907,7 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
       (ende-codex--reset-attempt session)
       (setf (ende-transport-session-started-at (ende-codex--lifecycle session)) nil
             (ende-transport-session-duration-ms (ende-codex--lifecycle session)) nil)
-      (ende-codex--emit
-       session (list :type :response-restarted :attempt attempt :limit limit
-                     :text (format (if (eq (ende-responses-ws-request-retry-reason
-                                            (ende-codex--output-slot session ws-request)) 'preparation)
-                                       "Request preparation failed; retrying automatically — attempt %d of %d."
-                                     "Connection interrupted; reconnecting automatically — attempt %d of %d.")
-                                   attempt limit)))
+      (ende-codex--emit session event)
       (unless (ende-codex--terminal-p session)
         (let ((ready (apply-partially #'ende-codex--retry-auth-ready session identity attempt continuation)))
           (if identity
