@@ -1850,16 +1850,25 @@ execution payloads and native items remain references into the same store."
       (error "Archive witness does not reach the final reply for %s" request))
     groups))
 
-(defmacro ende-chat--with-context-from (buffer &rest body)
-  "Run BODY with BUFFER's effective choices for serializing chat history."
-  (declare (indent 1) (debug (form body)))
-  (let ((source (make-symbol "source")))
-    `(let* ((,source ,buffer)
-            (ende-chat--content-source (or ende-chat--content-source ,source))
-            (ende-chat-context-policy (buffer-local-value 'ende-chat-context-policy ,source))
-            (ende-chat-include-reasoning (buffer-local-value 'ende-chat-include-reasoning ,source))
-            (ende-chat-replay-opaque-reasoning (buffer-local-value 'ende-chat-replay-opaque-reasoning ,source)))
-       ,@body)))
+(defun ende-chat--call-with-projection (function)
+  "Call FUNCTION with the source buffer in a private Org buffer for chat history."
+  (let* ((source (current-buffer))
+         (content-source (or ende-chat--content-source source))
+         (file (buffer-file-name (buffer-base-buffer)))
+         (directory default-directory)
+         (store (ende-tool-store--filename))
+         (policy ende-chat-context-policy)
+         (include-reasoning ende-chat-include-reasoning)
+         (replay-opaque ende-chat-replay-opaque-reasoning))
+    (with-temp-buffer
+      (ende-chat--projection-org-mode source)
+      (setq-local ende-tool-store--local-file store)
+      (let ((buffer-file-name file) (default-directory directory)
+            (ende-chat--content-source content-source)
+            (ende-chat-context-policy policy)
+            (ende-chat-include-reasoning include-reasoning)
+            (ende-chat-replay-opaque-reasoning replay-opaque))
+        (funcall function source)))))
 
 (defun ende-chat--archive-move-body (text old new)
   "Move canonical Work TEXT from OLD to NEW heading level for a private read."
@@ -1882,24 +1891,20 @@ Read the visible reply, not the original archived text, through the same
 Org reader as an expanded turn (including a native item after the reply)."
   (let* ((groups (ende-chat--reply-archive-groups document reply))
          (work (cdar (ende-chat--archive-insertions document reply groups)))
-         (source (current-buffer)) (store (ende-tool-store--filename))
-         (file (buffer-file-name (buffer-base-buffer))) (directory default-directory)
          (visible (buffer-substring-no-properties (org-element-begin reply) (org-element-end reply))))
     (when ende-chat--selected-archives (cl-pushnew reply (car ende-chat--selected-archives)))
-    (with-temp-buffer
-      (ende-chat--projection-org-mode source)
-      (setq-local ende-tool-store--local-file store)
-      (let ((buffer-file-name file) (default-directory directory) (create-lockfiles nil) (ende-chat--strict-archive t))
-        (ende-chat--with-context-from source
-          (insert "* Archive\n")
-          (let ((start (point)))
-            (insert work)
-            (let ((position (point)))
-              (insert visible)
-              (goto-char position)
-              (org-entry-delete nil ende-chat-archive-property))
-            (let ((doc (ende-chat--snapshot-parse #'ende-chat--build-document)))
-              (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
+    (ende-chat--call-with-projection
+     (lambda (_source)
+       (let ((create-lockfiles nil) (ende-chat--strict-archive t))
+         (insert "* Archive\n")
+         (let ((start (point)))
+           (insert work)
+           (let ((position (point)))
+             (insert visible)
+             (goto-char position)
+             (org-entry-delete nil ende-chat-archive-property))
+           (let ((doc (ende-chat--snapshot-parse #'ende-chat--build-document)))
+             (ende-chat--section-messages doc (car (ende-chat--document-headlines doc)) start (point-max)))))))))
 
 (defun ende-chat--archive-anchor (document owner id)
   "Find OWNER's surviving fence ID in DOCUMENT, if any."
@@ -1924,8 +1929,7 @@ Org reader as an expanded turn (including a native item after the reply)."
   "Call FUNCTION in a private projection at AT with archive OWNERS expanded.
 LIVE, when supplied, contains already selected groups for the pending AT.
 Only insert archived Work; never restore a deleted fence or the original reply."
-  (let* ((source (current-buffer)) (store (ende-tool-store--filename)) (file (buffer-file-name (buffer-base-buffer)))
-         (directory default-directory) (text (buffer-substring-no-properties (point-min) (point-max)))
+  (let* ((text (buffer-substring-no-properties (point-min) (point-max)))
          (ende-chat--strict-archive
           (if (eq ende-chat--strict-archive t) t
             (append (mapcar (lambda (node) (ende-chat--property document node :request-id)) (if live (cons at owners) owners))
@@ -1936,19 +1940,17 @@ Only insert archived Work; never restore a deleted fence or the original reply."
       (push (org-element-begin owner) removals)
       (setq insertions (nconc (ende-chat--archive-insertions document owner (ende-chat--reply-archive-groups document owner))
                               insertions)))
-    (with-temp-buffer
-      (ende-chat--projection-org-mode source)
-      (setq-local ende-tool-store--local-file store)
-      (let ((buffer-file-name file) (default-directory directory) (create-lockfiles nil))
-        (ende-chat--with-context-from source
-          (insert text)
-          (let ((marker (copy-marker (org-element-begin at) t))
-                (removals (mapcar (lambda (pos) (copy-marker pos t)) removals)))
-            (dolist (edit (sort insertions (lambda (a b) (> (car a) (car b)))))
-              (goto-char (car edit)) (insert (cdr edit)))
-            (dolist (pos removals) (goto-char pos) (org-entry-delete nil ende-chat-archive-property))
-            (goto-char marker)
-            (apply function (ende-chat--projection-target source document owners at))))))))
+    (ende-chat--call-with-projection
+     (lambda (source)
+       (let ((create-lockfiles nil))
+         (insert text)
+         (let ((marker (copy-marker (org-element-begin at) t))
+               (removals (mapcar (lambda (pos) (copy-marker pos t)) removals)))
+           (dolist (edit (sort insertions (lambda (a b) (> (car a) (car b)))))
+             (goto-char (car edit)) (insert (cdr edit)))
+           (dolist (pos removals) (goto-char pos) (org-entry-delete nil ende-chat-archive-property))
+           (goto-char marker)
+           (apply function (ende-chat--projection-target source document owners at))))))))
 
 (defun ende-chat--context-source (document fence property value &optional following)
   "Resolve one in-scope PROPERTY VALUE preceding FENCE.
@@ -2254,25 +2256,18 @@ when all completed entries are already materialized."
             (ende-chat--archive-groups (plist-get instruction :request-id) (plist-get instruction :question-id)
                                        count (and preview (length (ende-chat--completed-entries job t)))))))
         ((and read-only (string-empty-p suffix)) (funcall function document pending))
-        (t (let ((position (org-element-begin pending))
-               (text (buffer-substring-no-properties (point-min) (point-max)))
-               (file (buffer-file-name (buffer-base-buffer)))
-               (directory default-directory)
-               (store (ende-tool-store--filename))
-               (source (current-buffer)))
-           (with-temp-buffer
-             (ende-chat--projection-org-mode source)
-             (setq-local ende-tool-store--local-file store)
-             (let ((buffer-file-name file)
-                   (default-directory directory))
-               (ende-chat--with-context-from source
-                 (insert text)
-                 (goto-char position)
-                 (insert suffix)
-                 (let* ((id (plist-get (ende-job-instruction job) :request-id))
-                        (projected (ende-chat--snapshot-document id (point)))
-                        (destination (ende-chat--request-state-headline projected id "pending")))
-                   (funcall function projected destination))))))))))))
+        (t
+         (let ((position (org-element-begin pending))
+               (text (buffer-substring-no-properties (point-min) (point-max))))
+           (ende-chat--call-with-projection
+            (lambda (_source)
+              (insert text)
+              (goto-char position)
+              (insert suffix)
+              (let* ((id (plist-get (ende-job-instruction job) :request-id))
+                     (projected (ende-chat--snapshot-document id (point)))
+                     (destination (ende-chat--request-state-headline projected id "pending")))
+                (funcall function projected destination)))))))))))
 
 (defun ende-chat--selected-task-messages (document task)
   "Read TASK and its reasoning ancestry with the original selection rules."
