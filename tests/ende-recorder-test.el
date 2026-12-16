@@ -88,6 +88,51 @@
       (should-not (ende-recorder-test--rows "SELECT seq FROM events"))
       (should (equal (ende-recorder-test--rows "SELECT direction FROM messages") '(("input")))))))
 
+(ert-deftest ende-recorder/lock-duration-is-independent-of-queue-age ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run nil 'inference nil nil))
+           (turn (ende-recorder--begin run nil nil nil))
+           (db (sqlite-open ende-dev-database-file)))
+      (unwind-protect
+          (progn
+            (sqlite-execute db "BEGIN IMMEDIATE")
+            (ende-recorder-received turn "old")
+            (setf (nth 2 (car ende-recorder--pending)) (- (float-time) 3600))
+            (let ((start (float-time)))
+              (ende-recorder--drain)
+              (let ((health (ende-recorder-health)))
+                (should (eq (plist-get health :state) 'healthy))
+                (should (>= (plist-get health :locked-since) start))
+                (should (> (plist-get health :retry-at) start))))
+            (ende-recorder-received turn "new")
+            (should (= (plist-get (ende-recorder-health) :pending) 2))
+            (should-not (ende-recorder-run-failed run)))
+        (sqlite-close db))
+      (ende-test--wait-for (lambda () (not ende-recorder--pending)))
+      (should-not (plist-get (ende-recorder-health) :locked-since))
+      (should-not (plist-get (ende-recorder-health) :retry-at))
+      (should (equal (ende-recorder-test--rows
+                      "SELECT CAST(bytes AS TEXT) FROM events JOIN blobs ON hash=payload ORDER BY seq")
+                     '(("old") ("new")))))))
+
+(ert-deftest ende-recorder/unknown-commit-is-not-replayed ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run nil 'inference nil nil))
+           (turn (ende-recorder--begin run nil nil nil))
+           (execute (symbol-function 'sqlite-execute)))
+      (ende-recorder-received turn "committed")
+      (cl-letf (((symbol-function 'sqlite-execute)
+                 (lambda (db sql &optional values)
+                   (prog1 (funcall execute db sql values)
+                     (when (equal sql "COMMIT") (error "Lost acknowledgment"))))))
+        (ende-recorder--drain))
+      (should (eq (plist-get (ende-recorder-health) :cause) 'commit-uncertain))
+      (ende-recorder-received turn "later")
+      (should-error (ende-recorder-retry-now) :type 'user-error)
+      (ende-recorder--shutdown)
+      (should (= (plist-get (ende-recorder-health) :pending) 2))
+      (should (equal (ende-recorder-test--rows "SELECT count(*) FROM events") '((1)))))))
+
 (ert-deftest ende-recorder/private-content-addressed-archive ()
   (ende-recorder-test--with-archive
     (let ((bytes (unibyte-string 0 128 255 65)))
@@ -238,23 +283,34 @@
                    "SELECT request FROM messages JOIN requests r ON request=r.id JOIN blobs ON hash=payload
                     WHERE direction='input' AND r.phase='work' AND instr(bytes,'Title-only prose')")))))
 
-(ert-deftest ende-recorder/permanent-error-leaves-capture-open-not-chat ()
+(ert-deftest ende-recorder/write-failure-buffers-the-same-run-without-blocking-chat ()
   (ende-test--reset)
   (ende-recorder-test--with-archive
-    (let ((write (symbol-function 'ende-recorder--message)) warnings
+    (let ((write (symbol-function 'ende-recorder--message)) (failures 0)
           (ende-llm-function (ende-test--fake-llm '("accepted"))))
       (cl-letf (((symbol-function 'ende-recorder--message)
                  (lambda (db id direction &rest rest)
-                   (if (equal direction "output") (error "injected record failure")
-                     (apply write db id direction rest))))
-                ((symbol-function 'display-warning) (lambda (_ text &rest _) (push text warnings))))
+                   (if (equal direction "output")
+                       (progn (cl-incf failures) (error "injected record failure"))
+                     (apply write db id direction rest)))))
         (with-temp-buffer
           (org-mode) (insert "* Question\nAsk.\n") (goto-char (point-min))
           (should (eq (ende-job-state (ende-ask)) 'completed))
           (should (search-forward "accepted" nil t))))
-      (should (cl-some (lambda (text) (string-match-p "Activity recording incomplete.*injected record failure" text)) warnings))
+      (should (= failures 1))
+      (let ((health (ende-recorder-health)))
+        (should (eq (plist-get health :state) 'blocked))
+        (should (= (plist-get health :pending) 2))
+        (should-not (string-search "injected" (prin1-to-string health))))
       (should (equal (ende-recorder-test--rows "SELECT finished,status FROM attempts") '((nil nil))))
-      (should (equal (ende-recorder-test--rows "SELECT finished,status FROM runs") '((nil nil)))))))
+      (should (equal (ende-recorder-test--rows "SELECT finished,status FROM runs") '((nil nil))))
+      (ende-recorder-retry-now)
+      (ende-test--wait-for (lambda () (not ende-recorder--pending)))
+      (let ((health (ende-recorder-health)))
+        (should (eq (plist-get health :state) 'healthy))
+        (should (= (plist-get (plist-get health :last-recovery) :committed) 2)))
+      (should (equal (ende-recorder-test--rows "SELECT status FROM attempts") '(("succeeded"))))
+      (should (equal (ende-recorder-test--rows "SELECT status FROM runs") '(("completed")))))))
 
 (defun ende-recorder-test--call (messages profile)
   "Run the actual provider and return (RESULT . ERROR)."

@@ -17,8 +17,10 @@
 (defcustom ende-dev-recording-enabled nil
   "Non-nil means record live Ende activity in `ende-dev-database-file'.
 This developer archive includes prompts, replies, tool payloads and
-attachments across projects.  Turning recording off stops further writes;
-it does not delete existing data, and an in-flight run may be incomplete."
+attachments across projects.  When the archive is blocked, writes keep
+accumulating in memory until they can be committed.  Turning recording off
+stops further writes; it does not delete existing data, and an in-flight
+run may be incomplete."
   :type 'boolean :risky t :group 'ende)
 
 (defcustom ende-dev-database-file (expand-file-name "ende/activity.sqlite3" user-emacs-directory)
@@ -89,6 +91,8 @@ project and Org tool store.  Relative paths are resolved against
                  (= (bindat-unpack (bindat-type uint 32) header 60) ende-recorder--version))
       (error "Not a supported Ende activity archive: %s" file))))
 
+(define-error 'ende-recorder-commit-uncertain "Activity archive commit outcome unknown")
+
 (defun ende-recorder--transaction (file function)
   "Call FUNCTION in one immediate, non-waiting transaction on FILE."
   (with-file-modes #o700
@@ -112,9 +116,15 @@ project and Org tool store.  Relative paths are resolved against
                          (= (caar (sqlite-select db "PRAGMA user_version")) ende-recorder--version))
               (error "Activity archive changed identity or version"))
             (funcall function db)
-            (sqlite-execute db "COMMIT"))
-        ;; Closing also rolls back a failed transaction.
-        (sqlite-close db)))))
+            (condition-case err
+                (sqlite-execute db "COMMIT")
+              ((error quit)
+               ;; Only a confirmed rollback makes this batch safe to replay.
+               (unless (ignore-errors (sqlite-execute db "ROLLBACK"))
+                 (signal 'ende-recorder-commit-uncertain nil))
+               (signal (car err) (cdr err)))))
+        ;; Cleanup must not make a committed batch look retryable.
+        (ignore-errors (sqlite-close db))))))
 
 (defun ende-recorder--blob (db bytes)
   "Put exact unibyte BYTES in DB and return their content address."
@@ -129,7 +139,8 @@ project and Org tool store.  Relative paths are resolved against
 (defvar ende-recorder--draining nil)
 
 (cl-defstruct (ende-recorder--stats (:constructor ende-recorder--stats) (:conc-name ende-recorder--s-))
-  (count 0) last-commit)
+  (count 0) last-commit locked-since backoff retry-at
+  (state 'healthy) cause incident-since (recovered 0) last-recovery)
 
 ;; On first load the FIFO may already exist in a running editor.
 (defvar ende-recorder--stats (ende-recorder--stats :count (length ende-recorder--pending)))
@@ -138,11 +149,52 @@ project and Org tool store.  Relative paths are resolved against
   "Return a snapshot of the recorder, without opening the archive.
 Times are Unix seconds and ages are in seconds.  Counts are individual
 writes, including those sharing a transaction."
-  (list :state (if ende-dev-recording-enabled 'healthy 'off)
-        :pending (ende-recorder--s-count ende-recorder--stats)
-        :oldest-age (when ende-recorder--pending
-                      (max 0 (- (float-time) (nth 2 (car ende-recorder--pending)))))
-        :last-commit (ende-recorder--s-last-commit ende-recorder--stats)))
+  (let ((s ende-recorder--stats))
+    (list :state (if ende-dev-recording-enabled (ende-recorder--s-state s) 'off)
+          :cause (ende-recorder--s-cause s)
+          :pending (ende-recorder--s-count s)
+          :oldest-age (when ende-recorder--pending
+                        (max 0 (- (float-time) (nth 2 (car ende-recorder--pending)))))
+          :last-commit (ende-recorder--s-last-commit s)
+          :locked-since (ende-recorder--s-locked-since s)
+          :retry-at (ende-recorder--s-retry-at s)
+          :recovered (ende-recorder--s-recovered s)
+          :last-recovery (copy-sequence (ende-recorder--s-last-recovery s)))))
+
+(defun ende-recorder--incident (s state cause now)
+  "Track a change to STATE with CAUSE at NOW in recorder statistics S."
+  (unless (ende-recorder--s-incident-since s)
+    (setf (ende-recorder--s-incident-since s) now))
+  (setf (ende-recorder--s-state s) state (ende-recorder--s-cause s) cause))
+
+(defun ende-recorder--locked (s now)
+  "Back off from the first actual lock in S, returning the delay from NOW."
+  (let ((since (or (ende-recorder--s-locked-since s) now))
+        (delay (min 5 (* 2 (or (ende-recorder--s-backoff s) 0.025)))))
+    (setf (ende-recorder--s-locked-since s) since
+          (ende-recorder--s-backoff s) delay
+          (ende-recorder--s-retry-at s) (+ now delay))
+    (when (or (eq (ende-recorder--s-state s) 'blocked) (>= (- now since) 10))
+      (ende-recorder--incident s 'blocked 'sqlite-locked now))
+    delay))
+
+(defun ende-recorder--clear-lock (s)
+  "End any continuous SQLite lock in S."
+  (setf (ende-recorder--s-locked-since s) nil
+        (ende-recorder--s-backoff s) nil
+        (ende-recorder--s-retry-at s) nil))
+
+(defun ende-recorder--idle (s)
+  "Finish the current backlog in S and retain session history."
+  (setq ende-recorder--tail nil)
+  (when (and ende-dev-recording-enabled (eq (ende-recorder--s-state s) 'recovering))
+    (let ((now (float-time)))
+      (setf (ende-recorder--s-last-recovery s)
+            (list :time now :duration (- now (ende-recorder--s-incident-since s))
+                  :committed (ende-recorder--s-recovered s) :cause (ende-recorder--s-cause s)))))
+  (setq ende-recorder--stats
+        (ende-recorder--stats :last-commit (ende-recorder--s-last-commit s)
+                              :last-recovery (ende-recorder--s-last-recovery s))))
 
 (defun ende-recorder--failed (run err)
   "Mark RUN incomplete once and report ERR outside the provider callbacks."
@@ -161,7 +213,7 @@ writes, including those sharing a transaction."
   "Commit and dequeue the queue head for RUN.
 Only adjacent receives with the same failure owners can share a transaction.
 Stop growing the batch at deadline UNTIL, if given."
-  (let ((last ende-recorder--pending) (size 1) (inhibit-quit t))
+  (let ((last ende-recorder--pending) (size 1) (s ende-recorder--stats) (inhibit-quit t))
     (cl-destructuring-bind (owners write _ &optional receive) (car last)
       (ende-recorder--transaction
        (ende-recorder-run-file run)
@@ -177,33 +229,59 @@ Stop growing the batch at deadline UNTIL, if given."
                        (cl-incf size)
                        (setq last cell))))))
     (setq ende-recorder--pending (cdr last))
-    (cl-decf (ende-recorder--s-count ende-recorder--stats) size)
-    (setf (ende-recorder--s-last-commit ende-recorder--stats) (float-time))))
+    (cl-decf (ende-recorder--s-count s) size)
+    (setf (ende-recorder--s-last-commit s) (float-time))
+    (ende-recorder--clear-lock s)
+    (when (eq (ende-recorder--s-state s) 'blocked)
+      (ende-recorder--incident s 'recovering (ende-recorder--s-cause s) (float-time)))
+    (when (eq (ende-recorder--s-state s) 'recovering)
+      (cl-incf (ende-recorder--s-recovered s) size))))
+
+(defun ende-recorder--cancel-drains ()
+  "Cancel both scheduled ways into the same FIFO drain."
+  (when ende-recorder--receive-timer (cancel-timer ende-recorder--receive-timer))
+  (when ende-recorder--timer (cancel-timer ende-recorder--timer))
+  (setq ende-recorder--receive-timer nil ende-recorder--timer nil))
 
 (defun ende-recorder--drain (&optional exiting)
   "Commit ordered records in short slices, yielding on SQLite contention.
 When EXITING, flush all available records without waiting for locks."
-  (when ende-recorder--receive-timer
-    (cancel-timer ende-recorder--receive-timer)
-    (setq ende-recorder--receive-timer nil))
-  (when ende-recorder--timer
-    (cancel-timer ende-recorder--timer)
-    (setq ende-recorder--timer nil))
-  (let ((ende-recorder--draining t) (until (unless exiting (+ (float-time) 0.005))) delay)
-    (while (and ende-recorder--pending (not delay))
-      (pcase-let ((`(,runs ,_ ,queued . ,_) (car ende-recorder--pending)))
-        (if-let* ((run (ende-recorder--writable-run runs)))
+  (unless ende-recorder--draining
+    (ende-recorder--cancel-drains)
+    (let ((ende-recorder--draining t) (s ende-recorder--stats)
+          (until (unless exiting (+ (float-time) 0.005))) delay)
+      (while (and ende-recorder--pending (not delay)
+                  (not (and ende-dev-recording-enabled (eq (ende-recorder--s-cause s) 'commit-uncertain))))
+        (if-let* ((run (ende-recorder--writable-run (caar ende-recorder--pending))))
             (condition-case err
                 (ende-recorder--commit run until)
-              (sqlite-locked-error
-               (if (< (- (float-time) queued) 30) (setq delay 0.05)
-                 (dolist (owner runs) (ende-recorder--failed owner err))))
-              (error (dolist (owner runs) (ende-recorder--failed owner err))))
+              (sqlite-locked-error (setq delay (ende-recorder--locked s (float-time))))
+              (error
+               (ende-recorder--clear-lock s)
+               (ende-recorder--incident s 'blocked
+                                        (pcase (car err)
+                                          ('ende-recorder-commit-uncertain 'commit-uncertain)
+                                          ('sqlite-error 'sqlite-error)
+                                          ('file-error 'file-error)
+                                          (_ 'write-error))
+                                        (float-time))
+               (setq delay 'blocked)))
           (pop ende-recorder--pending)
-          (cl-decf (ende-recorder--s-count ende-recorder--stats)))
-        (when (and (not delay) until (> (float-time) until)) (setq delay 0.005))))
-    (cond ((null ende-recorder--pending) (setq ende-recorder--tail nil))
-          ((not exiting) (setq ende-recorder--timer (run-at-time delay nil #'ende-recorder--drain))))))
+          (cl-decf (ende-recorder--s-count s))
+          (ende-recorder--clear-lock s))
+        (when (and (not delay) until (> (float-time) until)) (setq delay 0.005)))
+      (cond ((null ende-recorder--pending) (ende-recorder--idle s))
+            ((and (numberp delay) (not exiting))
+             (setq ende-recorder--timer (run-at-time delay nil #'ende-recorder--drain)))))))
+
+(defun ende-recorder-retry-now ()
+  "Try pending activity writes now, without waiting for a retry timer."
+  (interactive)
+  (unless ende-dev-recording-enabled (user-error "Activity recording is off"))
+  (unless ende-recorder--pending (user-error "No pending activity writes"))
+  (when (eq (ende-recorder--s-cause ende-recorder--stats) 'commit-uncertain)
+    (user-error "Commit outcome unknown; retry could duplicate activity"))
+  (ende-recorder--drain))
 
 (defun ende-recorder--shutdown ()
   "Flush outstanding activity before normal Emacs exit."
@@ -221,7 +299,8 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
         (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
         (setq ende-recorder--tail cell)
         (cl-incf (ende-recorder--s-count ende-recorder--stats)))
-      (unless (or ende-recorder--timer ende-recorder--draining)
+      (unless (or ende-recorder--timer ende-recorder--draining
+                  (eq (ende-recorder--s-state ende-recorder--stats) 'blocked))
         (cond ((not receive) (ende-recorder--drain))
               ((not ende-recorder--receive-timer)
                (setq ende-recorder--receive-timer (run-at-time 0.1 nil #'ende-recorder--drain))))))))
