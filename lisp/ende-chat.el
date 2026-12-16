@@ -4031,48 +4031,6 @@ With SUBTREE, find the full extent of a header-only parse in the buffer."
          (= (org-element-property :level reply) level)
          reply)))
 
-(defun ende-chat--persist-ordinary-reply (job text &optional allow-edited)
-  "Replace JOB's pending placeholder with ordinary reply TEXT."
-  (let* ((instruction (ende-job-instruction job))
-         (request-id (plist-get instruction :request-id))
-         (buffer (ende-target-buffer (ende-job-target job)))
-         (start (make-marker)) (end (make-marker))
-         (reply-marker (make-marker)) (reasoning-marker (make-marker)))
-    (unless (buffer-live-p buffer)
-      (error "Chat response destination no longer exists"))
-    (unwind-protect
-        (with-current-buffer buffer
-          (org-with-wide-buffer
-           (let ((inhibit-read-only t))
-             (atomic-change-group
-               (let ((pending (cadr (ende-chat--resolve-request-destination job allow-edited))))
-                 (unless pending (error "Chat response destination no longer exists"))
-                 (set-marker-insertion-type end t)
-                 (ende-chat--replace-placeholder pending text start end)
-                 (let* ((document (ende-chat--build-document-in-region start end))
-                        (reply (ende-chat--rendered-reply document instruction (org-element-property :level pending))))
-                   (unless reply (error "Generated final Agent: Reply was not inserted"))
-                   (set-marker reply-marker (org-element-begin reply))
-                   (when-let* ((reasoning (ende-chat--linked-reasoning document request-id)))
-                     (set-marker reasoning-marker (org-element-begin reasoning))))
-                 (goto-char reply-marker)
-                 (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
-                   (org-entry-put nil ende-chat-state-property "pending"))
-                 (ende-chat--hide-control-drawers-in-region start end)
-                 (set-marker-insertion-type end nil)))))
-          (unless (and (buffer-live-p buffer) (eq (marker-buffer start) buffer)
-                       (eq (marker-buffer end) buffer) (eq (marker-buffer reply-marker) buffer))
-            (error "Chat response insertion markers are no longer live"))
-          (org-with-point-at reply-marker
-            (unless (equal (org-entry-get nil ende-chat-state-property) "failed")
-              (org-entry-delete nil ende-chat-state-property))
-            (ende-chat--hide-control-drawers-in-region start end))
-          (ende-chat--hide-reasoning-section-at-marker reasoning-marker)
-          (when (bound-and-true-p ende-mode)
-            (ende-artifact-refresh start end)))
-      (dolist (marker (list start end reply-marker reasoning-marker))
-        (set-marker marker nil)))))
-
 (defun ende-chat--header-at (position)
   "Return (DOCUMENT HEADLINE) for the header starting exactly at POSITION."
   (save-excursion
@@ -4453,10 +4411,10 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
             (ende-chat--check-archive-store (ende-job-instruction job))))
         (when (and frontier (> frontier 0))
           (setq document (car (ende-chat--resolve-request-destination job 'snapshot))))
-        (if (or (ende-chat--request-work-sections document (plist-get (ende-job-instruction job) :request-id))
-                (string-match-p (concat "\\`\\*+ " (regexp-quote ende-chat--work-title) "[ \n]") transcript))
-            (ende-chat--commit-work-transcript job transcript allow-edited)
-          (ende-chat--persist-ordinary-reply job transcript allow-edited))
+        (ende-chat--insert-transcript
+         job transcript allow-edited
+         (or (ende-chat--request-work-sections document (plist-get (ende-job-instruction job) :request-id))
+             (string-match-p (concat "\\`\\*+ " (regexp-quote ende-chat--work-title) "[ \n]") transcript)))
         (setf (plist-get (ende-job-instruction job) :transcript-materialized) t)
         (ende-job-emit-event job (list :type :chat-saved
                                        :state (if (eq allow-edited 'snapshot) 'failed 'complete)))
@@ -4506,24 +4464,37 @@ Fold only the newly inserted sections between START and END."
         (ende-chat--fold-transcript-sections
          document (org-element-contents (org-element-parent reply)) start end reasoning)))))
 
-(defun ende-chat--commit-work-transcript (job transcript &optional allow-edited)
-  "Replace JOB's pending request with rendered TRANSCRIPT atomically.
-When ALLOW-EDITED is `snapshot', resolve and validate the durable pending ID."
+(defun ende-chat--finish-reply-sections (instruction start end)
+  "Validate and fold INSTRUCTION's ordinary reply between START and END."
+  (let ((document (ende-chat--build-document-in-region start end)))
+    (unless (ende-chat--rendered-reply document instruction (plist-get instruction :response-level))
+      (error "Generated final Agent: Reply was not inserted"))
+    (ende-chat--fold-transcript-sections
+     document (org-element-contents (ende-chat--document-tree document)) start end
+     (ende-chat--linked-reasoning document (plist-get instruction :request-id)))))
+
+(defun ende-chat--insert-transcript (job transcript allow-edited work)
+  "Replace JOB's pending request with TRANSCRIPT and validate any WORK.
+ALLOW-EDITED selects how to recheck the destination before editing."
   (let ((buffer (ende-target-buffer (ende-job-target job)))
         (start (make-marker)) (end (make-marker)))
-    (unless (and (buffer-live-p buffer) (stringp transcript) (not (string-empty-p transcript)))
+    (unless (buffer-live-p buffer) (error "Chat response destination no longer exists"))
+    (unless (and (stringp transcript) (not (string-empty-p transcript)))
       (error "Rendered agent transcript is unavailable"))
     (unwind-protect
         (with-current-buffer buffer
           (org-with-wide-buffer
            (let ((inhibit-read-only t))
              (atomic-change-group
-               (pcase-let ((`(,document ,pending) (ende-chat--resolve-request-destination job allow-edited)))
+               (pcase-let* ((`(,document ,pending) (ende-chat--resolve-request-destination job allow-edited))
+                            (instruction (ende-job-instruction job))
+                            (frontier (and work pending (ende-chat--materialized-through document pending))))
                  (unless pending (error "Chat response destination no longer exists"))
-                 (let ((frontier (ende-chat--materialized-through document pending)))
-                   (set-marker-insertion-type end t)
-                   (ende-chat--replace-placeholder pending transcript start end)
-                   (ende-chat--finish-work-sections (ende-job-instruction job) start end frontier)))))
+                 (set-marker-insertion-type end t)
+                 (ende-chat--replace-placeholder pending transcript start end)
+                 (if work
+                     (ende-chat--finish-work-sections instruction start end frontier)
+                   (ende-chat--finish-reply-sections instruction start end)))))
            (when (bound-and-true-p ende-mode)
              (ende-artifact-refresh start end))))
       (set-marker start nil)

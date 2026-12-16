@@ -2847,11 +2847,11 @@
                        2 (plist-get instruction :question-id)
                        (plist-get instruction :request-id) ""
                        '(:content "Generated answer"))))
-       (cl-letf (((symbol-function 'ende-chat--hide-control-drawers-in-region)
+       (cl-letf (((symbol-function 'ende-chat--hide-control-drawers-in-tree)
                   (lambda (&rest _arguments)
                     (error "Injected drawer-folding failure"))))
-         (should-error
-          (ende-chat--persist-ordinary-reply job response)))
+         (should (equal (error-message-string (should-error (ende-chat--commit-transcript job response)))
+                        "Injected drawer-folding failure")))
        (should (equal before (buffer-string)))
        (should (= position (marker-position target-marker)))
        (should (ende-chat--resolve-request-destination job))
