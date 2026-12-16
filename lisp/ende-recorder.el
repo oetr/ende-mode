@@ -11,6 +11,7 @@
 (require 'bindat)
 (require 'sqlite)
 (require 'ende-core)
+(require 'ende-content)
 (require 'ende-file)
 (require 'ende-worker)
 
@@ -551,9 +552,10 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
            when (plist-member profile key) append (list key (plist-get profile key))))
 
 (defun ende-recorder--message (db request direction ordinal role snapshot content)
-  (sqlite-execute db "INSERT INTO messages VALUES (?,?,?,?,?,?)"
-                  (vector request direction ordinal role (ende-recorder--blob db snapshot)
-                          (and content (ende-recorder--blob db content)))))
+  (let ((payload (ende-recorder--blob db snapshot)))
+    (sqlite-execute db "INSERT INTO messages VALUES (?,?,?,?,?,?)"
+                    (vector request direction ordinal role payload (and content (ende-recorder--blob db content))))
+    payload))
 
 (defun ende-recorder--begin (run messages profile direct)
   (let* ((turn (ende-recorder--turn :run run :direct direct))
@@ -563,10 +565,8 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
         (let ((phase (symbol-name (or (plist-get profile :request-phase) 'work)))
               (settings (ende-recorder--snapshot (ende-recorder--settings profile)))
               (rows (cl-loop for message in messages for i from 0
-                             for simple = (stringp (car-safe message))
-                             for content = (if simple (cdr message) (plist-get message :content))
-                             collect (list i (if simple (car message) (plist-get message :role))
-                                           (ende-recorder--snapshot message)
+                             for content = (ende-content-body message)
+                             collect (list i (ende-content-role message) (ende-recorder--snapshot message)
                                            (and (stringp content) (ende-recorder--text content))))))
           (ende-recorder--write
            run (lambda (db)
@@ -591,10 +591,10 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
                  (text (and (stringp content) (ende-recorder--text content))))
             (ende-recorder--write
              run (lambda (db)
-                   (let ((payload (ende-recorder--blob db snapshot)))
+                   (let ((result (and success (ende-recorder--message db id "output" 0 "assistant" snapshot text)))
+                         (failure (unless success (ende-recorder--blob db snapshot))))
                      (sqlite-execute db "UPDATE attempts SET finished=?,status=?,result=?,error=? WHERE id=?"
-                                     (vector now status (and success payload) (unless success payload) attempt)))
-                   (when success (ende-recorder--message db id "output" 0 "assistant" snapshot text))
+                                     (vector now status result failure attempt)))
                    (sqlite-execute db "UPDATE requests SET finished=? WHERE id=?" (vector now id))))
             (when (ende-recorder-turn-direct turn) (ende-recorder-finish-run run status)))
         (error (ende-recorder--failed run err))))))
