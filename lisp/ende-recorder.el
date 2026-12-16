@@ -137,18 +137,24 @@ project and Org tool store.  Relative paths are resolved against
 (defvar ende-recorder--timer nil "Resume timer after yielding or encountering a lock.")
 (defvar ende-recorder--receive-timer nil "Batch timer that a lifecycle write can preempt.")
 (defvar ende-recorder--draining nil)
+(defvar ende-recorder--watchdog nil)
+(defconst ende-recorder--large-queue 1000)
 
 (cl-defstruct (ende-recorder--stats (:constructor ende-recorder--stats) (:conc-name ende-recorder--s-))
   (count 0) last-commit locked-since backoff retry-at
-  (state 'healthy) cause incident-since (recovered 0) last-recovery)
+  (state 'healthy) cause incident-since (recovered 0) last-recovery
+  (check-at 0) large-since sampled-at (sampled-count 0) (growth 0.0))
 
 ;; On first load the FIFO may already exist in a running editor.
-(defvar ende-recorder--stats (ende-recorder--stats :count (length ende-recorder--pending)))
+(defvar ende-recorder--stats
+  (let ((count (length ende-recorder--pending)))
+    (ende-recorder--stats :count count :large-since (and (> count ende-recorder--large-queue) (float-time)))))
 
 (defun ende-recorder-health ()
   "Return a snapshot of the recorder, without opening the archive.
 Times are Unix seconds and ages are in seconds.  Counts are individual
-writes, including those sharing a transaction."
+writes, including those sharing a transaction.  Growth is the net change
+in pending writes per second over the last watchdog interval."
   (let ((s ende-recorder--stats))
     (list :state (if ende-dev-recording-enabled (ende-recorder--s-state s) 'off)
           :cause (ende-recorder--s-cause s)
@@ -156,6 +162,7 @@ writes, including those sharing a transaction."
           :oldest-age (when ende-recorder--pending
                         (max 0 (- (float-time) (nth 2 (car ende-recorder--pending)))))
           :last-commit (ende-recorder--s-last-commit s)
+          :growth (ende-recorder--s-growth s)
           :locked-since (ende-recorder--s-locked-since s)
           :retry-at (ende-recorder--s-retry-at s)
           :recovered (ende-recorder--s-recovered s)
@@ -184,13 +191,21 @@ writes, including those sharing a transaction."
         (ende-recorder--s-backoff s) nil
         (ende-recorder--s-retry-at s) nil))
 
+(defun ende-recorder--stop-watchdog ()
+  "Stop watching when there is no more work or Emacs is exiting."
+  (when ende-recorder--watchdog
+    (cancel-timer ende-recorder--watchdog)
+    (setq ende-recorder--watchdog nil)))
+
 (defun ende-recorder--idle (s)
   "Finish the current backlog in S and retain session history."
+  (ende-recorder--stop-watchdog)
   (setq ende-recorder--tail nil)
-  (when (and ende-dev-recording-enabled (eq (ende-recorder--s-state s) 'recovering))
+  (when (and ende-dev-recording-enabled (eq (ende-recorder--s-state s) 'recovering)
+             (> (ende-recorder--s-recovered s) 0))
     (let ((now (float-time)))
       (setf (ende-recorder--s-last-recovery s)
-            (list :time now :duration (- now (ende-recorder--s-incident-since s))
+            (list :time now :duration (max 0 (- now (ende-recorder--s-incident-since s)))
                   :committed (ende-recorder--s-recovered s) :cause (ende-recorder--s-cause s)))))
   (setq ende-recorder--stats
         (ende-recorder--stats :last-commit (ende-recorder--s-last-commit s)
@@ -208,6 +223,14 @@ writes, including those sharing a transaction."
   (if ende-dev-recording-enabled
       (cl-find-if-not #'ende-recorder-run-failed runs)
     (dolist (run runs) (setf (ende-recorder-run-failed run) t))))
+
+(defun ende-recorder--dequeued (s size)
+  "Account for SIZE entries leaving the FIFO tracked in S."
+  (ende-recorder--clear-lock s)
+  (when (<= (cl-decf (ende-recorder--s-count s) size) ende-recorder--large-queue)
+    (setf (ende-recorder--s-large-since s) nil)
+    (when (eq (ende-recorder--s-state s) 'lagging)
+      (setf (ende-recorder--s-state s) 'healthy (ende-recorder--s-cause s) nil))))
 
 (defun ende-recorder--commit (run until)
   "Commit and dequeue the queue head for RUN.
@@ -229,9 +252,8 @@ Stop growing the batch at deadline UNTIL, if given."
                        (cl-incf size)
                        (setq last cell))))))
     (setq ende-recorder--pending (cdr last))
-    (cl-decf (ende-recorder--s-count s) size)
+    (ende-recorder--dequeued s size)
     (setf (ende-recorder--s-last-commit s) (float-time))
-    (ende-recorder--clear-lock s)
     (when (eq (ende-recorder--s-state s) 'blocked)
       (ende-recorder--incident s 'recovering (ende-recorder--s-cause s) (float-time)))
     (when (eq (ende-recorder--s-state s) 'recovering)
@@ -267,8 +289,7 @@ When EXITING, flush all available records without waiting for locks."
                                         (float-time))
                (setq delay 'blocked)))
           (pop ende-recorder--pending)
-          (cl-decf (ende-recorder--s-count s))
-          (ende-recorder--clear-lock s))
+          (ende-recorder--dequeued s 1))
         (when (and (not delay) until (> (float-time) until)) (setq delay 0.005)))
       (cond ((null ende-recorder--pending) (ende-recorder--idle s))
             ((and (numberp delay) (not exiting))
@@ -283,22 +304,70 @@ When EXITING, flush all available records without waiting for locks."
     (user-error "Commit outcome unknown; retry could duplicate activity"))
   (ende-recorder--drain))
 
+(defun ende-recorder--check-progress (s now)
+  "Sample outstanding writes in S at NOW and repair a stalled drain."
+  (let* ((oldest (nth 2 (car ende-recorder--pending)))
+         (progress (max oldest (or (ende-recorder--s-last-commit s) oldest)))
+         (elapsed (- now (or (ende-recorder--s-sampled-at s) oldest)))
+         (locked (ende-recorder--s-locked-since s))
+         (retry (ende-recorder--s-retry-at s))
+         (large (ende-recorder--s-large-since s))
+         (orphan (and (>= (- now progress) 2) (or (null retry) (>= now retry))
+                      (not (memq ende-recorder--timer timer-list))
+                      (not (memq ende-recorder--receive-timer timer-list)))))
+    (when (> elapsed 0)
+      (setf (ende-recorder--s-growth s) (/ (- (ende-recorder--s-count s) (ende-recorder--s-sampled-count s)) elapsed)
+            (ende-recorder--s-sampled-at s) now
+            (ende-recorder--s-sampled-count s) (ende-recorder--s-count s)))
+    (when (and locked (>= (- now locked) 10))
+      (ende-recorder--incident s 'blocked 'sqlite-locked now))
+    (cond
+     ;; A non-lock failure needs intervention, not another automatic replay.
+     ((and (eq (ende-recorder--s-state s) 'blocked) (not locked)))
+     ((or orphan (>= (- now (or retry progress)) 10))
+      (unless (eq (ende-recorder--s-state s) 'blocked)
+        (ende-recorder--incident s 'recovering (if orphan 'missing-timer 'no-progress) now))
+      (ende-recorder--cancel-drains)
+      (setq ende-recorder--timer (run-at-time 0 nil #'ende-recorder--drain)))
+     ((and large (>= (- now large) 10) (eq (ende-recorder--s-state s) 'healthy))
+      (setf (ende-recorder--s-state s) 'lagging (ende-recorder--s-cause s) 'backlog)))))
+
+(defun ende-recorder--watch ()
+  "Watch the FIFO on the main thread, independently of dashboard visibility."
+  (when (and (eq (current-thread) main-thread) (not ende-recorder--draining))
+    (cond ((null ende-recorder--pending) (ende-recorder--stop-watchdog))
+          ((not ende-dev-recording-enabled) (ende-recorder--drain))
+          (t (ende-recorder--check-progress ende-recorder--stats (float-time))))))
+
+(defun ende-recorder--ensure-watchdog ()
+  "Watch pending writes, including those already queued at reload."
+  (when (and ende-recorder--pending (eq (current-thread) main-thread)
+             (not (memq ende-recorder--watchdog timer-list)))
+    (setq ende-recorder--watchdog (run-with-timer 1 1 #'ende-recorder--watch))))
+
 (defun ende-recorder--shutdown ()
   "Flush outstanding activity before normal Emacs exit."
-  (when (and ende-recorder--pending (not ende-recorder--draining))
-    (ende-recorder--drain t)))
+  (unwind-protect
+      (when (and ende-recorder--pending (not ende-recorder--draining))
+        (ende-recorder--drain t))
+    (ende-recorder--stop-watchdog)))
 
 (add-hook 'kill-emacs-hook #'ende-recorder--shutdown)
+(ende-recorder--ensure-watchdog)
 
 (defun ende-recorder--write (owners function &optional receive)
   "Queue atomic FUNCTION for OWNERS, a run or co-submitted runs in one file.
 Defer RECEIVE chunks until the first chunk's timer or the next other write."
   (let ((runs (if (ende-recorder-run-p owners) (list owners) owners)))
     (when (ende-recorder--writable-run runs)
-      (let ((cell (list (list runs function (float-time) receive))))
+      (let* ((now (float-time)) (s ende-recorder--stats) (cell (list (list runs function now receive))))
         (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
         (setq ende-recorder--tail cell)
-        (cl-incf (ende-recorder--s-count ende-recorder--stats)))
+        (when (= (cl-incf (ende-recorder--s-count s)) (1+ ende-recorder--large-queue))
+          (setf (ende-recorder--s-large-since s) now))
+        (when (>= now (ende-recorder--s-check-at s))
+          (setf (ende-recorder--s-check-at s) (+ now 1))
+          (funcall (ende-worker-main-callback #'ende-recorder--ensure-watchdog))))
       (unless (or ende-recorder--timer ende-recorder--draining
                   (eq (ende-recorder--s-state ende-recorder--stats) 'blocked))
         (cond ((not receive) (ende-recorder--drain))

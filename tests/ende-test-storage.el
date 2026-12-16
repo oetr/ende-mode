@@ -17,10 +17,10 @@
   (declare (indent 0) (debug t))
   `(let ((ende-recorder--pending nil) (ende-recorder--tail nil)
          (ende-recorder--timer nil) (ende-recorder--receive-timer nil) (ende-recorder--draining nil)
-         (ende-recorder--stats (ende-recorder--stats)))
+         (ende-recorder--stats (ende-recorder--stats)) (ende-recorder--watchdog nil))
      (unwind-protect (progn ,@body)
-       (when ende-recorder--timer (cancel-timer ende-recorder--timer))
-       (when ende-recorder--receive-timer (cancel-timer ende-recorder--receive-timer)))))
+       (ende-recorder--cancel-drains)
+       (ende-recorder--stop-watchdog))))
 
 (defmacro ende-recorder-test--with-archive (&rest body)
   (declare (indent 0) (debug t))
