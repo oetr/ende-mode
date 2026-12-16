@@ -143,6 +143,7 @@ project and Org tool store.  Relative paths are resolved against
 (cl-defstruct (ende-recorder--stats (:constructor ende-recorder--stats) (:conc-name ende-recorder--s-))
   (count 0) last-commit locked-since backoff retry-at
   (state 'healthy) cause incident-since (recovered 0) last-recovery
+  blocked-since warned-count escalated
   (check-at 0) large-since sampled-at (sampled-count 0) (growth 0.0))
 
 ;; On first load the FIFO may already exist in a running editor.
@@ -164,15 +165,53 @@ in pending writes per second over the last watchdog interval."
           :last-commit (ende-recorder--s-last-commit s)
           :growth (ende-recorder--s-growth s)
           :locked-since (ende-recorder--s-locked-since s)
+          :blocked-since (ende-recorder--s-blocked-since s)
           :retry-at (ende-recorder--s-retry-at s)
           :recovered (ende-recorder--s-recovered s)
           :last-recovery (copy-sequence (ende-recorder--s-last-recovery s)))))
 
+(defun ende-recorder-cause-label (cause)
+  "Describe CAUSE without including payloads from error data."
+  (pcase cause
+    ('backlog "Sustained backlog")
+    ('missing-timer "Missing drain timer")
+    ('no-progress "No commit progress")
+    ('sqlite-locked "SQLite locked")
+    ('sqlite-error "SQLite write failed")
+    ('file-error "Archive file unavailable")
+    ('commit-uncertain "Commit outcome unknown; retry unsafe")
+    (_ "Archive write failed")))
+
 (defun ende-recorder--incident (s state cause now)
-  "Track a change to STATE with CAUSE at NOW in recorder statistics S."
-  (unless (ende-recorder--s-incident-since s)
-    (setf (ende-recorder--s-incident-since s) now))
-  (setf (ende-recorder--s-state s) state (ende-recorder--s-cause s) cause))
+  "Track a change to STATE with CAUSE at NOW in S and announce it once."
+  (setf (ende-recorder--s-cause s) cause)
+  (unless (eq (ende-recorder--s-state s) state)
+    (unless (ende-recorder--s-incident-since s)
+      (setf (ende-recorder--s-incident-since s) now))
+    (setf (ende-recorder--s-state s) state
+          (ende-recorder--s-blocked-since s) (and (eq state 'blocked) now)
+          (ende-recorder--s-warned-count s) nil
+          (ende-recorder--s-escalated s) nil)
+    (message (if (eq state 'blocked)
+                 "Ende recorder: BLOCKED (%s); buffering in memory. Keep Emacs running; see M-x ende-queue-open."
+               "Ende recorder: recovering (%s).")
+             (ende-recorder-cause-label cause))))
+
+(defun ende-recorder--warn-if-blocked (s now)
+  "Warn on sustained blockage in S at NOW and escalate once if it grows."
+  (when-let* ((since (ende-recorder--s-blocked-since s)))
+    (let* ((age (- now since)) (count (ende-recorder--s-count s))
+           (warned (ende-recorder--s-warned-count s))
+           (level (cond ((and (not warned) (>= age 60))
+                         (setf (ende-recorder--s-warned-count s) count) :warning)
+                        ((and warned (not (ende-recorder--s-escalated s)) (>= age 300) (> count warned))
+                         (setf (ende-recorder--s-escalated s) t) :error))))
+      (when level
+        (display-warning
+         'ende (format "Recorder blocked for %d min (%s); %d writes buffered in memory%s. Keep Emacs running; see M-x ende-queue-open."
+                       (floor age 60) (ende-recorder-cause-label (ende-recorder--s-cause s)) count
+                       (if warned " and growing" ""))
+         level)))))
 
 (defun ende-recorder--locked (s now)
   "Back off from the first actual lock in S, returning the delay from NOW."
@@ -201,15 +240,16 @@ in pending writes per second over the last watchdog interval."
   "Finish the current backlog in S and retain session history."
   (ende-recorder--stop-watchdog)
   (setq ende-recorder--tail nil)
-  (when (and ende-dev-recording-enabled (eq (ende-recorder--s-state s) 'recovering)
-             (> (ende-recorder--s-recovered s) 0))
-    (let ((now (float-time)))
-      (setf (ende-recorder--s-last-recovery s)
-            (list :time now :duration (max 0 (- now (ende-recorder--s-incident-since s)))
-                  :committed (ende-recorder--s-recovered s) :cause (ende-recorder--s-cause s)))))
-  (setq ende-recorder--stats
-        (ende-recorder--stats :last-commit (ende-recorder--s-last-commit s)
-                              :last-recovery (ende-recorder--s-last-recovery s))))
+  (let ((count (ende-recorder--s-recovered s)) summary)
+    (when (and ende-dev-recording-enabled (eq (ende-recorder--s-state s) 'recovering) (> count 0))
+      (let ((now (float-time)))
+        (setq summary (list :time now :duration (max 0 (- now (ende-recorder--s-incident-since s)))
+                            :committed count :cause (ende-recorder--s-cause s)))))
+    (setq ende-recorder--stats
+          (ende-recorder--stats :last-commit (ende-recorder--s-last-commit s)
+                                :last-recovery (or summary (ende-recorder--s-last-recovery s))))
+    (when summary
+      (message "Ende recorder: recovered; committed %d writes." count))))
 
 (defun ende-recorder--failed (run err)
   "Mark RUN incomplete once and report ERR outside the provider callbacks."
@@ -330,7 +370,8 @@ When EXITING, flush all available records without waiting for locks."
       (ende-recorder--cancel-drains)
       (setq ende-recorder--timer (run-at-time 0 nil #'ende-recorder--drain)))
      ((and large (>= (- now large) 10) (eq (ende-recorder--s-state s) 'healthy))
-      (setf (ende-recorder--s-state s) 'lagging (ende-recorder--s-cause s) 'backlog)))))
+      (setf (ende-recorder--s-state s) 'lagging (ende-recorder--s-cause s) 'backlog)))
+    (ende-recorder--warn-if-blocked s now)))
 
 (defun ende-recorder--watch ()
   "Watch the FIFO on the main thread, independently of dashboard visibility."
