@@ -28,7 +28,7 @@
                           (should (eq type 'text))
                           (push text wire-text)
                           (push (cons socket (ende-protocol-json-read-string text)) wires))))
-     (cl-letf (((symbol-function 'ende-responses-ws--retry-delay) (lambda (_) 0))
+     (cl-letf (((symbol-function 'ende-responses-ws--retry-delay) (lambda (_reason _retry) 0))
                ((symbol-function 'ende-credentials-secret) (lambda (_) token))
                ((symbol-function 'ende-codex--resolve-auth)
                 (lambda (callback profile)

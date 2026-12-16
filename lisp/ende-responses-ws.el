@@ -35,7 +35,15 @@
 (require 'ende-provider-config)
 
 (defcustom ende-responses-ws-max-retries 3
-  "Maximum automatic retries per Responses request, including preparation."
+  "Maximum preparation and connection retries per Responses WebSocket request.
+Overloads use `ende-responses-ws-max-overload-retries' instead."
+  :type 'natnum
+  :group 'ende)
+
+(defcustom ende-responses-ws-max-overload-retries 6
+  "Maximum automatic retries after overload per Responses WebSocket request.
+The initial send does not count.  Set to zero to disable overload retries.
+Delays start near two seconds and double with jitter up to sixty seconds."
   :type 'natnum
   :group 'ende)
 
@@ -54,10 +62,15 @@
 (cl-defstruct ende-responses-ws-chain
   response-id logical-request output)
 
+(cl-defstruct ende-responses-ws-budget
+  (retries 0) limit)
+
 (cl-defstruct ende-responses-ws-request
   connection lifecycle logical-request on-json on-complete on-prepared on-retry
   connect-timer deadline-timer idle-timer retry-timer deadline idle-start
-  (retries 0) retry-limit retry-reason
+  (recovery (make-ende-responses-ws-budget :limit ende-responses-ws-max-retries))
+  (overload (make-ende-responses-ws-budget :limit ende-responses-ws-max-overload-retries))
+  retry-reason
   payload (delivery 'unsent) (attempt 0) prepared-generation
   profile debug connect-timeout idle-timeout request-timeout byte-limit event-limit
   reused last-event response-id items-by-index item-indices
@@ -213,9 +226,16 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
   (when-let* ((created (ende-responses-ws-connection-created connection)))
     (max 0 (- (float-time) created))))
 
+(defun ende-responses-ws--retry-budget (request)
+  "Return REQUEST's budget for the current retry reason."
+  (if (eq (ende-responses-ws-request-retry-reason request) 'overload)
+      (ende-responses-ws-request-overload request)
+    (ende-responses-ws-request-recovery request)))
+
 (defun ende-responses-ws--details (request)
   "Return allowlisted diagnostics for REQUEST, never dependency error data."
   (let* ((connection (ende-responses-ws-request-connection request))
+         (budget (ende-responses-ws--retry-budget request))
          (phase (ende-responses-ws-connection-phase connection)))
     (append
      (list :transport 'websocket
@@ -230,12 +250,15 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
                                      (received (ende-websocket-last-data-time socket)))
                             (max 0 (- (float-time) received)))
            :messages (ende-responses-ws-request-messages request)
-           :retries (ende-responses-ws-request-retries request)
-           :retry-limit (ende-responses-ws-request-retry-limit request)
+           :retries (ende-responses-ws-budget-retries budget)
+           :retry-limit (ende-responses-ws-budget-limit budget)
            :byte-limit (ende-responses-ws-request-byte-limit request)
            :event-limit (ende-responses-ws-request-event-limit request)
            :bytes (ende-responses-ws-request-received-bytes request)
            :last-event (ende-responses-ws-request-last-event request))
+     (when (eq (ende-transport-session-diagnostic-failure (ende-responses-ws-request-lifecycle request))
+               'retries-exhausted)
+       (list :reason (ende-responses-ws-request-retry-reason request)))
      (copy-sequence (ende-responses-ws-connection-close-info connection)))))
 
 (defun ende-responses-ws--fail (request kind message &optional deadline)
@@ -278,6 +301,8 @@ continuation to call with fresh validated handshake headers."
   (when ende-responses-ws--closing (error "Responses connections are shutting down"))
   (unless (natnump ende-responses-ws-max-retries)
     (error "ende-responses-ws-max-retries must be a nonnegative integer"))
+  (unless (natnump ende-responses-ws-max-overload-retries)
+    (error "ende-responses-ws-max-overload-retries must be a nonnegative integer"))
   (ende-provider-config-validate-transport profile)
   (let* ((url (ende-curl--validated-url profile))
          (owner (plist-get profile :job-id))
@@ -316,7 +341,7 @@ continuation to call with fresh validated handshake headers."
                     :connection connection :lifecycle lifecycle :profile profile
                     :reused (eq (ende-responses-ws-connection-phase connection) 'open)
                     :on-json on-json :on-complete on-complete :on-prepared on-prepared
-                    :on-retry on-retry :retry-limit ende-responses-ws-max-retries
+                    :on-retry on-retry
                     :connect-timeout (or ende-connect-timeout (ende-transport-session-idle-timeout lifecycle))
                     :idle-timeout (ende-transport-session-idle-timeout lifecycle)
                     :byte-limit ende-max-response-bytes
@@ -563,8 +588,25 @@ continuation to call with fresh validated handshake headers."
           "Create a new websocket connection to continue.")
   "Exact expiry message for status 400 errors without a provider code.")
 
+(defun ende-responses-ws--overloaded-p (error code status)
+  "Match an explicit overload in raw Responses ERROR, CODE and STATUS."
+  (let ((signals (list code (ende-protocol-json-get "type" error)))
+        (status (or status (ende-protocol-json-get "status_code" error)
+                    (ende-protocol-json-get "status" error))))
+    (and (or (null status) (and (integerp status) (<= 500 status 599)))
+         (not (cl-intersection signals '("authentication_error" "invalid_api_key" "permission_error"
+                                         "insufficient_quota" "quota_exceeded" "usage_limit_reached"
+                                         "subscription_sharing_usage_limit_exceeded"
+                                         "rate_limit_error" "rate_limit_exceeded") :test #'equal))
+         (or (cl-intersection signals '("overload" "overloaded" "overloaded_error" "server_overloaded"
+                                        "server_is_overloaded" "model_overloaded" "engine_overloaded")
+                              :test #'equal)
+             (equal (or (ende-protocol-json-get "message" error)
+                        (ende-protocol-json-get "detail" error) error)
+                    "Our servers are currently overloaded. Please try again later.")))))
+
 (defun ende-responses-ws--recover (request json)
-  "Retry REQUEST if validated JSON reports expiry or a rejected continuation."
+  "Handle recoverable failures in validated JSON for REQUEST."
   (let ((type (ende-protocol-json-get "type" json)))
     (when (member type '("error" "response.failed"))
       (pcase-let* ((`(,error . ,status) (ende-protocol-responses-error json))
@@ -580,48 +622,58 @@ continuation to call with fresh validated handshake headers."
                       'connection-limit)
                      ((and (equal rejection-code "previous_response_not_found")
                            (equal type "error") (not (ende-responses-ws-request-response-id request)))
-                      'missing-response))))
+                      'missing-response)
+                     ((ende-responses-ws--overloaded-p error code status) 'overload))))
         (when reason
-          (ende-responses-ws--retry request reason error)
-          t)))))
+          (ende-responses-ws--retry request reason error))))))
 
 (defun ende-responses-ws--deadline-expired-p (request)
   "Return non-nil after REQUEST's original logical deadline."
   (when-let* ((deadline (ende-responses-ws-request-deadline request)))
     (>= (float-time) deadline)))
 
-(defun ende-responses-ws--retry-delay (retry)
-  "Return bounded jittered exponential backoff for RETRY, starting at one."
-  (min 4 (* (expt 2 (min 2 (1- retry))) (+ 0.8 (/ (random 401) 1000.0)))))
+(defun ende-responses-ws--retry-delay (reason retry)
+  "Return jittered backoff in seconds for REASON and one-based RETRY."
+  (let ((jitter (/ (+ 800 (random 401)) 1000.0)))
+    (if (eq reason 'overload)
+        (min 60 (* (expt 2 (min 6 retry)) jitter))
+      (min 4 (* (expt 2 (min 2 (1- retry))) jitter)))))
 
 (defun ende-responses-ws--retry-event (reason retry limit delay)
   "Describe RETRY of LIMIT for REASON and its scheduled DELAY in seconds."
   (list :type :response-restarted :reason reason :attempt retry :limit limit :delay delay
-        :text (format (if (eq reason 'preparation)
-                          "Request preparation failed; retrying automatically — attempt %d of %d."
-                        "Connection interrupted; reconnecting automatically — attempt %d of %d.")
-                      retry limit)))
+        :text (pcase reason
+                ('overload (format "Server overloaded; retrying in %.1f seconds — attempt %d of %d."
+                                   delay retry limit))
+                ('preparation (format "Request preparation failed; retrying automatically — attempt %d of %d."
+                                      retry limit))
+                (_ (format "Connection interrupted; reconnecting automatically — attempt %d of %d."
+                           retry limit)))))
 
-(defun ende-responses-ws--retry (request reason &optional rejection restart)
+(cl-defun ende-responses-ws--retry (request reason &optional rejection restart)
   "Retry REQUEST for REASON, reporting provider or worker REJECTION on exhaustion.
-RESTART rebuilds initial input only if no logical request was prepared."
-  (when (ende-responses-ws--live-p request)
+RESTART rebuilds initial input only if no logical request was prepared.
+Return nil to let the provider handle an exhausted overload as usual."
+  (unless (ende-responses-ws--live-p request) (cl-return-from ende-responses-ws--retry t))
+  (setf (ende-responses-ws-request-retry-reason request) reason)
+  (let ((budget (ende-responses-ws--retry-budget request)))
     (cond
      ((ende-responses-ws--deadline-expired-p request)
       (ende-responses-ws--fail request 'timeout "Responses request deadline exceeded" 'request))
-     ((>= (ende-responses-ws-request-retries request)
-          (ende-responses-ws-request-retry-limit request))
+     ((>= (ende-responses-ws-budget-retries budget) (ende-responses-ws-budget-limit budget))
       (setf (ende-transport-session-diagnostic-failure (ende-responses-ws-request-lifecycle request))
             'retries-exhausted)
+      (when (eq reason 'overload) (cl-return-from ende-responses-ws--retry nil))
       (ende-responses-ws--fail
        request (if (ende-error-p rejection) (ende-error-kind rejection) 'transport)
        (if (ende-error-p rejection)
            (format "%s (automatic retries: %d)" (ende-error-message rejection)
-                   (ende-responses-ws-request-retries request))
+                   (ende-responses-ws-budget-retries budget))
          (or (ende-transport-error-message rejection)
              "Responses automatic reconnection exhausted; completed work was preserved"))
        (when (eq reason 'connect-timeout) 'connect)))
-     ((memq reason '(preparation connect-timeout missing-response connection-limit unsent-replacement connection-lost))
+     ((memq reason '(preparation connect-timeout missing-response connection-limit
+                     unsent-replacement connection-lost overload))
       (let ((connection (ende-responses-ws-request-connection request)))
         (unless (or (eq reason 'preparation) (ende-responses-ws-connection-close-info connection))
           (ende-responses-ws--record 'ws-interrupted request :reason reason
@@ -629,7 +681,7 @@ RESTART rebuilds initial input only if no logical request was prepared."
                                     :timeout-limit (when (eq reason 'connect-timeout)
                                                      (ende-responses-ws-request-connect-timeout request))))
         (ende-responses-ws--release-payload request)
-        (cl-incf (ende-responses-ws-request-retries request))
+        (cl-incf (ende-responses-ws-budget-retries budget))
         (cl-incf (ende-responses-ws-request-attempt request))
         (dolist (timer (list (ende-responses-ws-request-connect-timer request)
                             (ende-responses-ws-request-retry-timer request)
@@ -647,12 +699,11 @@ RESTART rebuilds initial input only if no logical request was prepared."
         (ende-responses-ws--drop-socket connection)
         (ende-transport-session-next-attempt (ende-responses-ws-request-lifecycle request)
                                              (or rejection reason))
-        (setf (ende-responses-ws-request-retry-reason request) reason)
         (setf (ende-responses-ws-connection-phase connection) 'authenticating)
         (let* ((attempt (ende-responses-ws-request-attempt request))
-               (retry (ende-responses-ws-request-retries request))
-               (limit (ende-responses-ws-request-retry-limit request))
-               (delay (ende-responses-ws--retry-delay retry)))
+               (retry (ende-responses-ws-budget-retries budget))
+               (limit (ende-responses-ws-budget-limit budget))
+               (delay (ende-responses-ws--retry-delay reason retry)))
           (condition-case nil
               (funcall (ende-responses-ws-request-on-retry request) attempt
                        (ende-responses-ws--retry-event reason retry limit delay)
@@ -661,7 +712,8 @@ RESTART rebuilds initial input only if no logical request was prepared."
             ((error quit)
              (when (ende-responses-ws--preparation-live-p request attempt)
                (ende-responses-ws--fail request 'callback "Responses retry callback failed")))))))
-     (t (ende-responses-ws--fail request 'transport "Responses connection failed")))))
+     (t (ende-responses-ws--fail request 'transport "Responses connection failed"))))
+  t)
 
 (defun ende-responses-ws--retry-ready (request attempt headers delay &optional restart)
   "Accept HEADERS for REQUEST's ATTEMPT and schedule RESTART after DELAY."
