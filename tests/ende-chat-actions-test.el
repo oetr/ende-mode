@@ -1722,9 +1722,10 @@
                 (before (buffer-string)))
            (ende-test--complete-call (car ende-test--calls))
            ;; Fail after insertion so the atomic commit must restore the source.
-           (cl-letf (((symbol-function 'ende-chat--fold-transcript-sections)
-                      (lambda (&rest _) (error "Injected transcript commit failure"))))
-             (ende-test--complete-call (nth 1 ende-test--calls)))
+           (cl-letf* ((reply (ende-test--wait-for (lambda () (cadr ende-test--calls))))
+                      ((symbol-function 'ende-chat--fold-transcript-sections)
+                       (lambda (&rest _) (error "Injected transcript commit failure"))))
+             (ende-test--complete-call reply))
            (should (eq (ende-job-state job) 'failed))
            (should (string-match-p "Injected transcript commit failure"
                                    (ende-error-display-message (ende-job-error job))))
