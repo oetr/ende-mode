@@ -32,6 +32,8 @@
 (require 'subr-x)
 (require 'ende-queue)
 (require 'ende-queue-source)
+(require 'ende-recorder)
+(require 'ende-render)
 (require 'ende-history)
 (require 'ende-work-buffer)
 (require 'ende-debug-ui)
@@ -142,6 +144,46 @@
     (cond ((> hours 0) (format "%dh%02dm%02ds" hours (% minutes 60) (% seconds 60)))
           ((> minutes 0) (format "%dm%02ds" minutes (% seconds 60)))
           (t (format "%ds" seconds)))))
+
+(defun ende-queue-ui--recorder (now)
+  "Insert recorder health as of NOW above the job rows when enabled."
+  (let* ((health (ende-recorder-health))
+         (state (plist-get health :state))
+         (cause (plist-get health :cause))
+         (pending (plist-get health :pending))
+         (last (if-let* ((time (plist-get health :last-commit)))
+                   (concat (ende-queue-ui--duration (- now time)) " ago")
+                 "never")))
+    (unless (eq state 'off)
+      (if (eq state 'healthy)
+          (progn
+            (ende-queue-ui--line
+             (format "Recorder: HEALTHY  %d pending  last commit %s" pending last) nil 'ende-render-success-face)
+            (when-let* ((summary (plist-get health :last-recovery)))
+              (ende-queue-ui--line
+               (format "  Last recovery at %s: %d committed in %s"
+                       (format-time-string "%H:%M:%S" (plist-get summary :time))
+                       (plist-get summary :committed)
+                       (ende-queue-ui--duration (plist-get summary :duration))))))
+        (pcase state
+          ('lagging (ende-queue-ui--line "Recorder: LAGGING" nil 'ende-render-warning-face))
+          ('recovering (ende-queue-ui--line "Recorder: RECOVERING" nil 'ende-queue-ui-heading-face))
+          ('blocked (ende-queue-ui--line "Recorder: BLOCKED — BUFFERING IN MEMORY  Keep Emacs running"
+                                        nil 'ende-render-error-face)))
+        (ende-queue-ui--line
+         (concat "  " (ende-recorder-cause-label cause)
+                 (when-let* ((since (plist-get health :locked-since)))
+                   (concat (unless (eq cause 'sqlite-locked) "  SQLite locked")
+                           " for " (ende-queue-ui--duration (- now since))))
+                 (when-let* ((retry (plist-get health :retry-at)))
+                   (format "  next retry in %.1fs" (max 0 (- retry now))))
+                 (unless (eq cause 'commit-uncertain) "  r: retry now")))
+        (ende-queue-ui--line
+         (concat (format "  %d pending (%+.1f/s)" pending (plist-get health :growth))
+                 (unless (eq state 'lagging) (format "  %d committed" (plist-get health :recovered)))))
+        (ende-queue-ui--line
+         (format "  oldest %s  last commit %s" (ende-queue-ui--duration (plist-get health :oldest-age)) last)))
+      (insert "\n"))))
 
 (defun ende-queue-ui--policy (job)
   "Return JOB's effective family policy label."
@@ -259,6 +301,7 @@
         (ende-queue-ui--line
          "c: policy  w: agent work  i: inject user guidance  k: kill agent")
         (insert "\n")
+        (ende-queue-ui--recorder now)
         (ende-queue-ui--line (concat (ende-queue-ui--columns-text headers widths) "  Task"))
         (cl-labels
             ((tree (job prefix branch)
@@ -407,11 +450,17 @@
 (defun ende-queue-ui-previous-job ()
   "Select the previous visible job." (interactive) (ende-queue-ui-next-entry -1))
 
+(defun ende-queue-ui-retry-recorder ()
+  "Retry pending recorder writes now and refresh the dashboard."
+  (interactive)
+  (ende-recorder-retry-now)
+  (ende-queue-ui--render))
+
 (defun ende-queue-ui-help ()
   "Show available dashboard commands."
   (interactive)
   (with-help-window "*ende-queue help*"
-    (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\nw Inspect work   d Diagnostics   P/R Pause/resume   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\ni Inject guidance   M-<up/down> Reorder queued roots   g Refresh   q Quit\n")))
+    (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\nw Inspect work   d Diagnostics   P/R Pause/resume   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\ni Inject guidance   M-<up/down> Reorder queued roots\nr Retry recorder writes now   g Refresh   q Quit\n")))
 (defun ende-queue-ui-quit ()
   "Quit without cancelling jobs or clearing retained history."
   (interactive) (quit-window))
@@ -426,6 +475,7 @@
                          ("w" . ende-queue-ui-visit-agent-work) ("i" . ende-queue-ui-inject-guidance)
                          ("d" . ende-queue-ui-diagnostics)
                          ("P" . ende-queue-pause) ("R" . ende-queue-resume)
+                         ("r" . ende-queue-ui-retry-recorder)
                          ("k" . ende-queue-ui-cancel) ("K" . ende-queue-ui-cancel-all)
                          ("c" . ende-queue-ui-change-policy) ("m" . ende-queue-ui-mark)
                          ("u" . ende-queue-ui-unmark) ("g" . ende-queue-ui--render)

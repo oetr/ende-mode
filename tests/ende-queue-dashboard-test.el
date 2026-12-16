@@ -30,6 +30,7 @@
 
 (require 'ende-chat-test-helpers)
 (require 'ende-queue-ui)
+(require 'ende-test-storage)
 
 (defun ende-test--dashboard-reset ()
   "Clear retained test state and dashboard state."
@@ -44,6 +45,62 @@
    parent (list 'agent :profile ende-test--dashboard-profile
                 :instruction (list :task title) :prepare #'ende-agent-private-target)
    (ende-job-next-child-path parent)))
+
+(ert-deftest ende-test/dashboard-recorder-retry-preserves-selection-and-folds ()
+  (save-window-excursion
+    (ende-test--dashboard-reset)
+    (unwind-protect
+        (ende-recorder-test--with-archive
+          (let ((ende-dev-recording-enabled nil) (ende--queue-suspended t))
+            (with-temp-buffer
+              (let ((root (ende-enqueue (ende-test--dashboard-request ende-test--dashboard-profile)))
+                    (other (ende-enqueue (ende-test--dashboard-request ende-test--dashboard-profile))))
+                (setf (ende-job-family-policy-frozen-p (ende-job-family root)) t)
+                (ende-test--dashboard-child root "Folded child")
+                (with-current-buffer (ende-queue-open)
+                  (should-not (string-search "Recorder:" (buffer-string)))
+                  (goto-char (ende-queue-ui--position-for-key (cons 'job (ende-job-id root))))
+                  (ende-queue-ui-toggle-entry)
+                  (goto-char (ende-queue-ui--position-for-key (cons 'job (ende-job-id other))))
+                  (setq ende-dev-recording-enabled t)
+                  (ende-queue-ui--clock (current-buffer))
+                  (should (string-search "HEALTHY  0 pending" (buffer-string)))
+                  (cl-letf (((symbol-function 'ende-recorder--transaction)
+                             (lambda (&rest _) (error "PRIVATE_WRITE"))))
+                    (ende-recorder-start-run nil 'inference nil nil))
+                  (ende-queue-ui--clock (current-buffer))
+                  (should (string-search "BLOCKED — BUFFERING IN MEMORY" (buffer-string)))
+                  (should (string-search "Keep Emacs running" (buffer-string)))
+                  (should (string-search "r: retry now" (buffer-string)))
+                  (should-not (string-search "PRIVATE_WRITE" (buffer-string)))
+                  (should (eq (key-binding (kbd "R")) #'ende-queue-resume))
+                  (should (eq (ende-queue-ui--current-job) other))
+                  (call-interactively (key-binding (kbd "r")))
+                  (should (equal (ende-recorder-test--rows "SELECT count(*) FROM runs") '((1))))
+                  (should (string-search "Last recovery at" (buffer-string)))
+                  (should (eq (ende-queue-ui--current-job) other))
+                  (should (= (length (ende-queue-ui--entry-positions)) 2))
+                  (should-not (ende-queue-ui--expanded-p root)))))))
+      (ende-test--dashboard-reset))))
+
+(ert-deftest ende-test/dashboard-recorder-incident-details ()
+  (dolist (state '(lagging recovering blocked))
+    (let ((snapshot (list :state state :cause (pcase state ('lagging 'backlog) ('recovering 'no-progress)
+                                                    ('blocked 'sqlite-locked))
+                          :pending 1500 :growth 2.5 :recovered 24 :oldest-age 130 :last-commit 495
+                          :locked-since (and (eq state 'blocked) 480) :retry-at (and (eq state 'blocked) 503))))
+      (cl-letf (((symbol-function 'ende-recorder-health) (lambda () snapshot)))
+        (with-temp-buffer
+          (ende-queue-ui--recorder 500)
+          (should (get-text-property (point-min) 'face))
+          (should (string-search (upcase (symbol-name state)) (buffer-string)))
+          (should (string-search "1500 pending (+2.5/s)" (buffer-string)))
+          (should (string-search "oldest 2m10s" (buffer-string)))
+          (should (string-search "last commit 5s ago" (buffer-string)))
+          (when (eq state 'recovering) (should (string-search "24 committed" (buffer-string))))
+          (when (eq state 'blocked)
+            (should (string-search "SQLite locked for 20s" (buffer-string)))
+            (should (string-search "next retry in 3.0s" (buffer-string)))))))))
 
 (ert-deftest ende-test/dashboard-renders-both-sections-and-descendant-folds ()
   (ende-test--dashboard-reset)

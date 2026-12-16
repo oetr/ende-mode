@@ -208,9 +208,9 @@ in pending writes per second over the last watchdog interval."
                          (setf (ende-recorder--s-escalated s) t) :error))))
       (when level
         (display-warning
-         'ende (format "Recorder blocked for %d min (%s); %d writes buffered in memory%s. Keep Emacs running; see M-x ende-queue-open."
+         'ende (format "Recorder blocked for %d min (%s); %d write%s buffered in memory%s. Keep Emacs running; see M-x ende-queue-open."
                        (floor age 60) (ende-recorder-cause-label (ende-recorder--s-cause s)) count
-                       (if warned " and growing" ""))
+                       (if (= count 1) "" "s") (if warned " and growing" ""))
          level)))))
 
 (defun ende-recorder--locked (s now)
@@ -249,7 +249,7 @@ in pending writes per second over the last watchdog interval."
           (ende-recorder--stats :last-commit (ende-recorder--s-last-commit s)
                                 :last-recovery (or summary (ende-recorder--s-last-recovery s))))
     (when summary
-      (message "Ende recorder: recovered; committed %d writes." count))))
+      (message "Ende recorder: recovered; committed %d write%s." count (if (= count 1) "" "s")))))
 
 (defun ende-recorder--failed (run err)
   "Mark RUN incomplete once and report ERR outside the provider callbacks."
