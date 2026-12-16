@@ -468,15 +468,6 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
                     (ende-recorder--attachments db (ende-recorder-turn-id turn) attachments)))))))
     (make-ende-recorder-submission :id id :owners writers)))
 
-(defun ende-recorder-submission-received (submission text)
-  "Record one application response chunk for SUBMISSION, not one per member."
-  (when submission
-    (let ((bytes (ende-recorder--text text)) (now (float-time)) (id (ende-recorder-submission-id submission)))
-      (dolist (runs (ende-recorder-submission-owners submission))
-        (ende-recorder--write
-         runs (lambda (db) (sqlite-execute db "INSERT INTO events(submission,kind,time,payload) VALUES(?,'receive',?,?)"
-                                          (vector id now (ende-recorder--blob db bytes)))) t)))))
-
 (defun ende-recorder-delivered (turn)
   "Record local transport acceptance of TURN's prepared application bytes."
   (when turn
@@ -486,14 +477,19 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
        (lambda (db) (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload)
                                   SELECT id,'send',?,prepared FROM attempts WHERE id=?" (vector now id)))))))
 
-(defun ende-recorder-received (turn text)
-  "Retain one ordered UTF-8 application chunk or frame from TURN."
-  (when turn
-    (let ((id (ende-recorder-turn-attempt turn)) (now (float-time)) (bytes (ende-recorder--text text)))
-      (ende-recorder--write
-       (ende-recorder-turn-run turn)
-       (lambda (db) (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload) VALUES(?,'receive',?,?)"
-                                    (vector id now (ende-recorder--blob db bytes)))) t))))
+(defun ende-recorder-received (source text)
+  "Record TEXT from a turn or submission SOURCE once per archive as UTF-8."
+  (when source
+    (let* ((batch (ende-recorder-submission-p source))
+           (attempt (unless batch (ende-recorder-turn-attempt source)))
+           (submission (and batch (ende-recorder-submission-id source)))
+           (now (float-time)) (bytes (ende-recorder--text text))
+           (write (lambda (db)
+                    (sqlite-execute db "INSERT INTO events(attempt,submission,kind,time,payload) VALUES(?,?,'receive',?,?)"
+                                    (vector attempt submission now (ende-recorder--blob db bytes))))))
+      (if batch
+          (dolist (runs (ende-recorder-submission-owners source)) (ende-recorder--write runs write t))
+        (ende-recorder--write (ende-recorder-turn-run source) write t)))))
 
 (defun ende-recorder--snapshot (object)
   "Freeze complete Lisp OBJECT, including native items and dotted tool keys."

@@ -553,8 +553,8 @@ CALLBACK receives STATUS, BODY, and a structured transport error or nil."
            :filter #'ende-openrouter-batch--append-response
            :observe-body (when (or (ende-openrouter-batch--group-capture group)
                                    (ende-openrouter-batch--group-submission group))
-                           (lambda (text) (ende-recorder-submission-received
-                                           (ende-openrouter-batch--group-submission group) text)))
+                           (lambda (text)
+                             (ende-recorder-received (ende-openrouter-batch--group-submission group) text)))
            :sentinel
            (lambda (process event)
              (ende-openrouter-batch--stage-sentinel
