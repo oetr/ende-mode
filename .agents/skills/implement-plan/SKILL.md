@@ -7,6 +7,8 @@ description: Use when the user asks to carry out an already agreed plan, for exa
 
 Start from the user's agreed goal and constraints. If you cannot tell which plan "it" refers to, ask which one. Record the starting commit and check for existing work so only this task is committed.
 
+Run Emacs only in batch mode (`emacs --batch`), including for manual checks, UI tests, reloads, and delegated work. Never start or use a graphical Emacs. If a check requires a GUI, report it as not run and explain why.
+
 ## Resolve open questions
 
 Before editing, check the plan, the user's prior answers, and the relevant code, callers, and tests. Follow established conventions for routine implementation details. If anything remains underspecified, ask the user: name the choice and what the options would change. Group known questions and wait for the answers. If everything is settled, proceed without another sign-off.
@@ -24,7 +26,7 @@ Work through the plan in small, independently verifiable slices. Once a slice pa
 ## Implementor checks
 
 - Exercise the behavior changed by each slice. Add no permanent test where existing coverage suffices. For a meaningful gap, test the general rule with a representative input and a precise, observable outcome. Derive the expectation from the contract, not from the operation under test. For example, check that the configured prompt reaches the assembled context rather than pinning fragments of its wording. The test should survive a harmless refactor. Add another case only for a distinct behavior or failure mode.
-- When Ende's loaded code or `require` graph changes, use a disposable Emacs with the pre-change code loaded. Run `ende-reload` against a temporary copy of the changed sources and exercise the affected behavior. If Ende requires a new project file, update the reload path as needed and verify that a second reload in the same session picks up an edit to that already-loaded file. A cold start is not a reload check. Never reload the user's running Emacs.
+- When Ende's loaded code or `require` graph changes, load the pre-change code in a disposable `emacs --batch` process. Run `ende-reload` against a temporary copy of the changed sources and exercise the affected behavior. If Ende requires a new project file, update the reload path as needed and verify that a second reload in the same session picks up an edit to that already-loaded file. A cold start is not a reload check. Never reload the user's running Emacs.
 - Run the full suite at the end (`make check` in Ende). Keep the actual results of focused checks, the full run, and the reload check for the report. Distinguish a failed check from one not run; neither is a pass.
 
 ## Final response
