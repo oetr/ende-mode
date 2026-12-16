@@ -146,22 +146,20 @@ project and Org tool store.  Relative paths are resolved against
   blocked-since warned-count escalated
   (check-at 0) large-since sampled-at (sampled-count 0) (growth 0.0))
 
-;; On first load the FIFO may already exist in a running editor.
-(defvar ende-recorder--stats
-  (let ((count (length ende-recorder--pending)))
-    (ende-recorder--stats :count count :large-since (and (> count ende-recorder--large-queue) (float-time)))))
+(defvar ende-recorder--stats (ende-recorder--stats))
+
+(defun ende-recorder--oldest-time () (nth 2 (car ende-recorder--pending)))
 
 (defun ende-recorder-health ()
   "Return a snapshot of the recorder, without opening the archive.
 Times are Unix seconds and ages are in seconds.  Counts are individual
 writes, including those sharing a transaction.  Growth is the net change
 in pending writes per second over the last watchdog interval."
-  (let ((s ende-recorder--stats))
+  (let ((s ende-recorder--stats) (oldest (ende-recorder--oldest-time)))
     (list :state (if ende-dev-recording-enabled (ende-recorder--s-state s) 'off)
           :cause (ende-recorder--s-cause s)
           :pending (ende-recorder--s-count s)
-          :oldest-age (when ende-recorder--pending
-                        (max 0 (- (float-time) (nth 2 (car ende-recorder--pending)))))
+          :oldest-age (and oldest (max 0 (- (float-time) oldest)))
           :last-commit (ende-recorder--s-last-commit s)
           :growth (ende-recorder--s-growth s)
           :locked-since (ende-recorder--s-locked-since s)
@@ -264,8 +262,9 @@ in pending writes per second over the last watchdog interval."
       (cl-find-if-not #'ende-recorder-run-failed runs)
     (dolist (run runs) (setf (ende-recorder-run-failed run) t))))
 
-(defun ende-recorder--dequeued (s size)
-  "Account for SIZE entries leaving the FIFO tracked in S."
+(defun ende-recorder--dequeue (s size)
+  "Remove SIZE entries from the FIFO and update S."
+  (setq ende-recorder--pending (nthcdr size ende-recorder--pending))
   (ende-recorder--clear-lock s)
   (when (<= (cl-decf (ende-recorder--s-count s) size) ende-recorder--large-queue)
     (setf (ende-recorder--s-large-since s) nil)
@@ -276,23 +275,20 @@ in pending writes per second over the last watchdog interval."
   "Commit and dequeue the queue head for RUN.
 Only adjacent receives with the same failure owners can share a transaction.
 Stop growing the batch at deadline UNTIL, if given."
-  (let ((last ende-recorder--pending) (size 1) (s ende-recorder--stats) (inhibit-quit t))
-    (cl-destructuring-bind (owners write _ &optional receive) (car last)
+  (let ((size 1) (s ende-recorder--stats) (inhibit-quit t))
+    (cl-destructuring-bind (owners write _ receive) (car ende-recorder--pending)
       (ende-recorder--transaction
        (ende-recorder-run-file run)
        (lambda (db)
          (funcall write db)
          (when receive
-           (cl-loop for cell on (cdr last)
-                    for (runs function _ queued-receive) = (car cell)
+           (cl-loop for (runs function _ queued-receive) in (cdr ende-recorder--pending)
                     repeat 63
                     while (and queued-receive (equal runs owners)
                                (or (null until) (< (float-time) until)))
                     do (funcall function db)
-                       (cl-incf size)
-                       (setq last cell))))))
-    (setq ende-recorder--pending (cdr last))
-    (ende-recorder--dequeued s size)
+                       (cl-incf size))))))
+    (ende-recorder--dequeue s size)
     (setf (ende-recorder--s-last-commit s) (float-time))
     (when (eq (ende-recorder--s-state s) 'blocked)
       (ende-recorder--incident s 'recovering (ende-recorder--s-cause s) (float-time)))
@@ -328,8 +324,7 @@ When EXITING, flush all available records without waiting for locks."
                                           (_ 'write-error))
                                         (float-time))
                (setq delay 'blocked)))
-          (pop ende-recorder--pending)
-          (ende-recorder--dequeued s 1))
+          (ende-recorder--dequeue s 1))
         (when (and (not delay) until (> (float-time) until)) (setq delay 0.005)))
       (cond ((null ende-recorder--pending) (ende-recorder--idle s))
             ((and (numberp delay) (not exiting))
@@ -346,7 +341,7 @@ When EXITING, flush all available records without waiting for locks."
 
 (defun ende-recorder--check-progress (s now)
   "Sample outstanding writes in S at NOW and repair a stalled drain."
-  (let* ((oldest (nth 2 (car ende-recorder--pending)))
+  (let* ((oldest (ende-recorder--oldest-time))
          (progress (max oldest (or (ende-recorder--s-last-commit s) oldest)))
          (elapsed (- now (or (ende-recorder--s-sampled-at s) oldest)))
          (locked (ende-recorder--s-locked-since s))

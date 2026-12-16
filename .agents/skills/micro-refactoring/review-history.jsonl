@@ -17,3 +17,4 @@
 {"path":"lisp/ende-chat.el","digest":"57ba4defd77c71b31aafb9fc4e9fbd19c6c08d04ba91ba2c21febba08aae55cd","outcome":"findings"}
 {"path":"lisp/ende-worker.el","digest":"30caedff20203456829fd1a88b48fdacbdee17c30745cd1555fdffa64a2d29d4","outcome":"findings"}
 {"path":"lisp/ende-chat.el","digest":"5366163610627d126379b1c1e6836084a12bfd8d2738c005df8b1a699a073506","outcome":"findings"}
+{"path":"lisp/ende-recorder.el","digest":"87a3e27254f89660af46057d16f47e5445ad0a92daacb27e30d22c3c522d9b09","outcome":"findings"}
