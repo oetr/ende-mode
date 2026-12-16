@@ -53,6 +53,28 @@
 (defvar ende-worker--generation 0
   "Shutdown generation preventing old requests from replenishing a standby.")
 
+(defvar ende-worker--writer-events nil
+  "On a pipe writer, a shared cell holding callbacks for the editor thread.")
+
+(defun ende-worker-main-callback (callback)
+  "Return a process callback that never runs CALLBACK on a pipe writer.
+Even for processes owned by the main thread, `process-send-string' can
+dispatch unrelated sentinels while waiting for pipe space.  Scheduling a
+timer there would put it on the writer's temporary timer list."
+  (lambda (&rest arguments)
+    (if ende-worker--writer-events
+        (push (cons callback arguments) (car ende-worker--writer-events))
+      (apply callback arguments))))
+
+(defun ende-worker--collect-events (writer events)
+  "Deliver EVENTS on the editor thread, even while WRITER is blocked."
+  ;; Check liveness before taking the final batch.  No permanent polling,
+  ;; and an error in one sentinel must not strand the other completions.
+  (when (thread-live-p writer)
+    (run-at-time 0.02 nil #'ende-worker--collect-events writer events))
+  (dolist (event (nreverse (prog1 (car events) (setcar events nil))))
+    (apply #'run-at-time 0 nil event)))
+
 (defun ende-worker--drain-pipe (process queue)
   "Write QUEUE to PROCESS without running editor timers on the writer."
   (condition-case failure
@@ -76,10 +98,14 @@ Only one writer waits for pipe space.  The process sentinel handles failure."
         (queue (if eof (list text :eof) (list text))))
     (process-put process :ende-write-tail (last queue))
     (if tail (setcdr tail queue)
-      (let ((writer (make-thread (lambda () (ende-worker--drain-pipe process queue))
-                                 "ende-pipe-writer")))
+      (let* ((events (list nil))
+             (writer (make-thread (lambda ()
+                                    (let ((ende-worker--writer-events events))
+                                      (ende-worker--drain-pipe process queue)))
+                                  "ende-pipe-writer")))
         (when (fboundp 'thread-set-buffer-disposition)
-          (thread-set-buffer-disposition writer 'silently))))))
+          (thread-set-buffer-disposition writer 'silently))
+        (ende-worker--collect-events writer events)))))
 
 (defun ende-worker--print (value &optional ascii-only)
   "Serialize VALUE as one complete line, independent of caller printer settings.
@@ -290,10 +316,9 @@ The worker waits for each answer on PROCESS before emitting its next frame."
                                        "(ende-worker--main 'ende-tools)"
                                      "(ende-worker--main)"))
            :filter (when preload
-                     (lambda (process text)
-                       (ende-worker--ready-filter worker process text)))
-           :sentinel (lambda (process _event)
-                       (ende-worker--sentinel worker process))))))
+                     (ende-worker-main-callback (apply-partially #'ende-worker--ready-filter worker)))
+           :sentinel (ende-worker-main-callback
+                      (lambda (process _event) (ende-worker--sentinel worker process)))))))
 
 (defun ende-worker-shutdown ()
   "Invalidate prewarming and dispose of the sole unassigned project worker.
@@ -353,7 +378,8 @@ Startup failure or expiry never schedules a replacement."
                                                                        user-emacs-directory)) bindings)))
               (when filename-decider
                 (push '(ende-worker--filename-channel . t) bindings)
-                (set-process-filter process (lambda (proc text) (ende-worker--filename-filter worker proc text))))
+                (set-process-filter process (ende-worker-main-callback
+                                             (apply-partially #'ende-worker--filename-filter worker))))
               (ende-worker-send process (ende-worker--print (list library function arguments bindings))
                                 (not filename-decider)))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))

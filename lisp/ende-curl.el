@@ -35,6 +35,7 @@
 (require 'url-parse)
 (require 'ende-core)
 (require 'ende-transport)
+(require 'ende-worker)
 (require 'ende-url)
 (require 'ende-credentials)
 
@@ -321,15 +322,17 @@ Wrap its filter and sentinel, preserving their transport-specific behavior."
     (process-put process :ende-idle-limit limit)
     (process-put process :ende-last-response-time (float-time))
     (set-process-filter
-     process (lambda (proc chunk)
-               (unless (string-empty-p chunk)
-                 (process-put proc :ende-last-response-time (float-time)))
-               (funcall filter proc chunk)))
+     process (ende-worker-main-callback
+              (lambda (proc chunk)
+                (unless (string-empty-p chunk)
+                  (process-put proc :ende-last-response-time (float-time)))
+                (funcall filter proc chunk))))
     (set-process-sentinel
-     process (lambda (proc event)
-               (when (memq (process-status proc) '(exit signal closed failed))
-                 (ende-curl--cancel-idle-timer proc))
-               (funcall sentinel proc event)))
+     process (ende-worker-main-callback
+              (lambda (proc event)
+                (when (memq (process-status proc) '(exit signal closed failed))
+                  (ende-curl--cancel-idle-timer proc))
+                (funcall sentinel proc event))))
     (ende-curl--check-idle process)))
 
 (cl-defun ende-curl-start-request

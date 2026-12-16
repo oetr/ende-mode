@@ -151,10 +151,11 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
           (ende-mcp-client-process client)
           (make-process :name "ende-mcp" :buffer nil :connection-type 'pipe :coding 'utf-8-unix :noquery t
                         :command (cdr (ende-mcp-client-transport client)) :stderr (ende-mcp-client-stderr client)
-                        :filter (apply-partially #'ende-mcp--stdio-input client)
-                        :sentinel (lambda (process _event)
-                                    (when (and (eq process (ende-mcp-client-process client)) (not (process-live-p process)))
-                                      (ende-mcp--disconnect client "MCP stdio server disconnected")))))))
+                        :filter (ende-worker-main-callback (apply-partially #'ende-mcp--stdio-input client))
+                        :sentinel (ende-worker-main-callback
+                                   (lambda (process _event)
+                                     (when (and (eq process (ende-mcp-client-process client)) (not (process-live-p process)))
+                                       (ende-mcp--disconnect client "MCP stdio server disconnected"))))))))
 
 (defun ende-mcp--http-write (client object json ack)
   "Send OBJECT encoded as JSON, routing replies or acceptance ACK to CLIENT."

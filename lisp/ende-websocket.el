@@ -5,6 +5,7 @@
 (require 'subr-x)
 (require 'gnutls)
 (require 'nsm)
+(require 'ende-worker)
 
 (define-error 'ende-websocket-error "WebSocket failure")
 (define-error 'ende-websocket-protocol-error "Invalid WebSocket protocol" 'ende-websocket-error)
@@ -1028,7 +1029,8 @@ Signal `ende-websocket-backpressure' without queue mutation when full."
           (make-network-process
            :name "websocket" :host (plist-get address :host) :service (plist-get address :port)
            :buffer nil :coding 'binary :filter-multibyte nil :noquery t :nowait t
-           :filter #'ende-websocket--filter :sentinel #'ende-websocket--sentinel
+           :filter (ende-worker-main-callback #'ende-websocket--filter)
+           :sentinel (ende-worker-main-callback #'ende-websocket--sentinel)
            :plist (list 'ende-websocket--connection connection
                         'ende-websocket--generation (ende-websocket--connection-generation connection))
            :tls-parameters parameters)))
@@ -1269,7 +1271,8 @@ disposes of all its accepted connections."
                (make-network-process
                 :name "websocket-listener" :host host :service service :server t :stop t
                 :buffer nil :coding 'binary :filter-multibyte nil :noquery t
-                :filter #'ende-websocket--filter :sentinel #'ende-websocket--sentinel
+                :filter (ende-worker-main-callback #'ende-websocket--filter)
+                :sentinel (ende-worker-main-callback #'ende-websocket--sentinel)
                 :log #'ende-websocket--accept-log :plist (list 'ende-websocket--listener listener))))
           (setf (ende-websocket--listener-process listener) process)
           (puthash listener t ende-websocket--listeners)
