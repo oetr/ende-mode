@@ -3564,8 +3564,7 @@ hooks inhibited are detected, without parsing the surrounding conversation."
                       (ende-chat--title-context-key question))))
     (ende-chat--set-generated-title question title)
     (when before
-      (let* ((header (ende-chat--question-header-document-at (org-element-begin question)))
-             (updated (car (ende-chat--document-headlines header))))
+      (pcase-let ((`(,header ,updated) (ende-chat--header-at (org-element-begin question))))
         (when (and updated (equal (ende-chat--property header updated :generated-title) "t")
                    (equal before (ende-chat--title-context-key updated)))
           ;; Other stamp fields, especially consent, still describe the input
@@ -3586,16 +3585,12 @@ An additive Org property needs the full lookup to resolve its value."
 
 (defun ende-chat--set-question-generated-title (job title)
   "Set TITLE on JOB's still-untitled user question."
-  (let* ((instruction (ende-job-instruction job))
-         (buffer (ende-target-buffer (ende-job-target job)))
-         (id (plist-get instruction :question-id)))
+  (let ((buffer (ende-target-buffer (ende-job-target job)))
+        (id (plist-get (ende-job-instruction job) :question-id)))
     (when (and (buffer-live-p buffer) id (ende-chat--valid-title-text-p title))
       (with-current-buffer buffer
         (org-with-wide-buffer
-         (pcase-let ((`(,document ,question ,marker)
-                      (ende-chat--resolve-question-marker
-                       buffer (plist-get instruction :question-marker) id)))
-           (setf (plist-get (ende-job-instruction job) :question-marker) marker)
+         (pcase-let ((`(,document ,question) (ende-chat--resolve-question-marker job)))
            (when (string-blank-p (org-element-property :raw-value question))
              ;; A header alone cannot establish inherited role or disambiguate
              ;; another occurrence of the durable ID.
@@ -3697,17 +3692,6 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                           (org-element-property :raw-value headline))
                         matches ", ")))
     (car matches)))
-
-(defun ende-chat--headline-header-document-at-marker (marker)
-  "Return a parsed document for the headline header at MARKER, or nil."
-  (when (and (markerp marker) (eq (marker-buffer marker) (current-buffer)))
-    (save-excursion
-      (goto-char marker)
-      (when (org-at-heading-p)
-        (let ((begin (line-beginning-position)))
-          (org-end-of-meta-data t)
-          (when (> (point) begin)
-            (ende-chat--build-document-in-region begin (point))))))))
 
 (defun ende-chat--reasoning-summary-heading (text)
   "Return an Org-safe headline for provider summary TEXT."
@@ -4089,97 +4073,65 @@ With SUBTREE, find the full extent of a header-only parse in the buffer."
       (dolist (marker (list start end reply-marker reasoning-marker))
         (set-marker marker nil)))))
 
-(defun ende-chat--request-marker-header (buffer marker)
-  "Return the parsed header at MARKER in BUFFER, or nil."
-  (when (and (markerp marker) (eq (marker-buffer marker) buffer))
-    (when-let* ((document (ende-chat--headline-header-document-at-marker marker))
-                (headline (car (ende-chat--document-headlines document))))
-      (when (= (org-element-property :begin headline) (marker-position marker))
-        (list document headline)))))
+(defun ende-chat--header-at (position)
+  "Return (DOCUMENT HEADLINE) for the header starting exactly at POSITION."
+  (save-excursion
+    (goto-char position)
+    (when (and (bolp) (org-at-heading-p))
+      (org-end-of-meta-data t)
+      (when (< position (point))
+        (let ((document (ende-chat--build-document-in-region position (point))))
+          (list document (car (ende-chat--document-headlines document))))))))
 
 (defun ende-chat--make-question-marker (question &optional marker)
   "Create or reseat MARKER just after QUESTION's heading line."
-  (let ((marker (or marker (make-marker))))
-    (save-excursion
-      (goto-char (org-element-property :begin question))
-      (forward-line 1)
-      (set-marker marker (point) (current-buffer)))
-    marker))
-
-(defun ende-chat--question-header-document-at (position)
-  "Parse only the heading header beginning at POSITION."
   (save-excursion
-    (goto-char position)
-    (let ((begin (point)))
-      (org-end-of-meta-data t)
-      (ende-chat--build-document-in-region begin (point)))))
+    (goto-char (org-element-begin question))
+    (forward-line 1)
+    (set-marker (or marker (make-marker)) (point))))
 
-(defun ende-chat--resolve-question-marker (buffer marker question-id)
-  "Resolve question MARKER by its local heading, falling back to QUESTION-ID.
-The usual path parses only the marked question header.  A stale marker triggers
-one full-document lookup and is reseated when QUESTION-ID is found."
-  (unless (buffer-live-p buffer)
-    (error "Chat question no longer exists"))
-  (with-current-buffer buffer
-    (save-excursion
-      (save-restriction
-        (widen)
-        (let ((marked-question
-               (when (and (markerp marker)
-                          (eq (marker-buffer marker) buffer))
-                 (condition-case nil
-                     (progn
-                       (goto-char marker)
-                       (org-back-to-heading t)
-                       (let* ((document
-                               (ende-chat--question-header-document-at
-                                (point)))
-                              (question
-                               (car (ende-chat--document-headlines document))))
-                         (and question
-                              (equal
-                               (ende-chat--property document question :id)
-                               question-id)
-                              (list document question marker))))
-                   (error nil)))))
-          (or marked-question
-              (let* ((document (ende-chat--build-document))
-                     (question
-                      (ende-chat--find-by-property
-                       document ende-chat-id-property question-id)))
-                (unless question
-                  (error "Chat question no longer exists"))
-                (list document question
-                      (ende-chat--make-question-marker question marker)))))))))
+(defun ende-chat--resolve-question-marker (job)
+  "Return JOB's (DOCUMENT QUESTION), repairing a stale marker by durable ID."
+  (let* ((buffer (ende-target-buffer (ende-job-target job)))
+         (instruction (ende-job-instruction job))
+         (marker (plist-get instruction :question-marker))
+         (id (plist-get instruction :question-id)))
+    (unless (buffer-live-p buffer) (error "Chat question no longer exists"))
+    (with-current-buffer buffer
+      (org-with-wide-buffer
+       (or (when (and (markerp marker) (eq (marker-buffer marker) buffer))
+             (ignore-errors
+               (goto-char marker)
+               (org-back-to-heading t)
+               (when-let* ((pair (ende-chat--header-at (point)))
+                           ((equal (ende-chat--property (car pair) (cadr pair) :id) id)))
+                 pair)))
+           (let* ((document (ende-chat--build-document))
+                  (question (ende-chat--find-by-property document ende-chat-id-property id)))
+             (unless question (error "Chat question no longer exists"))
+             (setf (plist-get (ende-job-instruction job) :question-marker)
+                   (ende-chat--make-question-marker question marker))
+             (list document question)))))))
 
-(defun ende-chat--adjacent-request-header (buffer marker request-id)
+(defun ende-chat--adjacent-request-header (marker request-id)
   "Return the pending header at MARKER, or an adjacent heading for REQUEST-ID.
 Marker drift caused by insertion or removal at the boundary may land inside
 plain section text.  Inspect only forward to the next heading and require its
 exact durable request ID and pending state."
-  (let ((header (ende-chat--request-marker-header buffer marker)))
-    (if (and header
-             (equal (ende-chat--property (car header) (cadr header) :request-id)
-                    request-id))
-        header
-      (when (and (markerp marker) (eq (marker-buffer marker) buffer))
+  (when (and (markerp marker) (eq (marker-buffer marker) (current-buffer)))
+    (let ((header (ende-chat--header-at marker)))
+      (if (and header (equal (ende-chat--property (car header) (cadr header) :request-id) request-id))
+          header
         (save-excursion
           (goto-char marker)
-          (when (re-search-forward "^\\*+ " nil t)
-            (beginning-of-line)
-            (let ((candidate (point)))
-              (when (> candidate (marker-position marker))
-                (let ((next (ende-chat--request-marker-header
-                             buffer (copy-marker candidate))))
-                  (when (and next
-                             (equal (ende-chat--property
-                                     (car next) (cadr next) :request-id)
-                                    request-id)
-                             (equal (ende-chat--property
-                                     (car next) (cadr next) :state)
-                                    "pending"))
-                    (set-marker marker candidate buffer)
-                    next))))))))))
+          (when-let* (((re-search-forward "^\\*+ " nil t))
+                      (begin (line-beginning-position))
+                      ((> begin marker))
+                      (next (ende-chat--header-at begin))
+                      ((equal (ende-chat--property (car next) (cadr next) :request-id) request-id))
+                      ((equal (ende-chat--property (car next) (cadr next) :state) "pending")))
+            (set-marker marker begin)
+            next))))))
 
 (defun ende-chat--pending-placeholder-empty-p (headline)
   "Return non-nil when HEADLINE's pending response body has no user content."
@@ -4236,16 +4188,13 @@ For `context', additionally check metadata outside the selected root."
                  (list document headline)))
            (unless (and (markerp destination) (eq (marker-buffer destination) buffer))
              (error "Chat response destination no longer exists"))
-           (pcase-let ((`(,_ ,question ,marker)
-                        (ende-chat--resolve-question-marker
-                         buffer (plist-get instruction :question-marker) (plist-get instruction :question-id))))
-             (setf (plist-get (ende-job-instruction job) :question-marker) marker)
-             (let* ((pair (ende-chat--adjacent-request-header buffer destination request-id))
-                    (headline (cadr pair)))
-               (unless (and headline (ende-chat--pending-header-p job (car pair) headline question)
-                            (ende-chat--pending-placeholder-empty-p headline))
-                 (error "Chat response destination was edited or moved"))
-               pair))))))))
+           (let* ((question (cadr (ende-chat--resolve-question-marker job)))
+                  (pair (ende-chat--adjacent-request-header destination request-id))
+                  (headline (cadr pair)))
+             (unless (and headline (ende-chat--pending-header-p job (car pair) headline question)
+                          (ende-chat--pending-placeholder-empty-p headline))
+               (error "Chat response destination was edited or moved"))
+             pair)))))))
 
 (defun ende-chat--materialized-through (document headline)
   "Read HEADLINE's durable materialization frontier in DOCUMENT."
@@ -4757,33 +4706,17 @@ Include REQUEST-ID and any additional PROPERTIES for this KIND."
 
 (defun ende-chat--marked-question-document (job)
   "Parse JOB's marked question subtree, without scanning the transcript."
-  (let* ((instruction (ende-job-instruction job))
-         (buffer (ende-target-buffer (ende-job-target job)))
-         (marker (plist-get instruction :question-marker))
-         (question-id (plist-get instruction :question-id)))
-    (let* ((question-pair
-            (ende-chat--resolve-question-marker buffer marker question-id))
-           (question (cadr question-pair)))
-      (setf (ende-job-instruction job)
-            (plist-put instruction :question-marker (nth 2 question-pair)))
-      (with-current-buffer buffer
-        (save-excursion
-          (save-restriction
-            (widen)
-            (let* ((begin (org-element-property :begin question))
-                   (end (save-excursion
-                          (goto-char begin)
-                          (org-end-of-subtree t t)
-                          (point)))
-                   (document (ende-chat--build-document-in-region begin end))
-                   (scoped-question
-                    (car (ende-chat--document-headlines document))))
-              (unless (and scoped-question
-                           (equal (ende-chat--property
-                                   document scoped-question :id)
-                                  question-id))
-                (error "Chat question no longer exists"))
-              (list document scoped-question))))))))
+  (let ((begin (org-element-begin (cadr (ende-chat--resolve-question-marker job))))
+        (id (plist-get (ende-job-instruction job) :question-id)))
+    (with-current-buffer (ende-target-buffer (ende-job-target job))
+      (org-with-wide-buffer
+       (goto-char begin)
+       (org-end-of-subtree t t)
+       (let* ((document (ende-chat--build-document-in-region begin (point)))
+              (question (car (ende-chat--document-headlines document))))
+         (unless (and question (equal (ende-chat--property document question :id) id))
+           (error "Chat question no longer exists"))
+         (list document question))))))
 
 (defun ende-chat--finish-compact-instructions (document question job)
   "Hide and title QUESTION's instructions, or remove a truly empty section.
@@ -5314,7 +5247,7 @@ FINAL includes retained tool images and trims compaction output."
                        (unless (plist-get instruction :source-fence)
                          (ende-chat--finish-compact-instructions (car question-pair) (cadr question-pair) job))
                        (pcase-let ((`(,document ,pending)
-                                    (ende-chat--adjacent-request-header buffer destination request-id)))
+                                    (ende-chat--adjacent-request-header destination request-id)))
                          (unless (and pending (equal (ende-chat--property document pending :state) "pending"))
                            (error "Chat response destination no longer exists"))
                          (set-marker destination (org-element-begin pending))
@@ -5648,12 +5581,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
            (save-restriction
              (widen)
              (unless compact
-               (let ((resolved
-                      (ende-chat--resolve-question-marker
-                       buffer (plist-get instruction :question-marker) question-id)))
-                 (setq instruction (plist-put instruction :question-marker (nth 2 resolved)))
-                 (setf (ende-job-instruction job) instruction)
-                 (goto-char (org-element-property :begin (cadr resolved)))))
+               (goto-char (org-element-begin (cadr (ende-chat--resolve-question-marker job)))))
              (let* ((documents (when (and (not compact) ende-auto-compact) (make-hash-table :test #'equal)))
                     (document (if compact (ende-chat--build-document)
                                 (let ((ende-chat--snapshot-documents documents))
