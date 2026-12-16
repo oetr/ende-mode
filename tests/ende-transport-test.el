@@ -217,6 +217,41 @@ Use COMMAND for the process, or a silent sleep process by default."
                 (should-not (string-match-p "private-\\|example.test" text)))))
         (ende-transport-session-cleanup session)))))
 
+(ert-deftest ende-test/request-preparation-stall-stops-before-releasing-files ()
+  (dolist (case '(notified silent cancelled))
+    (let* ((ende-response-idle-timeout 0.05)
+           (cancels 0) failures sent late files protected
+           (life (ende-transport-session-create nil (lambda (error) (push error failures)))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'ende-worker-run)
+                     (lambda (_library _function args _bindings finish &optional register)
+                       (setq late finish files (list (nth 4 args) (nth 5 args)))
+                       (funcall register
+                                (lambda ()
+                                  (cl-incf cancels)
+                                  (setq protected (cl-every #'file-exists-p files))
+                                  (when (eq case 'notified) (funcall finish nil "worker cancelled")))))))
+            (setq ende-response-idle-timeout 60)
+            (ende-request-prepare life 'ende-llm #'ende-llm--request-body
+                                  '(("user" . "private-prompt")) ende-test--transport-profile nil
+                                  (lambda (&rest _) (setq sent t)) '(ignore) t)
+            (if (eq case 'cancelled)
+                (ende-transport-session-settle life 'failure (ende-error-create :kind 'cancelled))
+              (ende-test--wait-for (lambda () failures) :timeout 2 :description "preparation deadline"))
+            (funcall late '(:bytes 42) nil)
+            (ende-transport-session-cleanup life)
+            (should-not sent)
+            (should (= cancels 1))
+            (should protected)
+            (dolist (file files) (should-not (file-exists-p file)))
+            (if (eq case 'cancelled) (should-not failures)
+              (should (= (length failures) 1))
+              (should (eq (ende-error-kind (car failures)) 'timeout))
+              (let ((text (ende-error-message (car failures))))
+                (should (string-search "Timed out after 0.05 seconds" text))
+                (should-not (string-search "private-prompt" text)))))
+        (ende-transport-session-cleanup life)))))
+
 (ert-deftest ende-test/request-duration-stops-before-callbacks ()
   (dolist (outcome '(success failure))
     (let ((clock 10) received events)

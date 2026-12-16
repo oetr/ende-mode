@@ -221,7 +221,8 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
      (list :transport 'websocket
            :transport-phase (if (eq phase 'connecting) phase
                               (pcase (ende-responses-ws-request-delivery request)
-                                ('sending 'sending) ('accepted 'generation) (_ 'preparing)))
+                                ('accepted 'generation)
+                                (_ (if (ende-responses-ws-request-payload request) 'sending 'preparing))))
            :delivery (ende-responses-ws-request-delivery request)
            :reused (and (ende-responses-ws-request-reused request) t)
            :connection-age (ende-responses-ws--age connection)
@@ -315,8 +316,8 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
                     :reused (eq (ende-responses-ws-connection-phase connection) 'open)
                     :on-json on-json :on-complete on-complete :on-prepared on-prepared
                     :on-retry on-retry :retry-limit ende-responses-ws-max-retries
-                    :connect-timeout ende-connect-timeout
-                    :idle-timeout ende-response-idle-timeout
+                    :connect-timeout (or ende-connect-timeout (ende-transport-session-idle-timeout lifecycle))
+                    :idle-timeout (ende-transport-session-idle-timeout lifecycle)
                     :byte-limit ende-max-response-bytes
                     :event-limit ende-max-sse-event-bytes))
           (timeout (if (plist-member profile :request-timeout)
@@ -425,35 +426,41 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
   (and (ende-responses-ws--live-p request)
        (= attempt (ende-responses-ws-request-attempt request))))
 
-(defun ende-responses-ws--idle (request)
-  "Start REQUEST's captured response-idle deadline."
+(defun ende-responses-ws--idle (request &optional submitting)
+  "Start REQUEST's idle deadline for response data or, if SUBMITTING, delivery."
   (when-let* ((timer (ende-responses-ws-request-idle-timer request)))
     (cancel-timer timer))
   (setf (ende-responses-ws-request-idle-start request) (float-time)
         (ende-responses-ws-request-idle-timer request)
         (run-at-time (ende-responses-ws-request-idle-timeout request) nil
                      #'ende-responses-ws--attempt-timeout request
-                     (ende-responses-ws-request-attempt request) 'idle)))
+                     (ende-responses-ws-request-attempt request) (if submitting 'submit 'idle))))
 
 (defun ende-responses-ws--attempt-timeout (request attempt kind)
   "Handle KIND's physical deadline only for REQUEST's current ATTEMPT."
   (when (ende-responses-ws--preparation-live-p request attempt)
-    (if (eq kind 'connect)
-        (when (eq (ende-responses-ws-connection-phase
-                   (ende-responses-ws-request-connection request)) 'connecting)
-          (ende-responses-ws--retry request 'connect-timeout))
-      (let* ((socket (ende-responses-ws-connection-socket
-                      (ende-responses-ws-request-connection request)))
-             (last-data (max (ende-responses-ws-request-idle-start request)
-                             (or (ende-websocket-last-data-time socket) 0)))
-             (remaining (- (ende-responses-ws-request-idle-timeout request)
-                           (- (float-time) last-data))))
-        (setf (ende-responses-ws-request-idle-timer request) nil)
-        (if (> remaining 0)
-            (setf (ende-responses-ws-request-idle-timer request)
-                  (run-at-time remaining nil #'ende-responses-ws--attempt-timeout
-                               request attempt 'idle))
-          (ende-responses-ws--fail request 'timeout "Responses response-idle deadline exceeded" 'idle))))))
+    (pcase kind
+      ('connect
+       (when (eq (ende-responses-ws-connection-phase
+                  (ende-responses-ws-request-connection request)) 'connecting)
+         (ende-responses-ws--retry request 'connect-timeout
+                                   (ende-error-create :kind 'timeout :message "Responses connection timed out"))))
+      ('submit
+       (unless (eq (ende-responses-ws-request-delivery request) 'accepted)
+         (ende-responses-ws--fail request 'timeout "Responses request submission timed out" 'idle)))
+      ('idle
+       (let* ((socket (ende-responses-ws-connection-socket
+                       (ende-responses-ws-request-connection request)))
+              (last-data (max (ende-responses-ws-request-idle-start request)
+                              (or (ende-websocket-last-data-time socket) 0)))
+              (remaining (- (ende-responses-ws-request-idle-timeout request)
+                            (- (float-time) last-data))))
+         (setf (ende-responses-ws-request-idle-timer request) nil)
+         (if (> remaining 0)
+             (setf (ende-responses-ws-request-idle-timer request)
+                   (run-at-time remaining nil #'ende-responses-ws--attempt-timeout
+                                request attempt 'idle))
+           (ende-responses-ws--fail request 'timeout "Responses response-idle deadline exceeded" 'idle)))))))
 
 (defun ende-responses-ws--attempt-live-p (request attempt socket)
   "Return whether ATTEMPT still owns REQUEST's accepted SOCKET."
@@ -471,6 +478,9 @@ ON-RETRY resets protocol state and supplies fresh validated handshake headers."
   (when (and (ende-responses-ws--live-p request)
              (eq (ende-responses-ws-request-delivery request) 'unsent)
              (ende-responses-ws-request-payload request))
+    ;; ON-WRITABLE may never arrive, or repeatedly offer too little space.
+    (unless (ende-responses-ws-request-idle-timer request)
+      (ende-responses-ws--idle request t))
     (let* ((attempt (ende-responses-ws-request-attempt request))
            (connection (ende-responses-ws-request-connection request))
            (socket (ende-responses-ws-connection-socket connection)))
@@ -877,9 +887,7 @@ RESTART rebuilds initial input only if no logical request was prepared."
                        :write-message-bytes output-limit
                        :output-bytes output-limit
                        :input-bytes (max 14 (+ 14 message-limit) (or header-limit 0))
-                       :handshake-timeout (if (ende-responses-ws-request-connect-timeout request)
-                                              (max 1 (ceiling (ende-responses-ws-request-connect-timeout request)))
-                                            most-positive-fixnum))))
+                       :handshake-timeout (max 1 (ceiling (ende-responses-ws-request-connect-timeout request))))))
     (setq limits (append limits (list :header-bytes header-limit :line-bytes header-limit)))
     (ende-responses-ws--correlate connection request t)
     (setf (ende-responses-ws-connection-diagnostic-limits connection)
@@ -890,10 +898,10 @@ RESTART rebuilds initial input only if no logical request was prepared."
           (ende-responses-ws-connection-created connection) (float-time))
     (ende-responses-ws--record 'ws-connecting request
                               :timeout-limit (ende-responses-ws-request-connect-timeout request))
-    (when-let* ((timeout (ende-responses-ws-request-connect-timeout request)))
-      (setf (ende-responses-ws-request-connect-timer request)
-            (run-at-time timeout nil #'ende-responses-ws--attempt-timeout request
-                         (ende-responses-ws-request-attempt request) 'connect)))
+    (setf (ende-responses-ws-request-connect-timer request)
+          (run-at-time (ende-responses-ws-request-connect-timeout request) nil
+                       #'ende-responses-ws--attempt-timeout request
+                       (ende-responses-ws-request-attempt request) 'connect))
     (let ((default-directory (ende-curl-local-directory)))
       (setf (ende-responses-ws-connection-socket connection)
             (ende-websocket-connect

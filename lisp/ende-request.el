@@ -215,10 +215,11 @@ Bound the estimate by charging for string bytes and traversed structure."
                        (push item pending)) value)))))
       nil)))
 
-(defun ende-request-preparation-error (library profile callbacks step cause)
+(defun ende-request-preparation-error (library profile callbacks step cause &optional kind)
   "Describe a failure at STEP for LIBRARY without printing the request.
 Use only public identifiers from PROFILE and CALLBACKS.  CAUSE can be a
-worker message or a local condition; never copy worker stderr into chat."
+worker message or a local condition; never copy worker stderr into chat.
+KIND defaults to `startup'."
   (let* ((job (plist-get profile :job-id))
          (id (plist-get callbacks :chat-request-id))
          (model (plist-get profile :model))
@@ -229,7 +230,7 @@ worker message or a local condition; never copy worker stderr into chat."
                      (ende-bounded-single-line
                       (ende-transport-safe-error-text (substring text 0 (string-match "[\r\n]" text))) 400 t)))))
     (ende-error-create
-     :kind 'startup
+     :kind (or kind 'startup)
      :message
      (format "%s failed for %s request (%s over %s%s%s%s): %s"
              step (or (plist-get profile :request-phase) 'work)
@@ -313,25 +314,38 @@ carry the already captured bytes, never a path to reopen."
                              (cons 'ende-debug--session-directory (plist-get preparation :directory))
                              (cons 'ende-debug--sequence (or (plist-get preparation :sequence) 0))))
              (failed (ende-transport-session-callback-error-handler lifecycle))
-             cancel finished)
+             (limit (ende-transport-session-idle-timeout lifecycle))
+             timer expired cancel finished)
         (cl-labels
-            ((finish (result error &optional setup)
+            ((stop ()
+               (unless finished
+                 ;; Cancellation stops the process synchronously and normally
+                 ;; calls finish itself.  Do not depend on that notification.
+                 (when cancel (funcall cancel))
+                 (finish nil "worker cancelled")))
+             (finish (result error &optional setup)
                ;; The worker has stopped before any file protection is released.
                (unless finished
-                 (setq finished t)
+                 (setq finished t cancel nil)
+                 (when timer (cancel-timer timer))
                  (when release-wire (funcall release-wire))
                  (when release-source (funcall release-source))
                  (when release-baseline (funcall release-baseline))
                  (let ((stale (or (and current-p (not (funcall current-p)))
                                   (not (ende-transport-session-input-valid-p lifecycle))))
                        (input-error (plist-get result :input-error)))
-                   (when (or stale error input-error)
+                   (when (or stale expired error input-error)
                      (ende-request-retained-release wire lifecycle)
                      (unless replay (ende-request-retained-release retained lifecycle)))
                    (cond
                     (stale
                      (ende-ignore-errors #'ende-debug-record-completion
                                          (plist-get result :debug-record) 'discarded nil nil nil))
+                    (expired
+                     (funcall (or worker-failed failed)
+                              (ende-request-preparation-error
+                               library profile callbacks "Request preparation worker"
+                               (format "Timed out after %s seconds" limit) 'timeout)))
                     (input-error
                      (funcall failed (ende-error-create :kind 'startup :message input-error)))
                     (error
@@ -363,7 +377,7 @@ carry the already captured bytes, never a path to reopen."
                                          library profile callbacks "Prepared request handoff" failure))))))))))
           (ende-transport-session-add-canceller
            lifecycle (lambda ()
-                       (when cancel (funcall cancel))
+                       (stop)
                        (when finished (ende-request-retained-release wire lifecycle))))
           (condition-case failure
               (progn
@@ -385,6 +399,7 @@ carry the already captured bytes, never a path to reopen."
                   (require library)
                   (setq profile (ende-responses-worker-profile builder profile)
                         builder #'ende-responses-worker-body))
+                (setq timer (run-at-time limit nil (lambda () (setq expired t) (stop))))
                 (ende-worker-run
                  'ende-request #'ende-request--write
                  (list library builder messages profile file full-file debug preparation finalization replay capture-file) bindings

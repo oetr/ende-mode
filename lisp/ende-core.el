@@ -54,8 +54,9 @@ arguments and response content."
 ;;;; Transport and request resource options
 
 (defcustom ende-connect-timeout nil
-  "Maximum seconds to wait while establishing an LLM connection."
-  :type '(choice (const :tag "No connection deadline" nil)
+  "Maximum seconds to wait while establishing an LLM connection.
+When nil, Responses WebSockets use `ende-response-idle-timeout'."
+  :type '(choice (const :tag "No separate connection deadline" nil)
                  (number :tag "Maximum seconds"))
   :group 'ende)
 
@@ -68,9 +69,12 @@ When nil, an active stream has no total wall-clock deadline."
   :group 'ende)
 
 (defcustom ende-response-idle-timeout 300
-  "Maximum seconds without response-body data before a request fails.
+  "Maximum seconds without progress during an LLM request.
 
-The wait starts when the curl process starts and resets on each nonempty
+Each asynchronous request preparation has this much time to finish.
+Responses WebSockets allow this long for submission, then start a fresh
+wait for response data.  A blocked send does not reset the submission wait.
+For HTTP, a fresh wait starts with curl and resets on each nonempty
 response chunk, including SSE heartbeat comments.  Headers alone do not
 reset it.  A server that sends nothing during prompt prefill can therefore
 reach this limit before generating output.  Increase it for slow prefill.

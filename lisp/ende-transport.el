@@ -39,6 +39,7 @@
   "Shared lifecycle state for one asynchronous transport request."
   callbacks callback-error-handler process process-buffer stderr-buffer
   stderr-process headers-file config-file terminal auxiliary-cancellers
+  (idle-timeout ende-response-idle-timeout)
   started-at duration-ms diagnostics diagnostic-details diagnostic-failure response-seen)
 
 (defun ende-transport-session-create (callbacks callback-error-handler &optional profile)
