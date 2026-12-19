@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="344" viewBox="0 0 440 344" stroke="none" role="img" aria-labelledby="title desc">
+<title id="title">WebSocket processing time per batch</title>
+<desc id="desc">Seven timed samples after warm-up, no exclusions. Offline, byte-compiled Emacs 31.1.90. Rows show message count times payload size. Bars show the percentage of each baseline median saved, from zero to one hundred percent. Baseline bacc62b6, new transport SHA-256 prefix dda1c83dc73a, harness 4ffb5937286a. Medians in milliseconds, before and after: 48.014 27.745; 31.875 26.949; 418.501 28.396; 270.728 40.013; 132.375 18.350; 64.598 27.867; 251.589 48.653; 76.381 28.670.</desc>
+<rect width="440" height="344" fill="#f8fafc" rx="10"/>
+<g font-family="DejaVu Sans, sans-serif" font-size="12" fill="#162c42">
+<text x="14" y="25" font-size="18" font-weight="bold">WebSocket time per batch</text>
+<text x="14" y="45" fill="#40576b">Median milliseconds · 7 runs · offline · Emacs 31.1.90</text>
+<path fill="#dfeaf2" d="M0 58H440V83H0ZM0 197H440V222H0Z"/>
+<g font-weight="bold">
+<text x="14" y="75">Receive</text><text x="14" y="214">Send</text>
+<text x="219" y="75" text-anchor="end">Before</text><text x="219" y="214" text-anchor="end">Before</text>
+<text x="276" y="75" text-anchor="end">After</text><text x="276" y="214" text-anchor="end">After</text>
+<text x="292" y="75">Time saved</text><text x="292" y="214">Time saved</text>
+</g>
+<text x="14" y="103">Deltas · 8,192 × 53 B</text>
+<text x="14" y="130">Split text · 2,048 × 9 B</text>
+<text x="14" y="157">Binary · 24 × 1 MiB</text>
+<text x="14" y="184">Unicode · 128 × 12 KiB</text>
+<text x="14" y="242">ASCII · 128 × 16 KiB</text>
+<text x="14" y="269">Unicode · 128 × 12 KiB</text>
+<text x="14" y="296">UTF-8 · 128 × 12 KiB</text>
+<text x="14" y="323">Audio · 4,096 × 640 B</text>
+<g text-anchor="end">
+<g fill="#40576b">
+<text x="219" y="103">48.01</text><text x="219" y="130">31.88</text><text x="219" y="157">418.50</text><text x="219" y="184">270.73</text>
+<text x="219" y="242">132.38</text><text x="219" y="269">64.60</text><text x="219" y="296">251.59</text><text x="219" y="323">76.38</text>
+</g>
+<g font-weight="bold">
+<text x="276" y="103">27.75</text><text x="276" y="130">26.95</text><text x="276" y="157">28.40</text><text x="276" y="184">40.01</text>
+<text x="276" y="242">18.35</text><text x="276" y="269">27.87</text><text x="276" y="296">48.65</text><text x="276" y="323">28.67</text>
+</g>
+<g fill="none" stroke-width="10" stroke-linecap="butt">
+<path stroke="#d5e4e6" d="M292 99h80M292 126h80M292 153h80M292 180h80M292 238h80M292 265h80M292 292h80M292 319h80"/>
+<path stroke="#08766d" d="M292 99h33.77M292 126h12.36M292 153h74.57M292 180h68.18M292 238h68.91M292 265h45.49M292 292h64.53M292 319h49.97"/>
+</g>
+<g fill="#045e55">
+<text x="428" y="103">42.2%</text><text x="428" y="130">15.5%</text><text x="428" y="157">93.2%</text><text x="428" y="184">85.2%</text>
+<text x="428" y="242">86.1%</text><text x="428" y="269">56.9%</text><text x="428" y="296">80.7%</text><text x="428" y="323">62.5%</text>
+</g>
+</g>
+</g>
+</svg>
