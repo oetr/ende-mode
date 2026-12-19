@@ -3129,7 +3129,7 @@ defaults to the inline character limit for each stream."
                      :buffer nil :stderr stderr-process
                      :connection-type 'pipe :coding 'utf-8-unix :noquery t
                      :filter (lambda (_proc chunk) (when stdout (ende-stream-capture-append stdout chunk)))
-                     :sentinel #'on-sentinel)))
+                     :sentinel (ende-worker-main-callback #'on-sentinel))))
             (ignore-errors (process-send-eof process))
             (setq timer (run-at-time timeout nil #'on-timeout))
             (when (functionp register-cancellation)

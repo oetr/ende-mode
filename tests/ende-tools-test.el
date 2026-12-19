@@ -1229,6 +1229,41 @@
             (should (eq (plist-get result :stdout_truncated) t))))
       (delete-directory root t))))
 
+(ert-deftest ende-test/run-host-command-nested-sentinel-resumes-on-main ()
+  :tags '(integration)
+  (let ((start (symbol-function 'make-process))
+        (send (symbol-function 'process-send-string))
+        process sentinel writer cancel calls timer fired)
+    (unwind-protect
+        ;; Route the real exit notification through a pipe write instead of
+        ;; racing another subprocess to trigger the sentinel on the writer.
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (setq sentinel (plist-get args :sentinel)
+                           process (apply start (plist-put args :sentinel #'ende-worker-send)))))
+                  ((symbol-function 'process-send-string)
+                   (lambda (proc text)
+                     (if (not (eq proc process)) (funcall send proc text)
+                       (setq writer (current-thread))
+                       (funcall sentinel proc text)))))
+          (ende-tools--run-host-command-process
+           '("sh" "-c" "printf out; printf err >&2; exit 7") default-directory 10
+           (lambda (value error)
+             (push (list (current-thread) error (plist-get value :exit_code)
+                         (plist-get value :stdout) (plist-get value :stderr)) calls)
+             (setq timer (run-at-time 0 nil (lambda () (setq fired (current-thread))))))
+           (lambda (fn) (setq cancel fn)))
+          (let ((late-cancel cancel))
+            (ende-test--wait-for (lambda () calls) :timeout 3 :description "host completion")
+            (should (and writer (not (eq writer main-thread))))
+            (should-not cancel)
+            (funcall late-cancel)
+            (should (equal calls (list (list main-thread nil 7 "out" "err"))))
+            (ende-test--wait-for (lambda () fired) :timeout 3 :description "host continuation")
+            (should (eq fired main-thread))))
+      (when cancel (funcall cancel))
+      (when timer (cancel-timer timer)))))
+
 (ert-deftest ende-test/only-leaf-agents-get-inline-only-tool-schemas ()
   (dolist (api '(openai-responses anthropic-messages))
     ;; Build in both directions: one job must not mutate the registry for the next.
