@@ -14,39 +14,45 @@
 (define-error 'ende-websocket-too-large "WebSocket limit exceeded" 'ende-websocket-error)
 (define-error 'ende-websocket-backpressure "WebSocket output queue full" 'ende-websocket-error)
 
-(cl-defstruct (ende-websocket--utf8 (:constructor ende-websocket--utf8-create))
-  (remaining 0) (minimum #x80) (maximum #xbf))
+(define-ccl-program ende-websocket--utf8-program
+  '(1 ((loop
+        (read r3)
+        (if (r0 > 0)
+            ((if (r3 < r1) (break))
+             (if (r3 > r2) (break))
+             (r0 -= 1) (r1 = #x80) (r2 = #xbf)
+             (repeat)))
+        (if (r3 < #x80) (repeat))
+        (if (r3 < #xc2) (break))
+        (if (r3 < #xe0) ((r0 = 1) (repeat)))
+        ;; Restrict the first continuation to exclude overlong sequences,
+        ;; surrogates, and code points above U+10FFFF (RFC 3629 section 4).
+        (if (r3 < #xf0)
+            ((r0 = 2)
+             (if (r3 == #xe0) (r1 = #xa0))
+             (if (r3 == #xed) (r2 = #x9f))
+             (repeat)))
+        (if (r3 > #xf4) (break))
+        (r0 = 3)
+        (if (r3 == #xf0) (r1 = #x90))
+        (if (r3 == #xf4) (r2 = #x8f))
+        (repeat))
+       (r4 = 1)))
+  "Validate UTF-8 without decoding.  R0 counts pending continuation bytes.
+R1 and R2 bound the next one.  Only a bad byte breaks the loop and sets R4;
+end of input suspends at `read' with the current bounds intact.")
+
+(defun ende-websocket--utf8-create ()
+  "Return fresh CCL registers and instruction counter for one message."
+  (vector 0 #x80 #xbf 0 0 0 0 0 nil))
 
 (defun ende-websocket--utf8-feed (state bytes &optional final)
-  (let ((i 0) (end (length bytes)) (case-fold-search nil))
-    (while (< i end)
-      (let ((byte (aref bytes i)))
-        (cond
-         ((> (ende-websocket--utf8-remaining state) 0)
-          (unless (<= (ende-websocket--utf8-minimum state) byte
-                      (ende-websocket--utf8-maximum state))
-            (signal 'ende-websocket-invalid-utf8 nil))
-          (cl-decf (ende-websocket--utf8-remaining state))
-          (setf (ende-websocket--utf8-minimum state) #x80
-                (ende-websocket--utf8-maximum state) #xbf)
-          (cl-incf i))
-         ((< byte #x80)
-          (setq i (or (string-match-p "[^[:ascii:]]" bytes i) end)))
-         (t
-          (let ((rule (cond ((<= #xc2 byte #xdf) '(1 #x80 #xbf))
-                            ((= byte #xe0) '(2 #xa0 #xbf))
-                            ((<= #xe1 byte #xec) '(2 #x80 #xbf))
-                            ((= byte #xed) '(2 #x80 #x9f))
-                            ((<= #xee byte #xef) '(2 #x80 #xbf))
-                            ((= byte #xf0) '(3 #x90 #xbf))
-                            ((<= #xf1 byte #xf3) '(3 #x80 #xbf))
-                            ((= byte #xf4) '(3 #x80 #x8f)))))
-            (unless rule (signal 'ende-websocket-invalid-utf8 nil))
-            (setf (ende-websocket--utf8-remaining state) (nth 0 rule)
-                  (ende-websocket--utf8-minimum state) (nth 1 rule)
-                  (ende-websocket--utf8-maximum state) (nth 2 rule)))
-          (cl-incf i))))))
-  (when (and final (/= 0 (ende-websocket--utf8-remaining state)))
+  "Validate BYTES in STATE, requiring a complete scalar when FINAL."
+  (let ((case-fold-search nil))
+    (when (and (> (length bytes) 0)
+               (or (> (aref state 0) 0) (string-match-p "[^[:ascii:]]" bytes)))
+      (ccl-execute-on-string 'ende-websocket--utf8-program state bytes t t)))
+  (when (or (/= (aref state 4) 0) (and final (/= (aref state 0) 0)))
     (signal 'ende-websocket-invalid-utf8 nil))
   bytes)
 
@@ -56,16 +62,16 @@
   value)
 
 (defun ende-websocket--text-size (text)
+  "Validate scalar TEXT and return its UTF-8 byte length without encoding."
   (unless (stringp text) (signal 'wrong-type-argument (list 'stringp text)))
-  (let ((size 0))
-    (dotimes (i (length text))
-      (let ((char (aref text i)))
-        (unless (and (<= char #x10ffff) (not (<= #xd800 char #xdfff))
-                     (or (multibyte-string-p text) (< char 128)))
-          (signal 'ende-websocket-invalid-utf8 nil))
-        (cl-incf size (cond ((< char #x80) 1) ((< char #x800) 2)
-                           ((< char #x10000) 3) (t 4)))))
-    size))
+  ;; Emacs uses UTF-8 widths for Unicode scalars, but can also hold raw
+  ;; bytes, surrogates and characters above U+10FFFF.  Reject those first.
+  (let ((case-fold-search nil))
+    (when (if (multibyte-string-p text)
+              (string-match-p "[^\0-\uD7FF\uE000-\U0010FFFF]" text)
+            (string-match-p "[^[:ascii:]]" text))
+      (signal 'ende-websocket-invalid-utf8 nil)))
+  (string-bytes text))
 
 (defun ende-websocket--text (text)
   (ende-websocket--text-size text)
@@ -110,7 +116,7 @@
     (setq value (ash value -8))))
 
 (cl-defstruct (ende-websocket--frame (:constructor ende-websocket--frame-create))
-  opcode final length remaining mask (offset 0) chunks)
+  opcode final length remaining mask chunks)
 
 (defun ende-websocket--frame-header (bytes role maximum)
   (when (>= (length bytes) 2)
@@ -304,8 +310,11 @@
     nil)))
 
 (defun ende-websocket--values (http name)
-  (mapcar #'cdr (cl-remove-if-not (lambda (field) (equal (car field) name))
-                                 (reverse (ende-websocket--http-fields http)))))
+  "Return HTTP field values for NAME in wire order."
+  ;; The parser pushes fields newest first.  Reverse only the matches.
+  (let (values)
+    (dolist (field (ende-websocket--http-fields http) values)
+      (when (equal name (car field)) (push (cdr field) values)))))
 
 (defun ende-websocket--single (http name &optional optional)
   (let ((values (ende-websocket--values http name)))
@@ -442,11 +451,13 @@ The message whose callback is currently running is not included."
     (setf (ende-websocket--connection-timers connection)
           (delq entry (ende-websocket--connection-timers connection)))))
 
-(defun ende-websocket--deadline (connection kind seconds function)
+(defun ende-websocket--deadline (connection kind time function)
+  "Run FUNCTION for CONNECTION at TIME, replacing any timer of KIND.
+TIME is a delay in seconds or an absolute timestamp as for `run-at-time'."
   (ende-websocket--cancel-deadline connection kind)
   (let* ((generation (ende-websocket--connection-generation connection))
          (timer
-          (run-at-time seconds nil
+          (run-at-time time nil
                        (lambda ()
                          (when (and (= generation (ende-websocket--connection-generation connection))
                                     (not (eq (ende-websocket-state connection) 'closed)))
@@ -671,6 +682,7 @@ Completion is asynchronous and bounded by the closing timeout."
        (cl-incf (ende-websocket--connection-control-count connection))))))
 
 (defun ende-websocket--begin-frame (connection frame)
+  "Check FRAME and reserve its payload.  Return non-nil for a new message."
   (let ((opcode (ende-websocket--frame-opcode frame))
         (message (ende-websocket--connection-message connection)))
     (when (< opcode 8)
@@ -680,10 +692,7 @@ Completion is asynchronous and bounded by the closing timeout."
         (setq message (ende-websocket--message-create
                        :type (if (= opcode 1) 'text 'binary)
                        :utf8 (and (= opcode 1) (ende-websocket--utf8-create))))
-        (setf (ende-websocket--connection-message connection) message)
-        (when (eq (ende-websocket-state connection) 'open)
-          (ende-websocket--deadline connection 'message (ende-websocket--limit connection :message-timeout)
-                               (lambda (c) (ende-websocket--fail c 'policy nil 'assembly)))))
+        (setf (ende-websocket--connection-message connection) message))
       (cl-incf (ende-websocket--message-fragments message))
       (cl-incf (ende-websocket--message-bytes message) (ende-websocket--frame-length frame))
       (when (or (> (ende-websocket--message-fragments message) (ende-websocket--limit connection :fragment-count))
@@ -693,27 +702,47 @@ Completion is asynchronous and bounded by the closing timeout."
         (when (> (ende-websocket--frame-length frame) budget)
           (signal 'ende-websocket-too-large nil))
         (cl-decf (ende-websocket--connection-receive-budget connection)
-                 (ende-websocket--frame-length frame))))))
+                 (ende-websocket--frame-length frame)))
+      (not (zerop opcode)))))
+
+(defconst ende-websocket--chunk-size 16384)
+
+(defun ende-websocket--seal-chunk (message)
+  "Move MESSAGE's pending small reads into its reverse list of chunks."
+  (when-let* ((chunk (ende-websocket--message-chunk message)))
+    (let ((used (ende-websocket--message-used message)))
+      (push (if (= used (length chunk)) chunk (substring chunk 0 used))
+            (ende-websocket--message-chunks message)))
+    (setf (ende-websocket--message-chunk message) nil
+          (ende-websocket--message-used message) 0)))
 
 (defun ende-websocket--collect (message bytes)
-  (let ((offset 0) (length (length bytes)))
-    (while (< offset length)
-      (unless (ende-websocket--message-chunk message)
-        ;; Cumulative frame lengths amortize tiny fragments without a large minimum.
-        (setf (ende-websocket--message-chunk message)
-              (make-string (min 16384 (ende-websocket--message-bytes message)) 0)))
-      (let* ((chunk (ende-websocket--message-chunk message))
-             (used (ende-websocket--message-used message))
-             (count (min (- (length chunk) used) (- length offset))))
-        (store-substring chunk used
-                         (if (and (= offset 0) (= count length)) bytes
-                           (substring bytes offset (+ offset count))))
-        (cl-incf offset count)
-        (cl-incf (ende-websocket--message-used message) count)
-        (when (= (ende-websocket--message-used message) (length chunk))
-          (push chunk (ende-websocket--message-chunks message))
-          (setf (ende-websocket--message-chunk message) nil
-                (ende-websocket--message-used message) 0))))))
+  "Take ownership of BYTES, coalescing small reads to bound list growth."
+  (let ((length (length bytes)) (offset 0))
+    (if (or (= length (ende-websocket--message-bytes message))
+            (>= length ende-websocket--chunk-size))
+        (progn
+          (ende-websocket--seal-chunk message)
+          (push bytes (ende-websocket--message-chunks message)))
+      (while (< offset length)
+        (unless (ende-websocket--message-chunk message)
+          ;; Grow with cumulative frame lengths, not a large minimum per peer.
+          (setf (ende-websocket--message-chunk message)
+                (make-string (min ende-websocket--chunk-size
+                                  (ende-websocket--message-bytes message)) 0)))
+        (let* ((chunk (ende-websocket--message-chunk message))
+               (used (ende-websocket--message-used message))
+               (count (min (- (length chunk) used) (- length offset))))
+          (store-substring chunk used (if (= count length) bytes
+                                        (substring bytes offset (+ offset count))))
+          (cl-incf offset count)
+          (cl-incf (ende-websocket--message-used message) count)
+          (when (= (+ used count) (length chunk))
+            (ende-websocket--seal-chunk message)))))))
+
+(defun ende-websocket--join-chunks (chunks)
+  "Consume reverse-ordered CHUNKS without copying a single payload."
+  (if (cdr chunks) (apply #'concat (nreverse chunks)) (or (car chunks) "")))
 
 (defun ende-websocket--compact-input (connection)
   (let* ((cursor (ende-websocket--connection-cursor connection))
@@ -726,8 +755,9 @@ Completion is asynchronous and bounded by the closing timeout."
 (defun ende-websocket--finish-frame (connection frame)
   (setf (ende-websocket--connection-frame connection) nil)
   (if (>= (ende-websocket--frame-opcode frame) 8)
-      (ende-websocket--control connection (ende-websocket--frame-opcode frame)
-                          (apply #'concat (nreverse (ende-websocket--frame-chunks frame))))
+      (ende-websocket--control
+       connection (ende-websocket--frame-opcode frame)
+       (ende-websocket--join-chunks (ende-websocket--frame-chunks frame)))
     (when (ende-websocket--frame-final frame)
       (let* ((message (ende-websocket--connection-message connection))
              (utf8 (ende-websocket--message-utf8 message)))
@@ -735,63 +765,79 @@ Completion is asynchronous and bounded by the closing timeout."
         (setf (ende-websocket--connection-message connection) nil)
         (ende-websocket--cancel-deadline connection 'message)
         (when (eq (ende-websocket-state connection) 'open)
-          (when (> (ende-websocket--message-used message) 0)
-            (push (substring (ende-websocket--message-chunk message) 0 (ende-websocket--message-used message))
-                  (ende-websocket--message-chunks message)))
-          (let ((bytes (apply #'concat (nreverse (ende-websocket--message-chunks message)))))
-            (ende-websocket--emit connection :on-message (ende-websocket--message-type message)
-                             (if utf8 (decode-coding-string bytes 'utf-8-unix) bytes))))))))
+          (ende-websocket--seal-chunk message)
+          (let ((bytes (ende-websocket--join-chunks (ende-websocket--message-chunks message))))
+            (ende-websocket--emit
+             connection :on-message (ende-websocket--message-type message)
+             (if utf8 (decode-coding-string bytes 'utf-8-unix) bytes))))))))
+
+(defun ende-websocket--read-payload (connection frame budget)
+  "Consume up to BUDGET payload bytes from the input buffer; return the count."
+  (let* ((cursor (ende-websocket--connection-cursor connection))
+         (remaining (ende-websocket--frame-remaining frame))
+         (count (min remaining (- (point-max) cursor) (max 0 budget))))
+    (when (> count 0)
+      (let ((chunk (buffer-substring-no-properties cursor (+ cursor count))))
+        (when-let* ((key (ende-websocket--frame-mask frame)))
+          (setq chunk (ende-websocket--mask chunk key (- (ende-websocket--frame-length frame)
+                                                         remaining))))
+        (if (>= (ende-websocket--frame-opcode frame) 8)
+            (push chunk (ende-websocket--frame-chunks frame))
+          (let ((message (ende-websocket--connection-message connection)))
+            (when-let* ((utf8 (ende-websocket--message-utf8 message)))
+              (ende-websocket--utf8-feed utf8 chunk))
+            (ende-websocket--collect message chunk)
+            (setf (ende-websocket--connection-last-data-time connection) (float-time)))))
+      (cl-decf (ende-websocket--frame-remaining frame) count)
+      (cl-incf (ende-websocket--connection-cursor connection) count))
+    count))
 
 (defun ende-websocket--parse-frames (connection)
-  (let ((bytes 0) (frames 0) (progress t) deferred)
+  "Drain one bounded turn.  Return non-nil if buffered work can resume."
+  (let ((bytes (ende-websocket--limit connection :drain-bytes))
+        (frames (ende-websocket--limit connection :drain-frames))
+        (maximum (ende-websocket--limit connection :frame-bytes))
+        started blocked)
     (with-current-buffer (ende-websocket--connection-input connection)
-      (while (and progress
-                  (< bytes (ende-websocket--limit connection :drain-bytes))
-                  (< frames (ende-websocket--limit connection :drain-frames))
+      (while (and (not blocked) (> bytes 0) (> frames 0)
+                  (< (ende-websocket--connection-cursor connection) (point-max))
                   (not (ende-websocket--connection-close-received connection)))
-        (setq progress nil)
-        (let ((cursor (ende-websocket--connection-cursor connection)))
-          (unless (ende-websocket--connection-frame connection)
-            (when-let* ((header (ende-websocket--frame-header
-                                (buffer-substring-no-properties cursor (min (point-max) (+ cursor 14)))
-                                (ende-websocket--connection-role connection)
-                                (ende-websocket--limit connection :frame-bytes))))
-              (if (and (= (ende-websocket--frame-opcode (cdr header)) 8)
-                       (ende-websocket--connection-events connection))
-                  (setq deferred t)
-                (ende-websocket--begin-frame connection (cdr header))
-                (cl-incf bytes (car header))
-                (cl-incf cursor (car header))
-                (setf (ende-websocket--connection-cursor connection) cursor
-                      (ende-websocket--connection-frame connection) (cdr header)))))
-          (when-let* ((frame (ende-websocket--connection-frame connection)))
-            (let ((count (min (ende-websocket--frame-remaining frame) (- (point-max) cursor)
-                              (max 0 (- (ende-websocket--limit connection :drain-bytes) bytes)))))
-              (when (> count 0)
-                (let ((chunk (buffer-substring-no-properties cursor (+ cursor count))))
-                  (when-let* ((key (ende-websocket--frame-mask frame)))
-                    (setq chunk (ende-websocket--mask chunk key (ende-websocket--frame-offset frame))))
-                  (if (>= (ende-websocket--frame-opcode frame) 8)
-                      (push chunk (ende-websocket--frame-chunks frame))
-                    (let ((message (ende-websocket--connection-message connection)))
-                      (when (ende-websocket--message-utf8 message)
-                        (ende-websocket--utf8-feed (ende-websocket--message-utf8 message) chunk))
-                      (ende-websocket--collect message chunk)
-                      (setf (ende-websocket--connection-last-data-time connection) (float-time)))))
-                (cl-incf (ende-websocket--frame-offset frame) count)
-                (cl-decf (ende-websocket--frame-remaining frame) count)
-                (cl-incf (ende-websocket--connection-cursor connection) count)
-                (cl-incf bytes count)
-                (setq progress t))
-              (when (= (ende-websocket--frame-remaining frame) 0)
-                (cl-incf frames)
-                (ende-websocket--finish-frame connection frame)
-                (setq progress t))))))
+        (unless (ende-websocket--connection-frame connection)
+          (let* ((cursor (ende-websocket--connection-cursor connection))
+                 (header (ende-websocket--frame-header
+                          (buffer-substring-no-properties cursor (min (point-max) (+ cursor 14)))
+                          (ende-websocket--connection-role connection) maximum))
+                 (frame (cdr header)))
+            (cond
+             ((not header) (setq blocked 'input))
+             ;; Deliver preceding messages before Close can clear the queue.
+             ((and (= (ende-websocket--frame-opcode frame) 8)
+                   (ende-websocket--connection-events connection))
+              (setq blocked 'dispatch))
+             (t
+              ;; Headers are atomic even when the remaining budget is smaller.
+              (cl-decf bytes (car header))
+              (cl-incf cursor (car header))
+              (when (ende-websocket--begin-frame connection frame)
+                (setq started (time-convert nil t)))
+              (setf (ende-websocket--connection-cursor connection) cursor
+                    (ende-websocket--connection-frame connection) frame)))))
+        (when-let* ((frame (ende-websocket--connection-frame connection)))
+          (cl-decf bytes (ende-websocket--read-payload connection frame bytes))
+          (when (zerop (ende-websocket--frame-remaining frame))
+            (cl-decf frames)
+            (ende-websocket--finish-frame connection frame))))
       (ende-websocket--compact-input connection)
-      (and (not (ende-websocket--connection-close-received connection))
-           (< (ende-websocket--connection-cursor connection) (point-max))
-           (or deferred (>= bytes (ende-websocket--limit connection :drain-bytes))
-               (>= frames (ende-websocket--limit connection :drain-frames)))))))
+      ;; No timer can fire during this synchronous parse.  Arm one only if
+      ;; a new message survived the turn, still measured from its first frame.
+      (when (and started (ende-websocket--connection-message connection)
+                 (eq (ende-websocket-state connection) 'open))
+        (ende-websocket--deadline
+         connection 'message (time-add started (ende-websocket--limit connection :message-timeout))
+         (lambda (c) (ende-websocket--fail c 'policy nil 'assembly))))
+      (and (not (eq blocked 'input))
+           (not (ende-websocket--connection-close-received connection))
+           (< (ende-websocket--connection-cursor connection) (point-max))))))
 
 (defun ende-websocket--capacity (connection size)
   (unless (eq (ende-websocket-state connection) 'open) (error "WebSocket is not open"))
