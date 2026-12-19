@@ -141,15 +141,16 @@ end of input suspends at `read' with the current bounds intact.")
                       :opcode opcode :final final :length length :remaining length
                       :mask (and masked (substring bytes (+ 2 extended) size)))))))))
 
-(defun ende-websocket--wire (opcode final payload role)
+(defun ende-websocket--wire (opcode final payload role &optional fresh-key)
+  "Encode one frame, using FRESH-KEY only for a client frame."
   (let* ((length (length payload))
          (extended (cond ((< length 126) 0) ((< length 65536) 2) (t 8)))
          (masked (eq role 'client))
          (header (make-string (+ 2 extended (if masked 4 0)) 0))
-         (key (and masked (ende-websocket--os-random-bytes 4))))
+         (key (and masked (or fresh-key (ende-websocket--os-random-bytes 4)))))
     (aset header 0 (logior opcode (if final 128 0)))
     (aset header 1 (logior (if masked 128 0)
-                          (pcase extended (0 length) (2 126) (_ 127))))
+                           (pcase extended (0 length) (2 126) (_ 127))))
     (when (> extended 0) (ende-websocket--put-uint header 2 extended length))
     (when masked
       (store-substring header (+ 2 extended) key)
@@ -394,7 +395,7 @@ end of input suspends at `read' with the current bounds intact.")
   type utf8 chunks chunk (used 0) (bytes 0) (fragments 0))
 
 (cl-defstruct (ende-websocket--output (:constructor ende-websocket--output-create))
-  opcode bytes file signature size utf8 cleanup (offset 0) started)
+  opcode bytes file signature size utf8 cleanup (offset 0))
 
 (cl-defstruct (ende-websocket--connection (:constructor ende-websocket--connection-create))
   role process listener limits address headers protocols key protocol
@@ -403,7 +404,8 @@ end of input suspends at `read' with the current bounds intact.")
   output output-tail (output-bytes 0) (output-items 0)
   controls control-tail (control-count 0) backpressured
   close-queued draining-close close-sent close-received peer-close failure eof
-  timers work-timer busy dispatching dispatch-events work-pending events terminal)
+  timers work-timer busy dispatching dispatch-events work-pending events terminal
+  writing)
 
 (cl-defstruct (ende-websocket--listener (:constructor ende-websocket--listener-create))
   process limits admit callbacks connections timer (generation 0) stopped)
@@ -512,7 +514,8 @@ TIME is a delay in seconds or an absolute timestamp as for `run-at-time'."
 
 (defun ende-websocket--terminate (connection info)
   (unless (eq (ende-websocket-state connection) 'closed)
-    (setf (ende-websocket--connection-state connection) 'closed)
+    (setf (ende-websocket--connection-state connection) 'closed
+          (ende-websocket--connection-writing connection) nil)
     (cl-incf (ende-websocket--connection-generation connection))
     (ende-websocket--drop-output connection)
     (let ((process (ende-websocket--connection-process connection))
@@ -532,10 +535,6 @@ TIME is a delay in seconds or an absolute timestamp as for `run-at-time'."
             (ende-websocket--connection-http connection) nil
             (ende-websocket--connection-frame connection) nil
             (ende-websocket--connection-message connection) nil
-            (ende-websocket--connection-output connection) nil
-            (ende-websocket--connection-output-tail connection) nil
-            (ende-websocket--connection-output-bytes connection) 0
-            (ende-websocket--connection-output-items connection) 0
             (ende-websocket--connection-controls connection) nil
             (ende-websocket--connection-control-tail connection) nil
             (ende-websocket--connection-control-count connection) 0
@@ -854,9 +853,9 @@ Completion is asynchronous and bounded by the closing timeout."
   (or (ende-websocket--output-size job) (length (ende-websocket--output-bytes job))))
 
 (defun ende-websocket--queue-output (connection job)
+  "Append JOB after the sender has checked `ende-websocket--capacity'."
   (let ((size (ende-websocket--output-length job))
         (cell (list job)))
-    (ende-websocket--capacity connection size)
     (if (ende-websocket--connection-output-tail connection)
         (setcdr (ende-websocket--connection-output-tail connection) cell)
       (setf (ende-websocket--connection-output connection) cell))
@@ -866,27 +865,31 @@ Completion is asynchronous and bounded by the closing timeout."
   (ende-websocket--schedule connection)
   t)
 
-(defun ende-websocket--enqueue (connection opcode bytes &optional owned)
+(defun ende-websocket--enqueue (connection opcode bytes)
+  "Validate caller-owned BYTES for OPCODE and queue a private snapshot."
+  (ende-websocket--octets bytes)
   (ende-websocket--capacity connection (length bytes))
+  (when (= opcode 1)
+    (ende-websocket--utf8-feed (ende-websocket--utf8-create) bytes t))
   (ende-websocket--queue-output
-   connection (ende-websocket--output-create :opcode opcode
-                                            :bytes (if owned bytes (copy-sequence bytes)))))
+   connection (ende-websocket--output-create :opcode opcode :bytes (copy-sequence bytes))))
 
 (defun ende-websocket-send-text (connection text)
   "Queue a snapshot of Unicode scalar TEXT on CONNECTION.
 Return t when accepted, not delivered.  Signal `ende-websocket-backpressure'
 without queue mutation if capacity is exhausted."
   (unless (stringp text) (signal 'wrong-type-argument (list 'stringp text)))
+  ;; Reject on the cheap lower bound before scanning or allocating a copy.
   (ende-websocket--capacity connection (length text))
-  (ende-websocket--capacity connection (ende-websocket--text-size text))
-  (ende-websocket--enqueue connection 1 (encode-coding-string text 'utf-8-unix) t))
+  (let ((size (ende-websocket--text-size text)))
+    (when (> size (length text)) (ende-websocket--capacity connection size)))
+  (ende-websocket--queue-output
+   connection (ende-websocket--output-create
+               :opcode 1 :bytes (encode-coding-string text 'utf-8-unix))))
 
 (defun ende-websocket-send-text-bytes (connection bytes)
   "Queue validated unibyte UTF-8 BYTES without decoding and re-encoding.
 The acceptance and backpressure contract is that of `ende-websocket-send-text'."
-  (ende-websocket--octets bytes)
-  (ende-websocket--capacity connection (length bytes))
-  (ende-websocket--utf8-feed (ende-websocket--utf8-create) bytes t)
   (ende-websocket--enqueue connection 1 bytes))
 
 (defun ende-websocket--file-signature (file)
@@ -900,102 +903,214 @@ The acceptance and backpressure contract is that of `ende-websocket-send-text'."
           (file-attribute-modification-time attributes)
           (file-attribute-status-change-time attributes))))
 
+(defun ende-websocket--enqueue-file (connection opcode file cleanup)
+  "Queue FILE by signature, taking ownership of CLEANUP only on acceptance."
+  (unless (or (null cleanup) (functionp cleanup)) (error "Invalid output cleanup"))
+  (let ((signature (ende-websocket--file-signature file)))
+    (ende-websocket--capacity connection (nth 1 signature))
+    (ende-websocket--queue-output
+     connection (ende-websocket--output-create
+                 :opcode opcode :file (copy-sequence file) :signature signature
+                 :size (nth 1 signature) :utf8 (and (= opcode 1) (ende-websocket--utf8-create))
+                 :cleanup cleanup))))
+
 (defun ende-websocket-send-text-file (connection file &optional cleanup)
   "Queue immutable local FILE as UTF-8 text, reading only bounded chunks.
 Acceptance and backpressure follow `ende-websocket-send-text'.  The caller
 must keep FILE unchanged until CLEANUP, called exactly once after accepted
 output is sent or discarded.  Rejection does not take ownership.  Invalid
-UTF-8 or file changes fail asynchronously through the connection lifecycle."
-  (unless (or (null cleanup) (functionp cleanup)) (error "Invalid output cleanup"))
-  (let ((signature (ende-websocket--file-signature file)))
-    (ende-websocket--queue-output
-     connection (ende-websocket--output-create
-                 :opcode 1 :file (copy-sequence file) :signature signature
-                 :size (nth 1 signature) :utf8 (ende-websocket--utf8-create)
-                 :cleanup cleanup))))
+UTF-8 or file changes fail asynchronously through the connection lifecycle.
+Large files are read, framed and written on a background writer."
+  (ende-websocket--enqueue-file connection 1 file cleanup))
+
+(defun ende-websocket-send-binary-file (connection file &optional cleanup)
+  "Queue local FILE as one binary message without reading it into memory.
+As with `ende-websocket-send-text-file', keep FILE unchanged until CLEANUP.
+Large uploads use a background writer.  No UTF-8 transformation is applied."
+  (ende-websocket--enqueue-file connection 2 file cleanup))
+
+(defun ende-websocket--file-chunk (job offset end)
+  "Read and validate JOB's file from OFFSET to END, checking both boundaries."
+  (let ((file (ende-websocket--output-file job))
+        (signature (ende-websocket--output-signature job)))
+    (unless (equal signature (ende-websocket--file-signature file))
+      (error "WebSocket output file changed"))
+    (let ((chunk (with-temp-buffer
+                   (set-buffer-multibyte nil)
+                   (insert-file-contents-literally file nil offset end)
+                   (buffer-string))))
+      (unless (and (= (length chunk) (- end offset))
+                   (equal signature (ende-websocket--file-signature file)))
+        (error "WebSocket output file changed"))
+      (when-let* ((utf8 (ende-websocket--output-utf8 job)))
+        (ende-websocket--utf8-feed utf8 chunk (= end (ende-websocket--output-size job))))
+      chunk)))
 
 (defun ende-websocket--output-chunk (job end)
+  "Return JOB's next payload through END, reusing whole private snapshots."
   (let ((offset (ende-websocket--output-offset job))
-        (file (ende-websocket--output-file job)))
-    (if (not file) (substring (ende-websocket--output-bytes job) offset end)
-      (let ((signature (ende-websocket--output-signature job)))
-        (unless (equal signature (ende-websocket--file-signature file))
-          (error "WebSocket output file changed"))
-        (let ((chunk (with-temp-buffer
-                       (set-buffer-multibyte nil)
-                       (insert-file-contents-literally file nil offset end)
-                       (buffer-string))))
-          (unless (and (= (length chunk) (- end offset))
-                       (equal signature (ende-websocket--file-signature file)))
-            (error "WebSocket output file changed"))
-          (ende-websocket--utf8-feed (ende-websocket--output-utf8 job) chunk
-                                     (= end (ende-websocket--output-length job)))
-          chunk)))))
+        (bytes (ende-websocket--output-bytes job)))
+    (cond ((not bytes) (ende-websocket--file-chunk job offset end))
+          ((and (zerop offset) (= end (length bytes))) bytes)
+          (t (substring bytes offset end)))))
 
 (defun ende-websocket-send-binary (connection bytes)
   "Queue a snapshot of unibyte BYTES; acceptance does not imply delivery.
 Signal `ende-websocket-backpressure' without queue mutation when full."
-  (ende-websocket--enqueue connection 2 (ende-websocket--octets bytes)))
+  (ende-websocket--enqueue connection 2 bytes))
+
+(defun ende-websocket--next-output (connection)
+  "Prefer control frames, but defer a draining Close until output is empty."
+  (when (and (ende-websocket--connection-draining-close connection)
+             (not (ende-websocket--connection-output connection)))
+    (ende-websocket--queue-close connection (ende-websocket--connection-draining-close connection)))
+  (or (car (ende-websocket--connection-controls connection))
+      (unless (ende-websocket--connection-close-sent connection)
+        (car (ende-websocket--connection-output connection)))))
+
+(defun ende-websocket--dequeue (connection opcode size)
+  "Account for a completed job with OPCODE and total payload SIZE."
+  (if (>= opcode 8)
+      (progn
+        (pop (ende-websocket--connection-controls connection))
+        (cl-decf (ende-websocket--connection-control-count connection))
+        (unless (ende-websocket--connection-controls connection)
+          (setf (ende-websocket--connection-control-tail connection) nil))
+        (when (= opcode 8) (setf (ende-websocket--connection-close-sent connection) t)))
+    (pop (ende-websocket--connection-output connection))
+    (cl-decf (ende-websocket--connection-output-items connection))
+    (cl-decf (ende-websocket--connection-output-bytes connection) size)
+    (unless (ende-websocket--connection-output connection)
+      (setf (ende-websocket--connection-output-tail connection) nil))))
+
+(defun ende-websocket--mask-batch (connection frames bytes frame-size)
+  "Read fresh client masks together for up to FRAMES in this write turn.
+Estimate queued frames from BYTES and FRAME-SIZE.  Cap each read at 256
+bytes regardless of configured limits.  A lone frame uses `ende-websocket--wire'
+directly.  Unused keys never survive the turn."
+  (let* ((data (max (ende-websocket--connection-output-items connection)
+                    (ceiling (min bytes (ende-websocket--connection-output-bytes connection))
+                             frame-size)))
+         (count (min 64 frames (+ data (ende-websocket--connection-control-count connection)))))
+    (when (> count 1)
+      (let ((keys (ende-websocket--os-random-bytes (* count 4))))
+        (cl-loop for i from 0 below (length keys) by 4
+                 collect (substring keys i (+ i 4)))))))
+
+(defun ende-websocket--output-frame (job budget role key)
+  "Encode and advance one frame of JOB.  Controls are never split."
+  (let* ((size (ende-websocket--output-length job))
+         (offset (ende-websocket--output-offset job))
+         (opcode (if (zerop offset) (ende-websocket--output-opcode job) 0))
+         (end (if (>= opcode 8) size (min size (+ offset budget))))
+         (wire (ende-websocket--wire opcode (= end size) (ende-websocket--output-chunk job end)
+                                     role key)))
+    (setf (ende-websocket--output-offset job) end)
+    wire))
+
+(defun ende-websocket--write-frame (connection job budget key)
+  "Write one small frame of JOB, returning the number of wire bytes."
+  (let* ((wire (ende-websocket--output-frame job budget (ende-websocket--connection-role connection) key))
+         (size (ende-websocket--output-length job))
+         (final (= (ende-websocket--output-offset job) size)))
+    ;; A native write may run filters or trigger teardown.  Commit progress
+    ;; first; once dequeued, this stack frame alone owns the cleanup.
+    (when final (ende-websocket--dequeue connection (ende-websocket--output-opcode job) size))
+    (unwind-protect
+        (process-send-string (ende-websocket--connection-process connection) wire)
+      (when final (ende-websocket--release-output job)))
+    (length wire)))
+
+(defconst ende-websocket--upload-threshold (* 64 1024)
+  "Run messages of at least this many bytes on a background writer.")
+
+(defun ende-websocket--upload-complete (connection job failure)
+  "Settle JOB on the editor thread, ignoring completions after disposal."
+  (when (eq job (ende-websocket--connection-writing connection))
+    (setf (ende-websocket--connection-writing connection) nil)
+    ;; A peer Close or protocol failure may already have discarded JOB.
+    (when (eq job (car (ende-websocket--connection-output connection)))
+      (cond
+       ((eq failure 'utf8) (ende-websocket--fail connection 'utf8))
+       (failure
+        (ende-websocket--terminate connection '(:code 1006 :reason "" :clean nil :cause transport)))
+       ((= (ende-websocket--output-offset job) (ende-websocket--output-length job))
+        (ende-websocket--dequeue connection (ende-websocket--output-opcode job)
+                                 (ende-websocket--output-length job))
+        (ende-websocket--release-output job))))
+    (unless (eq (ende-websocket-state connection) 'closed)
+      (ende-websocket--schedule connection))))
+
+(defun ende-websocket--upload (connection job bytes frames frame-size)
+  "Write JOB off the main thread, yielding between bounded drains.
+Only this writer advances JOB's offset and UTF-8 state.  The editor owns
+both queues and all callbacks.  Give it the socket back for controls."
+  (let ((process (ende-websocket--connection-process connection))
+        (role (ende-websocket--connection-role connection))
+        (size (ende-websocket--output-length job))
+        (timer-list nil) (timer-idle-list nil) masks)
+    (while (and (< (ende-websocket--output-offset job) size)
+                (eq job (car (ende-websocket--connection-output connection)))
+                (not (ende-websocket--connection-controls connection)))
+      (when (and (eq role 'client) (not masks))
+        (setq masks (ende-websocket--mask-batch connection frames bytes frame-size)))
+      (let ((wire (ende-websocket--output-frame job (min bytes frame-size) role (pop masks))))
+        ;; Abort or a peer Close can drop the queue during a file read.
+        (when (eq job (car (ende-websocket--connection-output connection)))
+          (process-send-string process wire))
+        (cl-decf bytes (length wire))
+        (cl-decf frames))
+      (when (or (<= bytes 0) (zerop frames))
+        (thread-yield)
+        (setq bytes (ende-websocket--limit connection :drain-bytes)
+              frames (ende-websocket--limit connection :drain-frames)
+              masks nil)))))
+
+(defun ende-websocket--start-upload (connection job bytes frames frame-size)
+  "Lend the socket to one writer, keeping JOB charged against capacity."
+  (setf (ende-websocket--connection-writing connection) job)
+  (ende-worker-start-writer
+   (lambda ()
+     (let ((failure (condition-case nil
+                        (ende-websocket--upload connection job bytes frames frame-size)
+                      (ende-websocket-invalid-utf8 'utf8)
+                      ((error quit) 'transport))))
+       (funcall (ende-worker-main-callback #'ende-websocket--upload-complete)
+                connection job failure)))
+   "ende-websocket-writer"))
 
 (defun ende-websocket--write (connection)
-  (let ((bytes 0) (frames 0))
-    (while (and (not (eq (ende-websocket-state connection) 'closed))
-                (< bytes (ende-websocket--limit connection :drain-bytes))
-                (< frames (ende-websocket--limit connection :drain-frames))
-                (or (ende-websocket--connection-draining-close connection)
-                    (ende-websocket--connection-controls connection)
-                    (and (not (ende-websocket--connection-close-sent connection))
-                         (ende-websocket--connection-output connection))))
-      (when (and (ende-websocket--connection-draining-close connection)
-                 (not (ende-websocket--connection-output connection)))
-        (ende-websocket--queue-close connection (ende-websocket--connection-draining-close connection)))
-      (let* ((control (car (ende-websocket--connection-controls connection)))
-             (job (or control (car (ende-websocket--connection-output connection))))
-             (size (ende-websocket--output-length job))
-             (offset (ende-websocket--output-offset job))
-             (end (if control size
-                    (min size
-                         (+ offset (ende-websocket--limit connection :write-frame-bytes))
-                         (+ offset (max 1 (- (ende-websocket--limit connection :drain-bytes) bytes))))))
-             (final (= end size))
-             (opcode (if (ende-websocket--output-started job) 0 (ende-websocket--output-opcode job)))
-             (wire (ende-websocket--wire opcode final (ende-websocket--output-chunk job end)
-                                    (ende-websocket--connection-role connection))))
-        (setf (ende-websocket--output-started job) t
-              (ende-websocket--output-offset job) end)
-        (if control
-            (progn
-              (pop (ende-websocket--connection-controls connection))
-              (cl-decf (ende-websocket--connection-control-count connection))
-              (unless (ende-websocket--connection-controls connection)
-                (setf (ende-websocket--connection-control-tail connection) nil))
-              (when (= opcode 8) (setf (ende-websocket--connection-close-sent connection) t)))
-          (when final
-            (pop (ende-websocket--connection-output connection))
-            (cl-decf (ende-websocket--connection-output-items connection))
-            (cl-decf (ende-websocket--connection-output-bytes connection) size)
-            (unless (ende-websocket--connection-output connection)
-              (setf (ende-websocket--connection-output-tail connection) nil))))
-        (cl-incf bytes (length wire))
-        (cl-incf frames)
-        (unwind-protect
-            (process-send-string (ende-websocket--connection-process connection) wire)
-          (when final (ende-websocket--release-output job)))))
-    (when (and (ende-websocket--connection-backpressured connection)
-               (< (ende-websocket--connection-output-bytes connection)
-                  (max 1 (/ (ende-websocket--limit connection :output-bytes) 2)))
-               (< (ende-websocket--connection-output-items connection) (max 1 (/ (ende-websocket--limit connection :output-items) 2))))
-      (setf (ende-websocket--connection-backpressured connection) nil)
-      (ende-websocket--emit connection :on-writable))
-    (cond
-     ((ende-websocket--connection-failure connection)
-      (ende-websocket--terminate connection (ende-websocket--connection-failure connection)))
-     ((and (ende-websocket--connection-close-sent connection)
-           (ende-websocket--connection-close-received connection)
-           (eq (ende-websocket--connection-role connection) 'server))
-      (ende-websocket--terminate connection
-                            (append (ende-websocket--connection-peer-close connection)
-                                    '(:clean t :cause close)))))))
+  "Drain one bounded write turn, then handle low water and terminal states."
+  (let ((bytes (ende-websocket--limit connection :drain-bytes))
+        (frames (ende-websocket--limit connection :drain-frames))
+        (frame-size (ende-websocket--limit connection :write-frame-bytes))
+        job masks)
+    (while (and (> bytes 0) (> frames 0)
+                (not (ende-websocket--connection-writing connection))
+                (not (eq (ende-websocket-state connection) 'closed))
+                (setq job (ende-websocket--next-output connection)))
+      (if (>= (ende-websocket--output-length job) ende-websocket--upload-threshold)
+          (ende-websocket--start-upload connection job bytes frames frame-size)
+        (when (and (not masks) (eq (ende-websocket--connection-role connection) 'client))
+          (setq masks (ende-websocket--mask-batch connection frames bytes frame-size)))
+        (cl-decf bytes (ende-websocket--write-frame connection job (min bytes frame-size) (pop masks)))
+        (cl-decf frames))))
+  (when (and (ende-websocket--connection-backpressured connection)
+             (< (ende-websocket--connection-output-bytes connection)
+                (max 1 (/ (ende-websocket--limit connection :output-bytes) 2)))
+             (< (ende-websocket--connection-output-items connection)
+                (max 1 (/ (ende-websocket--limit connection :output-items) 2))))
+    (setf (ende-websocket--connection-backpressured connection) nil)
+    (ende-websocket--emit connection :on-writable))
+  (cond
+   ((ende-websocket--connection-failure connection)
+    (ende-websocket--terminate connection (ende-websocket--connection-failure connection)))
+   ((and (ende-websocket--connection-close-sent connection)
+         (ende-websocket--connection-close-received connection)
+         (eq (ende-websocket--connection-role connection) 'server))
+    (ende-websocket--terminate connection
+                               (append (ende-websocket--connection-peer-close connection)
+                                       '(:clean t :cause close))))))
 
 (defun ende-websocket--nsm-verify (function process &rest arguments)
   (if (process-get process 'ende-websocket--connection)
@@ -1155,7 +1270,8 @@ Signal `ende-websocket-backpressure' without queue mutation when full."
                   (when (memq (ende-websocket-state connection) '(open closing))
                     (unless (ende-websocket--connection-failure connection)
                       (setq more (ende-websocket--parse-frames connection)))
-                    (ende-websocket--write connection)))
+                    (unless (ende-websocket--connection-writing connection)
+                      (ende-websocket--write connection))))
               (ende-websocket-invalid-utf8 (ende-websocket--fail connection 'utf8))
               (ende-websocket-too-large (ende-websocket--fail connection 'size))
               (ende-websocket-version-error (ende-websocket--fail connection 'protocol 426))
@@ -1174,10 +1290,11 @@ Signal `ende-websocket-backpressure' without queue mutation when full."
              (append (ende-websocket--connection-peer-close connection) '(:clean t :cause close))
            '(:code 1006 :reason "" :clean nil :cause transport))))
       (when (or more (ende-websocket--connection-work-pending connection)
-                (ende-websocket--connection-failure connection)
-                (ende-websocket--connection-draining-close connection)
-                (ende-websocket--connection-controls connection)
-                (ende-websocket--connection-output connection)
+                (and (not (ende-websocket--connection-writing connection))
+                     (or (ende-websocket--connection-failure connection)
+                         (ende-websocket--connection-draining-close connection)
+                         (ende-websocket--connection-controls connection)
+                         (ende-websocket--connection-output connection)))
                 (ende-websocket--connection-terminal connection))
         (unless (and (eq (ende-websocket-state connection) 'closed)
                      (not (ende-websocket--connection-terminal connection)))
@@ -1214,7 +1331,8 @@ with :code, :reason, :clean, :cause, exactly once.  ON-WRITABLE receives
 the connection once at low water after backpressure.  Callback errors
 terminate with cause application; close callback errors are contained.
 Synchronous argument errors signal; asynchronous failures notify ON-CLOSE.
-Native writes and DNS/security operations can block despite bounded work."
+Large uploads use a background writer.  Small native writes and DNS/security
+operations can block despite bounded work."
   (when ende-websocket--shutting-down (error "WebSocket shutdown in progress"))
   (let ((address (ende-websocket--url url)) (headers (ende-websocket--headers headers))
         (protocols (ende-websocket--protocols protocols)) (limits (ende-websocket--limits limits))
