@@ -32,6 +32,7 @@
 (require 'cl-lib)
 (require 'org)
 (require 'ende-core)
+(require 'ende-worker)
 (require 'ende-recorder)
 (require 'ende-operation)
 (require 'ende-provider)
@@ -418,8 +419,11 @@ When EXPECTED is non-nil, update only if it is still JOB's cancellation."
 (defvar ende--dispatch-timer nil
   "Coalesced continuation for a yielded scheduler turn.")
 
+(defvar ende--dispatch-fallback nil
+  "One-shot backup in case the pending dispatch timer disappears.")
+
 (defvar ende--dispatch-generation 0
-  "Scheduler generation invalidating turns and continuations on abort.")
+  "Scheduler generation invalidating callbacks on abort or resumption.")
 
 (defvar ende--queue-suspended nil
   "Non-nil when dispatch is temporarily suspended.")
@@ -1274,16 +1278,30 @@ When RESULT is non-nil, retain it for history and job inspection."
         ((error quit)
          (ende-job-fail job caught)))))))
 
+(defun ende--cancel-dispatch ()
+  "Invalidate the current scheduler turn and cancel both wakeups."
+  (cl-incf ende--dispatch-generation)
+  (dolist (timer (list ende--dispatch-timer ende--dispatch-fallback))
+    (when (timerp timer) (cancel-timer timer)))
+  (setq ende--dispatch-timer nil ende--dispatch-fallback nil))
+
 (defun ende--continue-dispatch (generation)
-  "Continue scheduling if GENERATION has not been aborted."
-  (when (= generation ende--dispatch-generation)
-    (setq ende--dispatch-timer nil)
+  "Continue scheduling on the main thread if GENERATION is still current."
+  (when (and (eq (current-thread) main-thread) (= generation ende--dispatch-generation))
     (ende-process-next)))
 
 (defun ende-process-next ()
   "Process a bounded turn of admissible jobs, scheduling any continuation."
-  (unless (or ende--dispatching ende--dispatch-timer ende-queue-paused
-              ende--queue-suspended ende--aborting)
+  ;; A one-shot timer leaves `timer-list' before its callback runs.  The
+  ;; same check handles a lost timer, but only on the editor's timer list.
+  (when (and ende--dispatch-timer (eq (current-thread) main-thread)
+             (not (memq ende--dispatch-timer timer-list)))
+    (ende--cancel-dispatch))
+  (cond
+   ((or ende--dispatching ende-queue-paused ende--queue-suspended ende--aborting) nil)
+   ((not (eq (current-thread) main-thread))
+    (funcall (ende-worker-main-callback #'ende--continue-dispatch) ende--dispatch-generation))
+   ((not ende--dispatch-timer)
     (let ((ende--dispatching t)
           (generation ende--dispatch-generation)
           (deadline (+ (float-time) 0.02))
@@ -1307,7 +1325,9 @@ When RESULT is non-nil, retain it for history and job inspection."
               (setq done t)))))
       (when (eq done 'yield)
         (setq ende--dispatch-timer
-              (run-at-time 0.01 nil #'ende--continue-dispatch generation))))))
+              (run-at-time 0.01 nil #'ende--continue-dispatch generation)
+              ende--dispatch-fallback
+              (run-at-time 0.1 nil #'ende--continue-dispatch generation)))))))
 
 ;;;; Synchronization fences
 
@@ -1514,10 +1534,7 @@ is changed, making a batch update atomic with respect to scheduler dispatch."
 (defun ende-abort-queue ()
   "Abort the active request, cancel pending jobs, and clear overlays."
   (interactive)
-  (cl-incf ende--dispatch-generation)
-  (when (timerp ende--dispatch-timer)
-    (cancel-timer ende--dispatch-timer))
-  (setq ende--dispatch-timer nil)
+  (ende--cancel-dispatch)
   (let ((was-aborting ende--aborting))
     (setq ende--aborting t)
     (unwind-protect
