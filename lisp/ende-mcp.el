@@ -249,8 +249,49 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                                    (finish nil (if error "MCP session expired; reconnect failed; tool was not retried"
                                                  "MCP session expired; reconnected; tool was not retried"))))))))))
 
-(defun ende-mcp--selected-tool (client grant spec)
-  "Construct a transient tool from CLIENT's explicitly selected GRANT and SPEC."
+(defvar ende-mcp--schema-orders nil
+  "Object key orders for up to 16 distinct, byte-bounded discoveries.
+Map (BINDING CWD ALIASES) to alias-to-orders tables, newest first.
+Never retain clients, grants, descriptions or parameter values.")
+
+(defun ende-mcp--remember-orders (client orders)
+  "Publish ORDERS for CLIENT's complete catalog, replacing repeat visits."
+  (when (> (hash-table-count orders) 0)
+    (let ((key (list (nth 3 (car (ende-mcp-client-grants client)))
+                     (ende-mcp-client-cwd client) (mapcar #'car (ende-mcp-client-tools client)))))
+      (setq ende-mcp--schema-orders
+            (seq-take (cons (cons key orders) (assoc-delete-all key ende-mcp--schema-orders)) 16)))))
+
+(defun ende-mcp--schema-parameters (client grant alias schema orders)
+  "Encode SCHEMA for CLIENT's GRANT and ALIAS, staging key order in ORDERS.
+Keep the first wire order rather than sorting an existing prompt prefix.
+Visit objects in that order, including those inside arrays.  A hint is
+usable only for the exact same key set; all values come from SCHEMA."
+  (if (= (hash-table-count schema) 1) ; Only the validated type field.
+      (ende-protocol-json-for-request schema)
+    (let ((prior (cl-loop for ((binding cwd _aliases) . table) in ende-mcp--schema-orders
+                          when (and (equal binding (nth 3 grant)) (equal cwd (ende-mcp-client-cwd client)))
+                          thereis (gethash alias table)))
+          layout)
+      (cl-labels
+          ((encode (value)
+             (cond
+              ((and (hash-table-p value) (> (hash-table-count value) 0))
+               (let ((keys (pop prior)))
+                 (unless (and (= (length keys) (hash-table-count value))
+                              (cl-every (lambda (k) (not (eq (gethash k value :missing) :missing))) keys))
+                   (setq prior nil keys (cl-loop for k being the hash-keys of value collect k)))
+                 (push keys layout)
+                 ;; Alists give json-encode an explicit order.  Empty objects
+                 ;; must remain hash tables: nil encodes as JSON null.
+                 (mapcar (lambda (k) (cons (substring-no-properties k) (encode (gethash k value)))) keys)))
+              ((vectorp value) (vconcat (mapcar #'encode value)))
+              (t (ende-protocol-json-for-request value)))))
+        (prog1 (encode schema)
+          (puthash alias (nreverse layout) orders))))))
+
+(defun ende-mcp--selected-tool (client grant spec orders)
+  "Construct a transient tool from CLIENT's GRANT and SPEC, staging ORDERS."
   (let* ((schema (gethash "inputSchema" spec)) (description (gethash "description" spec ""))
          (remote (gethash "name" spec))
          (alias (ende-chat-config--mcp-alias (cadr grant) remote)))
@@ -259,11 +300,12 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
       (error "Invalid selected MCP tool schema"))
     (cons alias
           (ende-tool--create :name alias :description description :mcp-grant grant
-                             :parameters (ende-protocol-json-for-request schema) :resource-kind 'mcp :async t
+                             :parameters (ende-mcp--schema-parameters client grant alias schema orders)
+                             :resource-kind 'mcp :async t
                              :handler (lambda (args _root callback) (ende-mcp--call client grant remote args callback))))))
 
-(defun ende-mcp--collect-tools (client page tools)
-  "Add selected schemas from PAGE to CLIENT's staging list TOOLS."
+(defun ende-mcp--collect-tools (client page tools orders)
+  "Stage CLIENT's selected schemas from PAGE in TOOLS and their key ORDERS."
   (unless (vectorp page) (error "Invalid MCP tool list"))
   (cl-loop with grants = (ende-mcp-client-grants client)
            with wild = (cl-find "*" grants :key #'caddr :test #'equal)
@@ -273,14 +315,15 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                          (cl-find name grants :key #'caddr :test #'equal))
            when grant do
            (unless (ende-chat-config--mcp-tool-name-p name) (error "Invalid MCP tool name"))
-           (let ((entry (ende-mcp--selected-tool client grant spec)))
+           (let ((entry (ende-mcp--selected-tool client grant spec orders)))
              (when (assq (car entry) tools) (error "Duplicate MCP tool"))
              (push entry tools)))
   tools)
 
 (defun ende-mcp--discover (client callback)
   "Read CLIENT's paginated tool list and publish only selected schemas, atomically."
-  (let ((grants (ende-mcp-client-grants client)) tools cursors (bytes 0))
+  (let ((grants (ende-mcp-client-grants client))
+        (orders (make-hash-table :test #'eq)) tools cursors (bytes 0))
     (cl-labels
         ((page (cursor)
            (ende-mcp--exchange
@@ -291,7 +334,7 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                   (cond
                    ((or (> (cl-incf bytes (ende-mcp-client-received client)) (* 4 ende-mcp-max-message-bytes))
                         (not (condition-case nil
-                                 (progn (setq tools (ende-mcp--collect-tools client (gethash "tools" result) tools)) t)
+                                 (progn (setq tools (ende-mcp--collect-tools client (gethash "tools" result) tools orders)) t)
                                (error nil))))
                     (funcall callback "Invalid or oversized MCP tool list"))
                    (next (if (and (stringp next) (not (string-empty-p next))
@@ -302,6 +345,7 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                     (funcall callback "MCP server did not offer every selected tool"))
                    (t (setf (ende-mcp-client-tools client) (cl-sort tools #'string< :key #'car)
                             (ende-mcp-client-ready client) t)
+                      (ende-mcp--remember-orders client orders)
                       (funcall callback nil)))))))))
       (page nil))))
 

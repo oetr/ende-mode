@@ -167,6 +167,76 @@
                       `((tools (mcp docs "lookup")) ,@(when root `((root ,root)))))))
             (should (file-equal-p expected (ende-mcp-test--job-cwd (plist-get env :access-policy))))))))))
 
+(defun ende-mcp-test--schema-profile (client schema &optional description)
+  "Prepare CLIENT against a server offering SCHEMA and DESCRIPTION."
+  (let* ((grants (ende-mcp-client-grants client))
+         (policy (list :mcp-tools grants))
+         (ende-tools--registry nil)
+         (page (ende-protocol-json-read-string
+                (format "{\"tools\":[{\"name\":\"read\",\"description\":%s,\"inputSchema\":%s}]}"
+                        (json-encode (or description "Read")) schema)))
+         replies)
+    (cl-letf (((symbol-function 'ende-mcp--exchange)
+               (lambda (_client method _params reply &optional _notify)
+                 (funcall reply
+                          (pcase-exhaustive method
+                            ("initialize" (ende-protocol-json-read-string
+                                           "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}"))
+                            ("notifications/initialized" nil)
+                            ("tools/list" page)) nil))))
+      (ende-mcp-prepare (list client) (lambda (failure) (push failure replies))))
+    (should (equal replies '(nil)))
+    (list :codex-session-id "fixture" :model "synthetic-model" :output-tokens 512
+          :tool-definitions (ende-tool-definitions policy nil nil nil (ende-mcp-tools (list client) policy)))))
+
+(ert-deftest ende-test/mcp-schema-wire-order-survives-refresh-and-reconnect ()
+  (let* ((ende-mcp--schema-orders nil)
+         (grants '((mcp__docs__read docs "read" "binding")))
+         (client (ende-mcp--client :grants grants))
+         (original (concat "{\"type\":\"object\",\"properties\":{\"z\":{},\"a\":{\"anyOf\":[{\"type\":\"string\",\"minLength\":1},{}]}},"
+                           "\"required\":[\"z\",\"a\"],\"additionalProperties\":false}"))
+         (reordered (concat "{\"additionalProperties\":false,\"required\":[\"z\",\"a\"],"
+                            "\"properties\":{\"a\":{\"anyOf\":[{\"minLength\":1,\"type\":\"string\"},{}]},\"z\":{}},\"type\":\"object\"}"))
+         (first (ende-mcp-test--schema-profile client original))
+         (messages '(("user" . "hello")))
+         (snapshot (list :source (list :full-body (ende-codex--request-body messages first))
+                         :response-id "previous" :output [])))
+    (dolist (event '(changed expired followup))
+      (pcase event
+        ('changed (ende-mcp--receive client (ende-protocol-json-read-string
+                                            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}")))
+        ('expired (ende-mcp--disconnect client :expired))
+        ('followup (ende-mcp-close client) (setq client (ende-mcp--client :grants (copy-tree grants)))))
+      (should-not (ende-mcp-client-ready client))
+      (let ((next (ende-mcp-test--schema-profile client reordered)))
+        (dolist (builder '(ende-codex--request-body ende-responses--request-body
+                           ende-llm--request-body ende-messages--request-body))
+          (let ((tools (json-encode (alist-get :tools (funcall builder messages first)))))
+            (should (string-search original tools))
+            (should (equal tools (json-encode (alist-get :tools (funcall builder messages next)))))))
+        (let* ((body (ende-codex--request-body (append messages '(("user" . "more"))) next))
+               (frame (ende-responses-ws-finalize body nil snapshot)))
+          (should (equal (alist-get :previous_response_id frame) "previous"))
+          (should (= (length (alist-get :input frame)) 1)))))))
+
+(ert-deftest ende-test/mcp-schema-order-never-replays-values-or-crosses-bindings ()
+  (let ((ende-mcp--schema-orders nil)
+        (first "{\"type\":\"object\",\"properties\":{\"z\":{},\"a\":{}},\"required\":[\"z\",\"a\"],\"additionalProperties\":false}")
+        (changed "{\"required\":[\"a\",\"z\"],\"properties\":{\"a\":{},\"z\":{\"default\":null}},\"additionalProperties\":true,\"type\":\"object\"}"))
+    (cl-flet ((wire (binding cwd schema description)
+                (let* ((client (ende-mcp--client :grants `((mcp__docs__read docs "read" ,binding)) :cwd cwd))
+                       (profile (ende-mcp-test--schema-profile client schema description)))
+                  (json-encode (plist-get profile :tool-definitions)))))
+      (should (string-search first (wire "old" "/a" first "Original")))
+      (let* ((tools (ende-protocol-json-read-string (wire "old" "/a" changed "Revised")))
+             (fn (gethash "function" (aref tools 0))))
+        (should (equal (gethash "description" fn) "Revised"))
+        (should (ende-protocol-json-equal-p (gethash "parameters" fn) (ende-protocol-json-read-string changed))))
+      (should (string-search changed (wire "new" "/a" changed "Revised")))
+      ;; Repeated requests in another project must not crowd out this one.
+      (dotimes (_ 20) (should (string-search changed (wire "old" "/b" changed "Revised"))))
+      (should (string-search "\"type\":\"object\",\"properties\":{\"z\":" (wire "old" "/a" changed "Revised"))))))
+
 (ert-deftest ende-test/mcp-tool-order-is-independent-of-grants-and-pages ()
   (ende-mcp-test--with-catalog '((mcp-server docs (stdio "/docs"))
                                  (mcp-server issues (stdio "/issues")))
