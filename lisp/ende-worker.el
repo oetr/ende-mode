@@ -54,10 +54,10 @@
   "Shutdown generation preventing old requests from replenishing a standby.")
 
 (defvar ende-worker--writer-events nil
-  "On a pipe writer, a shared cell holding callbacks for the editor thread.")
+  "On a writer, a shared cell holding callbacks for the editor thread.")
 
 (defun ende-worker-main-callback (callback)
-  "Return a process callback that never runs CALLBACK on a pipe writer.
+  "Return a process callback that never runs CALLBACK on a writer thread.
 Even for processes owned by the main thread, `process-send-string' can
 dispatch unrelated sentinels while waiting for pipe space.  Scheduling a
 timer there would put it on the writer's temporary timer list."
@@ -74,6 +74,20 @@ timer there would put it on the writer's temporary timer list."
     (run-at-time 0.02 nil #'ende-worker--collect-events writer events))
   (dolist (event (nreverse (prog1 (car events) (setcar events nil))))
     (apply #'run-at-time 0 nil event)))
+
+(defun ende-worker-start-writer (function name)
+  "Run FUNCTION on a thread called NAME and return that thread.
+Forward `ende-worker-main-callback' events even during blocked writes.
+FUNCTION must isolate editor timers around I/O and handle its own errors."
+  (let* ((events (list nil))
+         (writer (make-thread (lambda ()
+                                (let ((ende-worker--writer-events events))
+                                  (funcall function)))
+                              name)))
+    (when (fboundp 'thread-set-buffer-disposition)
+      (thread-set-buffer-disposition writer 'silently))
+    (ende-worker--collect-events writer events)
+    writer))
 
 (defun ende-worker--drain-pipe (process queue)
   "Write QUEUE to PROCESS without running editor timers on the writer."
@@ -98,14 +112,9 @@ Only one writer waits for pipe space.  The process sentinel handles failure."
         (queue (if eof (list text :eof) (list text))))
     (process-put process :ende-write-tail (last queue))
     (if tail (setcdr tail queue)
-      (let* ((events (list nil))
-             (writer (make-thread (lambda ()
-                                    (let ((ende-worker--writer-events events))
-                                      (ende-worker--drain-pipe process queue)))
-                                  "ende-pipe-writer")))
-        (when (fboundp 'thread-set-buffer-disposition)
-          (thread-set-buffer-disposition writer 'silently))
-        (ende-worker--collect-events writer events)))))
+      (ende-worker-start-writer (lambda () (ende-worker--drain-pipe process queue))
+                                "ende-pipe-writer")
+      nil)))
 
 (defun ende-worker--print (value &optional ascii-only)
   "Serialize VALUE as one complete line, independent of caller printer settings.
