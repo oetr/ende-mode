@@ -59,7 +59,8 @@ define INDENT_FILES
   (format "Indented %d files" (length files)))
 endef
 
-.PHONY: check check-docs check-package check-melpa lint syntax compile test test-fast test-verbose test-compiled test-run test-autobahn format clean benchmark-search benchmark-search-quick benchmark-chat benchmark-chat-startup
+.PHONY: check check-docs check-package check-melpa lint syntax compile test test-fast test-verbose test-compiled test-run test-autobahn format clean
+.PHONY: benchmark-search benchmark-search-quick benchmark-chat benchmark-chat-startup benchmark-websocket
 
 # Explicit sequencing also keeps "make -j check" safe.
 check:
@@ -142,6 +143,11 @@ benchmark-chat-startup:
 	@$(MAKE) --no-print-directory compile >/dev/null
 	@$(EMACS_BATCH) -l ende-chat-benchmark \
 		--eval '(ende-chat-benchmark-startup-run (quote ($(CHAT_BENCHMARK_SIZES))) $(BENCHMARK_SAMPLES) (quote ($(CHAT_BENCHMARK_SCENARIOS))))'
+
+benchmark-websocket:
+	@$(MAKE) --no-print-directory compile >/dev/null
+	@$(EMACS) -Q --batch -L lisp -L benchmark -l ende-websocket-benchmark \
+		-f ende-websocket-benchmark-run
 
 # Independent repository Q&A operators.  Optional EVAL_CONFIG is a complete
 # local JSON file (empty = defaults).  Config prints it; plan prints pinned
