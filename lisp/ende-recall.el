@@ -463,7 +463,7 @@ match stays pending until we know whether the arguments match as well."
  'list_history
  (concat "Browse selected compacted events outside the active context. Default: 12 newest first (bottom); top starts oldest. "
          "IDs are conversation positions and can have gaps. Omit anchor and cursor for the first page; never send both. "
-         "page_size counts returned headers; visible_count counts all matches.")
+         "Use max_results to limit events per page. The response includes the total number of matches.")
  `((:type . "object")
    (:properties . ((:order . ((:type . "string") (:enum . ["bottom" "top"])))
                    (:anchor . ((:type . "string") (:minLength . 1)
