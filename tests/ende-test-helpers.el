@@ -447,6 +447,10 @@ non-nil, is signalled from the event callback."
                            (memq (process-status process)
                                  '(exit signal closed failed)))
                   (funcall sentinel process "finished\n"))))
+            ;; Process exit can precede the last queued SSE event.
+            (ende-test--wait-for
+             (lambda () (or (> done-count 0) (> error-count 0)))
+             :description "stream fixture terminal callback")
             (let* ((command (plist-get request-args :command))
                    (response-buffer
                     (and process (process-get process :ende-response-buffer)))
