@@ -54,9 +54,9 @@
 (defvar ende-agent--mcp-clients (make-hash-table :test #'eq)
   "Sessions owned by individual admitted jobs, never by a chat or role name.")
 
-(defun ende-agent--close-mcp-clients (job event)
-  "Close JOB's MCP sessions when EVENT settles it."
-  (when (eq (plist-get event :type) :settled)
+(defun ende-agent--close-mcp-clients (job &optional event)
+  "Close JOB's MCP sessions now or when EVENT settles it."
+  (when (or (null event) (eq (plist-get event :type) :settled))
     (mapc #'ende-mcp-close (gethash job ende-agent--mcp-clients))
     (remhash job ende-agent--mcp-clients)))
 
@@ -733,18 +733,30 @@ scheduler when asynchronous children have settled."
   (when-let* ((function (plist-get callbacks key)))
     (apply function arguments)))
 
+(defun ende-agent--prepare-mcp (job configuration continue &optional best-effort)
+  "Prepare JOB's granted MCP tools under CONFIGURATION before calling CONTINUE.
+With BEST-EFFORT, discover each server independently and omit failed ones."
+  (if-let* ((grants (plist-get configuration :mcp-tools)))
+      (let* ((clients (or (gethash job ende-agent--mcp-clients)
+                          (puthash job (ende-mcp-clients grants (plist-get configuration :root))
+                                   ende-agent--mcp-clients)))
+             (generation (or (ende-job-execution-generation job) 0))
+             (batches (if best-effort (mapcar #'list clients) (list clients))))
+        (cl-labels ((next (failure)
+                      (when (ende-job-execution-current-p job generation)
+                        (ende--call-with-job-error
+                         job (lambda ()
+                               (cond ((and failure (not best-effort)) (error "%s" failure))
+                                     (batches (ende-mcp-prepare (pop batches) #'next))
+                                     (t (funcall continue))))))))
+          (next nil)))
+    (funcall continue)))
+
 (defun ende-agent--with-work-tools (job configuration continue)
-  "Prepare JOB's granted MCP tools under CONFIGURATION before calling CONTINUE."
-  (let ((grants (plist-get configuration :mcp-tools)))
-    (if (not (and grants (eq (ende-job-request-phase job) 'work))) (funcall continue)
-      (let ((clients (or (gethash job ende-agent--mcp-clients)
-                         (puthash job (ende-mcp-clients grants (plist-get configuration :root))
-                                  ende-agent--mcp-clients)))
-            (generation (or (ende-job-execution-generation job) 0)))
-        (ende-mcp-prepare
-         clients (lambda (failure)
-                   (when (ende-job-execution-current-p job generation)
-                     (ende--call-with-job-error job (lambda () (if failure (error "%s" failure) (funcall continue)))))))))))
+  "Prepare JOB's MCP tools under CONFIGURATION only for work, then call CONTINUE."
+  (if (eq (ende-job-request-phase job) 'work)
+      (ende-agent--prepare-mcp job configuration continue)
+    (funcall continue)))
 
 (defun ende-agent--send
     (job messages configuration callbacks rounds base-messages)
@@ -778,7 +790,7 @@ Advertise only the title tool in the title phase."
                (cons :inline-output-only (cons t configuration))
              configuration)
            (ende-job-parent job) (plist-get (ende-job-profile job) :api) fenced
-           (when (eq phase 'work)
+           (when (memq phase '(work compact))
              (ende-mcp-tools (gethash job ende-agent--mcp-clients) configuration)))))
     (if (eq phase 'title)
         (cl-remove-if-not
@@ -797,6 +809,20 @@ Advertise only the title tool in the title phase."
           (plist-put (copy-sequence (ende-job-profile job)) :tool-definitions
                      (ende-agent-tool-definitions job configuration fenced)))
     fenced))
+
+(defun ende-agent-with-compact-schemas (job configuration continue)
+  "Give manual summary JOB the schemas from CONFIGURATION, never tool access.
+Call CONTINUE in the chat buffer after releasing the discovery sessions."
+  (setf (ende-job-access-policy job) '(:active-tools nil)
+        (ende-job-request-phase job) 'compact)
+  (ende-agent--prepare-mcp
+   job configuration
+   (lambda ()
+     (with-current-buffer (ende-target-buffer (ende-job-target job))
+       (ende-agent--set-tool-definitions job configuration)
+       (ende-agent--close-mcp-clients job)
+       (funcall continue)))
+   t))
 
 (defun ende-agent--work-capabilities (job messages fenced)
   "Present JOB's capabilities in MESSAGES, with resume guidance when FENCED.

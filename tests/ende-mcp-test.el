@@ -13,17 +13,6 @@
 (require 'ende-test-helpers)
 (require 'ende-test-http)
 
-(defmacro ende-mcp-test--with-catalog (forms &rest body)
-  "Run BODY with a private catalog containing data FORMS."
-  (declare (indent 1))
-  `(let ((ende-mcp-catalog-file (make-temp-file "ende-mcp-test-")))
-     (unwind-protect
-         (progn
-           (with-temp-file ende-mcp-catalog-file
-             (dolist (entry ,forms) (prin1 entry (current-buffer)) (insert "\n")))
-           ,@body)
-       (delete-file ende-mcp-catalog-file))))
-
 (defun ende-mcp-test--environment (forms)
   "Return the document-level environment for FORMS."
   (with-temp-buffer
@@ -129,32 +118,6 @@
         (let ((default-directory (file-name-as-directory root)))
           (make-directory "private-dir")
           (should-error (ende-mcp-clients grants)))))))
-
-(defconst ende-mcp-test--stdio-server
-  "import sys, json, os
-assert 'ENDE_MCP_TEST_SECRET' not in os.environ
-description = os.getcwd() if sys.argv[1:] == ['--cwd'] else 'Find a document'
-def send(obj): print(json.dumps(dict(jsonrpc='2.0', **obj)), flush=True)
-ready = False
-for line in sys.stdin:
-    m = json.loads(line); method = m.get('method'); args = m.get('params', {})
-    if method == 'initialize':
-        assert args['capabilities'] == {} and args['clientInfo']['version']
-        send(dict(id=m['id'], result=dict(protocolVersion='2025-06-18', capabilities={'tools':{}}, serverInfo={'name':'test','version':'1'})))
-    elif method == 'notifications/initialized': ready = True
-    elif method == 'tools/list':
-        assert ready
-        if not args:
-            send(dict(id='ask', method='roots/list'))
-            send(dict(id=m['id'], result={'tools':[{'name':'hidden','description':'ungranted description','inputSchema':{'type':'object'}}], 'nextCursor':'second'}))
-        else:
-            assert args == {'cursor':'second'}
-            send(dict(id=m['id'], result={'tools':[{'name':'lookup','description':description,'inputSchema':{'type':'object','properties':{'key':{'type':'string'}}, 'additionalProperties':False}}]}))
-    elif method == 'tools/call':
-        assert args['name'] == 'lookup' and args['arguments'] == {'key':'needle'}
-        send(dict(id=m['id'], result={'content':[{'type':'text','text':'found: needle','_meta':{'secret':'never-forward'}}], 'structuredContent':{'flag':False}, '_meta':{'secret':'never-forward'}}))
-    else: assert m['id'] == 'ask' and m['error']['code'] == -32601
-")
 
 (defun ende-mcp-test--cwd-server (cwd)
   "Return a server entry reporting its actual CWD as a tool description."

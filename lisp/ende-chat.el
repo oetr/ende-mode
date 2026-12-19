@@ -5288,17 +5288,15 @@ SOURCE-FENCE uses the default, never the earlier summary as instructions."
 
 (defun ende-chat--summarize (job request configuration instructions)
   "Run manual compaction for JOB using REQUEST, CONFIGURATION and INSTRUCTIONS."
-  (setf (ende-job-profile job)
-        (plist-put (copy-sequence (ende-job-profile job)) :tool-definitions
-                   (ende-agent-tool-definitions job configuration))
-        (ende-job-access-policy job) '(:active-tools nil)
-        (ende-job-request-phase job) 'compact)
-  (ende-compact-summarize
-   job request
-   (lambda (summary metadata)
-     (ende-chat--apply-compact-result job (plist-put metadata :content summary)))
-   (lambda (failure) (ende-job-fail job failure))
-   instructions))
+  (ende-agent-with-compact-schemas
+   job configuration
+   (lambda ()
+     (ende-compact-summarize
+      job request
+      (lambda (summary metadata)
+        (ende-chat--apply-compact-result job (plist-put metadata :content summary)))
+      (lambda (failure) (ende-job-fail job failure))
+      instructions))))
 
 (defun ende-chat--consume-user-guidance (job &optional assistant-result)
   "Consume JOB's pending guidance as a stored synthetic tool exchange.

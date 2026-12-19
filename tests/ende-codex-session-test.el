@@ -184,6 +184,108 @@
 (ert-deftest ende-codex-session-org-manual-compaction-wire-prefix ()
   (ende-codex-session-test--check-org-prefix #'ende-compact "Keep only the door color."))
 
+(defun ende-codex-session-test--tools-bytes (wire)
+  "Return the original tools field in WIRE without parsing and re-encoding it."
+  (let* ((start (string-search "\"tools\":" wire))
+         (end (string-search ",\"tool_choice\":" wire start)))
+    (should (and start end))
+    (substring wire start end)))
+
+(ert-deftest ende-codex-session-org-mcp-compaction-wire-prefix ()
+  (skip-unless (executable-find "python3"))
+  (ende-codex-session-test--with-org
+    (ende-mcp-test--with-catalog
+        `((mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+      (let* ((ende-auto-compact '(:tokens 10000)) (ende-source-name-disclosure nil)
+             (name "mcp__docs__lookup") (args "{\"key\":\"needle\"}")
+             (native (ende-protocol-json-read-string
+                      (json-serialize `(:id "fc1" :call_id "one" :type "function_call"
+                                            :name ,name :arguments ,args :status "completed"))))
+             wires saved)
+        (with-temp-buffer
+          (org-mode)
+          (insert (ende-test--chat-config-block '((tools (mcp docs "*"))))
+                  "* Conversation\n:PROPERTIES:\n:ENDE_CHAT_ID: stable-mcp-test\n:END:\nOlder context.\n"
+                  "** First\nLookup needle.\n** Next\nCarry on.\n** Compact\nKeep the result.\n")
+          (setq wires (append (ende-codex-session-test--org-wires
+                               "** First" #'ende-ask
+                               `(work :tool-calls ((:key (tool-call . 0) :id "one" :name ,name :arguments ,args))
+                                      :protocol-items (openai-responses ,native) :usage (:input_tokens 10001))
+                               '(compact :content "First summary.") '(work :content "Found it."))
+                              (ende-codex-session-test--org-wires "** Next" #'ende-ask '(work :content "Done.")))
+                saved (buffer-string)))
+        (with-temp-buffer
+          (org-mode)
+          (insert saved)
+          (setq wires (append wires (ende-codex-session-test--org-wires
+                                     "** Compact" #'ende-compact '(compact :content "Summary.")))))
+        (let ((tools (ende-codex-session-test--tools-bytes (car wires))))
+          (should (string-search name tools))
+          (should (string-search "mcp__docs__hidden" tools))
+          (dolist (wire (cdr wires)) (should (equal tools (ende-codex-session-test--tools-bytes wire)))))
+        (pcase-let* ((`(,first ,auto ,resumed ,next ,manual) (mapcar #'ende-codex-session-test--decode wires))
+                     (batch (ende-codex-session-test--suffix first auto)))
+          (should (string-search "found: needle" (gethash "output" (aref batch 1))))
+          (should (equal (gethash "prompt_cache_key" first) (gethash "prompt_cache_key" resumed)))
+          (should (ende-codex-session-test--has-text (ende-codex-session-test--suffix resumed next) "user" "Carry on."))
+          (should (ende-codex-session-test--has-text (ende-codex-session-test--suffix next manual)
+                                                    "user" "Keep the result.")))))))
+
+(ert-deftest ende-codex-session-org-mcp-compaction-uses-only-available-schemas ()
+  (skip-unless (executable-find "python3"))
+  (ende-codex-session-test--with-org
+    (ende-mcp-test--with-catalog
+        `((mcp-server broken (stdio ,(executable-find "python3") "-c" "pass"))
+          (mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+      (with-temp-buffer
+        (org-mode)
+        (insert (ende-test--chat-config-block '((tools (mcp broken "search") (mcp docs "lookup"))))
+                "* Conversation\nOlder context.\n** Compact\nKeep the result.\n")
+        (ende-test--chat-goto "** Compact")
+        (let* (calls finish
+               (ende-llm-function
+                (lambda (_messages callbacks &optional _profile)
+                  (push (list (current-buffer) ende-tools--request-phase
+                              (ende-tools-phase-allows-p "mcp__docs__lookup" ende-tools--request-phase)) calls)
+                  (setq finish (plist-get callbacks :on-done))))
+               (job (ende-compact (ende-codex-auth-test--profile 'personal)))
+               (clients (gethash job ende-agent--mcp-clients)))
+          (should (eq (ende-job-request-phase job) 'compact))
+          (should (equal (ende-job-access-policy job) '(:active-tools nil)))
+          (should (= (length clients) 2))
+          (should-not calls)
+          (with-temp-buffer (ende-test--wait-for (lambda () (or calls (ende-job-terminal-p job)))))
+          (should (equal calls (list (list (current-buffer) 'compact nil))))
+          (should (cl-every #'ende-mcp-client-closed clients))
+          (should-not (gethash job ende-agent--mcp-clients))
+          (let ((names (ende-test--tool-definition-names (plist-get (ende-job-profile job) :tool-definitions))))
+            (should (member "about_thinking" names))
+            (should (equal (cl-remove-if-not (lambda (name) (string-prefix-p "mcp__" name)) names)
+                           '("mcp__docs__lookup"))))
+          (funcall finish '(:content "Summary."))
+          (should (eq (ende-job-state job) 'completed)))))))
+
+(ert-deftest ende-codex-session-org-mcp-compaction-cancels-discovery ()
+  (skip-unless (executable-find "python3"))
+  (ende-codex-session-test--with-org
+    (ende-mcp-test--with-catalog
+        `((mcp-server docs (stdio ,(executable-find "python3") "-c" "import time; time.sleep(20)")))
+      (with-temp-buffer
+        (org-mode)
+        (insert (ende-test--chat-config-block '((tools (mcp docs "*"))))
+                "* Conversation\nOlder context.\n** Compact\nKeep it.\n")
+        (ende-test--chat-goto "** Compact")
+        (let* ((ende-llm-function (ende-test--fake-llm '("Summary.") t))
+               (job (ende-compact (ende-codex-auth-test--profile 'personal)))
+               (client (car (gethash job ende-agent--mcp-clients)))
+               (process (ende-mcp-client-process client)) (late (ende-mcp-client-callback client)))
+          (should (process-live-p process))
+          (ende-queue-cancel-ids (list (ende-job-id job)))
+          (funcall late nil "Disconnected")
+          (should (eq (ende-job-state job) 'cancelled))
+          (should-not (or (gethash job ende-agent--mcp-clients) (ende-mcp-client-timer client)
+                          (process-live-p process) ende-test--calls)))))))
+
 (defun ende-codex-session-test--archive-wires (native unrelated)
   "Auto-compact NATIVE, reopen and ask again with UNRELATED text in another root."
   (ende-codex-session-test--with-org
