@@ -818,6 +818,26 @@
           (should-not (plist-get last :next_index))
           (should (= calls 1)))))))
 
+(ert-deftest ende-test/web-fetch-find-merges-partial-overlap-or-resumes ()
+  (let* ((source (concat "match" (make-string 995 ?x) "match"))
+         (page (ende-web--snapshot '(:status 200 :content_type "text/plain") nil source nil)))
+    (cl-labels ((browse (limit start)
+                  (let ((value (ende-web--result page (ende-tools--web-request
+                                                       (list :ref "d" :query "match" :max_bytes limit
+                                                             :start_index start)))))
+                    (should (<= (ende-tools--browse-response-bytes 'web_fetch value) limit))
+                    value)))
+      (let* ((full (browse 2048 0)) (rows (plist-get full :matches)) (row (aref rows 0)))
+        (should (= (length rows) 1))
+        (should (equal (plist-get row :content) source))
+        (should (equal (plist-get row :also) [(:line 1 :char_offset 1000)]))
+        (should-not (plist-get row :clipped))
+        (should-not (plist-get full :next_index)))
+      (let* ((first (browse 960 0)) (next (plist-get first :next_index)))
+        (should (= next 1000))
+        (should-not (plist-get (aref (plist-get first :matches) 0) :also))
+        (should (= (plist-get (aref (plist-get (browse 960 next) :matches) 0) :char_offset) 1000))))))
+
 (ert-deftest ende-test/web-fetch-search-ranks-and-resumes-sections ()
   (skip-unless (libxml-available-p))
   (let* ((source (concat "<h1>Guide</h1><p>Alpha alpha alpha</p>"

@@ -255,6 +255,13 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
 
 (defconst ende-web--snippet-chars 768)
 
+(defun ende-web--snippet-window (span beg end size)
+  "Center up to SIZE characters of SPAN around the match BEG..END."
+  (let* ((left (car span)) (right (cadr span))
+         (n (min size (- right left)))
+         (start (max left (min (- right n) (- beg (/ (- n (- end beg)) 2))))))
+    (cons start (+ start n))))
+
 (defun ende-web--snippet (span beg end fits &optional section)
   "Fit a match-centered excerpt from SPAN containing BEG..END using FITS."
   (pcase-let* ((`(,left ,right . ,rest) span)
@@ -265,12 +272,29 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
                          (list :columns (buffer-substring (1+ (car columns))
                                                          (1+ (min (cdr columns) (+ (car columns) 240))))))))
     (cl-labels ((build (n)
-                  (let ((start (max left (min (- right n) (- beg (/ (- n width) 2))))))
-                    (append position (list :start start :content (buffer-substring (1+ start) (1+ (+ start n))))
+                  (pcase-let ((`(,start . ,stop) (ende-web--snippet-window span beg end n)))
+                    (append position (list :start start :content (buffer-substring (1+ start) (1+ stop)))
                             fields (when (< n (- right left)) '(:clipped t)))))
                 (fit () (ende-tools--fit-window width (min ende-web--snippet-chars (- right left)) #'build fits)))
       (or (fit) (when fields (setq fields nil) (fit))
           (let ((record (append position '(:clipped t)))) (and (funcall fits record) record))))))
+
+(defun ende-web--merge-hit (row beg end span window fits)
+  "Add BEG..END to ROW, extending toward WINDOW only as far as FITS.
+SPAN and WINDOW are nil for a match already inside the excerpt."
+  (let ((start (plist-get row :start))
+        (also (vconcat (plist-get row :also) (list (ende-web--hit-position beg)))))
+    (ende-tools--fit-window
+     end (or (cdr window) end)
+     (lambda (stop)
+       (let ((merged (copy-sequence row)))
+         (setf (plist-get merged :also) also)
+         (when span
+           (setf (plist-get merged :content) (buffer-substring (1+ start) (1+ stop)))
+           (when (and (= start (car span)) (= stop (cadr span)))
+             (cl-remf merged :clipped)))
+         merged))
+     fits)))
 
 (defun ende-web--find (header request blocks sections)
   "Search the complete current view, limiting only the reply, not the input."
@@ -298,20 +322,20 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
                    (when resume (list :next_index resume)))))
       (catch 'full
         (while (find-next)
-          (let* ((end (1- (point))) (beg (- end (length query)))
-                 (last (car rows)) (text (plist-get last :content))
-                 (covered (and text (<= end (+ (plist-get last :start) (length text)))))
-                 (tail (if covered (cdr rows) rows)))
+          (let* ((end (1- (point))) (beg (- end (length query))))
             (setq next beg)
             (when (>= hits max) (throw 'full nil))
-            ;; The next match can be arbitrarily far beyond this one.
-            (let* ((fits (lambda (item) (ende-web--fits limit (page (cons item tail) (buffer-size)))))
-                   (record
-                    (if covered
-                        (let ((merged (plist-put (copy-sequence last) :also
-                                                 (vconcat (plist-get last :also) (list (ende-web--hit-position beg))))))
-                          (and (funcall fits merged) merged))
-                      (ende-web--snippet (ende-web--span unit beg end blocks sections) beg end fits))))
+            (let* ((last (car rows)) (text (plist-get last :content))
+                   (stop (and text (+ (plist-get last :start) (length text))))
+                   (covered (and stop (<= end stop)))
+                   (span (unless covered (ende-web--span unit beg end blocks sections)))
+                   (window (and stop span (ende-web--snippet-window span beg end ende-web--snippet-chars)))
+                   (merge (or covered (and window (< (car window) stop))))
+                   (tail (if merge (cdr rows) rows))
+                   ;; The next match can be arbitrarily far beyond this one.
+                   (fits (lambda (item) (ende-web--fits limit (page (cons item tail) (buffer-size)))))
+                   (record (if merge (ende-web--merge-hit last beg end span window fits)
+                             (ende-web--snippet span beg end fits))))
               (unless record
                 (unless rows (error "Web budget too small for a match position"))
                 (throw 'full nil))
