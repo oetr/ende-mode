@@ -159,23 +159,25 @@ Thinking and content deltas are emitted through CALLBACKS."
   (ende-protocol--make-sse
    :buffer-parts nil :buffer-bytes 0 :data-lines nil :data-bytes 0 :done nil))
 
-(defun ende-protocol--sse-pending-buffer (parser)
-  "Return the unparsed SSE text accumulated in PARSER."
+(defun ende-protocol--sse-take-line (parser)
+  "Consume the accumulated line in PARSER, joining fragments only once."
   (let ((parts (ende-protocol--sse-buffer-parts parser)))
+    (setf (ende-protocol--sse-buffer-parts parser) nil
+          (ende-protocol--sse-buffer-bytes parser) 0)
     (if (cdr parts)
-        (mapconcat #'identity (reverse parts) "")
+        (mapconcat #'identity (nreverse parts) "")
       (or (car parts) ""))))
 
 (defun ende-protocol--sse-event (parser)
   "Turn the accumulated SSE data lines in PARSER into one event."
-  (let ((payload (mapconcat #'identity
-                            (nreverse
-                             (ende-protocol--sse-data-lines parser))
-                            "\n")))
+  (let* ((lines (ende-protocol--sse-data-lines parser))
+         (payload (if (cdr lines) (mapconcat #'identity (nreverse lines) "\n") (car lines))))
     (setf (ende-protocol--sse-data-lines parser) nil)
     (setf (ende-protocol--sse-data-bytes parser) 0)
     (when (> (length payload) 0)
-      (if (string= (string-trim payload) "[DONE]")
+      ;; Match the marker at the start instead of trimming every JSON body.
+      (if (let ((case-fold-search nil))
+            (string-match-p "\\`[ \t\n\r]*\\[DONE\\][ \t\n\r]*\\'" payload))
           (progn
             (setf (ende-protocol--sse-done parser) t)
             '(:type :done))
@@ -203,9 +205,7 @@ Thinking and content deltas are emitted through CALLBACKS."
       (ende-protocol--sse-event parser)))
    ((string-prefix-p ":" line) nil)
    ((string-prefix-p "data:" line)
-    (let ((value (substring line 5)))
-      (when (and (> (length value) 0) (= (aref value 0) ?\s))
-        (setq value (substring value 1)))
+    (let ((value (substring line (if (and (> (length line) 5) (= (aref line 5) ?\s)) 6 5))))
       (let ((bytes (+ (or (ende-protocol--sse-data-bytes parser) 0)
                       (if (ende-protocol--sse-data-lines parser) 1 0)
                       (string-bytes value))))
@@ -223,13 +223,22 @@ Thinking and content deltas are emitted through CALLBACKS."
     (setq line (substring line 0 -1)))
   (ende-protocol--sse-handle-line parser line))
 
-(defun ende-protocol-sse-read (parser chunk start end)
+(defun ende-protocol-find-newline (chunk start end)
+  "Find a newline in CHUNK between START inclusive and END exclusive."
+  ;; `string-search' has no end bound.  Never scan past a partial drain.
+  (if (= end (length chunk))
+      (string-search "\n" chunk start)
+    (cl-position ?\n chunk :start start :end end)))
+
+(defun ende-protocol-sse-read (parser chunk start end &optional max-lines)
   "Read CHUNK from START up to END or the next event into PARSER.
+With a positive MAX-LINES, stop after that many lines even without an event.
 Return (OFFSET . EVENT), where OFFSET is the next unread character and EVENT
 is nil if incomplete.  Errors are signaled to the transport."
   (let ((position start) event)
-    (while (and (< position end) (not event))
-      (let* ((newline (cl-position ?\n chunk :start position :end end))
+    (while (and (< position end) (not event) (or (not max-lines) (> max-lines 0)))
+      (when max-lines (cl-decf max-lines))
+      (let* ((newline (ende-protocol-find-newline chunk position end))
              (part (substring chunk position (or newline end))))
         (unless (string-empty-p part)
           (push part (ende-protocol--sse-buffer-parts parser))
@@ -237,10 +246,7 @@ is nil if incomplete.  Errors are signaled to the transport."
                    (string-bytes part)))
         (setq position (if newline (1+ newline) end))
         (if newline
-            (let ((line (ende-protocol--sse-pending-buffer parser)))
-              (setf (ende-protocol--sse-buffer-parts parser) nil
-                    (ende-protocol--sse-buffer-bytes parser) 0)
-              (setq event (ende-protocol--sse-handle-raw-line parser line)))
+            (setq event (ende-protocol--sse-handle-raw-line parser (ende-protocol--sse-take-line parser)))
           (when (and ende-max-sse-event-bytes
                      (> (- (ende-protocol--sse-buffer-bytes parser)
                            (if (string-suffix-p "\r" part) 1 0))
@@ -261,9 +267,7 @@ Errors are signaled so the transport can turn them into protocol failures."
 (defun ende-protocol-sse-flush (parser)
   "Flush and return any final complete event buffered by PARSER."
   (let ((events nil)
-        (buffer (ende-protocol--sse-pending-buffer parser)))
-    (setf (ende-protocol--sse-buffer-parts parser) nil
-          (ende-protocol--sse-buffer-bytes parser) 0)
+        (buffer (ende-protocol--sse-take-line parser)))
     (when (> (length buffer) 0)
       (let ((event (ende-protocol--sse-handle-raw-line parser buffer)))
         (when event
@@ -290,6 +294,14 @@ Errors are signaled so the transport can turn them into protocol failures."
                      :array-type 'array
                      :null-object nil
                      :false-object :false))
+
+(defun ende-protocol-json-read-buffer ()
+  "Parse one UTF-8 JSON value from point to the end of a unibyte buffer.
+Match `ende-protocol-json-read-string' including its trailing-data rule."
+  (prog1 (json-parse-buffer :object-type 'hash-table :array-type 'array
+                            :null-object nil :false-object :false)
+    (skip-chars-forward " \t\r\n")
+    (unless (eobp) (error "Trailing JSON data"))))
 
 (defun ende-protocol-json-get (key object)
   "Return string KEY from parsed JSON hash table OBJECT."

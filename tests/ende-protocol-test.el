@@ -153,6 +153,26 @@
 
 ;;;; SSE parser
 
+(ert-deftest ende-test/stream-text-transfer-and-reuse ()
+  (let ((text (ende-stream-text-create)) (fragment (copy-sequence "123")))
+    (ende-stream-text-append text fragment)
+    (aset fragment 0 ?4)
+    (should (= (ende-stream-text-take-json text) 123))
+    (ende-stream-text-append text fragment t)
+    (should (eq (car (ende-stream-text-parts text)) fragment))
+    (should (= (ende-stream-text-take-json text) 423))
+    (should (zerop (ende-stream-text-length text)))
+    (should-error (ende-stream-text-take-json text))
+    (dolist (value (list "é😀" (make-string 8192 ?x) (concat (make-string 8192 ?é) "😀")))
+      (dolist (suffix '("{}" " garbage" " \r\n\t"))
+        (ende-stream-text-append text "{\"x\":[false,null,")
+        (ende-stream-text-append text (json-serialize value))
+        (ende-stream-text-append text (concat "]}" suffix))
+        (if (string-blank-p suffix)
+            (should (equal (gethash "x" (ende-stream-text-take-json text)) (vector :false nil value)))
+          (should-error (ende-stream-text-take-json text)))
+        (should (zerop (ende-stream-text-length text)))))))
+
 (ert-deftest ende-test/sse-parser-fragmented-and-done ()
   (let ((parser (ende-protocol-make-sse))
         (events nil))
@@ -194,6 +214,16 @@
       (should-not (ende-protocol-sse-finish parser)))))
 
 
+
+(ert-deftest ende-test/sse-parser-respects-slice-end-and-exact-done ()
+  (let* ((parser (ende-protocol-make-sse))
+         (chunk "data: 23\n\ndata:  \t[DONE] \r\n\r\n")
+         (case-fold-search t))
+    (should (equal (ende-protocol-sse-read parser chunk 0 7) '(7)))
+    (should (equal (ende-protocol-sse-read parser chunk 7 (length chunk)) '(10 :type :json :value 23)))
+    (should (equal (cdr (ende-protocol-sse-read parser chunk 10 (length chunk))) '(:type :done)))
+    (should-not (ende-protocol-sse-finish parser))
+    (should-error (ende-protocol-sse-feed (ende-protocol-make-sse) "data: [done]\n\n"))))
 
 (ert-deftest ende-test/sse-parser-rejects-malformed-and-ignores-late-data ()
   (let ((parser (ende-protocol-make-sse)))

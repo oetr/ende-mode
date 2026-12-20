@@ -37,10 +37,12 @@
   "Append-only text, materialized only at an explicit consumption boundary."
   parts tail (length 0))
 
-(defun ende-stream-text-append (text fragment)
-  "Append a detached FRAGMENT to TEXT without copying its existing prefix."
+(defun ende-stream-text-append (text fragment &optional owned)
+  "Append FRAGMENT to TEXT without copying its existing prefix.
+Copy FRAGMENT unless OWNED is non-nil, in which case the caller gives
+TEXT ownership of the string and must not modify it after this call."
   (when (and (stringp fragment) (> (length fragment) 0))
-    (let ((cell (list (copy-sequence fragment))))
+    (let ((cell (list (if owned fragment (copy-sequence fragment)))))
       (if (ende-stream-text-tail text)
           (setcdr (ende-stream-text-tail text) cell)
         (setf (ende-stream-text-parts text) cell))
@@ -69,6 +71,25 @@
   "Return a detached snapshot of TEXT."
   (mapconcat #'identity (ende-stream-text-parts text) ""))
 
+(defun ende-stream-text-take-json (text)
+  "Consume one JSON value from TEXT, leaving it ready for the next message."
+  (let ((parts (ende-stream-text-parts text)) (size (ende-stream-text-length text)))
+    (setf (ende-stream-text-parts text) nil
+          (ende-stream-text-tail text) nil
+          (ende-stream-text-length text) 0)
+    (cond
+     ((not (cdr parts)) (ende-protocol-json-read-string (or (car parts) "")))
+     ;; A buffer costs more than a short join.  Some Emacs builds also
+     ;; require raw UTF-8 rather than decoded non-ASCII in `json-parse-buffer'.
+     ((or (< size 8192) (cl-some (lambda (s) (/= (string-bytes s) (length s))) parts))
+      (ende-protocol-json-read-string (mapconcat #'identity parts "")))
+     (t
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (mapc #'insert parts)
+        (goto-char (point-min))
+        (ende-protocol-json-read-buffer))))))
+
 (defun ende-stream-text-prefix (text limit)
   "Return at most LIMIT characters of TEXT without joining its remainder."
   (ende-stream-text-substring text 0 (min limit (ende-stream-text-length text))))
@@ -94,7 +115,7 @@
   estimated-chars output-counts (output-offset 0)
   generation-start finish-reason reasoning-summaries
   input-head input-tail (input-offset 0) input-closed drain-timer draining
-  event-callback error-callback filter-error-callback pending-terminal)
+  frame-reader event-callback error-callback filter-error-callback pending-terminal)
 
 (defun ende-stream-create (lifecycle parser)
   "Create a stream driver composed with LIFECYCLE and using PARSER."
@@ -333,6 +354,23 @@ TOKEN-KEY is the provider-specific output-token field."
 (defconst ende-stream--drain-events 32
   "Maximum SSE events dispatched per stream continuation.")
 
+(defconst ende-stream--framed-chars 131072
+  "Maximum characters per turn for a lightweight framed protocol.")
+
+(defconst ende-stream--framed-reads 256
+  "Maximum framed reads per turn, including incomplete messages.")
+
+(defun ende-stream-create-framed (lifecycle reader receive fail)
+  "Create a bounded input queue owned by LIFECYCLE, without LLM previews.
+READER takes (CHUNK START END) and returns (NEXT . FRAME), with nil for
+an incomplete frame.  RECEIVE takes one frame.  FAIL must terminate the
+lifecycle on a read or delivery error.  The caller bounds incoming bytes."
+  (let ((stream (ende-stream--make-session
+                 :lifecycle lifecycle :frame-reader reader :event-callback receive
+                 :filter-error-callback (lambda (_error _over-limit) (funcall fail)))))
+    (ende-transport-session-add-canceller lifecycle (lambda () (ende-stream--release-input stream)))
+    stream))
+
 (defun ende-stream--release-input (stream)
   "Release STREAM's queued input and invalidate its owned continuation."
   (when-let* ((timer (ende-stream-session-drain-timer stream)))
@@ -342,6 +380,7 @@ TOKEN-KEY is the provider-specific output-token field."
         (ende-stream-session-input-tail stream) nil
         (ende-stream-session-input-offset stream) 0
         (ende-stream-session-input-closed stream) t
+        (ende-stream-session-frame-reader stream) nil
         (ende-stream-session-event-callback stream) nil
         (ende-stream-session-error-callback stream) nil
         (ende-stream-session-filter-error-callback stream) nil
@@ -374,9 +413,11 @@ TOKEN-KEY is the provider-specific output-token field."
   (unless (ende-stream-terminal-p stream)
     (setf (ende-stream-session-draining stream) t)
     (unwind-protect
-        (let ((chars ende-stream--drain-chars)
-              (events ende-stream--drain-events))
-          (while (and (> chars 0) (> events 0)
+        ;; Lightweight framed protocols don't update a transcript per event.
+        (let* ((reader (ende-stream-session-frame-reader stream))
+               (chars (if reader ende-stream--framed-chars ende-stream--drain-chars))
+               (budget (if reader ende-stream--framed-reads ende-stream--drain-events)))
+          (while (and (> chars 0) (> budget 0)
                       (ende-stream-session-input-head stream)
                       (not (ende-stream-terminal-p stream)))
             (let* ((entry (car (ende-stream-session-input-head stream)))
@@ -384,20 +425,22 @@ TOKEN-KEY is the provider-specific output-token field."
                    (offset (ende-stream-session-input-offset stream))
                    (end (min (length chunk) (+ offset chars))))
               (condition-case filter-error
-                  (let* ((read (ende-protocol-sse-read
-                                (ende-stream-session-parser stream)
-                                chunk offset end))
+                  (let* ((read (if reader (funcall reader chunk offset end)
+                                 (ende-protocol-sse-read (ende-stream-session-parser stream) chunk offset end)))
                          (next (car read)))
                     (cl-decf chars (- next offset))
+                    (when (or reader (cdr read)) (cl-decf budget))
                     (setf (ende-stream-session-input-offset stream) next)
                     (when (cdr read)
-                      (cl-decf events)
-                      (ende-stream-dispatch-events
-                       stream (list (cdr read))
-                       (ende-stream-session-event-callback stream))))
+                      (if reader
+                          (funcall (ende-stream-session-event-callback stream) (cdr read))
+                        (ende-stream-dispatch-events
+                         stream (list (cdr read))
+                         (ende-stream-session-event-callback stream)))))
                 ((error quit)
-                 (funcall (ende-stream-session-filter-error-callback stream)
-                          filter-error (cdr entry))))
+                 (unless (ende-stream-terminal-p stream)
+                   (funcall (ende-stream-session-filter-error-callback stream)
+                            filter-error (cdr entry)))))
               (when (and (not (ende-stream-terminal-p stream))
                          (= (ende-stream-session-input-offset stream)
                             (length chunk)))
@@ -420,6 +463,30 @@ TOKEN-KEY is the provider-specific output-token field."
               (funcall terminal))))
       (setf (ende-stream-session-draining stream) nil)
       (ende-stream--schedule-drain stream))))
+
+(defun ende-stream-queue-input (stream chunk &optional over-limit)
+  "Queue already bounded CHUNK in STREAM for ordered, yielding delivery.
+OVER-LIMIT marks a final prefix for the LLM response limit handler."
+  (unless (or (ende-stream-terminal-p stream) (ende-stream-session-input-closed stream)
+              (and (not over-limit) (string-empty-p chunk)))
+    (let ((cell (list (cons chunk over-limit))))
+      (if (ende-stream-session-input-tail stream)
+          (setcdr (ende-stream-session-input-tail stream) cell)
+        (setf (ende-stream-session-input-head stream) cell))
+      (setf (ende-stream-session-input-tail stream) cell))
+    (when over-limit (setf (ende-stream-session-input-closed stream) t))
+    (ende-stream--schedule-drain stream)))
+
+(defun ende-stream-finish-input (stream terminal)
+  "Stop accepting input on STREAM and run TERMINAL after queued frames.
+Cancellation or settlement while draining discards the continuation."
+  (unless (or (ende-stream-terminal-p stream) (ende-stream-session-pending-terminal stream))
+    (setf (ende-stream-session-input-closed stream) t)
+    (if (or (ende-stream-session-input-head stream) (ende-stream-session-draining stream))
+        (progn
+          (setf (ende-stream-session-pending-terminal stream) terminal)
+          (ende-stream--schedule-drain stream))
+      (funcall terminal))))
 
 (defun ende-stream-filter
     (stream chunk event-callback error-callback filter-error-callback)
@@ -452,15 +519,7 @@ receipt, including queued input; nil deliberately disables that bound."
            (ende-stream-lifecycle stream)
            (apply-partially #'ende-stream--release-input stream)))
         (ende-stream-append-preview stream processable)
-        ;; Queue raw chunk references; only the head uses `input-offset'.
-        (let ((cell (list (cons processable over-limit))))
-          (if (ende-stream-session-input-tail stream)
-              (setcdr (ende-stream-session-input-tail stream) cell)
-            (setf (ende-stream-session-input-head stream) cell))
-          (setf (ende-stream-session-input-tail stream) cell))
-        (when over-limit
-          (setf (ende-stream-session-input-closed stream) t))
-        (ende-stream--schedule-drain stream)))))
+        (ende-stream-queue-input stream processable over-limit)))))
 
 (defun ende-stream-sentinel
     (stream process event process-error-callback response-callback
@@ -470,21 +529,11 @@ PROCESS-ERROR-CALLBACK receives PROCESS, EVENT, and any idle error.  On a
 successful exit RESPONSE-CALLBACK receives parsed response headers.  Header
 parsing failures are sent to HEADER-ERROR-CALLBACK.  When IDLE-ERROR-FIRST is
 non-nil, a recorded idle error takes precedence over the exit status."
-  (when (and (not (ende-stream-terminal-p stream))
-             (not (ende-stream-session-pending-terminal stream))
-             (memq (process-status process) '(exit signal closed)))
-    (setf (ende-stream-session-input-closed stream) t)
-    (let ((terminal
-           (apply-partially #'ende-stream--finish-process
-                            stream process event process-error-callback
-                            response-callback header-error-callback
-                            idle-error-first)))
-      (if (or (ende-stream-session-input-head stream)
-              (ende-stream-session-draining stream))
-          (progn
-            (setf (ende-stream-session-pending-terminal stream) terminal)
-            (ende-stream--schedule-drain stream))
-        (funcall terminal)))))
+  (when (memq (process-status process) '(exit signal closed))
+    (ende-stream-finish-input
+     stream (apply-partially #'ende-stream--finish-process
+                             stream process event process-error-callback
+                             response-callback header-error-callback idle-error-first))))
 
 (defun ende-stream--finish-process
     (stream process event process-error-callback response-callback
