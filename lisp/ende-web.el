@@ -85,7 +85,7 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
     (vconcat (nreverse headings))))
 
 (defun ende-web--snapshot (response route source article)
-  "Make an immutable snapshot from a full RESPONSE and authorized ROUTE."
+  "Keep SOURCE and authorized ROUTE from RESPONSE, adding ARTICLE if it fits."
   (let* ((text (plist-get article :text))
          (blocks (plist-get article :blocks))
          (sections (ende-web--sections blocks (length text)))
@@ -93,16 +93,20 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
                          :final_url (plist-get response :final_url)
                          :status (plist-get response :status)
                          :content_type (plist-get response :content_type)
-                         :download_bytes (plist-get response :download_bytes))))
+                         :download_bytes (plist-get response :download_bytes)))
+         (raw-cost (+ 1024 (string-bytes source) (string-bytes (plist-get metadata :content_type))
+                      (cl-loop for (hop) in route sum (* 2 (string-bytes (plist-get hop :url))))))
+         (cost (+ raw-cost (if text (string-bytes text) 0)
+                  (string-bytes (or (plist-get article :title) ""))
+                  (* 128 (+ (length blocks) (length sections)))
+                  (cl-loop for (label href) across (plist-get article :links)
+                           sum (+ 128 (string-bytes label) (string-bytes href))))))
+    ;; A dense heading or link index can dwarf the original document.
+    (when (> cost ende-web-cache-bytes)
+      (setq article nil sections nil cost raw-cost))
     (ende-web--page
      :ref (format "w%012x" (random (ash 1 48))) :route route
-     :source source :metadata metadata :article article :sections sections
-     :cost (+ 1024 (string-bytes source) (string-bytes (plist-get metadata :content_type))
-              (if text (+ (string-bytes text) (string-bytes (or (plist-get article :title) ""))
-                          (* 128 (+ (length blocks) (length sections)))
-                          (cl-loop for (label href) across (plist-get article :links)
-                                   sum (+ 128 (string-bytes label) (string-bytes href)))) 0)
-              (cl-loop for (hop) in route sum (* 2 (string-bytes (plist-get hop :url))))))))
+     :source source :metadata metadata :article article :sections sections :cost cost)))
 
 (defun ende-web--prepare (response route register callback)
   "Prepare a snapshot, keeping expensive HTML work off the editor thread."
