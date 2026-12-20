@@ -3,6 +3,7 @@
 (require 'ert)
 (require 'ende-test-storage)
 (require 'ende-dedup-benchmark)
+(require 'ende-dedup-batch)
 
 (defun ende-dedup-benchmark-test--seed (text)
   (ende-recorder--transaction
@@ -64,6 +65,21 @@
   (should-error (ende-dedup-benchmark-data nil 10 10) :type 'user-error)
   (should-error (ende-dedup-benchmark-data nil nil nil nil #'length) :type 'user-error)
   (should-error (ende-dedup-benchmark-data nil nil nil nil nil "unknown") :type 'user-error))
+
+(ert-deftest ende-dedup-benchmark-batch-uses-literal-scope-and-explicit-units ()
+  (ende-recorder-test--with-archive
+    (ende-dedup-benchmark-test--seed "λ")
+    (let ((process-environment (copy-sequence process-environment)))
+      (setenv "DEDUP_FROM" "10") (setenv "DEDUP_UNTIL" "20")
+      (setenv "DEDUP_DIRECTORY" "/else/") (setenv "DEDUP_TOKENIZER" "")
+      (let ((data (ende-dedup-batch--data)))
+        (should (equal (plist-get data :unit) "utf8_bytes"))
+        (should (= (plist-get data :original) 2))
+        (should (= (plist-get data :requests) 1)))
+      (setenv "DEDUP_TOKENIZER" "unrecognized")
+      (should-error (ende-dedup-batch--data) :type 'user-error)
+      (setenv "DEDUP_FROM" "10.5")
+      (should-error (ende-dedup-batch--option "DEDUP_FROM" t) :type 'user-error))))
 
 (provide 'ende-dedup-benchmark-test)
 ;;; ende-dedup-benchmark-test.el ends here

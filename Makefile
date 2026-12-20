@@ -60,7 +60,7 @@ define INDENT_FILES
 endef
 
 .PHONY: check check-docs check-package check-melpa lint syntax compile test test-fast test-verbose test-compiled test-run test-autobahn format clean
-.PHONY: benchmark-search benchmark-search-quick benchmark-chat benchmark-chat-startup benchmark-websocket benchmark-mcp
+.PHONY: benchmark-search benchmark-search-quick benchmark-chat benchmark-chat-startup benchmark-websocket benchmark-mcp benchmark-dedup
 
 # Explicit sequencing also keeps "make -j check" safe.
 check:
@@ -138,6 +138,15 @@ benchmark-search-quick: benchmark-search
 benchmark-chat:
 	@$(MAKE) --no-print-directory compile >/dev/null
 	@$(EMACS_BATCH) -l ende-chat-benchmark -f ende-chat-benchmark-run
+
+override export DEDUP_FROM := $(value DEDUP_FROM)
+override export DEDUP_UNTIL := $(value DEDUP_UNTIL)
+override export DEDUP_DIRECTORY := $(value DEDUP_DIRECTORY)
+override export DEDUP_TOKENIZER := $(value DEDUP_TOKENIZER)
+benchmark-dedup:
+	@$(EMACS) -Q --batch -L lisp -L benchmark --eval '(setq load-prefer-newer t byte-compile-error-on-warn t)' \
+		-f batch-byte-compile benchmark/ende-dedup-*.el
+	@$(EMACS) -Q --batch -L lisp -L benchmark -l ende-dedup-batch -f ende-dedup-benchmark-run
 
 benchmark-chat-startup:
 	@$(MAKE) --no-print-directory compile >/dev/null
