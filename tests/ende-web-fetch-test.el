@@ -650,6 +650,53 @@
             (should-not (equal ref (plist-get (invoke (list :url url :refresh t)) :ref)))
             (should-not (plist-get (ende-test--web-tool-call args config) :ok))))))))
 
+(ert-deftest ende-test/web-fetch-find-positions-merge-and-resume-on-one-line ()
+  (let* ((body (concat "雪\n" (make-string 120000 ?x) "[a] [a]" (make-string 40000 ?y) "[a]"))
+         (url "https://example.com/doc")
+         (config (ende-test--web-policy url)) (ende-web-current-cache (ende-web-cache-create))
+         (calls 0))
+    (cl-letf (((symbol-function 'ende-web-fetch)
+               (lambda (target authorize callback _register)
+                 (cl-incf calls)
+                 (funcall authorize (ende-url-normalize target))
+                 (funcall callback (list :requested_url url :final_url url :status 200
+                                         :content_type "application/json" :content body) nil))))
+      (let* ((first (ende-test--web-tool-call (list :url url :query "[a]" :max_results 2 :max_bytes 1440) config))
+             (value (plist-get first :result)) (matches (plist-get value :matches))
+             (next (plist-get value :next_index)))
+        (should (plist-get first :ok))
+        (should (<= (ende-tools--browse-json-bytes first) 1440))
+        (should (= (length matches) 1))
+        (should (string-search "[a] [a]" (plist-get (aref matches 0) :content)))
+        (should (= 120000 (plist-get (aref matches 0) :char_offset)))
+        (should (equal (plist-get (aref matches 0) :also) [(:line 2 :char_offset 120004)]))
+        (should (= next 160009))
+        (let* ((args (list :ref (plist-get value :ref) :action "find" :query "[a]" :start_index next))
+               (last (plist-get (ende-test--web-tool-call args config) :result)))
+          (should (= 160007 (plist-get (aref (plist-get last :matches) 0) :char_offset)))
+          (should-not (plist-get last :next_index))
+          (should (= calls 1)))))))
+
+(ert-deftest ende-test/web-fetch-structural-extraction ()
+  (skip-unless (libxml-available-p))
+  (let* ((source (concat "<h2>Options</h2><table><tr><th>Name</th><th>Default</th></tr>"
+                         "<tr><td>timeout</td><td>30</td></tr></table>"
+                         "<p>First. Set timeout here. Last.</p><pre>  timeout = 90\n  send()</pre>"))
+         (page (ende-web--snapshot '(:status 200 :content_type "text/html") nil source
+                                   (ende-web-html-extract source))))
+    (cl-labels ((find-unit (unit)
+                  (let ((result (ende-web--result
+                                 page (ende-tools--web-request
+                                       (list :ref "test" :query "timeout" :extract unit)))))
+                    (plist-get result :matches))))
+      (let ((rows (find-unit "row")) (all (find-unit "auto")))
+        (should (= 3 (length all))) (should (= 1 (length rows)))
+        (should (equal (aref rows 0) (aref all 0)))
+        (should (equal (plist-get (aref rows 0) :content) "timeout | 30"))
+        (should (equal (plist-get (aref rows 0) :columns) "Name | Default")))
+      (should (equal (plist-get (aref (find-unit "sentence") 1) :content) "Set timeout here."))
+      (should (equal (plist-get (aref (find-unit "code") 0) :content) "  timeout = 90\n  send()")))))
+
 (ert-deftest ende-test/web-fetch-worker-views-sections-and-authorized-links ()
   (skip-unless (libxml-available-p))
   (let* ((body (concat "<head><style>" (make-string 80000 ?x) "</style><title>Docs</title></head>"

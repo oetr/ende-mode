@@ -187,6 +187,113 @@
             (cl-incf pos))))
       (page rows pos))))
 
+(defun ende-web--preceding (items field offset)
+  "Find the last index in sorted ITEMS whose FIELD does not exceed OFFSET."
+  (let ((lo 0) (hi (length items)))
+    (while (< lo hi)
+      (let ((mid (/ (+ lo hi) 2)))
+        (if (<= (nth field (aref items mid)) offset)
+            (setq lo (1+ mid)) (setq hi mid))))
+    (1- lo)))
+
+(defun ende-web--prose-span (beg end separator)
+  "Locate boundaries around zero-based BEG..END delimited by SEPARATOR."
+  (save-excursion
+    (goto-char (1+ beg))
+    (let ((left (if (re-search-backward separator nil t) (1- (match-end 0)) 0)))
+      (goto-char (1+ end))
+      (list left (if (re-search-forward separator nil t)
+                     (1- (or (match-beginning 1) (match-beginning 0))) (buffer-size))))))
+
+(defun ende-web--span (unit beg end blocks sections)
+  "Return the range and optional column headers around a match in the view."
+  (let* ((index (ende-web--preceding blocks 1 beg))
+         (block (and (>= index 0) (aref blocks index)))
+         (inside (and block (<= end (nth 2 block)))))
+    (cond
+     ((equal unit "match") (list beg end))
+     ((and inside (or (equal unit "auto") (member unit '("row" "code" "paragraph"))))
+      (list (cadr block) (nth 2 block) (and (eq (car block) 'row) (nth 3 block))))
+     ((equal unit "section")
+      (let ((i (ende-web--preceding sections 0 beg)))
+        (if (< i 0) (list 0 (buffer-size))
+          (let ((section (aref sections i))) (list (car section) (max end (nth 3 section)))))))
+     ((equal unit "sentence") (ende-web--prose-span beg end "[.!?]\\([ \t\n]+\\)\\|\\(\n\\)"))
+     ((equal unit "paragraph") (ende-web--prose-span beg end "\\(\n[ \t]*\n\\)"))
+     (t (save-excursion
+          (goto-char (1+ beg))
+          (list (1- (line-beginning-position))
+                (progn (goto-char (1+ end)) (1- (line-end-position)))))))))
+
+(defun ende-web--hit-position (offset)
+  "Return a read-compatible line and column for zero-based OFFSET."
+  (save-excursion
+    (goto-char (1+ offset))
+    (list :line (line-number-at-pos) :char_offset (- (point) (line-beginning-position)))))
+
+(defun ende-web--snippet (span beg end fits)
+  "Fit a match-centered excerpt from SPAN containing BEG..END using FITS."
+  (pcase-let* ((`(,left ,right . ,rest) span)
+               (columns (car rest))
+               (position (ende-web--hit-position beg))
+               (width (- end beg))
+               (fields (when columns
+                         (list :columns (buffer-substring (1+ (car columns))
+                                                         (1+ (min (cdr columns) (+ (car columns) 240))))))))
+    (cl-labels ((build (n)
+                  (let ((start (max left (min (- right n) (- beg (/ (- n width) 2))))))
+                    (append position (list :start start :content (buffer-substring (1+ start) (1+ (+ start n))))
+                            fields (when (< n (- right left)) '(:clipped t)))))
+                (fit () (ende-tools--fit-window width (min 768 (- right left)) #'build fits)))
+      (or (fit) (when fields (setq fields nil) (fit))
+          (let ((record (append position '(:clipped t)))) (and (funcall fits record) record))))))
+
+(defun ende-web--find (header request blocks sections)
+  "Search the complete current view, limiting only the reply, not the input."
+  (let* ((query (plist-get request :query)) (unit (plist-get request :extract))
+         (limit (plist-get request :max_bytes)) (max (plist-get request :max_results))
+         (pos (or (plist-get request :start_index) 0))
+         (kind (pcase unit ("row" 'row) ("code" 'code)))
+         (block-index (max 0 (ende-web--preceding blocks 1 pos)))
+         (case-fold-search nil) (hits 0) rows next)
+    (when (> pos (buffer-size)) (error "start_index outside document"))
+    (goto-char (1+ pos))
+    (cl-labels
+        ((find-next ()
+           (if (not kind) (search-forward query nil t)
+             (let (found)
+               (while (and (not found) (< block-index (length blocks)))
+                 (pcase-let ((`(,type ,start ,end ,_) (aref blocks block-index)))
+                   (when (and (eq type kind) (> (1+ end) (point)))
+                     (goto-char (max (point) (1+ start)))
+                     (setq found (search-forward query (1+ end) t)))
+                   (unless found (cl-incf block-index))))
+               found)))
+         (page (matches resume)
+           (append header (list :matches (vconcat (reverse matches)))
+                   (when resume (list :next_index resume)))))
+      (catch 'full
+        (while (find-next)
+          (let* ((end (1- (point))) (beg (- end (length query)))
+                 (last (car rows)) (text (plist-get last :content))
+                 (covered (and text (<= end (+ (plist-get last :start) (length text)))))
+                 (tail (if covered (cdr rows) rows)))
+            (setq next beg)
+            (when (>= hits max) (throw 'full nil))
+            (let* ((fits (lambda (item) (ende-web--fits limit (page (cons item tail) end))))
+                   (record
+                    (if covered
+                        (let ((merged (plist-put (copy-sequence last) :also
+                                                 (vconcat (plist-get last :also) (list (ende-web--hit-position beg))))))
+                          (and (funcall fits merged) merged))
+                      (ende-web--snippet (ende-web--span unit beg end blocks sections) beg end fits))))
+              (unless record
+                (unless rows (error "Web budget too small for a match position"))
+                (throw 'full nil))
+              (setq rows (cons record tail) next nil)
+              (cl-incf hits)))))
+      (page rows next))))
+
 (defun ende-web--result (page request)
   "Return a bounded answer from PAGE for REQUEST."
   (let* ((limit (plist-get request :max_bytes))
@@ -211,6 +318,7 @@
            (if (and full (ende-web--fits limit full)) full info)))
         ("outline" (ende-web--catalog header request sections nil))
         ("links" (ende-web--catalog header request links t))
+        ("find" (ende-web--find header request (plist-get article :blocks) sections))
         (_ (ende-web--read header request limit sections))))))
 
 (defun ende-web--follow (page number)

@@ -2922,7 +2922,9 @@ No visiting buffer or review state is involved in this operation."
          (url (ende-tools--argument target "url"))
          (ref (ende-tools--argument target "ref"))
          (refresh (ende-tools--argument arguments "refresh"))
-         (action (or (ende-tools--argument arguments "action") "open"))
+         (action (or (ende-tools--argument arguments "action")
+                     (if (ende-tools--argument arguments "query") "find" "open")))
+         (extract (or (ende-tools--argument arguments "extract") "auto"))
          (positions '("start_line" "char_offset" "line_count" "start_byte" "byte_count" "section"))
          (view (or (ende-tools--argument arguments "view") "text"))
          (options (pcase action
@@ -2930,6 +2932,7 @@ No visiting buffer or review state is involved in this operation."
                     ("open" '("max_chars"))
                     ("read" (cons "max_chars" positions))
                     ((or "outline" "links") '("query" "start_index" "max_results"))
+                    ("find" '("query" "start_index" "max_results" "extract"))
                     ("follow" '("link"))
                     (_ (error "Unknown web_fetch action"))))
          (default (pcase action ((or "info" "outline") 1024) ("read" 4096) (_ 2048))))
@@ -2938,6 +2941,8 @@ No visiting buffer or review state is involved in this operation."
      arguments (append (if selector '("selector") '("url" "ref"))
                        '("action" "max_bytes" "refresh" "view") options) "web_fetch")
     (unless (member view '("text" "raw")) (error "Expected text or raw document view"))
+    (unless (member extract '("auto" "match" "line" "sentence" "paragraph" "row" "code" "section"))
+      (error "Unknown extraction unit"))
     (when (and (equal action "follow") (not (and ref (ende-tools--argument arguments "link"))))
       (error "follow requires ref and link"))
     (unless (and (not (and url ref)) (stringp (or url ref)) (not (string-empty-p (or url ref))))
@@ -2948,8 +2953,9 @@ No visiting buffer or review state is involved in this operation."
                (or (ende-tools--argument arguments "start_line") (ende-tools--argument arguments "char_offset")))
       (error "Use start_byte or line coordinates, not both"))
     (let ((request (list :action action :url url :ref ref :refresh (eq refresh t) :view view
-                         :query (ende-tools--literal-query arguments)
-                         :max_results (ende-tools--bounded-integer arguments "max_results" 10 50)
+                         :query (ende-tools--literal-query arguments (equal action "find")) :extract extract
+                         :max_results (ende-tools--bounded-integer arguments "max_results"
+                                                                   (if (equal action "find") 5 10) 50)
                          :max_bytes (min (ende-tools--browse-byte-limit "web_fetch")
                                          (ende-tools--bounded-integer arguments "max_bytes" default 16384 256))
                          :max_chars (ende-tools--bounded-integer arguments "max_chars"
@@ -3378,7 +3384,9 @@ defaults to the inline character limit for each stream."
 (defconst ende-tools--web-properties
   `((:url . ((:type . "string") (:minLength . 1) (:description . "Authorized absolute HTTP(S) URL")))
     (:ref . ((:type . "string") (:minLength . 1) (:description . "Snapshot in this job")))
-    (:action . ((:type . "string") (:enum . ["open" "info" "read" "outline" "links" "follow"])))
+    (:action . ((:type . "string") (:enum . ["open" "info" "read" "find" "outline" "links" "follow"])))
+    (:extract . ((:type . "string") (:enum . ["auto" "match" "line" "sentence" "paragraph" "row" "code" "section"])
+                 (:description . "Find excerpt unit. Auto prefers the containing HTML block, else line. Row and code restrict to those blocks.")))
     (:view . ((:type . "string") (:enum . ["text" "raw"])
               (:description . "Readable HTML by default; raw for original decoded source. Positions belong to the returned view.")))
     (:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query)))
@@ -3726,7 +3734,8 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'web_fetch
- (concat "Browse an authorized URL or reuse a job-local ref. Open (default) previews; info returns sizes only. "
+ (concat "Browse an authorized URL or reuse a job-local ref. Prefer query to fetch and find literal, case-sensitive matches in one call. "
+         "Resume with next_index as start_index and the same query/view. Open (default without query) previews; info returns sizes only. "
          "Outline and links list numbered headings and links, optionally filtered by literal query. Follow checks URL permissions. "
          "Use read with one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
          "Continue on the same ref with next_position or next_byte, not both.")
