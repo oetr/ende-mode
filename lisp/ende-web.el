@@ -423,20 +423,24 @@ Visit each heading's own text only, not its descendants a second time."
         ("search" (ende-web--search header request sections))
         (_ (ende-web--read header request limit sections))))))
 
-(defun ende-web--answer (page request callback register)
+(defun ende-web--answer (page request callback register metrics)
   "Return a receipt or answer REQUEST, offloading large ranked searches."
-  (cond
-   ((< (plist-get request :max_bytes) 256)
-    (funcall callback (list :ref (ende-web-page-ref page)
-                            :status (plist-get (ende-web-page-metadata page) :status) :deferred t) nil))
-   ((and (equal (plist-get request :action) "search") (> (ende-web-page-cost page) 32768))
-      (let* ((article (ende-web--article page request))
-             (view (ende-web--page :ref (ende-web-page-ref page) :metadata (ende-web-page-metadata page)
-                                   :source (unless article (ende-web-page-source page))
-                                   :article (and article (list :text (plist-get article :text)))
-                                   :sections (and article (ende-web-page-sections page)))))
+  (let* ((article (ende-web--article page request))
+         (text (or (plist-get article :text) (ende-web-page-source page)))
+         (bytes (string-bytes text))
+         (sections (and article (ende-web-page-sections page))))
+    (when metrics (setf (plist-get metrics :extracted_bytes) bytes))
+    (cond
+     ((< (plist-get request :max_bytes) 256)
+      (funcall callback (list :ref (ende-web-page-ref page)
+                              :status (plist-get (ende-web-page-metadata page) :status) :deferred t) nil))
+     ;; A large HTML head may leave just a few words to rank.
+     ((and (equal (plist-get request :action) "search") (> (+ bytes (* 128 (length sections))) 32768))
+      (let ((view (ende-web--page :ref (ende-web-page-ref page) :metadata (ende-web-page-metadata page)
+                                  :source (unless article text) :article (and article (list :text text))
+                                  :sections sections)))
         (ende-worker-run 'ende-tools #'ende-web--result (list view request) nil callback register)))
-   (t (funcall callback (ende-web--result page request) nil))))
+     (t (funcall callback (ende-web--result page request) nil)))))
 
 (defun ende-web--follow (page number)
   "Resolve link NUMBER against PAGE's final URL; grant no access here."
@@ -465,13 +469,9 @@ Populate host-only METRICS for the selected view, excluding network time."
                   (if failure (deliver nil failure)
                     (condition-case err
                         (progn
-                          (when metrics
-                            (setf (plist-get metrics :cache_hit) (if cached t :false)
-                                  (plist-get metrics :extracted_bytes)
-                                  (string-bytes (or (plist-get (ende-web--article page request) :text)
-                                                    (ende-web-page-source page)))))
+                          (when metrics (setf (plist-get metrics :cache_hit) (if cached t :false)))
                           (unless cached (ende-web--retain cache page))
-                          (ende-web--answer page request #'deliver register))
+                          (ende-web--answer page request #'deliver register metrics))
                       ((error quit) (deliver nil err))))))
       (if cached (finish cached nil)
         (ende-web-fetch
