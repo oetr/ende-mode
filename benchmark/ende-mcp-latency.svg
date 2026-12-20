@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="352" viewBox="0 0 440 352" stroke="none" role="img" aria-labelledby="title desc">
+<title id="title">Emacs heartbeat during MCP bursts</title>
+<desc id="desc">Median longest gap between ticks of a 1 ms Emacs timer, including the initial and final gaps. All bars share a zero to 50 ms scale. Total measures time to the correlated reply or catalog publication. Ticks counts timer callbacks up to that point. Each column is a median of seven runs. Offline, with real timers, not a measure of network speed or a guarantee of GUI latency.</desc>
+<!--
+Run make benchmark-mcp. Emacs 31.1.90 x86_64-pc-linux-gnu, bytecode, 16 MiB GC
+threshold, percentage 0, GC before each sample, one warm-up, no exclusions.
+Baseline 07057c25399450d37f151ecdb2f631303a41c92b first, then the working tree.
+SHA-256 prefixes: same ende-mcp-latency.el 8b4b23042d236620 and fixture
+ende-mcp-benchmark.el 1f629b819800e4af, new ende-mcp.el edf667e0a1f0bbd5,
+ende-mcp-http.el 0d0e78c2e563ade5, ende-stream.el 2188d57023217e91,
+ende-protocol.el e86eb3bd0ca12ada.
+In display order: side, median initial dispatch ms, median elapsed ms,
+median ticks, seven per-run maximum gaps in ms. Single decoded wildcard page
+or 8192 progress notifications and a matching reply in one input chunk.
+before 46.226 46.225 0  55.385 46.453 46.225 46.168 46.085 46.382 46.133
+after   0.909 38.709 36 2.708 2.644 2.711 2.656 2.397 2.415 2.398
+before  7.881  7.879 0  7.892 7.937 7.865 7.874 7.879 7.873 7.885
+after   0.015 67.068 66 2.231 2.268 2.287 2.175 2.146 2.143 2.252
+before 29.840 29.839 0  29.839 29.785 29.905 29.812 29.920 29.899 29.772
+after   0.021 90.071 89 2.642 2.536 2.565 2.605 2.571 2.560 2.562
+-->
+<rect width="440" height="352" rx="10" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, sans-serif" font-size="12" fill="#162c42">
+<text x="14" y="26" font-size="18" font-weight="bold">Emacs heartbeat during MCP bursts</text>
+<text x="14" y="47" fill="#40576b">1 ms timer · medians of 7 offline runs · times in ms</text>
+<path fill="#dfeaf2" d="M0 80H440V102H0ZM0 154H440V176H0ZM0 228H440V250H0Z"/>
+<g font-weight="bold">
+<text x="84" y="71">Longest gap</text><text x="362" y="71" text-anchor="end">Total</text><text x="425" y="71" text-anchor="end">Ticks</text>
+<text x="14" y="95">Discovery · 4,096 tools</text>
+<text x="14" y="169">Stdio · 8,192 notifications</text>
+<text x="14" y="243">HTTP SSE · 8,192 notifications</text>
+</g>
+<g transform="translate(84 0)">
+<path fill="#dde7ed" d="M0 111h150v10H0ZM0 133h150v10H0ZM0 185h150v10H0ZM0 207h150v10H0ZM0 259h150v10H0ZM0 281h150v10H0Z"/>
+<path fill="#51677e" d="M0 111h138.675v10H0ZM0 185h23.637v10H0ZM0 259h89.517v10H0Z"/>
+<path fill="#08766d" d="M0 133h7.932v10H0ZM0 207h6.693v10H0ZM0 281h7.695v10H0Z"/>
+</g>
+<g fill="#40576b">
+<text x="14" y="120">Before</text><text x="14" y="194">Before</text><text x="14" y="268">Before</text>
+<g text-anchor="end">
+<text x="290" y="120">46.225</text><text x="362" y="120">46.225</text><text x="425" y="120">0</text>
+<text x="290" y="194">7.879</text><text x="362" y="194">7.879</text><text x="425" y="194">0</text>
+<text x="290" y="268">29.839</text><text x="362" y="268">29.839</text><text x="425" y="268">0</text>
+</g>
+</g>
+<g fill="#045e55" font-weight="bold">
+<text x="14" y="142">After</text><text x="14" y="216">After</text><text x="14" y="290">After</text>
+<g text-anchor="end">
+<text x="290" y="142">2.644</text><text x="362" y="142">38.709</text><text x="425" y="142">36</text>
+<text x="290" y="216">2.231</text><text x="362" y="216">67.068</text><text x="425" y="216">66</text>
+<text x="290" y="290">2.565</text><text x="362" y="290">90.071</text><text x="425" y="290">89</text>
+</g>
+</g>
+<path stroke="#bed0dd" d="M14 303H426"/>
+<text x="14" y="322">Gaps include the wait for the first tick and the final reply.</text>
+<text x="14" y="340">Yielding shortens pauses but extends notification bursts.</text>
+</g>
+</svg>

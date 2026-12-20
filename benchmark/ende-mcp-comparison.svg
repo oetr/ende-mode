@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="360" viewBox="0 0 440 360" stroke="none" role="img" aria-labelledby="title desc">
+<title id="title">MCP processing time per batch, before and after refactoring</title>
+<desc id="desc">Median milliseconds over seven timed batches after warm-up. Bars run from zero to 100 percent of baseline time saved. Discovery uses decoded pages of up to 128 tools; wildcards exclude every fourth name. Wire tests deliver 128 ASCII payloads of 65,536 characters, whole or in 4,096-character chunks. Includes GC, validation and draining queues, not timer waits, server or network latency. See ende-mcp-latency.svg for elapsed times with real timers.</desc>
+<!--
+Run make benchmark-mcp. Offline bytecode, Emacs 31.1.90 x86_64-pc-linux-gnu.
+Baseline 07057c25399450d37f151ecdb2f631303a41c92b first, then the working tree.
+SHA-256 prefixes: same ende-mcp-benchmark.el 1f629b819800e4af, new ende-mcp.el
+edf667e0a1f0bbd5, ende-mcp-http.el 0d0e78c2e563ade5, ende-stream.el
+2188d57023217e91, ende-protocol.el e86eb3bd0ca12ada.
+GC before each timed batch, 16 MiB threshold, percentage 0. No exclusions.
+Wire sizes including framing: stdio 65582 B, JSON 65581 B, SSE 65591 B.
+In display order: side, operations per batch, median GCs, median conses,
+median allocated string characters (not bytes or peak memory), seven batch ms.
+before 128  0 61329  88064    8.803 8.613 8.594 8.619 8.635 8.585 8.623
+after  128  0 44689  88064    7.507 7.445 7.418 7.428 7.324 7.417 7.519
+before 1024 0 49169  0        2.881 2.889 2.908 2.884 2.881 2.859 2.861
+after  1024 0 32785  0        2.722 2.705 2.691 2.689 2.638 2.614 2.607
+before 4    0 119169 176128   119.649 118.852 118.729 118.322 118.790 118.622 118.428
+after  4    0 86169  176128   15.161 14.279 14.134 13.952 14.001 14.046 14.245
+before 32   0 98321  0        125.694 125.723 125.838 125.651 125.680 125.673 125.557
+after  32   0 65553  0        6.368 6.093 6.041 6.047 6.057 6.065 6.017
+before 4    0 64897  132096   21.578 21.300 21.302 21.399 21.354 21.395 21.323
+after  4    0 64665  132096   10.746 10.670 10.780 10.735 10.773 10.747 10.836
+before 32   0 73745  0        22.820 22.815 22.806 22.789 22.780 22.784 22.746
+after  32   0 49169  0        1.768 1.763 1.762 1.766 1.757 1.762 1.756
+before 128  2 147    33574528 39.018 34.213 34.754 35.518 34.831 33.282 33.244
+after  128  0 1425   8391424  13.505 10.522 11.104 11.069 10.732 11.090 10.385
+before 128  2 2195   33574528 34.400 38.272 38.340 38.095 38.474 38.288 38.364
+after  128  0 13329  8392320  16.965 15.174 15.073 15.353 15.159 15.439 15.196
+before 128  1 7186   25186048 26.797 25.065 24.540 24.613 24.895 24.658 24.552
+after  128  0 4369   8391424  10.648 9.991 11.002 11.214 11.189 10.003 11.292
+before 128  1 9234   25186048 25.662 25.237 25.540 25.292 25.301 26.009 25.298
+after  128  0 10129  8392320  13.573 13.441 13.461 13.400 13.483 13.385 13.344
+before 128  3 8852   50365184 232.342 225.061 224.733 225.324 225.549 226.252 224.820
+after  128  2 6547   33576320 38.693 37.934 38.414 37.471 38.637 38.839 37.834
+before 128  3 23316  58760448 232.196 238.244 231.219 229.636 230.724 233.949 229.882
+after  128  2 14739  41971584 39.684 39.069 39.161 39.447 40.914 39.778 39.004
+-->
+<rect width="440" height="360" rx="10" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, sans-serif" font-size="12" fill="#162c42">
+<text x="14" y="25" font-size="18" font-weight="bold">MCP processing time per batch</text>
+<text x="14" y="45" fill="#40576b">Median ms · 7 offline runs · timer waits excluded</text>
+<path fill="#dfeaf2" d="M0 54H440V76H0ZM0 204H440V226H0Z"/>
+<g font-weight="bold">
+<text x="14" y="69">Tools × repetitions</text><text x="14" y="219">128 × 64 KiB payload</text>
+<text x="225" y="69" text-anchor="end">Before</text><text x="225" y="219" text-anchor="end">Before</text>
+<text x="283" y="69" text-anchor="end">After</text><text x="283" y="219" text-anchor="end">After</text>
+<text x="296" y="69">Time saved</text><text x="296" y="219">Time saved</text>
+</g>
+<text x="14" y="91">List named 16 × 128</text>
+<text x="14" y="112">Filter named 16 × 1,024</text>
+<text x="14" y="133">List named 1,024 × 4</text>
+<text x="14" y="154">Filter named 1,024 × 32</text>
+<text x="14" y="175">List wild 1,024 × 4</text>
+<text x="14" y="196">Filter wild 1,024 × 32</text>
+<text x="14" y="241">Stdio · whole</text>
+<text x="14" y="262">Stdio · 17 chunks</text>
+<text x="14" y="283">HTTP JSON · whole</text>
+<text x="14" y="304">HTTP JSON · 17 chunks</text>
+<text x="14" y="325">HTTP SSE · whole</text>
+<text x="14" y="346">HTTP SSE · 17 chunks</text>
+<g text-anchor="end">
+<g fill="#40576b">
+<text x="225" y="91">8.619</text><text x="225" y="112">2.881</text>
+<text x="225" y="133">118.729</text><text x="225" y="154">125.680</text>
+<text x="225" y="175">21.354</text><text x="225" y="196">22.789</text>
+<text x="225" y="241">34.754</text><text x="225" y="262">38.288</text>
+<text x="225" y="283">24.658</text><text x="225" y="304">25.301</text>
+<text x="225" y="325">225.324</text><text x="225" y="346">231.219</text>
+</g>
+<g font-weight="bold">
+<text x="283" y="91">7.428</text><text x="283" y="112">2.689</text>
+<text x="283" y="133">14.134</text><text x="283" y="154">6.057</text>
+<text x="283" y="175">10.747</text><text x="283" y="196">1.762</text>
+<text x="283" y="241">11.069</text><text x="283" y="262">15.196</text>
+<text x="283" y="283">11.002</text><text x="283" y="304">13.441</text>
+<text x="283" y="325">38.414</text><text x="283" y="346">39.447</text>
+</g>
+<g transform="translate(296 0)">
+<path fill="#d5e4e6" d="M0 82h80v10H0ZM0 103h80v10H0ZM0 124h80v10H0ZM0 145h80v10H0ZM0 166h80v10H0ZM0 187h80v10H0Z
+                         M0 232h80v10H0ZM0 253h80v10H0ZM0 274h80v10H0ZM0 295h80v10H0ZM0 316h80v10H0ZM0 337h80v10H0Z"/>
+<path fill="#08766d" d="M0 82h11.05v10H0ZM0 103h5.33v10H0ZM0 124h70.48v10H0ZM0 145h76.14v10H0ZM0 166h39.74v10H0ZM0 187h73.81v10H0Z
+                         M0 232h54.52v10H0ZM0 253h48.25v10H0ZM0 274h44.31v10H0ZM0 295h37.50v10H0ZM0 316h66.36v10H0ZM0 337h66.35v10H0Z"/>
+</g>
+<g fill="#045e55">
+<text x="427" y="91">13.8%</text><text x="427" y="112">6.7%</text>
+<text x="427" y="133">88.1%</text><text x="427" y="154">95.2%</text>
+<text x="427" y="175">49.7%</text><text x="427" y="196">92.3%</text>
+<text x="427" y="241">68.2%</text><text x="427" y="262">60.3%</text>
+<text x="427" y="283">55.4%</text><text x="427" y="304">46.9%</text>
+<text x="427" y="325">83.0%</text><text x="427" y="346">82.9%</text>
+</g>
+</g>
+</g>
+</svg>
