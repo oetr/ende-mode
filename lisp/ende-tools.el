@@ -3763,13 +3763,13 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'web_fetch
- (concat "Browse an authorized URL or reuse a job-local ref. Prefer query to fetch and find literal, case-sensitive matches in one call. "
-         "Use action search with a query to rank passages by case-insensitive keywords, phrase and heading matches. "
-         "Resume with next_index as start_index and the same action/query/view. Open (default without query) previews; info returns sizes only. "
+ (concat "Browse an authorized URL, then reuse its job-local ref. Send query with the URL for literal case-sensitive find; omit for an open preview. "
+         "Use search for ranked, case-insensitive keywords and phrases. Info gives metadata and sizes without content. "
          "Outline and links list numbered headings and links, optionally filtered by literal query. Follow checks URL permissions. "
-         "Use read with one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
-         "Continue on the same ref with next_position or next_byte, not both. "
-         "Web replies share 16 KiB per round. If deferred, query the returned ref next round.")
+         "Resume lists or matches with start_index=next_index and the same selection. "
+         "Read by section, one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
+         "On the same ref and view, merge next_position fields or set start_byte=next_byte. "
+         "Web replies share 16 KiB per round. If deferred, query the ref next round.")
  #'ende-tools--web-parameters
  #'ende-tools--web-fetch
  '(:resource-kind url :requires-root nil :async t))

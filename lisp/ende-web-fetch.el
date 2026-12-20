@@ -63,7 +63,8 @@
   :group 'ende)
 
 (defcustom ende-web-fetch-max-output-chars 50000
-  "Maximum characters returned by one successful `web_fetch'."
+  "Additional content character limit for `web_fetch' open and read.
+The serialized reply byte limit still applies.  Neither limits the download."
   :type 'integer
   :group 'ende)
 
