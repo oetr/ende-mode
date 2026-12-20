@@ -96,7 +96,7 @@ benchmarking, multicast, and reserved ranges remain denied.")
   "One fetch call's request-owned asynchronous lifecycle state."
   deadline deadline-timer phase phase-deadline phase-timer
   directory callback dns-callback authorize register-cancellation cancel-function
-  requested-url current-url max-chars max-redirects connect-timeout
+  requested-url current-url max-redirects connect-timeout
   max-response-bytes max-header-bytes max-stderr-bytes redirects
   addresses allow-private connected
   process stderr-process stderr-buffer resolver-buffer
@@ -663,17 +663,14 @@ Unsupported or malformed forms signal rather than bypassing classification."
     (let* ((bytes (with-current-buffer (ende-web-fetch--hop-body-buffer hop)
                     (buffer-string)))
            (content (ende-web-fetch--decode-body
-                     bytes (or raw-content-type (car mime))))
-           (limit (ende-web-fetch--transfer-max-chars transfer)))
+                     bytes (or raw-content-type (car mime)))))
       (list :requested_url (ende-web-fetch--transfer-requested-url transfer)
             :final_url
             (plist-get (ende-web-fetch--transfer-current-url transfer) :url)
             :status (ende-web-fetch--hop-status hop)
             :content_type (cdr mime)
-            :content (if (> (length content) limit)
-                         (substring content 0 limit)
-                       content)
-            :truncated (if (> (length content) limit) t :json-false)))))
+            :download_bytes (ende-web-fetch--transfer-body-bytes transfer)
+            :content content))))
 
 (defun ende-web-fetch--start-curl (transfer normalized addresses)
   (let* ((body (generate-new-buffer " *ende-web-fetch-body*"))
@@ -884,20 +881,16 @@ Unsupported or malformed forms signal rather than bypassing classification."
          location
        (url-expand-file-name location (plist-get current :url))))))
 
-(defun ende-web-fetch
-    (url authorize callback &optional max-chars register-cancellation)
+(defun ende-web-fetch (url authorize callback &optional register-cancellation)
+  "Download URL under AUTHORIZE and give CALLBACK the complete bounded body.
+REGISTER-CANCELLATION installs and clears the active transport cancellation."
   (unless (and (functionp authorize) (functionp callback))
     (error "web_fetch requires authorization and completion functions"))
   (let (transfer)
     (condition-case caught
         (let* ((initial (ende-url-normalize url))
-               (output-limit ende-web-fetch-max-output-chars)
-               (limit (or max-chars output-limit))
                (connect-timeout ende-web-fetch-connect-timeout)
                (call-timeout ende-web-fetch-call-timeout))
-          (unless (and (integerp limit) (> limit 0) (<= limit output-limit))
-            (error "max_chars must be a positive integer no greater than %d"
-                   output-limit))
           (unless (and (numberp connect-timeout) (> connect-timeout 0)
                        (numberp call-timeout) (> call-timeout 0))
             (error "web_fetch timeouts must be positive numbers"))
@@ -912,7 +905,6 @@ Unsupported or malformed forms signal rather than bypassing classification."
                    :register-cancellation register-cancellation
                    :requested-url (plist-get initial :url)
                    :current-url initial
-                   :max-chars limit
                    :max-redirects ende-web-fetch-max-redirects
                    :connect-timeout connect-timeout
                    :max-response-bytes ende-web-fetch-max-response-bytes

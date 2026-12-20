@@ -47,6 +47,7 @@
 (require 'ende-url)
 (require 'ende-patch)
 (require 'ende-web-fetch)
+(require 'ende-web)
 (require 'ende-sandbox)
 (declare-function ende-stream-capture-create "ende-stream" (limit))
 (declare-function ende-stream-capture-clipped "ende-stream" (capture))
@@ -429,7 +430,7 @@ the history schemas explicitly granted in ACCESS-CONFIG."
   (ende-tools--json-normalize-value result))
 
 (defconst ende-tools--browse-names
-  '("project_info" "list_project_files" "file_info" "read_file"
+  '("web_fetch" "project_info" "list_project_files" "file_info" "read_file"
     "list_project_buffers" "read_buffer" "search_project" "list_evidence" "read_evidence"
     "list_history" "search_history" "read_history"))
 
@@ -2914,26 +2915,56 @@ No visiting buffer or review state is involved in this operation."
     (ende-tools--commit-change-sets change-sets)
     (list :files (vconcat (mapcar #'ende-tools--patch-result-entry change-sets)))))
 
+(defun ende-tools--web-request (arguments)
+  "Validate document selection and budgets before DNS or cache access."
+  (let* ((selector (ende-tools--argument arguments "selector"))
+         (target (or selector arguments))
+         (url (ende-tools--argument target "url"))
+         (ref (ende-tools--argument target "ref"))
+         (refresh (ende-tools--argument arguments "refresh"))
+         (action (or (ende-tools--argument arguments "action") "open"))
+         (positions '("start_line" "char_offset" "line_count" "start_byte" "byte_count"))
+         (options (pcase action
+                    ("info" nil)
+                    ("open" '("max_chars"))
+                    ("read" (cons "max_chars" positions))
+                    (_ (error "Unknown web_fetch action"))))
+         (default (pcase action ("info" 1024) ("read" 4096) (_ 2048))))
+    (when selector (ende-tools--assert-properties selector '("url" "ref") "web selector"))
+    (ende-tools--assert-properties
+     arguments (append (if selector '("selector") '("url" "ref"))
+                       '("action" "max_bytes" "refresh") options) "web_fetch")
+    (unless (and (not (and url ref)) (stringp (or url ref)) (not (string-empty-p (or url ref))))
+      (error "Specify exactly one nonempty url or ref"))
+    (unless (and (memq refresh '(nil t :false :json-false)) (not (and ref (eq refresh t))))
+      (error "refresh must be a boolean and requires a URL"))
+    (when (and (ende-tools--argument arguments "start_byte")
+               (or (ende-tools--argument arguments "start_line") (ende-tools--argument arguments "char_offset")))
+      (error "Use start_byte or line coordinates, not both"))
+    (let ((request (list :action action :url url :ref ref :refresh (eq refresh t)
+                         :max_bytes (min (ende-tools--browse-byte-limit "web_fetch")
+                                         (ende-tools--bounded-integer arguments "max_bytes" default 16384 256))
+                         :max_chars (ende-tools--bounded-integer arguments "max_chars"
+                                                                 ende-web-fetch-max-output-chars
+                                                                 ende-web-fetch-max-output-chars))))
+      (dolist (name positions)
+        (when (ende-tools--argument arguments name)
+          (setq request (plist-put request (intern (concat ":" name))
+                                   (ende-tools--bounded-integer
+                                    arguments name nil most-positive-fixnum
+                                    (if (member name '("char_offset" "start_byte")) 0 1))))))
+      request)))
+
 (defun ende-tools--web-fetch (arguments _root callback)
-  (ende-tools--assert-properties arguments '("url" "max_chars") "web_fetch")
-  (let* ((url (ende-tools--required-string arguments "url"))
-         (keys (mapcar #'ende-tools--property-name
-                       (ende-tools--object-keys arguments)))
-         (access-config ende-tools--access-config)
-         (access-tool ende-tools--access-tool)
-         (register-cancellation ende-tools--register-cancellation-function)
-         (max-chars
-          (and (member "max_chars" keys)
-               (ende-tools--bounded-integer
-                arguments "max_chars" ende-web-fetch-max-output-chars
-                ende-web-fetch-max-output-chars))))
-    (ende-web-fetch
-     url
+  (let ((access-config ende-tools--access-config)
+        (access-tool ende-tools--access-tool))
+    (ende-web-request
+     (ende-tools--web-request arguments)
      (lambda (normalized)
        (let ((ende-tools--access-config access-config)
              (ende-tools--access-tool access-tool))
          (ende-tools--web-url-permission normalized)))
-     callback max-chars register-cancellation)))
+     callback ende-tools--register-cancellation-function)))
 
 ;;;; Agent activity
 
@@ -3336,18 +3367,20 @@ defaults to the inline character limit for each stream."
     (:required . ("patch"))
     (:additionalProperties . :json-false)))
 
-(defconst ende-tools--web-fetch-schema
-  `((:type . "object")
-    (:properties
-     . ((:url . ((:type . "string")
-                 (:minLength . 1)
-                 (:description . "Absolute HTTP(S) URL authorized by URL resources")))
-        (:max_chars . ((:type . "integer")
-                       (:minimum . 1)
-                       (:maximum . ,ende-web-fetch-max-output-chars)
-                       (:description . "Optional returned-character ceiling, bounded by the configured maximum.")))))
-    (:required . ("url"))
-    (:additionalProperties . :json-false)))
+(defconst ende-tools--web-properties
+  `((:url . ((:type . "string") (:minLength . 1) (:description . "Authorized absolute HTTP(S) URL")))
+    (:ref . ((:type . "string") (:minLength . 1) (:description . "Snapshot in this job")))
+    (:action . ((:type . "string") (:enum . ["open" "info" "read"])))
+    (:refresh . ((:type . "boolean") (:description . "Download a fresh snapshot by URL")))
+    (:max_bytes . ((:type . "integer") (:minimum . 256) (:maximum . 16384)
+                   (:description . "Serialized reply budget; defaults: info 1024, read 4096, otherwise 2048")))
+    (:max_chars . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-web-fetch-max-output-chars)
+                   (:description . "Additional content limit for open/read")))
+    (:start_line . ((:type . "integer") (:minimum . 1)))
+    (:char_offset . ((:type . "integer") (:minimum . 0)))
+    (:line_count . ((:type . "integer") (:minimum . 1)))
+    (:start_byte . ((:type . "integer") (:minimum . 0)))
+    (:byte_count . ((:type . "integer") (:minimum . 1)))))
 
 (defconst ende-tools--capture-property
   `(:destination . ((:type . "object")
@@ -3468,6 +3501,18 @@ defaults to the inline character limit for each stream."
                          (ende-tools--schema-object
                           (mapcar (lambda (name) (assq name properties)) names)))
                        alternatives)))))
+
+(defun ende-tools--web-parameters (_configuration api)
+  "Keep source selection exclusive, nested for the Responses API."
+  (let ((fields ende-tools--web-properties))
+    (if (eq api 'openai-responses)
+        `((:type . "object")
+          (:properties . ((:selector . ,(ende-tools--schema-choice fields '((:url) (:ref))))
+                          ,@(cddr fields)))
+          (:required . ["selector"]) (:additionalProperties . :json-false))
+      `((:type . "object") (:properties . ,fields)
+        (:oneOf . [((:required . ["url"])) ((:required . ["ref"]))])
+        (:additionalProperties . :json-false)))))
 
 (defun ende-tools--edit-file-parameters (_configuration api)
   "Return the edit schema for API."
@@ -3666,8 +3711,10 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'web_fetch
- "Fetch bounded textual content from a URL explicitly permitted by this chat."
- ende-tools--web-fetch-schema
+ (concat "Browse an authorized URL or reuse a job-local ref. Open (default) previews; info returns sizes only. "
+         "Use read with one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
+         "Continue on the same ref with next_position or next_byte, not both.")
+ #'ende-tools--web-parameters
  #'ende-tools--web-fetch
  '(:resource-kind url :requires-root nil :async t))
 

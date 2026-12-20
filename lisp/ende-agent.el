@@ -46,6 +46,9 @@
 (defvar ende-agent--project-caches (make-hash-table :test #'eq :weakness 'key)
   "Disposable project policy caches owned by actual job objects.")
 
+(defvar ende-agent--web-caches (make-hash-table :test #'eq :weakness 'key)
+  "Private document caches; neither parent nor sibling jobs share references.")
+
 (defun ende-agent--project-cache (job)
   "Return JOB's independent project policy cache, allocating it lazily."
   (or (gethash job ende-agent--project-caches)
@@ -61,8 +64,9 @@
     (remhash job ende-agent--mcp-clients)))
 
 (defun ende-agent--release-project-cache (job event)
-  "Release JOB's project policy decisions when EVENT settles it."
+  "Release JOB's local caches when EVENT settles it."
   (when (eq (plist-get event :type) :settled)
+    (remhash job ende-agent--web-caches)
     (remhash job ende-agent--project-caches)))
 
 (add-hook 'ende-job-event-functions #'ende-agent--close-mcp-clients)
@@ -682,6 +686,10 @@ ordered result slots only through the parent's saved scheduler continuation."
                               '("search_project" "list_project_files"))
                   (ende-agent--project-cache job)))
          (ende-tools--project-cache cache)
+         (ende-web-current-cache
+          (when (equal (ende-tools-call-value call :name) "web_fetch")
+            (or (gethash job ende-agent--web-caches)
+                (puthash job (ende-web-cache-create) ende-agent--web-caches))))
          (ende-tools--commit-project-cache
           (when cache
             (lambda (context-key delta)

@@ -608,6 +608,48 @@
               (should (eq (plist-get value :truncated) t)))))
       (funcall (plist-get fixture :stop)))))
 
+(ert-deftest ende-test/web-fetch-snapshot-pages-beyond-prefix-and-rechecks-grants ()
+  (let* ((url "https://example.com/doc")
+         (config (ende-test--web-policy "https://example.com/**"))
+         (limited (ende-test--web-policy url))
+         (ende-web-current-cache (ende-web-cache-create))
+         (source (concat (make-string 60000 ?x) "\n雪a\n" (make-string 2000 ?\")))
+         (downloads 0))
+    (cl-letf (((symbol-function 'ende-web-fetch)
+               (lambda (target authorize callback _register)
+                 (cl-incf downloads)
+                 (let ((final "https://example.com/redirect"))
+                   (funcall authorize (ende-url-normalize target))
+                   (funcall authorize (ende-url-normalize final))
+                   (funcall callback (list :requested_url target :final_url final :status 200
+                                           :content_type "text/plain" :download_bytes (string-bytes source)
+                                           :content source) nil)))))
+      (cl-labels ((invoke (args)
+                    (let ((response (ende-test--web-tool-call args config)))
+                      (should (plist-get response :ok))
+                      (plist-get response :result))))
+        (let* ((info (invoke (list :url url :action "info"))) (ref (plist-get info :ref))
+               (args (list :ref ref :action "read"))
+               (preview (invoke (list :url url)))
+               (page (invoke (append args '(:start_line 3 :max_bytes 512)))))
+          (should (stringp ref)) (should-not (plist-get info :content))
+          (should (= (plist-get info :bytes) 62006)) (should (= (plist-get info :lines) 3))
+          (should (equal (plist-get preview :ref) ref))
+          (should (<= (ende-tools--browse-response-bytes 'web_fetch preview) 2048))
+          (should (<= (ende-tools--browse-response-bytes 'web_fetch page) 512))
+          (should (= (+ 60006 (length (plist-get page :content))) (plist-get page :next_byte)))
+          (should (equal (plist-get (invoke (append args '(:start_byte 60001 :byte_count 4))) :content) "雪a"))
+          (should (equal (plist-get (invoke (list :selector (list :ref ref) :action "read"
+                                                 :start_line 2 :char_offset 1 :line_count 1)) :content) "a\n"))
+          (should-not (plist-get (ende-test--web-tool-call (append args '(:start_byte 60002)) config) :ok))
+          (should-not (plist-get (ende-test--web-tool-call args limited) :ok))
+          (let ((ende-web-current-cache (ende-web-cache-create)))
+            (should-not (plist-get (ende-test--web-tool-call args config) :ok)))
+          (should (= downloads 1))
+          (let ((ende-web-cache-bytes 66000))
+            (should-not (equal ref (plist-get (invoke (list :url url :refresh t)) :ref)))
+            (should-not (plist-get (ende-test--web-tool-call args config) :ok))))))))
+
 (ert-deftest ende-test/web-fetch-timeout-cancels-process-and-releases-buffers ()
   (let* ((fixture (ende-test--web-http-server '(("/slow" . :hold))))
          (port (plist-get fixture :port))
@@ -754,7 +796,6 @@
              (lambda (_result failure)
                (when (string-match-p "cancelled" failure)
                  (setq cancelled t)))
-             nil
              (lambda (function)
                (when function
                  (setq cancel function
@@ -801,7 +842,6 @@
                  url (lambda (_url) '(:allow-private-addresses t))
                  (lambda (value error)
                    (setq result value failure error))
-                 nil
                  (lambda (function)
                    (when function
                      (setq cancel function)))))
@@ -916,7 +956,7 @@
                           (ende-web-fetch
                            "http://slow.invalid/"
                            (lambda (_url) '(:allow-private-addresses t))
-                           callback nil
+                           callback
                            (lambda (function)
                              (when function
                                (setq cancel function
