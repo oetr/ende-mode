@@ -12,6 +12,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'ende-core)
 (require 'ende-browse)
 (require 'ende-web-fetch)
 (require 'ende-web-html)
@@ -392,7 +393,11 @@ Visit each heading's own text only, not its descendants a second time."
          (article (ende-web--article page request))
          (sections (and article (ende-web-page-sections page)))
          (links (plist-get article :links))
-         (meta (ende-web-page-metadata page))
+         (metadata (ende-web-page-metadata page))
+         (meta (if (equal action "info") metadata
+                 (list :requested_url (plist-get metadata :requested_url)
+                       :final_url (plist-get metadata :final_url)
+                       :status (plist-get metadata :status) :content_type (plist-get metadata :content_type))))
          (base (list :ref (ende-web-page-ref page) :view (if article "text" "raw")))
          (header (if (or (and (plist-get request :ref) (not (equal action "info")))
                          (not (ende-web--fits (- limit 320) meta)))
@@ -434,8 +439,9 @@ Visit each heading's own text only, not its descendants a second time."
          (base (plist-get (ende-web-page-metadata page) :final_url)))
     (plist-get (ende-web-fetch--redirect-url (cadr item) (list :url base)) :url)))
 
-(defun ende-web-request (request authorize callback register)
-  "Resolve validated REQUEST with AUTHORIZE, CALLBACK and cancellation REGISTER."
+(defun ende-web-request (request authorize callback register &optional metrics)
+  "Resolve validated REQUEST with AUTHORIZE, CALLBACK and cancellation REGISTER.
+Populate host-only METRICS for the selected view, excluding network time."
   (let* ((cache (or ende-web-current-cache (ende-web-cache-create)))
          (link (plist-get request :link))
          (request (if (not link) request
@@ -444,14 +450,24 @@ Visit each heading's own text only, not its descendants a second time."
          (ref (plist-get request :ref))
          (url (when (not ref) (plist-get (ende-url-normalize (plist-get request :url)) :url)))
          (cached (unless (plist-get request :refresh) (ende-web--lookup cache ref url authorize)))
+         (started (and cached (float-time)))
          route)
-    (cl-labels ((finish (page failure)
-                  (if failure (funcall callback nil failure)
+    (cl-labels ((deliver (value failure)
+                  (when (and started metrics)
+                    (setf (plist-get metrics :processing_ms) (ende-duration-ms started)))
+                  (funcall callback value failure))
+                (finish (page failure)
+                  (if failure (deliver nil failure)
                     (condition-case err
                         (progn
+                          (when metrics
+                            (setf (plist-get metrics :cache_hit) (if cached t :false)
+                                  (plist-get metrics :extracted_bytes)
+                                  (string-bytes (or (plist-get (ende-web--article page request) :text)
+                                                    (ende-web-page-source page)))))
                           (unless cached (ende-web--retain cache page))
-                          (ende-web--answer page request callback register))
-                      ((error quit) (funcall callback nil err))))))
+                          (ende-web--answer page request #'deliver register))
+                      ((error quit) (deliver nil err))))))
       (if cached (finish cached nil)
         (ende-web-fetch
          url (lambda (hop)
@@ -459,10 +475,13 @@ Visit each heading's own text only, not its descendants a second time."
                  (when grant (push (cons hop grant) route))
                  grant))
          (lambda (response failure)
-           (if failure (funcall callback nil failure)
+           (if failure (deliver nil failure)
+             (setq started (float-time))
+             (when metrics
+               (setf (plist-get metrics :download_bytes) (plist-get response :download_bytes)))
              (condition-case err
                  (ende-web--prepare response route register #'finish)
-               ((error quit) (funcall callback nil err)))))
+               ((error quit) (deliver nil err)))))
          register)))))
 
 (provide 'ende-web)

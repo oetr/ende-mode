@@ -517,17 +517,22 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
                                          (vector (cdr execution) now
                                                  (ende-recorder--blob db (ende-recorder--snapshot (list title status))))))))))
 
-(defun ende-recorder-finish-tool (execution content failure)
-  "Record the exact returned CONTENT and optional FAILURE for EXECUTION."
+(defun ende-recorder-finish-tool (execution content failure &optional web-metrics)
+  "Record exact CONTENT and FAILURE for EXECUTION, with separate WEB-METRICS."
   (when execution
     (let ((now (float-time)) (bytes (if (stringp content) (ende-recorder--text content)
                                       (ende-recorder--snapshot content)))
+          (metrics (and web-metrics (ende-recorder--text (json-serialize web-metrics))))
           (error-bytes (and failure (ende-recorder--text failure))))
       (ende-recorder--write
        (car execution)
-       (lambda (db) (sqlite-execute db "UPDATE tools SET finished=?,status=?,result=?,error=? WHERE id=? AND finished IS NULL"
-                                    (vector now (if failure "failed" "succeeded") (ende-recorder--blob db bytes)
-                                            (and error-bytes (ende-recorder--blob db error-bytes)) (cdr execution))))))))
+       (lambda (db)
+         (sqlite-execute db "UPDATE tools SET finished=?,status=?,result=?,error=? WHERE id=? AND finished IS NULL"
+                         (vector now (if failure "failed" "succeeded") (ende-recorder--blob db bytes)
+                                 (and error-bytes (ende-recorder--blob db error-bytes)) (cdr execution)))
+         (when metrics
+           (sqlite-execute db "INSERT INTO events(tool,kind,time,payload) VALUES(?,'web_metrics',?,?)"
+                           (vector (cdr execution) now (ende-recorder--blob db metrics)))))))))
 
 (defun ende-recorder-retry (turn reason)
   "Retire TURN's failed attempt and open its next one for REASON."

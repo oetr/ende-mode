@@ -39,6 +39,7 @@
 (require 'ende-content)
 (require 'ende-diagnostics)
 (require 'ende-recorder)
+(require 'ende-transcript)
 (require 'ende-edit)
 (require 'ende-file)
 (require 'ende-project)
@@ -176,6 +177,9 @@ the shared option in new setups."
 
 (defvar ende-tools--call-entry nil
   "Host-prepared transcript call currently entering tool dispatch.")
+
+(defvar ende-tools--web-metrics nil
+  "Host measurements shared with this dispatch's web handler only.")
 
 (defvar ende-tools--observe-call-function nil
   "Optional function of decoded arguments returning a one-shot result observer.")
@@ -554,6 +558,10 @@ Pass captured media or a JSON result string to CALLBACK."
       (error "Malformed provider tool call: %S" call))
     (let* ((execution (ende-recorder-start-tool ende-tools--recording-turn id name arguments))
            (ende-tools--recording-execution execution)
+           (entry ende-tools--call-entry)
+           (metrics (and (equal name "web_fetch") (or entry execution)
+                         (list :cache_hit :false :download_bytes 0 :extracted_bytes 0 :processing_ms 0)))
+           (ende-tools--web-metrics metrics)
            (report ende-tools--report-activity-function)
            (ende-tools--report-activity-function
             (if (and report execution)
@@ -582,7 +590,11 @@ Pass captured media or a JSON result string to CALLBACK."
                     (content (if (and (plist-get result :ok) (ende-content-tool-media value)) value
                                (ende-tools--json-encode-tool-result result limit))))
                (when (and observe (stringp content)) (funcall observe result))
-               (ende-recorder-finish-tool execution content (plist-get result :error))
+               (when metrics
+                 (setq metrics (plist-put metrics :returned_bytes (string-bytes content)))
+                 (when entry
+                   (setf (plist-get (ende-transcript-entry-data entry) :web-metrics) metrics)))
+               (ende-recorder-finish-tool execution content (plist-get result :error) metrics)
                (funcall callback content))))
         (ende-ignore-errors #'ende-diagnostics-record 'tool-started context
                             :tool name :call call-id)
@@ -2985,7 +2997,7 @@ No visiting buffer or review state is involved in this operation."
        (let ((ende-tools--access-config access-config)
              (ende-tools--access-tool access-tool))
          (ende-tools--web-url-permission normalized)))
-     callback ende-tools--register-cancellation-function)))
+     callback ende-tools--register-cancellation-function ende-tools--web-metrics)))
 
 ;;;; Agent activity
 

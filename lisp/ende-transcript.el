@@ -443,6 +443,7 @@ TIME and STATUS may reuse the durable record's completion metadata."
                  (list :call call :text-result (stringp content) :completed-at (or time (ende-transcript-utc-now))
                        :media (ende-content-tool-media-header content)
                        :observation (plist-get call-data :observation) :outcome (plist-get call-data :outcome)
+                       :web-metrics (plist-get call-data :web-metrics)
                        :duration-ms (plist-get call-data :duration-ms))
                  (or status (ende-transcript-result-status content)))))
     (when response

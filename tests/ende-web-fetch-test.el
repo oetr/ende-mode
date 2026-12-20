@@ -30,6 +30,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'ende-test-storage)
 (require 'ende)
 (require 'ende-test-helpers)
 (require 'ende-chat-test-helpers)
@@ -174,6 +175,54 @@
                   (should (< 4000 (string-bytes (car results))))
                   (should (= downloads 2)))))))
       (ende-test--reset))))
+
+(ert-deftest ende-test/web-fetch-metrics-stay-out-of-model-and-replay-content ()
+  (skip-unless (libxml-available-p))
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run nil 'inference nil nil))
+           (ende-tools--recording-turn (ende-recorder--begin run nil nil nil))
+           (ende-web-current-cache (ende-web-cache-create))
+           (transcript (ende-transcript-create))
+           (url "https://example.com/doc") (config (ende-test--web-policy url))
+           (source "<head><title>Private</title></head><body><p>雪</p></body>")
+           pending results)
+      (cl-letf (((symbol-function 'ende-web-fetch)
+                 (lambda (target authorize callback _register)
+                   (funcall authorize (ende-url-normalize target))
+                   (setq pending callback))))
+        (dotimes (index 2)
+          (let* ((call (ende-transcript-startup-call
+                        transcript 1 (list :name "web_fetch" :arguments (json-encode (list :url url)))))
+                 (entry (ende-transcript-tool-call-entry transcript call)))
+            (let ((ende-tools--call-entry entry))
+              (ende-tools-call-async call config (lambda (text) (push text results))))
+            (when (zerop index)
+              (should-not results)
+              (with-temp-buffer
+                (funcall pending (list :requested_url url :final_url url :status 200 :content_type "text/html"
+                                       :download_bytes (string-bytes source) :content source) nil)))
+            (should (= (length results) (1+ index)))
+            (let* ((entry (ende-transcript-tool-result transcript call (car results)))
+                   (metrics (plist-get (ende-transcript-entry-data entry) :web-metrics)))
+              (should (equal (ende-transcript-entry-content entry) (car results)))
+              (should (eq (plist-get metrics :cache_hit) (if (zerop index) :false t)))
+              (should (= (plist-get metrics :download_bytes) (if (zerop index) (string-bytes source) 0)))
+              (should (= (plist-get metrics :extracted_bytes) 3))
+              (should (= (plist-get metrics :returned_bytes) (string-bytes (car results))))
+              (should (>= (plist-get metrics :processing_ms) 0)))))
+        (should (equal (car results) (cadr results)))
+        (should-not (string-match-p "_bytes\\|cache_hit\\|processing_ms\\|Private" (car results)))
+        (let ((rows (ende-recorder-test--rows
+                     "SELECT CAST(r.bytes AS TEXT), CAST(m.bytes AS TEXT) FROM tools t
+                      JOIN events e ON e.tool=t.id JOIN blobs r ON r.hash=t.result JOIN blobs m ON m.hash=e.payload
+                      WHERE e.kind='web_metrics' ORDER BY e.seq")))
+          (should (= (length rows) 2))
+          (cl-loop for (reply event) in rows for hit in '(:false t) do
+                   (should (equal reply (car results)))
+                   (should-not (string-match-p "Private\\|雪\\|example.com" event))
+                   (let ((data (json-parse-string event :object-type 'plist)))
+                     (should (eq (plist-get data :cache_hit) hit))
+                     (should (= (plist-get data :returned_bytes) (string-bytes reply))))))))))
 
 (ert-deftest ende-test/web-fetch-address-classes-fail-closed ()
   (dolist (case
