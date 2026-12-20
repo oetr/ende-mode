@@ -58,8 +58,8 @@
                        "<table><tr><td>Other</td></tr></table>"))))
     (should (equal (plist-get page :text) "Key | Value\nα | some text\nβ | 2\n| 3\nOther"))
     (should (equal (plist-get page :blocks)
-                   [(row 0 11 nil) (row 12 25 "Key | Value")
-                    (row 26 31 "Key | Value") (row 32 35 "Key | Value")
+                   [(row 0 11 nil) (row 12 25 (0 . 11))
+                    (row 26 31 (0 . 11)) (row 32 35 (0 . 11))
                     (row 36 41 nil)]))))
 
 (ert-deftest ende-test/web-html-links-keep-original-targets-and-visible-labels ()

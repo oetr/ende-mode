@@ -2923,17 +2923,23 @@ No visiting buffer or review state is involved in this operation."
          (ref (ende-tools--argument target "ref"))
          (refresh (ende-tools--argument arguments "refresh"))
          (action (or (ende-tools--argument arguments "action") "open"))
-         (positions '("start_line" "char_offset" "line_count" "start_byte" "byte_count"))
+         (positions '("start_line" "char_offset" "line_count" "start_byte" "byte_count" "section"))
+         (view (or (ende-tools--argument arguments "view") "text"))
          (options (pcase action
                     ("info" nil)
                     ("open" '("max_chars"))
                     ("read" (cons "max_chars" positions))
+                    ((or "outline" "links") '("query" "start_index" "max_results"))
+                    ("follow" '("link"))
                     (_ (error "Unknown web_fetch action"))))
-         (default (pcase action ("info" 1024) ("read" 4096) (_ 2048))))
+         (default (pcase action ((or "info" "outline") 1024) ("read" 4096) (_ 2048))))
     (when selector (ende-tools--assert-properties selector '("url" "ref") "web selector"))
     (ende-tools--assert-properties
      arguments (append (if selector '("selector") '("url" "ref"))
-                       '("action" "max_bytes" "refresh") options) "web_fetch")
+                       '("action" "max_bytes" "refresh" "view") options) "web_fetch")
+    (unless (member view '("text" "raw")) (error "Expected text or raw document view"))
+    (when (and (equal action "follow") (not (and ref (ende-tools--argument arguments "link"))))
+      (error "follow requires ref and link"))
     (unless (and (not (and url ref)) (stringp (or url ref)) (not (string-empty-p (or url ref))))
       (error "Specify exactly one nonempty url or ref"))
     (unless (and (memq refresh '(nil t :false :json-false)) (not (and ref (eq refresh t))))
@@ -2941,18 +2947,20 @@ No visiting buffer or review state is involved in this operation."
     (when (and (ende-tools--argument arguments "start_byte")
                (or (ende-tools--argument arguments "start_line") (ende-tools--argument arguments "char_offset")))
       (error "Use start_byte or line coordinates, not both"))
-    (let ((request (list :action action :url url :ref ref :refresh (eq refresh t)
+    (let ((request (list :action action :url url :ref ref :refresh (eq refresh t) :view view
+                         :query (ende-tools--literal-query arguments)
+                         :max_results (ende-tools--bounded-integer arguments "max_results" 10 50)
                          :max_bytes (min (ende-tools--browse-byte-limit "web_fetch")
                                          (ende-tools--bounded-integer arguments "max_bytes" default 16384 256))
                          :max_chars (ende-tools--bounded-integer arguments "max_chars"
                                                                  ende-web-fetch-max-output-chars
                                                                  ende-web-fetch-max-output-chars))))
-      (dolist (name positions)
+      (dolist (name (append positions '("start_index" "link")))
         (when (ende-tools--argument arguments name)
           (setq request (plist-put request (intern (concat ":" name))
                                    (ende-tools--bounded-integer
                                     arguments name nil most-positive-fixnum
-                                    (if (member name '("char_offset" "start_byte")) 0 1))))))
+                                    (if (member name '("char_offset" "start_byte" "start_index")) 0 1))))))
       request)))
 
 (defun ende-tools--web-fetch (arguments _root callback)
@@ -3370,10 +3378,17 @@ defaults to the inline character limit for each stream."
 (defconst ende-tools--web-properties
   `((:url . ((:type . "string") (:minLength . 1) (:description . "Authorized absolute HTTP(S) URL")))
     (:ref . ((:type . "string") (:minLength . 1) (:description . "Snapshot in this job")))
-    (:action . ((:type . "string") (:enum . ["open" "info" "read"])))
+    (:action . ((:type . "string") (:enum . ["open" "info" "read" "outline" "links" "follow"])))
+    (:view . ((:type . "string") (:enum . ["text" "raw"])
+              (:description . "Readable HTML by default; raw for original decoded source. Positions belong to the returned view.")))
+    (:query . ((:type . "string") (:minLength . 1) (:maxLength . ,ende-tools--max-literal-query)))
+    (:section . ((:type . "integer") (:minimum . 1) (:description . "Read a numbered outline section")))
+    (:link . ((:type . "integer") (:minimum . 1) (:description . "Follow link [N] from ref")))
+    (:start_index . ((:type . "integer") (:minimum . 0) (:description . "Resume with next_index and the same selection")))
+    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . 50)))
     (:refresh . ((:type . "boolean") (:description . "Download a fresh snapshot by URL")))
     (:max_bytes . ((:type . "integer") (:minimum . 256) (:maximum . 16384)
-                   (:description . "Serialized reply budget; defaults: info 1024, read 4096, otherwise 2048")))
+                   (:description . "Serialized reply budget; defaults: info/outline 1024, read 4096, otherwise 2048")))
     (:max_chars . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-web-fetch-max-output-chars)
                    (:description . "Additional content limit for open/read")))
     (:start_line . ((:type . "integer") (:minimum . 1)))
@@ -3712,6 +3727,7 @@ defaults to the inline character limit for each stream."
 (ende-tool-register
  'web_fetch
  (concat "Browse an authorized URL or reuse a job-local ref. Open (default) previews; info returns sizes only. "
+         "Outline and links list numbered headings and links, optionally filtered by literal query. Follow checks URL permissions. "
          "Use read with one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
          "Continue on the same ref with next_position or next_byte, not both.")
  #'ende-tools--web-parameters

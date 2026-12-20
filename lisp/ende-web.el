@@ -14,6 +14,8 @@
 (require 'subr-x)
 (require 'ende-browse)
 (require 'ende-web-fetch)
+(require 'ende-web-html)
+(require 'ende-worker)
 
 (declare-function ende-tools--browse-response-bytes "ende-tools" (tool result))
 (declare-function ende-tools--fit-window "ende-tools" (low high build fits))
@@ -27,7 +29,7 @@
 
 (cl-defstruct (ende-web-cache (:constructor ende-web-cache-create)) pages)
 (cl-defstruct (ende-web-page (:constructor ende-web--page))
-  ref source metadata route cost)
+  ref source metadata route cost article sections)
 
 (defun ende-web--retain (cache page)
   "Promote PAGE in CACHE, dropping the least recently used tail."
@@ -54,9 +56,21 @@
       (ende-web--retain cache page)
       page)))
 
-(defun ende-web--snapshot (response route)
+(defun ende-web--sections (blocks size)
+  "Index heading BLOCKS by number, closing nested sections at peers or SIZE."
+  (let (stack headings)
+    (cl-loop for (kind start end level) across blocks when (eq kind 'heading) do
+             (while (and stack (>= (nth 2 (car stack)) level))
+               (setf (nth 3 (pop stack)) start))
+             (push (list start end level size) stack)
+             (push (car stack) headings))
+    (vconcat (nreverse headings))))
+
+(defun ende-web--snapshot (response route source article)
   "Make an immutable snapshot from a full RESPONSE and authorized ROUTE."
-  (let* ((source (ende-browse-unicode-text (plist-get response :content)))
+  (let* ((text (plist-get article :text))
+         (blocks (plist-get article :blocks))
+         (sections (ende-web--sections blocks (length text)))
          (metadata (list :requested_url (plist-get response :requested_url)
                          :final_url (plist-get response :final_url)
                          :status (plist-get response :status)
@@ -64,9 +78,27 @@
                          :download_bytes (plist-get response :download_bytes))))
     (ende-web--page
      :ref (format "w%012x" (random (ash 1 48))) :route route
-     :source source :metadata metadata
+     :source source :metadata metadata :article article :sections sections
      :cost (+ 1024 (string-bytes source) (string-bytes (plist-get metadata :content_type))
+              (if text (+ (string-bytes text) (string-bytes (or (plist-get article :title) ""))
+                          (* 128 (+ (length blocks) (length sections)))
+                          (cl-loop for (label href) across (plist-get article :links)
+                                   sum (+ 128 (string-bytes label) (string-bytes href)))) 0)
               (cl-loop for (hop) in route sum (* 2 (string-bytes (plist-get hop :url))))))))
+
+(defun ende-web--prepare (response route register callback)
+  "Prepare a snapshot, keeping expensive HTML work off the editor thread."
+  (let* ((source (ende-browse-unicode-text (plist-get response :content)))
+         (mime (downcase (string-trim (car (split-string (plist-get response :content_type) ";")))))
+         (html (member mime '("text/html" "application/xhtml+xml"))))
+    (cl-labels ((finish (article failure)
+                  (if failure (funcall callback nil failure)
+                    (condition-case err
+                        (funcall callback (ende-web--snapshot response route source article) nil)
+                      ((error quit) (funcall callback nil err))))))
+      (if (and html (> (string-bytes source) 32768))
+          (ende-worker-run 'ende-web-html 'ende-web-html-extract (list source) nil #'finish register)
+        (finish (and html (ende-web-html-extract source)) nil)))))
 
 (defun ende-web--fits (limit result)
   "Test the entire serialized RESULT against LIMIT."
@@ -79,12 +111,22 @@
       (error "Byte offset is outside the view or splits a UTF-8 character"))
     pos))
 
-(defun ende-web--read (header request limit)
+(defun ende-web--numbered (items number)
+  "Select one-based NUMBER in ITEMS, or report a stale selection."
+  (unless (<= 1 number (length items)) (error "No such item in this document"))
+  (aref items (1- number)))
+
+(defun ende-web--read (header request limit sections)
   "Read from the current view under REQUEST, including HEADER within LIMIT."
-  (if-let* ((byte (plist-get request :start_byte)))
-      (goto-char (ende-web--byte-position byte))
-    (ende-tools--read-position (or (plist-get request :start_line) 1)
-                               (or (plist-get request :char_offset) 0)))
+  (let* ((number (plist-get request :section))
+         (section (and number (ende-web--numbered sections number))))
+    (when section (narrow-to-region (point-min) (1+ (nth 3 section))))
+    (cond ((plist-get request :start_byte)
+           (goto-char (ende-web--byte-position (plist-get request :start_byte))))
+          ((and section (not (plist-get request :start_line))) (goto-char (1+ (car section))))
+          (t (ende-tools--read-position (or (plist-get request :start_line) 1)
+                                        (or (plist-get request :char_offset) 0))))
+    (when (and section (<= (point) (car section))) (error "Position precedes section")))
   (let* ((beg (point)) (byte (1- (position-bytes beg)))
          (line (line-number-at-pos)) (offset (- beg (line-beginning-position)))
          (end (min (point-max) (+ beg limit) (+ beg (plist-get request :max_chars))))
@@ -111,35 +153,91 @@
          (apply-partially #'ende-web--fits limit))
         (error "Web byte limit too small for an excerpt"))))
 
+(defun ende-web--catalog (header request items links)
+  "Page numbered link or heading ITEMS, filtering before emitting labels."
+  (let* ((limit (plist-get request :max_bytes))
+         (max (plist-get request :max_results))
+         (query (plist-get request :query))
+         (pos (or (plist-get request :start_index) 0))
+         (total (length items)) rows)
+    (when (> pos total) (error "start_index outside document catalog"))
+    (cl-labels ((page (entries next)
+                  (append header (list :total total :items (vconcat (reverse entries)))
+                          (when (< next total) (list :next_index next)))))
+      (catch 'full
+        (while (and (< pos total) (< (length rows) max))
+          (let* ((item (aref items pos))
+                 (label (if links (car item) (buffer-substring (1+ (car item)) (1+ (cadr item)))))
+                 (number (1+ pos)))
+            (when (or (not query) (string-search query label)
+                      (and links (string-search query (cadr item))))
+              (let* ((id (if links (list :link number)
+                           (list :section number :level (nth 2 item)
+                                 :line (line-number-at-pos (1+ (car item))))))
+                     (row (ende-tools--fit-window
+                           1 (min 160 (length label))
+                           (lambda (n) (append id (list :label (substring label 0 n))
+                                               (when (< n (length label)) '(:clipped t))))
+                           (lambda (candidate)
+                             (ende-web--fits limit (page (cons candidate rows) number))))))
+                (unless row
+                  (unless rows (error "Web budget too small for a catalog item"))
+                  (throw 'full nil))
+                (push row rows)))
+            (cl-incf pos))))
+      (page rows pos))))
+
 (defun ende-web--result (page request)
   "Return a bounded answer from PAGE for REQUEST."
   (let* ((limit (plist-get request :max_bytes))
          (action (plist-get request :action))
+         (article (unless (equal (plist-get request :view) "raw") (ende-web-page-article page)))
+         (sections (and article (ende-web-page-sections page)))
+         (links (plist-get article :links))
          (meta (ende-web-page-metadata page))
-         (brief (list :ref (ende-web-page-ref page) :view "raw" :status (plist-get meta :status)))
-         (header (if (or (plist-get request :ref) (not (ende-web--fits (- limit 200) meta)))
-                     brief (append (list :ref (ende-web-page-ref page) :view "raw") meta))))
+         (base (list :ref (ende-web-page-ref page) :view (if article "text" "raw")))
+         (header (if (or (and (plist-get request :ref) (not (equal action "info")))
+                         (not (ende-web--fits (- limit 320) meta)))
+                     (append base (list :status (plist-get meta :status))) (append base meta))))
     (with-temp-buffer
-      (insert (ende-web-page-source page))
-      (if (equal action "info")
-          (append header (list :bytes (1- (position-bytes (point-max))) :chars (buffer-size)
-                               :lines (count-lines (point-min) (point-max))))
-        (ende-web--read header request limit)))))
+      (insert (or (plist-get article :text) (ende-web-page-source page)))
+      (pcase action
+        ("info"
+         (let* ((title (plist-get article :title))
+                (info (append header (list :bytes (1- (position-bytes (point-max))) :chars (buffer-size)
+                                           :lines (count-lines (point-min) (point-max))
+                                           :sections (length sections) :links (length links))))
+                (full (and title (append info (list :title (substring title 0 (min 160 (length title))))))))
+           (if (and full (ende-web--fits limit full)) full info)))
+        ("outline" (ende-web--catalog header request sections nil))
+        ("links" (ende-web--catalog header request links t))
+        (_ (ende-web--read header request limit sections))))))
+
+(defun ende-web--follow (page number)
+  "Resolve link NUMBER against PAGE's final URL; grant no access here."
+  (let* ((item (ende-web--numbered (plist-get (ende-web-page-article page) :links) number))
+         (base (plist-get (ende-web-page-metadata page) :final_url)))
+    (plist-get (ende-web-fetch--redirect-url (cadr item) (list :url base)) :url)))
 
 (defun ende-web-request (request authorize callback register)
   "Resolve validated REQUEST with AUTHORIZE, CALLBACK and cancellation REGISTER."
   (let* ((cache (or ende-web-current-cache (ende-web-cache-create)))
+         (link (plist-get request :link))
+         (request (if (not link) request
+                    (let ((page (ende-web--lookup cache (plist-get request :ref) nil authorize)))
+                      (append (list :url (ende-web--follow page link) :ref nil :action "open") request))))
          (ref (plist-get request :ref))
          (url (when (not ref) (plist-get (ende-url-normalize (plist-get request :url)) :url)))
          (cached (unless (plist-get request :refresh) (ende-web--lookup cache ref url authorize)))
          route)
-    (cl-labels ((finish (page)
-                  (condition-case err
-                      (progn
-                        (unless cached (ende-web--retain cache page))
-                        (funcall callback (ende-web--result page request) nil))
-                    ((error quit) (funcall callback nil err)))))
-      (if cached (finish cached)
+    (cl-labels ((finish (page failure)
+                  (if failure (funcall callback nil failure)
+                    (condition-case err
+                        (progn
+                          (unless cached (ende-web--retain cache page))
+                          (funcall callback (ende-web--result page request) nil))
+                      ((error quit) (funcall callback nil err))))))
+      (if cached (finish cached nil)
         (ende-web-fetch
          url (lambda (hop)
                (let ((grant (funcall authorize hop)))
@@ -148,7 +246,7 @@
          (lambda (response failure)
            (if failure (funcall callback nil failure)
              (condition-case err
-                 (finish (ende-web--snapshot response route))
+                 (ende-web--prepare response route register #'finish)
                ((error quit) (funcall callback nil err)))))
          register)))))
 

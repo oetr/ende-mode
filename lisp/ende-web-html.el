@@ -114,7 +114,8 @@
                     (delete-region from (point))
                     (setq start nil))
                    ((or thead (and cell (not data)))
-                    (setq header (buffer-substring start (point)))
+                    ;; Offsets keep repeated row headers compact across worker IPC.
+                    (setq header (cons (1- start) (buffer-size)))
                     (finish 'row))
                    (t (finish 'row header)))))
          (walk (node kind parent)
@@ -159,7 +160,7 @@ Return nil if parsing is unavailable, fails or yields no readable text.
 Otherwise return :text, :title (possibly nil), and vectors :blocks and :links.
 Each block is (KIND START END EXTRA), with zero-based character offsets
 into :text, END exclusive.  EXTRA is the level for a heading, the column
-header for a row if present, and nil for a paragraph or code block.
+header range (START . END) for a row if present, else nil.
 Marker [N] refers to (LABEL HREF) at index N-1; HREF is not resolved."
   (when (and (libxml-available-p) (fboundp 'libxml-parse-html-region))
     (save-match-data
