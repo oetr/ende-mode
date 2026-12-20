@@ -111,6 +111,8 @@ the shared option in new setups."
   "Return the effective complete response byte limit for TOOL's name."
   (let ((shared (if (ende-tools--valid-browse-limit-p ende-tools-max-browse-output-bytes)
                     ende-tools-max-browse-output-bytes 12)))
+    (when (equal tool "web_fetch")
+      (setq shared (min shared ende-web-call-bytes)))
     (if (not (and (equal tool "search_project") ende-tools-max-search-output-bytes)) shared
       (unless ende-tools--legacy-search-limit-warned
         (setq ende-tools--legacy-search-limit-warned t)
@@ -3744,7 +3746,8 @@ defaults to the inline character limit for each stream."
          "Resume with next_index as start_index and the same action/query/view. Open (default without query) previews; info returns sizes only. "
          "Outline and links list numbered headings and links, optionally filtered by literal query. Follow checks URL permissions. "
          "Use read with one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
-         "Continue on the same ref with next_position or next_byte, not both.")
+         "Continue on the same ref with next_position or next_byte, not both. "
+         "Web replies share 16 KiB per round. If deferred, query the returned ref next round.")
  #'ende-tools--web-parameters
  #'ende-tools--web-fetch
  '(:resource-kind url :requires-root nil :async t))

@@ -988,9 +988,14 @@ by the following host capability snapshot."
   "Run bounded turns of sequential CALLS for JOB, returning results via DONE."
   (let ((remaining (copy-sequence calls))
         (phase (or (ende-job-request-phase job) 'work))
+        (web-bytes ende-web-round-bytes)
+        (web-calls (cl-count "web_fetch" calls :test #'equal
+                             :key (lambda (call) (ende-agent--call-name call callbacks))))
         (messages nil)
         (draining nil)
         (ready nil))
+    (when (> (* 12 web-calls) web-bytes)
+      (error "Too many web_fetch calls for one round"))
     (cl-labels
         ((next ()
            (setq ready t)
@@ -1058,6 +1063,9 @@ by the following host capability snapshot."
                         (generation (or (ende-job-execution-generation job) 0))
                         (synchronous t)
                         (completed nil)
+                        (web (equal name "web_fetch"))
+                        (ende-web-call-bytes (if web (ende-web-allowance web-bytes web-calls)
+                                               ende-web-round-bytes))
                         (ende-tools--request-phase phase)
                         (ende-tools--execution-owner (ende-job-id job))
                         (ende-tools--diagnostics-context (ende-job-diagnostics-context job))
@@ -1086,6 +1094,9 @@ by the following host capability snapshot."
                               (ende--call-with-job-error
                                job
                                (lambda ()
+                                 (when web
+                                   (cl-decf web-bytes (string-bytes content))
+                                   (cl-decf web-calls))
                                  (push (ende-agent--invoke
                                         callbacks :tool-result-message job call content)
                                        messages)

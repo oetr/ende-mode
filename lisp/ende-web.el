@@ -27,6 +27,18 @@
 
 (defvar ende-web-current-cache nil "Document cache bound by the executing job.")
 
+(defconst ende-web-round-bytes 16384
+  "Maximum combined serialized web replies in one tool round.")
+
+(defvar ende-web-call-bytes ende-web-round-bytes
+  "Allowance for this web dispatch, including its response envelope.")
+
+(defun ende-web-allowance (bytes calls)
+  "Share BYTES among remaining web CALLS, including the current call.
+Reserve a reference receipt for each subsequent call.  For unusually
+large batches, reject excess calls with the 12-byte minimum failure."
+  (if (< bytes (* calls 96)) 12 (- bytes (* (1- calls) 96))))
+
 (cl-defstruct (ende-web-cache (:constructor ende-web-cache-create)) pages)
 (cl-defstruct (ende-web-page (:constructor ende-web--page))
   ref source metadata route cost article sections)
@@ -397,15 +409,19 @@ Visit each heading's own text only, not its descendants a second time."
         (_ (ende-web--read header request limit sections))))))
 
 (defun ende-web--answer (page request callback register)
-  "Run large ranked searches off the editor thread with only the selected view."
-  (if (and (equal (plist-get request :action) "search") (> (ende-web-page-cost page) 32768))
+  "Return a receipt or answer REQUEST, offloading large ranked searches."
+  (cond
+   ((< (plist-get request :max_bytes) 256)
+    (funcall callback (list :ref (ende-web-page-ref page)
+                            :status (plist-get (ende-web-page-metadata page) :status) :deferred t) nil))
+   ((and (equal (plist-get request :action) "search") (> (ende-web-page-cost page) 32768))
       (let* ((article (ende-web--article page request))
              (view (ende-web--page :ref (ende-web-page-ref page) :metadata (ende-web-page-metadata page)
                                    :source (unless article (ende-web-page-source page))
                                    :article (and article (list :text (plist-get article :text)))
                                    :sections (and article (ende-web-page-sections page)))))
-        (ende-worker-run 'ende-tools #'ende-web--result (list view request) nil callback register))
-    (funcall callback (ende-web--result page request) nil)))
+        (ende-worker-run 'ende-tools #'ende-web--result (list view request) nil callback register)))
+   (t (funcall callback (ende-web--result page request) nil))))
 
 (defun ende-web--follow (page number)
   "Resolve link NUMBER against PAGE's final URL; grant no access here."
