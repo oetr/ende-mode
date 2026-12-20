@@ -334,8 +334,15 @@ Only buffer listings include live buffer identity and modification state."
          (setq summary command
                body (ende-render--fields args '("cwd" "timeout" "destination")))))
       ('web
-       (setq summary (ende-render--get args "url")
-             body (ende-render--fields args '("url" "max_chars"))))
+       (let* ((selector (or (ende-render--get args "selector") args))
+              (query (ende-render--get args "query"))
+              (action (or (ende-render--get args "action") (if query "find" "open"))))
+         (setq summary (string-join (delq nil (list action query (ende-render--get selector "ref")
+                                                    (ende-render--get selector "url"))) " · ")
+               body (ende-render--fields args '("selector" "url" "ref" "action" "query" "extract" "view"
+                                                "section" "link" "start_line" "char_offset" "line_count"
+                                                "start_byte" "byte_count" "start_index" "max_results"
+                                                "max_bytes" "max_chars" "refresh")))))
       ('image
        (setq summary (concat (ende-render--get args "prompt")
                              (let ((width (ende-render--get args "width"))
@@ -495,6 +502,50 @@ Only buffer listings include live buffer identity and modification state."
      (cond (failed 'error) (truncated 'warning)
            ((eq (ende-render--get result "process_ok") t) 'success) (t 'neutral)))))
 
+(defun ende-render--web-match (match)
+  "Show MATCH coordinates, column headings and the original excerpt."
+  (let ((positions (cons match (ende-render--items (ende-render--get match "also" [])))))
+    (string-join
+     (delq nil
+           (list (ende-render--marked
+                  (concat (mapconcat (lambda (pos) (format "L%d:%d" (ende-render--get pos "line")
+                                                          (ende-render--get pos "char_offset")))
+                                     positions ", ")
+                          (when-let* ((section (ende-render--get match "section"))) (format " · §%d" section))
+                          (when (eq t (ende-render--get match "clipped")) " · clipped"))
+                  'ende-render-subdued-face)
+                 (ende-render--get match "columns") (ende-render--get match "content"))) "\n")))
+
+(defun ende-render--web-result (result)
+  "Present web RESULT without consulting a live document cache."
+  (let ((status (ende-render--get result "status"))
+        (matches (ende-render--items (ende-render--get result "matches" [])))
+        (items (ende-render--items (ende-render--get result "items" [])))
+        (deferred (eq t (ende-render--get result "deferred"))))
+    (ende-render--presentation
+     (string-join
+      (delq nil (list (format "HTTP %s" status) (ende-render--get result "ref")
+                      (when deferred "deferred")
+                      (when (eq (ende-render--get result "truncated") t) "truncated")
+                      (when (ende-render--has result "matches")
+                        (ende-render--count (length matches) "excerpt"))
+                      (when (ende-render--has result "items") (ende-render--count (length items) "item"))
+                      (or (ende-render--get result "title") (ende-render--get result "final_url")))) " · ")
+     (ende-render--join
+      (ende-render--fields result '("requested_url" "final_url" "content_type" "view" "title" "download_bytes"
+                                    "bytes" "chars" "lines" "sections" "links" "total" "start_line" "char_offset" "start_byte"))
+      (when deferred "Document cached. Query the reference in the next round.")
+      (ende-render--get result "content")
+      (mapconcat #'ende-render--web-match matches "\n\n")
+      (mapconcat (lambda (item)
+                   (concat (if-let* ((link (ende-render--get item "link"))) (format "[%d] " link)
+                             (format "%s§%d  L%d  " (make-string (* 2 (1- (min 6 (ende-render--get item "level")))) ?\s)
+                                     (ende-render--get item "section") (ende-render--get item "line")))
+                           (ende-render--get item "label") (when (eq t (ende-render--get item "clipped")) "…")))
+                 items "\n")
+      (ende-render--fields result '("next_index" "next_byte" "next_position")))
+     (when (and (numberp status) (>= status 400)) 'error))))
+
 (defun ende-render--response (name result args)
   "Format decoded RESULT for static tool NAME with optional ARGS."
   (let ((field (caddr (assoc name ende-render--tools))))
@@ -525,16 +576,7 @@ Only buffer listings include live buffer identity and modification state."
     ((or 'edit 'create 'delete 'copy 'patch)
      (ende-render--mutation-result name result args))
     ('command (ende-render--command-result result))
-    ('web
-     (let ((status (ende-render--get result "status")))
-       (ende-render--presentation
-        (format "HTTP %s%s · %s" status
-                (if (eq (ende-render--get result "truncated") t) " · truncated" "")
-                (ende-render--get result "final_url"))
-        (ende-render--join
-         (ende-render--fields result '("requested_url" "final_url" "status" "content_type"))
-         (ende-render--get result "content"))
-        (when (and (numberp status) (>= status 400)) 'error))))
+    ('web (ende-render--web-result result))
     ('image
      (let ((artifacts (ende-render--items (ende-render--get result "artifacts"))))
        (ende-render--presentation
@@ -611,14 +653,24 @@ Only buffer listings include live buffer identity and modification state."
                                                      (not (equal name "spawn_agent"))) 'success)
                                                (t 'neutral)))))))
 
-(defun ende-render-tool-response (name content &optional arguments)
-  "Present tool NAME's CONTENT, optionally using request ARGUMENTS as context."
+(defun ende-render-tool-response (name content &optional arguments web-metrics)
+  "Present NAME's CONTENT with optional request ARGUMENTS and host WEB-METRICS."
   (save-match-data
     (let ((value (ende-render--decode content))
           (args (ende-render--decode arguments))
           (name (if (symbolp name) (symbol-name name) name)))
       (condition-case nil
-          (ende-render--response-envelope name value args)
+          (let ((view (ende-render--response-envelope name value args)))
+            (when web-metrics
+              (setf (plist-get view :body)
+                    (ende-render--join
+                     (format "%s · %d B extracted · %d B returned · %d ms processing"
+                             (if (eq (plist-get web-metrics :cache_hit) t) "Cache hit"
+                               (format "%d B downloaded" (plist-get web-metrics :download_bytes)))
+                             (plist-get web-metrics :extracted_bytes) (plist-get web-metrics :returned_bytes)
+                             (plist-get web-metrics :processing_ms))
+                     (plist-get view :body))))
+            view)
         (error (ende-render--presentation "Response returned"
                                          (ende-render--readable value)))))))
 

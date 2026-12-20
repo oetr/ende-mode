@@ -80,6 +80,27 @@
     (should (string-search "3:60 (partial line from offset 58)" body))
     (should (string-search "Context omitted" body))))
 
+(ert-deftest ende-render-web-navigation-and-host-measurements ()
+  (let* ((args '(:selector (:ref "w123") :query "timeout"))
+         (request (ende-render-tool-request "web_fetch" args))
+         (result '(:ok t :result (:ref "w123" :status 200 :next_index 55000
+                                  :matches [(:line 9 :char_offset 4 :also [(:line 9 :char_offset 18)]
+                                             :columns "Name | Default" :content "timeout | 5")])))
+         (metrics '(:cache_hit t :download_bytes 0 :extracted_bytes 75000 :returned_bytes 289 :processing_ms 4))
+         (body (plist-get (ende-render-tool-response "web_fetch" result args metrics) :body)))
+    (should (string-search "find · timeout · w123" (plist-get request :summary)))
+    (dolist (text '("Cache hit" "75000 B extracted" "289 B returned" "L9:4, L9:18"
+                    "Name | Default\ntimeout | 5" "Next Index: 55000"))
+      (should (string-search text body)))
+    (should-not (string-search "Cache hit" (plist-get (ende-render-tool-response "web_fetch" result) :body))))
+  (let* ((items [(:section 3 :level 2 :line 19 :label "Options") (:link 4 :label "API")])
+         (view (ende-render-tool-response "web_fetch" (list :status 200 :items items))))
+    (should (string-search "§3  L19  Options" (plist-get view :body)))
+    (should (string-search "[4] API" (plist-get view :body))))
+  (let ((receipt (ende-render-tool-response "web_fetch" '(:status 404 :ref "w1" :deferred t))))
+    (should (string-search "w1 · deferred" (plist-get receipt :summary)))
+    (should (eq (plist-get receipt :state) 'error))))
+
 (ert-deftest ende-render-capture-receipt-identifies-the-frozen-streams ()
   (let* ((result (ende-render-tool-response
                   "run_host_command" '(:ok t :result (:exit_code 7 :process_ok :false
