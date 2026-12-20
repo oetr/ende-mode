@@ -141,8 +141,8 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
     (when section (narrow-to-region (point-min) (1+ (nth 3 section))))
     (cond ((plist-get request :start_byte)
            (goto-char (ende-web--byte-position (plist-get request :start_byte))))
-          ((and section (not (plist-get request :start_line))) (goto-char (1+ (car section))))
-          (t (ende-tools--read-position (or (plist-get request :start_line) 1)
+          (t (ende-tools--read-position (or (plist-get request :start_line)
+                                            (and section (line-number-at-pos (1+ (car section)))) 1)
                                         (or (plist-get request :char_offset) 0))))
     (when (and section (<= (point) (car section))) (error "Position precedes section")))
   (let* ((beg (point)) (byte (1- (position-bytes beg)))
@@ -155,21 +155,23 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
     (when lines (setq end (or (save-excursion (search-forward "\n" end t lines)) end)))
     (when (and (= end beg) (< beg (point-max)))
       (error "byte_count cannot fit the next character"))
-    (or (ende-tools--fit-window
-         (min (1+ beg) end) end
-         (lambda (stop)
-           (append header
-                   (list :start_line line :char_offset offset :start_byte byte
-                         :content (buffer-substring-no-properties beg stop)
-                         :truncated (if (< stop (point-max)) t :json-false))
-                   (when (< stop (point-max))
-                     (save-excursion
-                       (goto-char stop)
-                       (list :next_byte (1- (position-bytes stop))
-                             :next_position (list :start_line (+ line (count-matches "\n" beg stop))
-                                                  :char_offset (- stop (line-beginning-position))))))))
-         (apply-partially #'ende-web--fits limit))
-        (error "Web byte limit too small for an excerpt"))))
+    (cl-labels ((fit (extra)
+                  (ende-tools--fit-window
+                   (min (1+ beg) end) end
+                   (lambda (stop)
+                     (append header (list :start_line line :char_offset offset) extra
+                             (list :content (buffer-substring-no-properties beg stop)
+                                   :truncated (if (< stop (point-max)) t :json-false))
+                             (when (< stop (point-max))
+                               (save-excursion
+                                 (goto-char stop)
+                                 (list :next_byte (1- (position-bytes stop))
+                                       :next_position (list :start_line (+ line (count-matches "\n" beg stop))
+                                                            :char_offset (- stop (line-beginning-position))))))))
+                   (apply-partially #'ende-web--fits limit))))
+      ;; Keep both continuation coordinates even when the start cannot be repeated.
+      (or (fit (list :start_byte byte)) (fit nil)
+          (error "Web byte limit too small for an excerpt")))))
 
 (defun ende-web--catalog (header request items links)
   "Page numbered link or heading ITEMS, filtering before emitting labels."
@@ -197,7 +199,9 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
                            (lambda (n) (append id (list :label (substring label 0 n))
                                                (when (< n (length label)) '(:clipped t))))
                            (lambda (candidate)
-                             (ende-web--fits limit (page (cons candidate rows) number))))))
+                             ;; A filter may skip ahead to a wider cursor.
+                             (ende-web--fits limit (page (cons candidate rows)
+                                                         (if (= number total) total (1- total))))))))
                 (unless row
                   (unless rows (error "Web budget too small for a catalog item"))
                   (throw 'full nil))
@@ -300,7 +304,8 @@ Only a new download, never a HIT on an old ref, updates a URL's target."
                  (tail (if covered (cdr rows) rows)))
             (setq next beg)
             (when (>= hits max) (throw 'full nil))
-            (let* ((fits (lambda (item) (ende-web--fits limit (page (cons item tail) end))))
+            ;; The next match can be arbitrarily far beyond this one.
+            (let* ((fits (lambda (item) (ende-web--fits limit (page (cons item tail) (buffer-size)))))
                    (record
                     (if covered
                         (let ((merged (plist-put (copy-sequence last) :also
