@@ -885,6 +885,20 @@
         (should-not (plist-get raw :section))
         (should (= (plist-get raw :char_offset) (string-search "Alpha Beta" source)))))))
 
+(ert-deftest ende-test/web-fetch-search-prefers-whole-identifiers-and-close-terms ()
+  (skip-unless (libxml-available-p))
+  (let* ((source (concat "<h2>Other</h2>max_retry_ms_old<h2>Target</h2>retry_ms"
+                         "<h2>Far</h2>retry " (make-string 120 ?x) " delay"
+                         "<h2>Near</h2>delay for retry"))
+         (page (ende-web--snapshot '(:status 200 :content_type "text/html") nil source
+                                   (ende-web-html-extract source))))
+    (cl-labels ((best (query)
+                  (let* ((args (list :ref "d" :action "search" :query query :max_results 1))
+                         (result (ende-web--result page (ende-tools--web-request args))))
+                    (plist-get (aref (plist-get result :matches) 0) :section))))
+      (should (= (best "retry_ms") 2))
+      (should (= (best "retry delay") 4)))))
+
 (ert-deftest ende-test/web-fetch-search-late-passages-fit-serialized-budget ()
   (let* ((url "https://example.com/doc")
          (config (ende-test--web-policy url)) (ende-web-current-cache (ende-web-cache-create))

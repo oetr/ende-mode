@@ -358,25 +358,34 @@ SPAN and WINDOW are nil for a match already inside the excerpt."
 
 (defun ende-web--score (query terms heading left right limit)
   "Score a passage and locate its phrase or first keyword, if any."
-  (let ((case-fold-search t) (coverage 0) beg end)
+  (let ((case-fold-search t) (coverage 0) (whole t) (last 0) beg end)
     ;; Own matches by start, looking beyond a hard cut for their ends.
     (cl-labels ((locate (text)
                   (goto-char (1+ left))
                   (when (search-forward text (min (1+ limit) (+ right (length text))) t)
-                    (1- (match-beginning 0)))))
+                    (1- (match-beginning 0))))
+                (identifier-char-p (char)
+                  (and char (or (memq char '(?_ ?-)) (eq (char-syntax char) ?w)))))
       (dolist (term terms)
         (when-let* ((hit (locate term)))
           (cl-incf coverage)
+          (setq last (max last hit))
+          (when (or (identifier-char-p (char-before (1+ hit))) (identifier-char-p (char-after)))
+            (setq whole nil))
           (when (or (not beg) (< hit beg)) (setq beg hit end (1- (point))))))
       (when beg
+        ;; One more distinct term outweighs every tie-breaker combined.
         (let* ((phrase (locate query))
-               (score (+ (* 4 (if phrase (length terms) coverage)) (if phrase 2 0)
-                         (if (and heading (< beg (cadr heading))) 1 0))))
+               (score (+ (* 16 (if phrase (length terms) coverage))
+                         (if phrase 8 0) (if whole 4 0)
+                         (if (and heading (< beg (cadr heading))) 2 0)
+                         (if (and (not phrase) (> coverage 1) (<= (- last beg) 64)) 1 0))))
           (when phrase (setq beg phrase end (1- (point))))
           (list score beg end))))))
 
 (defun ende-web--rank (request sections)
-  "Rank bounded passages in SECTIONS by distinct terms, phrase and heading.
+  "Rank bounded passages in SECTIONS by distinct keyword coverage.
+Prefer phrases, whole identifiers, headings and closely grouped hits.
 Visit each heading's own text only, not its descendants a second time."
   (let ((query (string-trim (plist-get request :query))) (terms (plist-get request :terms)) ranked)
     (dotimes (section (1+ (length sections)))
