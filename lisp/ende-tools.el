@@ -2924,6 +2924,7 @@ No visiting buffer or review state is involved in this operation."
          (refresh (ende-tools--argument arguments "refresh"))
          (action (or (ende-tools--argument arguments "action")
                      (if (ende-tools--argument arguments "query") "find" "open")))
+         (matching (member action '("find" "search")))
          (extract (or (ende-tools--argument arguments "extract") "auto"))
          (positions '("start_line" "char_offset" "line_count" "start_byte" "byte_count" "section"))
          (view (or (ende-tools--argument arguments "view") "text"))
@@ -2931,7 +2932,7 @@ No visiting buffer or review state is involved in this operation."
                     ("info" nil)
                     ("open" '("max_chars"))
                     ("read" (cons "max_chars" positions))
-                    ((or "outline" "links") '("query" "start_index" "max_results"))
+                    ((or "outline" "links" "search") '("query" "start_index" "max_results"))
                     ("find" '("query" "start_index" "max_results" "extract"))
                     ("follow" '("link"))
                     (_ (error "Unknown web_fetch action"))))
@@ -2953,14 +2954,18 @@ No visiting buffer or review state is involved in this operation."
                (or (ende-tools--argument arguments "start_line") (ende-tools--argument arguments "char_offset")))
       (error "Use start_byte or line coordinates, not both"))
     (let ((request (list :action action :url url :ref ref :refresh (eq refresh t) :view view
-                         :query (ende-tools--literal-query arguments (equal action "find")) :extract extract
+                         :query (ende-tools--literal-query arguments matching) :extract extract
                          :max_results (ende-tools--bounded-integer arguments "max_results"
-                                                                   (if (equal action "find") 5 10) 50)
+                                                                   (if matching 5 10) 50)
                          :max_bytes (min (ende-tools--browse-byte-limit "web_fetch")
                                          (ende-tools--bounded-integer arguments "max_bytes" default 16384 256))
                          :max_chars (ende-tools--bounded-integer arguments "max_chars"
                                                                  ende-web-fetch-max-output-chars
                                                                  ende-web-fetch-max-output-chars))))
+      (when (equal action "search")
+        (let ((words (split-string (plist-get request :query) "[ \t\n\r\f\v\u00a0]+" t)))
+          (unless words (error "Search requires at least one keyword"))
+          (setq request (plist-put request :terms (cl-delete-duplicates words :test #'string-equal-ignore-case)))))
       (dolist (name (append positions '("start_index" "link")))
         (when (ende-tools--argument arguments name)
           (setq request (plist-put request (intern (concat ":" name))
@@ -3384,7 +3389,7 @@ defaults to the inline character limit for each stream."
 (defconst ende-tools--web-properties
   `((:url . ((:type . "string") (:minLength . 1) (:description . "Authorized absolute HTTP(S) URL")))
     (:ref . ((:type . "string") (:minLength . 1) (:description . "Snapshot in this job")))
-    (:action . ((:type . "string") (:enum . ["open" "info" "read" "find" "outline" "links" "follow"])))
+    (:action . ((:type . "string") (:enum . ["open" "info" "read" "find" "search" "outline" "links" "follow"])))
     (:extract . ((:type . "string") (:enum . ["auto" "match" "line" "sentence" "paragraph" "row" "code" "section"])
                  (:description . "Find excerpt unit. Auto prefers the containing HTML block, else line. Row and code restrict to those blocks.")))
     (:view . ((:type . "string") (:enum . ["text" "raw"])
@@ -3735,7 +3740,8 @@ defaults to the inline character limit for each stream."
 (ende-tool-register
  'web_fetch
  (concat "Browse an authorized URL or reuse a job-local ref. Prefer query to fetch and find literal, case-sensitive matches in one call. "
-         "Resume with next_index as start_index and the same query/view. Open (default without query) previews; info returns sizes only. "
+         "Use action search with a query to rank passages by case-insensitive keywords, phrase and heading matches. "
+         "Resume with next_index as start_index and the same action/query/view. Open (default without query) previews; info returns sizes only. "
          "Outline and links list numbered headings and links, optionally filtered by literal query. Follow checks URL permissions. "
          "Use read with one-based start_line and zero-based char_offset, or zero-based UTF-8 start_byte. "
          "Continue on the same ref with next_position or next_byte, not both.")

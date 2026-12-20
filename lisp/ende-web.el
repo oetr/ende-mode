@@ -231,11 +231,13 @@
     (goto-char (1+ offset))
     (list :line (line-number-at-pos) :char_offset (- (point) (line-beginning-position)))))
 
-(defun ende-web--snippet (span beg end fits)
+(defconst ende-web--snippet-chars 768)
+
+(defun ende-web--snippet (span beg end fits &optional section)
   "Fit a match-centered excerpt from SPAN containing BEG..END using FITS."
   (pcase-let* ((`(,left ,right . ,rest) span)
                (columns (car rest))
-               (position (ende-web--hit-position beg))
+               (position (append (ende-web--hit-position beg) (when section (list :section section))))
                (width (- end beg))
                (fields (when columns
                          (list :columns (buffer-substring (1+ (car columns))
@@ -244,7 +246,7 @@
                   (let ((start (max left (min (- right n) (- beg (/ (- n width) 2))))))
                     (append position (list :start start :content (buffer-substring (1+ start) (1+ (+ start n))))
                             fields (when (< n (- right left)) '(:clipped t)))))
-                (fit () (ende-tools--fit-window width (min 768 (- right left)) #'build fits)))
+                (fit () (ende-tools--fit-window width (min ende-web--snippet-chars (- right left)) #'build fits)))
       (or (fit) (when fields (setq fields nil) (fit))
           (let ((record (append position '(:clipped t)))) (and (funcall fits record) record))))))
 
@@ -294,11 +296,83 @@
               (cl-incf hits)))))
       (page rows next))))
 
+(defun ende-web--passage-end (left limit)
+  "End a passage at LIMIT or a nearby break before the snippet ceiling."
+  (let ((end (+ left ende-web--snippet-chars))
+        (floor (1+ (+ left (/ ende-web--snippet-chars 2)))))
+    (if (>= end limit) limit
+      (goto-char (1+ end))
+      ;; A separator's buffer position is the zero-based offset just after it.
+      (or (search-backward "\n" floor t) (re-search-backward "[ \t]" floor t) end))))
+
+(defun ende-web--score (query terms heading left right limit)
+  "Score a passage and locate its phrase or first keyword, if any."
+  (let ((case-fold-search t) (coverage 0) beg end)
+    ;; Own matches by start, looking beyond a hard cut for their ends.
+    (cl-labels ((locate (text)
+                  (goto-char (1+ left))
+                  (when (search-forward text (min (1+ limit) (+ right (length text))) t)
+                    (1- (match-beginning 0)))))
+      (dolist (term terms)
+        (when-let* ((hit (locate term)))
+          (cl-incf coverage)
+          (when (or (not beg) (< hit beg)) (setq beg hit end (1- (point))))))
+      (when beg
+        (let* ((phrase (locate query))
+               (score (+ (* 4 (if phrase (length terms) coverage)) (if phrase 2 0)
+                         (if (and heading (< beg (cadr heading))) 1 0))))
+          (when phrase (setq beg phrase end (1- (point))))
+          (list score beg end))))))
+
+(defun ende-web--rank (request sections)
+  "Rank bounded passages in SECTIONS by distinct terms, phrase and heading.
+Visit each heading's own text only, not its descendants a second time."
+  (let ((query (string-trim (plist-get request :query))) (terms (plist-get request :terms)) ranked)
+    (dotimes (section (1+ (length sections)))
+      (let* ((heading (and (> section 0) (aref sections (1- section))))
+             (left (or (car heading) 0))
+             (limit (if (< section (length sections)) (car (aref sections section)) (buffer-size))))
+        (while (< left limit)
+          (let ((right (ende-web--passage-end left limit)))
+            (pcase (ende-web--score query terms heading left right limit)
+              (`(,score ,beg ,end)
+               (setq right (max right end))
+               (push (list score (list left right) beg end (and heading section)) ranked)))
+            (setq left right)))))
+    (cl-stable-sort (nreverse ranked) #'> :key #'car)))
+
+(defun ende-web--search (header request sections)
+  "Page ranked passages using a rank, not a document offset, as cursor."
+  (let* ((ranked (ende-web--rank request sections))
+         (total (length ranked)) (pos (or (plist-get request :start_index) 0))
+         (limit (plist-get request :max_bytes))
+         (stop (min total (+ pos (plist-get request :max_results)))) rows)
+    (when (> pos total) (error "start_index outside ranked matches"))
+    (setq ranked (nthcdr pos ranked))
+    (cl-labels ((page (items next)
+                  (append header (list :matches (vconcat (reverse items)))
+                          (when (< next total) (list :next_index next))))
+                (fits (item) (ende-web--fits limit (page (cons item rows) (1+ pos)))))
+      (catch 'full
+        (while (< pos stop)
+          (pcase-let* ((`(,_ ,span ,beg ,end ,section) (pop ranked))
+                       (row (ende-web--snippet span beg end #'fits section)))
+            (unless row
+              (unless rows (error "Web budget too small for a match position"))
+              (throw 'full nil))
+            (push row rows)
+            (cl-incf pos))))
+      (page rows pos))))
+
+(defun ende-web--article (page request)
+  "Select readable text in PAGE unless REQUEST asks for raw source."
+  (unless (equal (plist-get request :view) "raw") (ende-web-page-article page)))
+
 (defun ende-web--result (page request)
   "Return a bounded answer from PAGE for REQUEST."
   (let* ((limit (plist-get request :max_bytes))
          (action (plist-get request :action))
-         (article (unless (equal (plist-get request :view) "raw") (ende-web-page-article page)))
+         (article (ende-web--article page request))
          (sections (and article (ende-web-page-sections page)))
          (links (plist-get article :links))
          (meta (ende-web-page-metadata page))
@@ -319,7 +393,19 @@
         ("outline" (ende-web--catalog header request sections nil))
         ("links" (ende-web--catalog header request links t))
         ("find" (ende-web--find header request (plist-get article :blocks) sections))
+        ("search" (ende-web--search header request sections))
         (_ (ende-web--read header request limit sections))))))
+
+(defun ende-web--answer (page request callback register)
+  "Run large ranked searches off the editor thread with only the selected view."
+  (if (and (equal (plist-get request :action) "search") (> (ende-web-page-cost page) 32768))
+      (let* ((article (ende-web--article page request))
+             (view (ende-web--page :ref (ende-web-page-ref page) :metadata (ende-web-page-metadata page)
+                                   :source (unless article (ende-web-page-source page))
+                                   :article (and article (list :text (plist-get article :text)))
+                                   :sections (and article (ende-web-page-sections page)))))
+        (ende-worker-run 'ende-tools #'ende-web--result (list view request) nil callback register))
+    (funcall callback (ende-web--result page request) nil)))
 
 (defun ende-web--follow (page number)
   "Resolve link NUMBER against PAGE's final URL; grant no access here."
@@ -343,7 +429,7 @@
                     (condition-case err
                         (progn
                           (unless cached (ende-web--retain cache page))
-                          (funcall callback (ende-web--result page request) nil))
+                          (ende-web--answer page request callback register))
                       ((error quit) (funcall callback nil err))))))
       (if cached (finish cached nil)
         (ende-web-fetch
