@@ -39,33 +39,38 @@ Reserve a reference receipt for each subsequent call.  For unusually
 large batches, reject excess calls with the 12-byte minimum failure."
   (if (< bytes (* calls 96)) 12 (- bytes (* (1- calls) 96))))
 
-(cl-defstruct (ende-web-cache (:constructor ende-web-cache-create)) pages)
+(cl-defstruct (ende-web-cache (:constructor ende-web-cache-create))
+  pages (urls (make-hash-table :test #'equal)))
 (cl-defstruct (ende-web-page (:constructor ende-web--page))
   ref source metadata route cost article sections)
 
-(defun ende-web--retain (cache page)
-  "Promote PAGE in CACHE, dropping the least recently used tail."
+(defun ende-web--retain (cache page &optional hit)
+  "Promote PAGE in CACHE, dropping the least recently used tail.
+Only a new download, never a HIT on an old ref, updates a URL's target."
   (let ((left (- ende-web-cache-bytes (ende-web-page-cost page)))
-        (old (delq page (ende-web-cache-pages cache))) kept)
+        (urls (ende-web-cache-urls cache))
+        (old (ende-web-cache-pages cache)) kept)
     (when (< left 0) (error "Document exceeds the web cache budget"))
+    (if hit (setq old (delq page old))
+      (puthash (plist-get (ende-web-page-metadata page) :requested_url) page urls))
     (while (and old (>= (cl-decf left (ende-web-page-cost (car old))) 0))
       (push (pop old) kept))
+    (dolist (expired old)
+      (let ((url (plist-get (ende-web-page-metadata expired) :requested_url)))
+        (when (eq expired (gethash url urls)) (remhash url urls))))
     (setf (ende-web-cache-pages cache) (cons page (nreverse kept)))))
 
 (defun ende-web--lookup (cache ref url authorize)
   "Check every hop before returning a cached REF or URL from CACHE."
-  (let ((page (cl-find-if
-               (lambda (item)
-                 (if ref (equal ref (ende-web-page-ref item))
-                   (equal url (plist-get (ende-web-page-metadata item) :requested_url))))
-               (ende-web-cache-pages cache))))
+  (let ((page (if ref (cl-find ref (ende-web-cache-pages cache) :test #'equal :key #'ende-web-page-ref)
+                (gethash url (ende-web-cache-urls cache)))))
     (when (and ref (not page))
       (error "Unknown or expired web reference; open the URL again"))
     (when page
       (dolist (hop (ende-web-page-route page))
         (unless (equal (cdr hop) (funcall authorize (car hop)))
           (error "Web snapshot is no longer authorized")))
-      (ende-web--retain cache page)
+      (ende-web--retain cache page t)
       page)))
 
 (defun ende-web--sections (blocks size)
