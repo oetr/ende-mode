@@ -176,6 +176,18 @@
                   (should (= downloads 2)))))))
       (ende-test--reset))))
 
+(ert-deftest ende-test/web-fetch-bounds-late-errors-at-dispatch ()
+  (let* ((url "https://example.com/doc")
+         (config (ende-test--web-policy url)) pending content)
+    (cl-letf (((symbol-function 'ende-web-fetch)
+               (lambda (_url _authorize done _register) (setq pending done))))
+      (ende-tools-call-async (list :id "web" :name "web_fetch" :arguments (json-encode (list :url url :max_bytes 256)))
+                             config (lambda (text) (setq content text))))
+    (should-not content)
+    (funcall pending nil (list 'error (make-string 5000 ?x)))
+    (should (<= (string-bytes content) 256))
+    (should (eq (gethash "ok" (json-parse-string content)) :false))))
+
 (ert-deftest ende-test/web-fetch-metrics-stay-out-of-model-and-replay-content ()
   (skip-unless (libxml-available-p))
   (ende-recorder-test--with-archive

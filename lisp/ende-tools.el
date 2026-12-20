@@ -569,12 +569,17 @@ Pass captured media or a JSON result string to CALLBACK."
                   (when (funcall report title status) (ende-recorder-tool-progress execution title status) t))
               report))
            (context ende-tools--diagnostics-context)
-           (limit (and (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
            (call-id (and context (ende-ignore-errors #'ende-diagnostics-next-call)))
            (started (and call-id (float-time)))
            (register ende-tools--register-cancellation-function)
            (parsed (condition-case caught (json-parse-string arguments :object-type 'hash-table)
                      (error (list :invalid-arguments (error-message-string caught)))))
+           ;; Capture the caller's ceiling even if an asynchronous handler fails.
+           ;; Invalid limits are reported by normal tool argument validation.
+           (limit (cond ((equal name "web_fetch")
+                         (or (and (hash-table-p parsed) (ignore-errors (ende-tools--web-byte-limit parsed)))
+                             (ende-tools--web-byte-limit nil)))
+                        ((member name ende-tools--browse-names) (ende-tools--browse-byte-limit name))))
            (observe (when ende-tools--observe-call-function (funcall ende-tools--observe-call-function parsed))))
       (cl-labels
           ((record (kind)
@@ -2929,6 +2934,13 @@ No visiting buffer or review state is involved in this operation."
     (ende-tools--commit-change-sets change-sets)
     (list :files (vconcat (mapcar #'ende-tools--patch-result-entry change-sets)))))
 
+(defun ende-tools--web-byte-limit (arguments)
+  "Return the complete serialized budget for web ARGUMENTS in this round."
+  (let ((default (pcase (ende-tools--argument arguments "action")
+                   ((or "info" "outline") 1024) ("read" 4096) (_ 2048))))
+    (min (ende-tools--browse-byte-limit "web_fetch")
+         (ende-tools--bounded-integer arguments "max_bytes" default ende-web-round-bytes 256))))
+
 (defun ende-tools--web-request (arguments)
   "Validate document selection and budgets before DNS or cache access."
   (let* ((selector (ende-tools--argument arguments "selector"))
@@ -2949,8 +2961,7 @@ No visiting buffer or review state is involved in this operation."
                     ((or "outline" "links" "search") '("query" "start_index" "max_results"))
                     ("find" '("query" "start_index" "max_results" "extract"))
                     ("follow" '("link"))
-                    (_ (error "Unknown web_fetch action"))))
-         (default (pcase action ((or "info" "outline") 1024) ("read" 4096) (_ 2048))))
+                    (_ (error "Unknown web_fetch action")))))
     (when selector (ende-tools--assert-properties selector '("url" "ref") "web selector"))
     (ende-tools--assert-properties
      arguments (append (if selector '("selector") '("url" "ref"))
@@ -2971,8 +2982,7 @@ No visiting buffer or review state is involved in this operation."
                          :query (ende-tools--literal-query arguments matching) :extract extract
                          :max_results (ende-tools--bounded-integer arguments "max_results"
                                                                    (if matching 5 10) 50)
-                         :max_bytes (min (ende-tools--browse-byte-limit "web_fetch")
-                                         (ende-tools--bounded-integer arguments "max_bytes" default 16384 256))
+                         :max_bytes (ende-tools--web-byte-limit arguments)
                          :max_chars (ende-tools--bounded-integer arguments "max_chars"
                                                                  ende-web-fetch-max-output-chars
                                                                  ende-web-fetch-max-output-chars))))
