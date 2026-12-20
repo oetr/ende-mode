@@ -258,6 +258,119 @@
             (should (equal (mapcar #'car (ende-mcp-tools clients policy))
                            '(mcp__docs__find mcp__docs__read mcp__issues__find mcp__issues__read)))))))))
 
+(defun ende-mcp-test--discover (client &rest pages)
+  "Discover CLIENT's tools from PAGES of (CURSOR NAME...), returning failure."
+  (let (replies)
+    (cl-letf (((symbol-function 'ende-mcp--exchange)
+               (lambda (_client method _params reply)
+                 (should (equal method "tools/list"))
+                 (should pages)
+                 (pcase-let* ((`(,next . ,names) (pop pages))
+                              (tools (cl-loop for name in names collect
+                                              (list :name name :inputSchema '(:type "object"))))
+                              (page (ende-protocol-json-read-string
+                                     (json-serialize (list :tools (vconcat tools))))))
+                   (when next (puthash "nextCursor" next page))
+                   (funcall reply page nil)))))
+      (ende-mcp--discover client (lambda (failure) (push failure replies))))
+    (should (= (length replies) 1))
+    (car replies)))
+
+(ert-deftest ende-test/mcp-discovery-stages-all-pages-or-none ()
+  (let ((client (ende-mcp--client :grants '((mcp__docs__a docs "a" "binding")
+                                             (mcp__docs__b docs "b" "binding")))))
+    (should (equal (ende-mcp-test--discover client '("p" "a") '(nil "a" "b"))
+                   "Invalid or oversized MCP tool list"))
+    (should-not (ende-mcp-client-tools client))
+    (should (equal (ende-mcp-test--discover client '("p" "a") '("p" "b")) "Invalid MCP pagination"))
+    (should (equal (ende-mcp-test--discover client '(nil "a" "other"))
+                   "MCP server did not offer every selected tool"))
+    (let ((ende-mcp-max-message-bytes 10))
+      (setf (ende-mcp-client-received client) 9)
+      (should (equal (ende-mcp-test--discover client '("1" "a") '("2") '("3") '("4") '(nil "b"))
+                     "Invalid or oversized MCP tool list")))
+    (should-not (ende-mcp-client-ready client))
+    (should-not (ende-mcp-client-tools client))
+    (should-not (ende-mcp-test--discover client '("p" "b" "hidden") '(nil "hidden" "a")))
+    (should (equal (mapcar #'car (ende-mcp-client-tools client)) '(mcp__docs__a mcp__docs__b)))))
+
+(ert-deftest ende-test/mcp-large-discovery-yields-and-cancels-atomically ()
+  (let* ((specs (cl-loop for i below 600 collect (list :name (format "tool%d" i) :inputSchema '(:type "object"))))
+         (page (ende-protocol-json-read-string (json-serialize (list :tools (vconcat specs))))))
+    (cl-letf (((symbol-function 'ende-mcp--exchange)
+               (lambda (_client _method _params reply) (funcall reply page nil))))
+      (dolist (action '(finish cancel fail))
+        (let ((client (ende-mcp--client :grants '((wild docs "*" "binding")))) replies)
+          (unwind-protect
+              (progn
+                (ende-mcp--discover client (lambda (error) (push (or error :ready) replies)))
+                (should-not (or replies (ende-mcp-client-ready client) (ende-mcp-client-tools client)))
+                (let* ((timer (ende-mcp-client-timer client)) (stale (timer--function timer)))
+                  (pcase action
+                    ('finish
+                     (ende-test--wait-for (lambda () replies))
+                     (should (equal replies '(:ready)))
+                     (should (= (length (ende-mcp-client-tools client)) 600)))
+                    ('cancel (ende-mcp-close client) (should-not replies))
+                    ('fail (ende-mcp--disconnect client "closed") (should (equal replies '("closed")))))
+                  (funcall stale)
+                  (should-not (ende-mcp-client-timer client))
+                  (unless (eq action 'finish) (should-not (ende-mcp-client-tools client)))))
+            (ende-mcp-close client)))))))
+
+(ert-deftest ende-test/mcp-discovery-discards-a-snapshot-invalidated-while-yielding ()
+  (let* ((specs (cl-loop for i to ende-mcp--discovery-batch collect
+                         (list :name (format "tool%d" i) :inputSchema '(:type "object"))))
+         (old (ende-protocol-json-read-string (json-serialize (list :tools (vconcat specs)))))
+         (new (ende-protocol-json-read-string "{\"tools\":[{\"name\":\"new\",\"inputSchema\":{\"type\":\"object\"}}]}"))
+         (changed (ende-protocol-json-read-string "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}")))
+    (dolist (again '(nil t))
+      (let ((client (ende-mcp--client :grants '((wild docs "*" "binding")))) (calls 0) replies)
+        (cl-letf (((symbol-function 'ende-mcp--exchange)
+                   (lambda (_client method params reply)
+                     (should (and (equal method "tools/list") (null params)))
+                     (funcall reply (if (or (= (cl-incf calls) 1) again) old new) nil))))
+          (unwind-protect
+              (progn
+                (ende-mcp--discover client (lambda (error) (push (or error :ready) replies)))
+                (dotimes (_ (if again 2 1))
+                  (should-not (or replies (ende-mcp-client-tools client)))
+                  (ende-mcp--receive client changed)
+                  (let ((timer (ende-mcp-client-timer client)))
+                    (cancel-timer timer)
+                    (funcall (timer--function timer))))
+                (should (= calls 2))
+                (if again
+                    (progn
+                      (should (equal replies '("MCP tool list changed during discovery")))
+                      (should-not (ende-mcp-client-ready client)))
+                  (should (equal replies '(:ready)))
+                  (should (equal (mapcar #'car (ende-mcp-client-tools client)) '(mcp__docs__new)))))
+            (ende-mcp-close client)))))))
+
+(ert-deftest ende-test/mcp-filter-rechecks-complete-grants-on-each-use ()
+  (let* ((grants (cl-loop for i below 48 for name = (format "tool%02d" i)
+                          collect (list (ende-chat-config--mcp-alias 'docs name) 'docs name "binding")))
+         (wild '(wild issues "*" "binding" ("skip")))
+         (docs (ende-mcp--client :grants grants))
+         (issues (ende-mcp--client :grants (list wild)))
+         (clients (list docs issues))
+         (policy (list :mcp-tools (copy-tree (cons wild grants)))))
+    (should-not (ende-mcp-test--discover docs (cons nil (mapcar #'caddr grants))))
+    (should-not (ende-mcp-test--discover issues '(nil "skip" "z" "a")))
+    (let ((tools (ende-mcp-tools clients policy)))
+      (should (equal (mapcar #'car tools) (append (mapcar #'car grants) '(mcp__issues__a mcp__issues__z))))
+      ;; Callers may reorder the returned list, never the client's catalog.
+      (should (eq (caar (nreverse tools)) 'mcp__issues__z)))
+    (let ((allowed (plist-get policy :mcp-tools)))
+      (setf (nth 4 (car allowed)) '("skip" "z")
+            (nth 3 (cadr allowed)) "new-binding"))
+    (should (equal (mapcar #'car (ende-mcp-tools clients policy)) (mapcar #'car (cdr grants))))
+    (should-not (ende-mcp-tools clients nil))
+    (ende-mcp--receive docs (ende-protocol-json-read-string
+                             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"))
+    (should-not (ende-mcp-tools clients policy))))
+
 (ert-deftest ende-test/mcp-wildcard-discovers-pages-and-calls-by-name ()
   (skip-unless (executable-find "python3"))
   (ende-mcp-test--with-catalog `((mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
@@ -330,17 +443,202 @@
 (ert-deftest ende-test/mcp-stalled-handshake-settles-once-and-releases-stdio ()
   (skip-unless (executable-find "python3"))
   (let* ((client (ende-mcp--client :transport `(stdio ,(executable-find "python3") "-c" "import time; time.sleep(60)")))
-         (ende-mcp-request-timeout 0.1) failures process)
+         (ende-mcp-request-timeout 0.1) failures process heartbeat ticked)
     (unwind-protect
         (progn
           (ende-mcp-prepare (list client) (lambda (failure) (push failure failures)))
           (setq process (ende-mcp-client-process client))
           (should (process-live-p process))
+          (setq heartbeat (run-at-time 0 nil (lambda () (setq ticked (and (not failures) (process-live-p process))))))
           (ende-test--wait-for (lambda () failures))
+          (should ticked)
           (should (equal failures '("MCP request timed out")))
           (should-not (process-live-p process))
           (should-not (ende-mcp-client-timer client)))
+      (when heartbeat (cancel-timer heartbeat))
       (ende-mcp-close client))))
+
+(ert-deftest ende-test/mcp-rpc-requires-one-correlated-object-and-redacts-errors ()
+  (let* (replies
+         (client (ende-mcp--client :pending 7 :callback (lambda (value error) (push (or value error) replies)))))
+    (cl-flet ((receive (fields)
+                (ende-mcp--receive client (ende-protocol-json-read-string
+                                           (concat "{\"jsonrpc\":\"2.0\"," fields "}")))))
+      (dolist (invalid '("\"id\":6,\"result\":{}" "\"id\":7" "\"id\":7,\"result\":[]"
+                         "\"id\":7,\"result\":{},\"error\":null" "\"id\":7,\"result\":null,\"error\":{}"
+                         "\"id\":7,\"result\":{},\"error\":{}"))
+        (should-error (receive invalid)))
+      (should-not replies)
+      (receive "\"id\":7,\"error\":{\"code\":-1,\"message\":\"private\"}")
+      (should-error (receive "\"id\":7,\"result\":{}"))
+      (should (equal replies '("MCP request failed (-1)"))))))
+
+(ert-deftest ende-test/mcp-stdio-split-and-coalesced-frames ()
+  (let* ((process (make-pipe-process :name "mcp-test" :noquery t))
+         (client (ende-mcp--client :process process :input (ende-stream-text-create) :ready t :pending 1))
+         (wire (concat "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\r\n"
+                       "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"café😀\"}}\n"))
+         (ende-mcp-max-message-bytes (string-bytes wire)) replies)
+    (unwind-protect
+        (dolist (width (list 1 11 (length wire)))
+          (setq replies nil)
+          (setf (ende-mcp-client-ready client) t (ende-mcp-client-received client) 0
+                (ende-mcp-client-pending client) 1
+                (ende-mcp-client-callback client) (lambda (value error) (push (or error (gethash "text" value)) replies)))
+          (dolist (chunk (seq-partition wire width)) (ende-mcp--stdio-input client process chunk))
+          (should-not replies)
+          (ende-test--wait-for (lambda () replies))
+          (should (equal replies '("café😀")))
+          (should-not (ende-mcp-client-ready client))
+          (should (= (ende-mcp-client-received client) (string-bytes wire)))
+          (should (eq (ende-mcp-client-process client) process)))
+      (ende-mcp-close client))))
+
+(ert-deftest ende-test/mcp-stdio-drains-last-reply-before-disconnect ()
+  (let* ((process (make-pipe-process :name "mcp-test" :noquery t)) replies
+         (client (ende-mcp--client :process process :input (ende-stream-text-create) :pending 1
+                                   :callback (lambda (value error) (push (or error (gethash "text" value)) replies)))))
+    (unwind-protect
+        (progn
+          (ende-mcp--stdio-input client process "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"final\"}}\n")
+          (delete-process process)
+          (ende-mcp--stdio-sentinel client process "finished")
+          (should-not replies)
+          (ende-test--wait-for (lambda () (not (ende-mcp-client-process client))))
+          (should (equal replies '("final")))
+          (should-not (ende-mcp-client-stdio-stream client)))
+      (ende-mcp-close client))))
+
+(ert-deftest ende-test/mcp-stdio-byte-limit-survives-a-reentrant-exchange ()
+  (let* ((first "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+         (prefix (concat "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"" (make-string 9 ?😀)))
+         (suffix (concat (make-string 80 ?b) "\"}}\n"))
+         (size (+ (string-bytes prefix) (string-bytes suffix))))
+    (dolist (limit (list 128 size))
+      (let* ((ende-mcp-max-message-bytes limit) replies
+             (process (make-pipe-process :name "mcp-test" :noquery t))
+             (client (ende-mcp--client :transport '(stdio "unused") :process process :input (ende-stream-text-create))))
+        (unwind-protect
+            (cl-letf (((symbol-function 'ende-worker-send) #'ignore))
+              (ende-mcp--exchange client "tools/list" nil
+                                  (lambda (_result _error)
+                                    (ende-mcp--exchange client "tools/list" nil
+                                                        (lambda (_ error) (push (or error :ok) replies)))))
+              (ende-mcp--stdio-input client process first)
+              (ende-mcp--stdio-input client process prefix)
+              (ende-test--wait-for (lambda () (eql (ende-mcp-client-pending client) 2)))
+              (should (= (ende-mcp-client-stdio-buffered client) (string-bytes prefix)))
+              (ende-mcp--stdio-input client process suffix)
+              (ende-test--wait-for (lambda () replies))
+              (should (equal replies (if (= size limit) '(:ok) '("Invalid or oversized MCP stdio response"))))
+              (should (zerop (ende-mcp-client-stdio-buffered client))))
+          (ende-mcp-close client))))))
+
+(ert-deftest ende-test/mcp-stdio-size-failure-settles-once ()
+  (let* ((process (make-pipe-process :name "mcp-test" :noquery t))
+         (client (ende-mcp--client :process process :input (ende-stream-text-create)))
+         (ende-mcp-max-message-bytes 4) failures)
+    (unwind-protect
+        (progn
+          (setf (ende-mcp-client-callback client) (lambda (_result error) (push error failures)))
+          (ende-mcp--stdio-input client process "😀")
+          (should-not failures)
+          (ende-mcp--stdio-input client process "a")
+          (ende-mcp--stdio-input client process "late\n")
+          (should (equal failures '("Invalid or oversized MCP stdio response")))
+          (should-not (process-live-p process)))
+      (ende-mcp-close client))))
+
+(defun ende-mcp-test--http-decode (type chunks &optional limit)
+  "Feed CHUNKS with media TYPE and byte LIMIT through a successful curl exit."
+  (let* ((kill-emacs-hook nil) events
+         (request (ende-mcp-http--create
+                   :lifecycle (ende-transport-session-create nil nil) :id 3 :limit (or limit 4096)
+                   :on-message (lambda (message) (push (gethash "method" message) events))
+                   :on-end (lambda (_request message failure)
+                             (push (or failure (gethash "text" (gethash "result" message))) events)))))
+    (cl-letf (((symbol-function 'ende-curl--final-response-headers) (lambda (&rest _) (list 200 type)))
+              ((symbol-function 'process-status) (lambda (_) 'exit))
+              ((symbol-function 'process-exit-status) (lambda (_) 0)))
+      (dolist (chunk chunks) (ende-mcp-http--input request nil chunk))
+      (ende-mcp-http--sentinel request nil "finished")
+      (ende-mcp-http--input request nil "late"))
+    (ende-test--wait-for (lambda () (ende-transport-session-terminal (ende-mcp-http-lifecycle request))))
+    (nreverse events)))
+
+(ert-deftest ende-test/mcp-http-decoders-follow-headers-and-release-on-cancel ()
+  (pcase-dolist (`(,mode ,status ,type ,id) '((json 200 "application/json" 1)
+                                               (sse 200 "text/event-stream" 1)
+                                               (ack 202 nil nil) (delete 204 nil nil)))
+    (let ((kill-emacs-hook nil) (reads 0)
+          (request (ende-mcp-http--create :lifecycle (ende-transport-session-create nil nil)
+                                          :id id :deleting (eq mode 'delete))))
+      (cl-letf (((symbol-function 'ende-curl--final-response-headers)
+                 (lambda (&rest _) (cl-incf reads) (list status type))))
+        (dotimes (_ 2) (ende-mcp-http--headers request)))
+      (should (= reads 1))
+      (should (eq (ende-mcp-http-mode request) mode))
+      (should (eq (not (ende-mcp-http-text request)) (not (eq mode 'json))))
+      (should (eq (not (ende-mcp-http-stream request)) (not (eq mode 'sse))))
+      (ende-mcp-http-cancel request)
+      (should-not (or (ende-mcp-http-text request) (ende-mcp-http-stream request))))))
+
+(ert-deftest ende-test/mcp-http-queues-bursts-and-cancels-pending-eof ()
+  (let* ((kill-emacs-hook nil) (count 0) ended
+         (request (ende-mcp-http--create :lifecycle (ende-transport-session-create nil nil) :id 3 :limit 1048576
+                                         :on-message (lambda (_) (cl-incf count))
+                                         :on-end (lambda (&rest _) (setq ended t))))
+         (event "data: {\"jsonrpc\":\"2.0\",\"method\":\"notice\"}\n\n"))
+    (cl-letf (((symbol-function 'ende-curl--final-response-headers) (lambda (&rest _) '(200 "text/event-stream")))
+              ((symbol-function 'process-status) (lambda (_) 'exit))
+              ((symbol-function 'process-exit-status) (lambda (_) 0)))
+      (ende-mcp-http--input request nil (apply #'concat (make-list 1024 event)))
+      (ende-mcp-http--sentinel request nil "finished"))
+    (should (zerop count))
+    (should-not ended)
+    (let* ((stream (ende-mcp-http-stream request)) (timer (ende-stream-session-drain-timer stream)))
+      (cancel-timer timer)
+      (funcall (timer--function timer))
+      (should (< 0 count 1024))
+      (let ((stale (timer--function (ende-stream-session-drain-timer stream))) (before count))
+        (ende-mcp-http-cancel request)
+        (funcall stale)
+        (should (= count before))
+        (should-not (or ended (ende-stream-session-input-head stream) (ende-stream-session-pending-terminal stream)))))))
+
+(ert-deftest ende-test/mcp-http-yields-on-comments-and-incomplete-fragments ()
+  (dolist (chunks (list (list (apply #'concat (make-list 4096 ":\n\n")))
+                        (append (make-list 1024 ":") '("\n"))))
+    (let* ((kill-emacs-hook nil) replies
+           (request (ende-mcp-http--create :lifecycle (ende-transport-session-create nil nil) :id 3 :limit 65536
+                                           :on-end (lambda (_ message failure) (push (or failure (gethash "id" message)) replies)))))
+      (unwind-protect
+          (progn
+            (cl-letf (((symbol-function 'ende-curl--final-response-headers) (lambda (&rest _) '(200 "text/event-stream"))))
+              (dolist (chunk chunks) (ende-mcp-http--input request nil chunk))
+              (ende-mcp-http--input request nil "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\n"))
+            (let ((timer (ende-stream-session-drain-timer (ende-mcp-http-stream request))))
+              (cancel-timer timer)
+              (funcall (timer--function timer)))
+            (should-not replies)
+            (ende-test--wait-for (lambda () replies))
+            (should (equal replies '(3))))
+        (ende-mcp-http-cancel request)))))
+
+(ert-deftest ende-test/mcp-http-decoding-is-bounded-and-correlated ()
+  (let* ((json "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"naïve😀\"}}")
+         (sse (concat "data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":9}\r\n\r\n"
+                      "data: " json "\r\n\r\ndata: invalid\n\n")))
+    (dolist (size '(1 7 4096))
+      (should (equal (ende-mcp-test--http-decode "Application/JSON ; charset=utf-8" (seq-partition json size)
+                                                 (string-bytes json)) '("naïve😀")))
+      (should (equal (ende-mcp-test--http-decode "text/event-stream" (seq-partition sse size)) '("ping" "naïve😀"))))
+    (should (equal (ende-mcp-test--http-decode "application/json" (list json "{}")) '("Invalid MCP HTTP response")))
+    (dolist (case `(("text/event-stream" ("data: [DONE]\n\n"))
+                    ("text/event-stream" ("data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\n\n"))
+                    ("application/jsonx" (,json))
+                    ("application/json" (,json) ,(1- (string-bytes json)))))
+      (should (equal (apply #'ende-mcp-test--http-decode case) '("Invalid or oversized MCP HTTP response"))))))
 
 (defun ende-mcp-test--http-reply (connection status headers body)
   "Send a complete HTTP response to CONNECTION."
