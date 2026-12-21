@@ -253,6 +253,32 @@
             (setf (plist-get (ende-job-instruction child) :assigned-evidence) (reverse grant))
             (should-error (ende-evidence--list-tool resume nil))))))))
 
+(ert-deftest ende-test/evidence-tight-pages-retain-streams-matches-and-resume-order ()
+  (ende-test--with-capture-job (child)
+    (let* ((version (make-string 40 ?v))
+           (items (list (ende-evidence--item :id "75" :tool "read_file" :elapsed "+1s" :description "file.txt:1"
+                                              :metadata (list :source_kind "file" :source_version version)
+                                              :streams '(("result" "a needle")))
+                        (ende-evidence--item :id "81" :tool "run_host_command" :elapsed "+2s" :description "make"
+                                             :streams '(("stdout" "ok") ("stderr" "a needle" t)))
+                        (ende-evidence--item :id "92" :tool "read_buffer" :elapsed "+3s" :description "draft"
+                                             :streams '(("content" "a needle")))))
+           (args '(:scope "attached" :query "needle" :search_in "streams")) cursor)
+      (setf (plist-get (ende-job-instruction child) :assigned-evidence) items)
+      (let ((ende-tools-max-browse-output-bytes 300))
+        (pcase-dolist (`(,id ,names ,hit) '(("75" ("result") "result") ("81" ("stdout" "stderr") "stderr")
+                                             ("92" ("content") "content")))
+          (let* ((page (ende-evidence--list-tool (append args (when cursor (list :cursor cursor))) nil))
+                 (row (aref (plist-get page :items) 0)) (match (plist-get row :match)))
+            (should (<= (ende-tools--browse-response-bytes 'list_evidence page) 300))
+            (should (equal (plist-get row :id) id))
+            (should (equal (mapcar (lambda (s) (plist-get s :name)) (plist-get row :streams)) names))
+            (should (equal match (list :stream hit :offset 2)))
+            (should (equal (plist-get (ende-evidence--read-tool (list :id id :stream hit :start 2) nil) :content) "needle"))
+            (setq cursor (plist-get page :next_cursor))))
+        (should-not cursor))
+      (should (equal (plist-get (aref (plist-get (ende-evidence--list-tool args nil) :items) 0) :source_version) version)))))
+
 (defun ende-test--check-versioned-hit (root path text line offset)
   "Search for TEXT in PATH under ROOT, then follow its LINE and OFFSET on disk."
   (let* ((search (ende-test--tool-result 'search_project (list :glob path :query text) root))
