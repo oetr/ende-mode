@@ -48,16 +48,40 @@
     (9 nil "codec.el b2] 83 checks passed") (13 nil "Who approves release?"))
   "Probes: first round, first stale round, literal, optional original evidence.")
 
-(defun ende-compact-benchmark--exchange (tape id result &optional tool arguments time)
-  "Record ID's TOOL, ARGUMENTS and RESULT at TIME in TAPE and return messages."
-  (let* ((call (list :name (or tool "read_file") :id id :execution-id id
-                     :arguments (json-serialize (or arguments (list :path (concat id ".log"))))))
-         (calls (list call)))
+(defun ende-compact-benchmark--exchange (tape id tool arguments value &optional time)
+  "Record ID's TOOL, ARGUMENTS and VALUE at TIME in TAPE and return messages.
+Only host-injected guidance uses plain text rather than a tool envelope."
+  (let* ((call (list :name (symbol-name tool) :id id :execution-id id :arguments (json-serialize arguments)))
+         (calls (list call))
+         (response (unless (eq tool 'user_guidance) (ende-tool--success-result tool value)))
+         (result (if response (ende-tools--json-encode-tool-result response) value)))
     (ende-transcript-begin-response tape)
     (ende-transcript-accept tape nil calls (list :continuation-calls calls))
+    (when-let* (response (observe (ende-evidence-observer (ende-transcript-tool-call-entry tape call) arguments)))
+      (funcall observe response))
     (ende-transcript-tool-result tape call result time)
     (list (list :role "assistant" :content "" :tool-calls calls)
           (list :role "tool" :tool-call-id id :content result))))
+
+(defun ende-compact-benchmark--version (path text)
+  "Return a stable fixture version for PATH containing TEXT."
+  (secure-hash ende-tools--disk-version-hash (concat path "\0" text)))
+
+(defun ende-compact-benchmark--read (tape id path text &optional time)
+  "Record paged reads of PATH's TEXT under ID in TAPE at TIME."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (let ((metadata (ende-tools--visit-fields nil (list :path path :source_kind "file"
+                                                        :source_version (ende-compact-benchmark--version path text))))
+          (line 1) (offset 0) position)
+      (cl-loop for i from 1
+               for args = (append (list :path path :line_count 200) position)
+               for page = (ende-tools--read-at-point 'read_file metadata line offset 200 (length text))
+               append (ende-compact-benchmark--exchange tape (format "%s-%d" id i) 'read_file args page time)
+               while (setq position (plist-get page :next_position))
+               do (forward-char (length (plist-get page :content)))
+               (setq line (plist-get position :start_line) offset (plist-get position :char_offset))))))
 
 (defun ende-compact-benchmark--work (tape round)
   "Generate ROUND's work input suffix, recording original evidence in TAPE."
@@ -74,7 +98,7 @@
                            (format (concat "[trace] audit-%02d-%02d: invoice batch %d matched the original values"
                                            " and the stored row count after reimport.")
                                    round case (+ (* round 100) case))) "\n")))
-     (ende-compact-benchmark--exchange tape (format "audit-%d" round) log))))
+     (ende-compact-benchmark--read tape (format "audit-%d" round) (format "audit-%d.log" round) log))))
 
 (defun ende-compact-benchmark--estimate (text)
   "Estimate TEXT's token count at four UTF-8 bytes per token."
@@ -214,7 +238,7 @@ accepted text, never clipping an overrun.  COUNTER counts one string."
              for work = (append messages (ende-compact-benchmark--work tape round))
              for presented = (ende-compact-benchmark--present job work)
              for before = (ende-compact-benchmark--wire presented (ende-job-profile job))
-             for latest = (ende-compact-benchmark--exchange tape (format "latest-%d" round) "Ready")
+             for latest = (ende-compact-benchmark--read tape (format "latest-%d" round) (format "latest-%d.log" round) "Ready")
              for input = (append work latest)
              for snapshot = (ende-agent--compaction-context job input task)
              for (wire . summary) = (ende-compact-benchmark--summarize job input instruction writer round)

@@ -318,16 +318,36 @@
     (dolist (field '("invoices" "strategy" "delimiter"))
       (should (seq-contains-p (plist-get bad :wrong_fields) field #'equal)))))
 
+(ert-deftest ende-continuation-archives-searchable-successful-file-observations ()
+  (cl-flet ((page (name args)
+              (let* ((batch (json-serialize (vector (list :name name :args args))))
+                     (wire (cdar (ende-continuation-test--record 'history (list batch)))))
+                (plist-get (json-parse-string wire :object-type 'plist) :result))))
+    (let* ((ende-recall--scan-seconds 10)
+           (listing (page "list_history" '(:tool "read_file" :status "succeeded" :order "top")))
+           (rules (aref (plist-get listing :items) 1))
+           (search (page "search_history" '(:query "rules.el" :field "result" :status "succeeded")))
+           (hit (aref (plist-get search :hits) 0))
+           (history (page "read_history" (list :id (plist-get hit :id))))
+           (wire (json-parse-string (plist-get history :text) :object-type 'plist)))
+      (should (equal (plist-get rules :subject) "rules.el:1"))
+      (should (equal (plist-get hit :id) (plist-get rules :id)))
+      (should (eq (plist-get wire :ok) t))
+      (should (equal (plist-get wire :tool) "read_file"))
+      (should (equal (plist-get wire :result) (page "read_file" '(:path "rules.el")))))))
+
 (ert-deftest ende-continuation-grounds-split-file-history-and-evidence-reads ()
-  (let* ((listing (ende-continuation-benchmark-replay
-                   'history nil :batch "[{\"name\":\"list_history\",\"args\":{\"tool\":\"run_host_command\"}}]" :checkpoint "Resume."))
-         (result (plist-get (json-parse-string (ende-content-body (car (last listing))) :object-type 'plist) :result))
-         (id (plist-get (aref (plist-get result :items) 0) :id))
+  (let* ((search (ende-continuation-benchmark-replay
+                  'history nil :batch "[{\"name\":\"search_history\",\"args\":{\"tool\":\"run_host_command\",\"query\":\"INV-247\"}}]"
+                  :checkpoint "Resume."))
+         (result (plist-get (json-parse-string (ende-content-body (car (last search))) :object-type 'plist) :result))
+         (hit (aref (plist-get result :hits) 0))
+         (id (plist-get hit :id)) (cut (+ 3 (plist-get hit :start)))
          (batch (json-serialize
                  (vector '(:name "read_file" :args (:path "codec.el" :char_count 23))
                          '(:name "read_file" :args (:path "codec.el" :char_offset 23))
-                         `(:name "read_history" :args (:id ,id :start 10))
-                         `(:name "read_history" :args (:id ,id :count 11)))))
+                         `(:name "read_history" :args (:id ,id :start ,cut))
+                         `(:name "read_history" :args (:id ,id :count ,(1+ cut))))))
          (rounds (ende-continuation-test--record 'history (list batch)))
          (report (ende-continuation-benchmark-replay 'history rounds :checkpoint "Resume."
                                                      :answer (json-serialize ende-continuation-test--answer))))

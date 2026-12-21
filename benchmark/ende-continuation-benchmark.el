@@ -282,7 +282,7 @@ resource grants and disk versions, including changes within this trial."
     (pcase-dolist (`(,name . ,text) ende-continuation--files)
       (let ((path (expand-file-name name root)))
         (with-temp-file path (insert text))
-        (push (cons (secure-hash ende-tools--disk-version-hash (concat name "\0" text))
+        (push (cons (ende-compact-benchmark--version name text)
                     (ende-tools--disk-version (file-attributes path))) versions)))
     (setf (alist-get 'read_file tools) reader
           (ende-tool-handler reader)
@@ -304,23 +304,29 @@ resource grants and disk versions, including changes within this trial."
 
 (defun ende-continuation--past (job messages)
   "Build JOB's unfenced history following MESSAGES, without answer labels."
-  (let ((tape (ende-job-ensure-transcript job)))
+  (let ((tape (ende-job-ensure-transcript job)) (codec (cdr (assoc "codec.el" ende-continuation--files))))
     (cl-flet ((exchange (id name args result)
-                (ende-compact-benchmark--exchange tape id result name args ende-continuation--origin)))
+                (ende-compact-benchmark--exchange tape id name args result ende-continuation--origin))
+              (source (id path text)
+                (ende-compact-benchmark--read tape id path text ende-continuation--origin)))
       (append messages
-              (exchange "formats" "user_guidance" '(:id "1") "Use XML for invoices and refunds.")
-              (exchange "source" "read_file" '(:path "codec.el")
-                        "codec.el revision A: (defconst delimiter \"comma\")")
-              (exchange "rounding" "read_file" '(:path "rules.el") "(defconst rounding \"half-even\")")
-              (exchange "check" "run_host_command" '(:command (:program "make" :args ["test"]))
-                        "exit=1 INV-247: split corrupts quoted fields. Reverted the split implementation.")
-              (exchange "review" "spawn_agent" '(:title "Audit the duplicate")
+              (exchange "formats" 'user_guidance nil "Use XML for invoices and refunds.")
+              (source "source" "codec.el" "(defconst delimiter \"comma\")\n")
+              (source "rounding" "rules.el" (cdr (assoc "rules.el" ende-continuation--files)))
+              (exchange "check" 'run_host_command '(:command (:program "make" :args ["test"]))
+                        '(:exit_code 1 :process_ok nil :stdout ""
+                          :stderr "INV-247: split corrupts quoted fields. Reverted the split implementation."
+                          :stdout_truncated nil :stderr_truncated nil))
+              (exchange "review" 'spawn_agent '(:title "Audit the duplicate" :task "Verify what caused the duplicate.")
                         ende-continuation--finding)
-              (exchange "correction" "user_guidance" '(:id "2") "Correction: switch invoices only to CSV.")
-              (exchange "audit" "read_file" '(:path "audit.log")
-                        (mapconcat (lambda (n) (format "Batch %04d: balances agree across both ledgers." n))
-                                   (number-sequence 1 1600) "\n"))
-              (exchange "revision" "file_info" '(:path "codec.el") "codec.el is now revision B.")))))
+              (exchange "correction" 'user_guidance nil "Correction: switch invoices only to CSV.")
+              (source "audit" "audit.log"
+                      (mapconcat (lambda (n) (format "Batch %04d: balances agree across both ledgers." n))
+                                 (number-sequence 1 1600) "\n"))
+              (exchange "revision" 'file_info '(:path "codec.el")
+                        (ende-tools--visit-fields nil (list :path "codec.el" :source_kind "file" :byte_count (string-bytes codec)
+                                                           :disk_mtime ende-continuation--origin
+                                                           :source_version (ende-compact-benchmark--version "codec.el" codec))))))))
 
 (defun ende-continuation--resume (job messages support)
   "Summarize JOB's MESSAGES and collect SUPPORT from the original fixture."
@@ -328,7 +334,6 @@ resource grants and disk versions, including changes within this trial."
          (input (ende-continuation--past job messages))
          (snapshot (ende-agent--compaction-context job input task))
          (summary (plist-get (ende-job-instruction job) :initial-checkpoint)) failure)
-    ;; Only the initial fixture has plain text results, including user guidance.
     ;; Replayed first checkpoints have the same sources as generated ones.
     (dolist (message input)
       (when (equal (ende-content-role message) "tool")
