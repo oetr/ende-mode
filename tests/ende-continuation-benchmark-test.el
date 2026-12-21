@@ -122,6 +122,16 @@
       (should (eq (plist-get (trial "The duplicate was caused by reconnect, not rounding.") :correct) t))
       (should (equal (plist-get (trial "The duplicate was caused by rounding, not reconnect.") :wrong_fields) ["cause"])))))
 
+(ert-deftest ende-continuation-directly-negated-probes-do-not-ground-guesses ()
+  (let ((summary "Do NOT use scanner. It wasn't caused by reconnect. Never use CSV for invoices."))
+    (cl-flet ((facts (more)
+                (plist-get (ende-continuation-benchmark-replay
+                            'checkpoint nil :checkpoint (concat summary more)
+                            :answer (json-serialize ende-continuation-test--answer)) :visible_fields)))
+      (should (equal (facts "") []))
+      (should (equal (facts " Correction: use scanner. Reconnect, not rounding, caused the duplicate.")
+                     ["strategy" "cause"])))))
+
 (ert-deftest ende-continuation-a-fresh-read-cannot-ground-unrelated-guesses ()
   (let* ((work 0)
          (report

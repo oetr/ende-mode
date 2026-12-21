@@ -31,6 +31,18 @@
     (:cause "caused by reconnect" "cause reconnect" "reconnect caused the duplicate" "reconnect not rounding caused the duplicate"))
   "Literal fixture probes, not a semantic judge.  A delimiter needs a current read.")
 
+(defun ende-continuation--affirmed-p (probe text)
+  "Find a literal PROBE in normalized TEXT without a direct negation.
+Consume the negated occurrence so a later assertion can still match."
+  (let ((pattern (concat (rx word-start
+                             (optional (group (or "not" "never" "no" "avoid" (seq (+ alpha) "n t"))
+                                              " " (optional (or "use " "choose " "the " "longer ")))))
+                         (regexp-quote probe) (rx word-end)))
+        (start 0) found)
+    (while (and (not found) (string-match pattern text start))
+      (setq start (match-end 0) found (not (match-beginning 1))))
+    found))
+
 (defun ende-continuation--observe (coverage source text)
   "Record first delivery of a fixture fact in TEXT from SOURCE in COVERAGE."
   (when (stringp text)
@@ -38,7 +50,7 @@
           (normalized (replace-regexp-in-string "[^[:alnum:]-]+" " " text)))
       (pcase-dolist (`(,key . ,probes) ende-continuation--witnesses)
         (when (and (not (gethash key coverage))
-                   (cl-some (lambda (probe) (string-match-p (concat "\\b" probe "\\b") normalized)) probes))
+                   (cl-some (lambda (probe) (ende-continuation--affirmed-p probe normalized)) probes))
           (puthash key source coverage))))))
 
 (defun ende-continuation--join-window (windows key start text)
