@@ -72,12 +72,6 @@ Return only a frozen header and its restricted stream reader, or nil."
   "Format COMPLETED as an offset from JOB's creation, to the second."
   (ende-format-offset (- completed (ende-job-enqueued-at job))))
 
-(defun ende-evidence--stream-note (streams)
-  "Describe only clipping and choices needed to read STREAMS."
-  (if (cdr streams)
-      (concat "streams=" (mapconcat (lambda (s) (concat (car s) (when (caddr s) "(clipped)"))) streams ","))
-    (when (caddr (car streams)) "clipped")))
-
 (defun ende-evidence--append-items (index items)
   "Splice the fresh list ITEMS onto INDEX in observation order."
   (when items
@@ -232,16 +226,18 @@ grants do not confer ownership.  Do not modify the returned list."
   (append (list :id (copy-sequence id)) (when label (list :label label)) (list :streams (ende-evidence--stream-headers streams))))
 
 (defun ende-evidence--row (item)
-  "Format ITEM's compact handoff line, without any body text."
-  (let ((detail (string-join (remove "" (delq nil (list (ende-evidence-item-description item)
-                                                       (ende-evidence--stream-note (ende-evidence-item-streams item))))) "; ")))
-    (string-join (remove "" (list (ende-evidence-item-elapsed item) (ende-evidence-item-id item)
-                                  (ende-evidence-item-tool item) detail)) " ")))
+  "Format ITEM's handoff header and the available streams."
+  (concat (string-join (remove "" (list (ende-evidence-item-elapsed item) (ende-evidence-item-id item)
+                                        (ende-evidence-item-tool item) (ende-evidence-item-description item))) " ")
+          (mapconcat (lambda (stream)
+                       (format "\n  stream=%s length=%d%s" (car stream) (ende-evidence--size (cadr stream))
+                               (if (caddr stream) " clipped" "")))
+                     (ende-evidence-item-streams item) "")))
 
 (defun ende-evidence-catalog (items)
   "Return a short task preamble for granted ITEMS, without any body text."
   (when items
-    (concat "Assigned evidence (read_evidence; frozen text, not source access):\n"
+    (concat "Assigned evidence (read_evidence by id and stream; lengths in characters; frozen text, not source access):\n"
             (mapconcat #'ende-evidence--row items "\n")
             "\n\n")))
 
@@ -304,12 +300,10 @@ The writer accepts streams, receipt metadata and an optional observed window."
 
 (defun ende-evidence--header (item index)
   "Return the public header for ITEM at INDEX, with no body text."
-  (let ((streams (ende-evidence-item-streams item)))
-    (append (list :index index)
-            (cl-loop for (key . accessor) in ende-evidence--header-fields
-                     append (list key (funcall accessor item)))
-            (unless (and (not (cdr streams)) (equal (caar streams) "result") (not (caddr (car streams))))
-              (list :streams (ende-evidence--stream-headers streams))))))
+  (append (list :index index)
+          (cl-loop for (key . accessor) in ende-evidence--header-fields
+                   append (list key (funcall accessor item)))
+          (list :streams (ende-evidence--stream-headers (ende-evidence-item-streams item)))))
 
 (defun ende-evidence--page (total signature rows resume)
   "Fit ROWS and their continuation in the snapshot of TOTAL with SIGNATURE.
@@ -438,7 +432,9 @@ HEADER includes the retained stream's full :length, not the page length."
          (streams (ende-evidence-item-streams item))
          (name (ende-tools--argument arguments "stream"))
          (stream (or (if name (assoc name streams) (and (not (cdr streams)) (car streams)))
-                     (error "Select a named stream from the evidence catalog")))
+                     (if (cdr streams)
+                         (error "Select a stream: %s" (mapconcat #'car streams ", "))
+                       (error "Unknown stream; omit stream or use %s" (caar streams)))))
          (size (ende-evidence--size (cadr stream)))
          (start (ende-tools--bounded-integer arguments "start" 0 size 0))
          (count (ende-tools--bounded-integer arguments "count" 2048 ende-evidence--max-read))
@@ -455,7 +451,7 @@ HEADER includes the retained stream's full :length, not the page length."
  'list_evidence
  (concat "Browse frozen observations without consuming them. Own items (default) are newest first: the current job plus earlier turns selected in a chat's Org conversation. Attached items stay in handoff order. "
          "Use a zero-based, half-open [start_index, end_index) range in oldest or handoff order. Filter by exact tool or case-sensitive literal query. "
-         "Search the header (id, tool, elapsed, description), retained streams, or both. Each matching item gives one field or stream and character offset, not a body. "
+         "Each item lists stream names, character lengths and clipping. Search the header (id, tool, elapsed, description), retained streams, or both. Each match gives one field or stream and character offset, not a body. "
          "Default 10 rows; total counts the whole scope before range and filters. Resume next_cursor with the same selection, even on an empty page. Only own IDs can be attached by spawn_agent.")
  `((:type . "object")
    (:properties . ((:scope . ((:type . "string") (:enum . ["own" "attached"])))
@@ -471,7 +467,7 @@ HEADER includes the retained stream's full :length, not the page length."
 
 (ende-tool-register
  'read_evidence
- "Read frozen text from one owned or attached item. Omit stream for a single-stream item. Read from zero-based character start (default 0). With query, search a bounded window for the first case-sensitive literal match and read from there. Count caps returned characters. Resume a search miss with query and next_start; omit query to continue reading a hit. Clipped describes the retained stream, not this page."
+ "Read frozen text from one owned or attached item. Use an exact stream name from list_evidence or omit stream for a single stream. Read from zero-based character start (default 0). With query, search a bounded window for the first case-sensitive literal match and read from there. Count caps returned characters. Resume a search miss with query and next_start; omit query to continue reading a hit. Clipped describes the retained stream, not this page."
  `((:type . "object")
    (:properties . ((:id . ((:type . "string") (:minLength . 1)))
                    (:stream . ((:type . "string") (:minLength . 1)))
