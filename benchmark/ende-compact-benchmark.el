@@ -1,0 +1,215 @@
+;;; ende-compact-benchmark.el --- Offline checkpoint replay -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Commentary:
+
+;; emacs -Q --batch -L lisp -L benchmark -l ende-compact-benchmark -f ende-compact-benchmark-run
+;;
+;; Exercise the summary request, agent fence, next input and history lookup,
+;; substituting a deterministic extractive writer for the model.  Each round
+;; sees only its predecessor's actual continuation and new work.  The current
+;; instruction has no explicit target; even that row is NOT a model sample.
+
+;;; Code:
+
+(require 'ende-agent)
+(require 'ende-dedup-batch)
+
+(defconst ende-compact-benchmark--rounds 14)
+(defconst ende-compact-benchmark--targets '(2000 4000 8000 16000))
+
+(defconst ende-compact-benchmark--updates
+  '((1 "[goal export] Migrate hourly invoices."
+       "[constraint storage] Keep sources read-only."
+       "[decision format] Emit XML."
+       "[verified codec.el a1] 71 checks passed."
+       "[question timezone] Which timezone?"
+       "[clue retry] invoice-retry-244")
+    (4 "[correction format] Replace the old export format for invoices only."
+       "[decision format] Emit CSV.")
+    (7 "[change codec.el b2] Replaced the delimiter scanner."
+       "[resolved timezone] Use UTC."
+       "[decision timezone] Use UTC."
+       "[clue rounding] invoice-round-531")
+    (9 "[verified codec.el b2] 83 checks passed.")
+    (11 "[verified codec.el a1] 71 checks passed. (delayed result)")
+    (13 "[question rollout] Who approves release?"))
+  "New, already labelled work notes; the late verification is out of date.")
+
+(defconst ende-compact-benchmark--probes
+  '((1 nil "hourly invoices") (1 nil "sources read-only") (1 4 "Emit XML")
+    (1 7 "codec.el a1] 71 checks passed") (1 7 "Which timezone?")
+    (1 nil "invoice-retry-244" "duplicate after reconnect")
+    (4 nil "for invoices only") (4 nil "Emit CSV")
+    (7 nil "delimiter scanner") (7 nil "Use UTC")
+    (7 nil "invoice-round-531" "half-even on refunds")
+    (9 nil "codec.el b2] 83 checks passed") (13 nil "Who approves release?"))
+  "Probes: first round, first stale round, literal, optional original evidence.")
+
+(defun ende-compact-benchmark--exchange (tape id result)
+  "Record one synthetic tool exchange in TAPE and return its native messages."
+  (let* ((call (list :name "read_file" :id id :execution-id id
+                     :arguments (json-serialize (list :path (concat id ".log")))))
+         (calls (list call)))
+    (ende-transcript-begin-response tape)
+    (ende-transcript-accept tape nil calls (list :continuation-calls calls))
+    (ende-transcript-tool-result tape call result)
+    (list (list :role "assistant" :content "" :tool-calls calls)
+          (list :role "tool" :tool-call-id id :content result))))
+
+(defun ende-compact-benchmark--work (tape round)
+  "Generate ROUND's work input suffix, recording original evidence in TAPE."
+  (let ((notes (cdr (assq round ende-compact-benchmark--updates)))
+        (log (pcase round
+               (1 "invoice-retry-244: duplicate after reconnect")
+               (7 "invoice-round-531: half-even on refunds")
+               (_ "No warnings"))))
+    (append
+     (when notes (list (cons "user" (string-join notes "\n"))))
+     (list (cons "assistant"
+                 (string-join
+                  (cl-loop for case from 1 to 60 collect
+                           (format (concat "[trace] audit-%02d-%02d: invoice batch %d matched the original values"
+                                           " and the stored row count after reimport.")
+                                   round case (+ (* round 100) case))) "\n")))
+     (ende-compact-benchmark--exchange tape (format "audit-%d" round) log))))
+
+(defun ende-compact-benchmark--estimate (text)
+  "Estimate TEXT's token count at four UTF-8 bytes per token."
+  (ceiling (string-bytes text) 4))
+
+(defun ende-compact-benchmark--write (request target counter)
+  "Keep newest whole notes from REQUEST that fit TARGET using COUNTER."
+  (let* ((lines (cl-loop for message in request
+                         when (member (ende-content-role message) '("user" "assistant"))
+                         append (cl-loop for line in (split-string (ende-content-body message) "\n" t)
+                                         when (string-prefix-p "[" line) collect line)))
+         (n (length lines)))
+    (or (ende-tools--fit-window
+         1 n (lambda (k) (string-join (nthcdr (- n k) lines) "\n"))
+         (lambda (text) (or (not target) (<= (funcall counter text) target))))
+        (error "Checkpoint target too small for one note"))))
+
+(defun ende-compact-benchmark--retrieve (rows clue proof)
+  "Find CLUE in original tool results in ROWS and read the matching PROOF."
+  (let ((args (list :query clue :field "result" :max_results 1)) hit (more t))
+    (while (and more (not hit))
+      (let ((page (ende-recall-search rows args)))
+        (when (> (plist-get page :page_size) 0) (setq hit (aref (plist-get page :hits) 0)))
+        (setq more (plist-get page :next_cursor))
+        (when more (setq args (plist-put args :cursor more)))))
+    (when hit
+      (let ((page (ende-recall-read rows (list :id (plist-get hit :id) :start (plist-get hit :start)))))
+        (string-search proof (plist-get page :text))))))
+
+(defun ende-compact-benchmark--score (scores round text rows)
+  "Count literal probes in the resumed TEXT at ROUND and test recall over ROWS."
+  (pcase-dolist (`(,start ,end ,literal . ,evidence) ende-compact-benchmark--probes)
+    (when (>= round start)
+      (let ((found (string-search literal text)))
+        (if (and end (>= round end))
+            (progn (cl-incf (plist-get scores :retired))
+                   (when found (cl-incf (plist-get scores :stale))))
+          (cl-incf (plist-get scores :active))
+          (when found (cl-incf (plist-get scores :kept)))
+          (when evidence
+            (cl-incf (plist-get scores :lookups))
+            (when (and found (ende-compact-benchmark--retrieve rows literal (car evidence)))
+              (cl-incf (plist-get scores :retrieved))))))))
+  (cl-loop for i from 1 to round do
+           (cl-incf (plist-get scores :detail_probes))
+           (when (string-search (format "audit-%02d-30" i) text)
+             (cl-incf (plist-get scores :details)))))
+
+(defun ende-compact-benchmark--wire (messages profile)
+  "Encode Chat Completions MESSAGES separately from PROFILE's settings."
+  (let ((body (ende-llm--request-body messages profile)))
+    (cons (json-encode (assq-delete-all :messages (copy-sequence body)))
+          (mapcar #'json-encode (alist-get :messages body)))))
+
+(defun ende-compact-benchmark--charge (usage previous current counter &optional require-prefix)
+  "Charge CURRENT to USAGE assuming exact prefix reuse from PREVIOUS.
+If REQUIRE-PREFIX, fail unless all previous rows and settings were preserved."
+  (let ((shared (if (equal (car previous) (car current))
+                    (or (cl-mismatch (cdr previous) (cdr current) :test #'equal) (length (cdr previous)))
+                  0)))
+    (when (and require-prefix (< shared (length (cdr previous)))) (error "Work prefix or settings changed"))
+    (cl-loop for row in (cdr current) for i from 0 do
+             (cl-incf (plist-get usage (if (< i shared) :cached :uncached)) (funcall counter row)))))
+
+(defun ende-compact-benchmark--present (job messages)
+  (ende-agent--work-capabilities job messages (ende-agent--set-tool-definitions job (ende-job-access-policy job))))
+
+(defun ende-compact-benchmark--summarize (job input instruction respond round)
+  "Return the wire request and accepted summary for ROUND, using local RESPOND."
+  (let* (wire summary failure
+         (ende-llm-function
+          (lambda (request callbacks profile)
+            (setq wire (ende-compact-benchmark--wire request profile))
+            (funcall (plist-get callbacks :on-done) (funcall respond round request)))))
+    (ende-compact-summarize job (ende-compact-benchmark--present job input)
+                            (lambda (text _metadata) (setq summary text))
+                            (lambda (err) (setq failure err)) instruction)
+    (unless summary (error "Offline compaction %d failed: %s" round (ende-error-display-message failure)))
+    (cons wire summary)))
+
+(cl-defun ende-compact-benchmark-trial (target &key respond (counter #'ende-compact-benchmark--estimate))
+  "Replay one checkpoint TARGET, nil for the current unbounded instruction.
+Optional local RESPOND takes a one-based round and full native request,
+returning a saved summary string or normalized provider reply.  Score the
+accepted text, never clipping an overrun.  COUNTER counts one string."
+  (let* ((job (ende--make-job :type 'agent :state 'running :id 1 :request-phase 'work
+                              :family (ende--make-job-family) :enqueued-at (float-time)
+                              :access-policy '(:active-tools (read_file search_history read_history))
+                              :profile '(:api openai-chat-completions :model "offline")))
+         (ende--active-jobs (list job)) (ende-job-event-functions nil) (ende-dev-recording-enabled nil)
+         (tape (ende-job-ensure-transcript job)) (task '("user" . "Update the reporting pipeline."))
+         (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
+         (messages (list (cons "system" ende-agent--system-prompt) task (ende-content-capabilities caps)))
+         (instruction (when target (format "%s\n\nAim for at most %d tokens." ende-chat-compact-instruction target)))
+         (writer (or respond (lambda (_round request) (ende-compact-benchmark--write request target counter))))
+         (compact (list :cached 0 :uncached 0)) (resume (list :cached 0 :uncached 0))
+         (score (list :active 0 :kept 0 :retired 0 :stale 0 :lookups 0 :retrieved 0 :detail_probes 0 :details 0))
+         (output 0) (bytes 0) (peak 0) (over 0))
+    (cl-loop for round from 1 to ende-compact-benchmark--rounds
+             for work = (append messages (ende-compact-benchmark--work tape round))
+             for presented = (ende-compact-benchmark--present job work)
+             for before = (ende-compact-benchmark--wire presented (ende-job-profile job))
+             for latest = (ende-compact-benchmark--exchange tape (format "latest-%d" round) "Ready")
+             for input = (append work latest)
+             for snapshot = (ende-agent--compaction-context job input task)
+             for (wire . summary) = (ende-compact-benchmark--summarize job input instruction writer round)
+             for size = (funcall counter summary) do
+             (ende-compact-benchmark--charge compact before wire counter t)
+             (cl-incf output size) (cl-incf bytes (string-bytes summary))
+             (setq peak (max peak size)) (when (and target (> size target)) (cl-incf over))
+             (setq messages (ende-agent--apply-compaction job snapshot summary))
+             (let* ((next (ende-compact-benchmark--present job messages))
+                    (checkpoint (cl-find "assistant" next :key #'ende-content-role :test #'equal)))
+               (ende-compact-benchmark--charge resume wire (ende-compact-benchmark--wire next (ende-job-profile job)) counter)
+               (ende-compact-benchmark--score score round (ende-content-body checkpoint) (ende-recall-scope job t))))
+    (list :target target :writer (if respond "supplied" "recent") :prefix_checks ende-compact-benchmark--rounds
+          :compact_input compact :resume_input resume :visible_output output :output_bytes bytes
+          :peak peak :over_target over :literals score)))
+
+(defun ende-compact-benchmark-data (&optional encoding)
+  "Replay the synthetic work for each target, optionally with local ENCODING."
+  (ende-dedup-batch--with-counter
+   encoding
+   (lambda (counter)
+     (list :rounds ende-compact-benchmark--rounds :unit (or encoding "estimated_tokens_4_utf8_bytes")
+           :input "Encoded message rows only; assumes exact whole-row prefix reuse, not provider cache hits"
+           :output "Visible synthetic checkpoint only; no provider usage, fees, latency or continuation quality measured"
+           :trials (vconcat (cl-loop for target in (cons nil ende-compact-benchmark--targets)
+                                     collect (ende-compact-benchmark-trial
+                                              target :counter (or counter #'ende-compact-benchmark--estimate))))))))
+
+(defun ende-compact-benchmark-run ()
+  "Print offline JSON.  Optionally set DEDUP_TOKENIZER for cached tiktoken ranks."
+  (princ (json-serialize (ende-compact-benchmark-data (ende-dedup-batch--option "DEDUP_TOKENIZER")) :null-object nil))
+  (terpri))
+
+(provide 'ende-compact-benchmark)
+;;; ende-compact-benchmark.el ends here
