@@ -2817,7 +2817,8 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
          (end (org-element-property :begin pending))
          (cap (and caps (ende-chat--latest-capability-reference document task end request-id t)))
          (sources (list :task question-id))
-         ;; Don't load progress payloads to decide whether to skip them.
+         (nodes (reverse (ende-chat--document-headlines document)))
+         ;; A visible pair need not belong to a complete batch.
          (has-work (cl-some (lambda (message)
                               (and (equal (ende-content-role message) "assistant")
                                    (ende-compact-work-batch-p (plist-get message :tool-calls))))
@@ -2830,23 +2831,24 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
       (unless (and cap (equal caps (ende-chat--protocol-host-message document cap)))
         (error "Current capabilities have no retained source"))
       (setq sources (plist-put sources :cap (ende-chat--property document cap :protocol-item-id))))
-    (cl-loop for node in (reverse (ende-chat--document-headlines document))
-             until recent
-             when (and (< (org-element-property :begin node) end)
-                       (ende-chat--tool-call-protocol-p document node)
-                       (or (not has-work) (ende-compact-work-tool-p (ende-chat--property document node :tool-name)))
-                       (eq (ende-chat--root document node) root) (ende-chat--eligible-p document node))
-             do
-        (when-let* ((work (ende-chat--work-ancestor document node))
-                    (id (ende-chat--property document work :id))
-                    (response (ende-chat--property document node :response-id))
-                    (batch (ignore-errors (ende-chat--select-tool-batch document work response)))
-                    (events (ignore-errors (ende-chat--tool-batch-messages document work batch)))
-                    ((cl-search events context :test #'ende-chat--context-equal-p)))
-          (setq recent events
-                sources (plist-put sources :work id)
-                sources (plist-put sources :response response)
-                sources (plist-put sources :executions (vconcat (plist-get batch :executions))))))
+    ;; Defer loading display payloads until all work candidates have failed.
+    (dolist (work-p (if has-work '(t nil) '(nil)))
+      (cl-loop for node in nodes until recent
+               when (and (< (org-element-property :begin node) end)
+                         (ende-chat--tool-call-protocol-p document node)
+                         (eq work-p (ende-compact-work-tool-p (ende-chat--property document node :tool-name)))
+                         (eq (ende-chat--root document node) root) (ende-chat--eligible-p document node))
+               do
+               (when-let* ((work (ende-chat--work-ancestor document node))
+                           (id (ende-chat--property document work :id))
+                           (response (ende-chat--property document node :response-id))
+                           (batch (ignore-errors (ende-chat--select-tool-batch document work response)))
+                           (events (ignore-errors (ende-chat--tool-batch-messages document work batch)))
+                           ((cl-search events context :test #'ende-chat--context-equal-p)))
+                 (setq recent events
+                       sources (plist-put sources :work id)
+                       sources (plist-put sources :response response)
+                       sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
     (let* ((canonical (cons system context))
            (retained (append (list system)
                              (ende-chat--job-file-context

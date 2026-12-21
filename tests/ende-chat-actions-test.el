@@ -2100,7 +2100,7 @@
           (should (eq (ende-job-state job) 'completed)))))))
 
 (ert-deftest ende-test/chat-compaction-retains-sources-and-complete-native-batch ()
-  (dolist (case '((nil root-prefix) (t root-prefix) (t current-section-only)
+  (dolist (case '((nil root-prefix) (nil root-prefix nil fallback) (t root-prefix) (t current-section-only)
                   (nil root-prefix t) (t root-prefix t)
                   (nil current-section-only t) (t current-section-only t)))
     (ende-test--reset)
@@ -2159,7 +2159,7 @@
              (ende-chat--record-response job (list :content "" :protocol-items protocol) calls)
              (dolist (call calls)
                (ende-chat--record-tool-result job call (concat "result-" (plist-get call :id))))
-             (when intact
+             (when (or intact (nth 3 case))
                (let ((progress (ende-chat--prepare-tool-call
                                 '(:id "status" :name "about_thinking" :arguments "{}") store nil)))
                  (ende-transcript-begin-response (ende-job-transcript job))
@@ -2249,7 +2249,9 @@
                    (delete-region (org-element-property :begin result) (org-element-property :end result))))
                (let* ((restored (ende-chat-refresh-context job candidate))
                       (next (ende-chat-compaction-context job restored)))
-                 (should (eq (and (plist-get next :recent) t) intact))
+                 (should (equal (cl-loop for m in (plist-get next :recent)
+                                         when (equal (ende-content-role m) "tool") collect (plist-get m :tool-call-id))
+                                (cond (intact '("one" "two")) ((nth 3 case) '("status")))))
                  (should (string-match-p "Earlier work not retained" (prin1-to-string restored)))
                  (should (string-match-p "Uncommitted suffix" (prin1-to-string restored)))
                  (should (string-match-p "The complete original task" (prin1-to-string restored)))
