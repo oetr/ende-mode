@@ -96,14 +96,16 @@
                 (ende-dedup-test--round id "read_file"
                                         (list :path path :start_line 1 :char_offset 0 :source_kind "file"
                                               :source_version version :truncated nil :content text))))
-      (let* ((path ".agents/skills/a/SKILL.md")
-             (prefix (append (skill "a" "notes" "1") (skill "b" path "1")
-                             (skill "c" path "2") (skill "d" ".agents/skills/b/SKILL.md" "1")))
-             (messages (append prefix (skill "e" path "1")))
-             (projected (ende-dedup-messages messages))
-             (result (ende-dedup-test--result (car (last projected)))))
-        (should (equal prefix (butlast projected 2)))
-        (should (equal (gethash "tool_call_id" (gethash "same_as" (gethash "content" result))) "b"))))))
+      (dolist (path '(".agents/skills/a/SKILL.md" "/project/.agents/skills/a/SKILL.md"))
+        (let* ((page (ende-dedup-test--round "part" "read_file" (list :path path :start_line 2 :char_offset 0
+                                                                      :source_version "1" :truncated nil :content text)))
+               (prefix (append (skill "a" "notes" "1") page (skill "b" path "1")
+                               (skill "c" path "2") (skill "d" ".agents/skills/b/SKILL.md" "1")))
+               (messages (append prefix (skill "e" path "1")))
+               (projected (ende-dedup-messages messages))
+               (result (ende-dedup-test--result (car (last projected)))))
+          (should (equal prefix (butlast projected 2)))
+          (should (equal (gethash "tool_call_id" (gethash "same_as" (gethash "content" result))) "b")))))))
 
 (ert-deftest ende-dedup-worker-prepares-and-replays-the-inline-bytes ()
   :tags '(integration)

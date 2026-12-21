@@ -204,25 +204,58 @@ Return nil if access, path, limits, or current metadata no longer match."
       (`(".agents" "skills" ,directory "SKILL.md")
        (ende-skills--load contexts directory entry)))))
 
-(defun ende-skills--loaded (messages versions)
-  "Find complete skill reads in active MESSAGES, consuming matching VERSIONS."
-  (let ((match (ende-content-tool-matcher)) loaded)
+(defun ende-skills--position (page)
+  "Return a validated (LINE . OFFSET) from a read PAGE or continuation."
+  (when (hash-table-p page)
+    (let ((line (gethash "start_line" page)) (offset (gethash "char_offset" page)))
+      (when (and (integerp line) (> line 0) (natnump offset)) (cons line offset)))))
+
+(defun ende-skills--before-p (a b)
+  "Whether position A precedes B."
+  (if (= (car a) (car b)) (< (cdr a) (cdr b)) (< (car a) (car b))))
+
+(defun ende-skills--complete-p (ranges)
+  "Whether the union of read RANGES covers the file through EOF.
+Each range is (START . NEXT), where nil NEXT denotes a final page."
+  (let ((end '(1 . 0)))
+    (catch 'complete
+      (dolist (range (sort ranges (lambda (a b) (ende-skills--before-p (car a) (car b)))))
+        (when (ende-skills--before-p end (car range)) (throw 'complete nil))
+        (unless (cdr range) (throw 'complete t))
+        (when (ende-skills--before-p end (cdr range)) (setq end (cdr range)))))))
+
+(defun ende-skills--loaded (messages versions &optional root)
+  "Find complete reads in MESSAGES for authorized VERSIONS under ROOT.
+Match fixed-root public names only by removing the canonical project prefix."
+  (let ((match (ende-content-tool-matcher)) (pages (make-hash-table :test #'equal))
+        (prefix (and root (file-name-as-directory root))) loaded)
     (dolist (message messages)
       (when-let* (((equal (funcall match message) "read_file"))
                   (text (plist-get message :content))
                   ((stringp text))
                   ;; Only decode candidate host envelopes, never arbitrary file contents.
-                  ((string-prefix-p "{\"ok\":true,\"tool\":\"read_file\",\"result\":{\"path\":\".agents/skills/" text))
+                  ((string-prefix-p "{\"ok\":true,\"tool\":\"read_file\",\"result\":{\"path\":\"" text))
                   ((<= (string-bytes text) (* 2 ende-skills--file-bytes)))
+                  ((string-search ".agents/skills/" text))
                   (object (ignore-error json-error (json-parse-string text)))
                   (result (gethash "result" object)) ((hash-table-p result))
-                  (path (gethash "path" result)) (version (gethash path versions))
+                  (public (gethash "path" result)) ((stringp public))
+                  (path (if prefix (string-remove-prefix prefix public) public))
+                  (version (gethash path versions))
                   ((equal version (gethash "source_version" result)))
                   ((equal (gethash "source_kind" result) "file"))
-                  ((equal (gethash "start_line" result) 1)) ((equal (gethash "char_offset" result) 0))
-                  ((eq (gethash "truncated" result) :false)) ((stringp (gethash "content" result))))
-        (push (cons path version) loaded)
-        (remhash path versions)))
+                  ((stringp (gethash "content" result)))
+                  (start (ende-skills--position result)))
+        (pcase (gethash "truncated" result)
+          (:false (push (cons start nil) (gethash path pages)))
+          ('t (when-let* ((next (gethash "next_position" result))
+                          (end (ende-skills--position next))
+                          ((equal version (gethash "expected_version" next)))
+                          ((ende-skills--before-p start end)))
+                (push (cons start end) (gethash path pages)))))))
+    (maphash (lambda (path ranges)
+               (when (ende-skills--complete-p ranges)
+                 (push (cons path (gethash path versions)) loaded))) pages)
     loaded))
 
 (defun ende-skills--render-catalog (catalog &optional loaded)
@@ -230,8 +263,8 @@ Return nil if access, path, limits, or current metadata no longer match."
   (let* ((intro (concat "[Ende project skills for this request only]\n"
                         "Use a skill when the request matches its description. "
                         (when loaded
-                          (concat "For a listed source_version, reuse the earlier complete read_file if "
-                                  "that path and version are still visible and unchanged. Otherwise "))
+                          (concat "For a listed source_version, reuse earlier read_file pages if "
+                                  "the entire unchanged skill is still visible. Otherwise "))
                         (if loaded "read" "Read") " its SKILL.md with read_file, continuing to the end, "
                         "unless its instructions are included below. "
                         "Skills do not grant permissions."))
@@ -314,7 +347,7 @@ Only complete, unchanged skill reads in selected MESSAGES can be reused."
               (user-error "Selected skill instructions exceed %d bytes" ende-skills--file-bytes))
             (push (format "\n\nSelected skill: %s (%s)\n%s"
                           (plist-get entry :name) (plist-get entry :path) body) selected))))
-      (concat (ende-skills--render-catalog catalog (ende-skills--loaded messages versions))
+      (concat (ende-skills--render-catalog catalog (ende-skills--loaded messages versions (plist-get policy :root)))
               (apply #'concat (nreverse selected))))))
 
 (provide 'ende-skills)

@@ -66,6 +66,41 @@
             (should-not (ende-skills-catalog policy))
             (should-not (ende-skills-read entry policy))))))))
 
+(ert-deftest ende-test/skills-reuse-current-fixed-root-pages-only-without-gaps ()
+  (ende-test--with-project (root)
+    (ende-test--write-skill root "check" "---\ndescription: Check.\n---\nλ Instructions.\n")
+    (with-temp-buffer
+      (org-mode)
+      (insert (ende-test--chat-config-block
+               `((root ,root) (skills t) (tools list_project_files read_file)
+                 (resource listed (include "*")) (resource readable :root ,root (include "*"))
+                 (set-tool-resources list_project_files :resources listed)
+                 (set-tool-resources read_file :resources readable))) "* Check\n")
+      (let* ((policy (ende-test--chat-config-at (ende-chat--build-document) "Check"))
+             (path ".agents/skills/check/SKILL.md")
+             (first (ende-tool-call 'read_file (list :path path :char_count 8) root policy))
+             (result (plist-get first :result)) (version (plist-get result :source_version))
+             (next (plist-get result :next_position))
+             (last (ende-tool-call 'read_file (cons :path (cons path next)) root policy)))
+        (should (file-name-absolute-p (plist-get result :path)))
+        (should (> (plist-get next :char_offset) 0))
+        (cl-labels ((visible (&rest pages)
+                      (let ((messages
+                             (cl-loop for page in pages append
+                                      (list '(:role "assistant" :tool-calls ((:id "r" :name "read_file")))
+                                            (list :role "tool" :tool-call-id "r" :content
+                                                  (ende-tools--json-encode-tool-result page))))))
+                        (string-search version (ende-skills-capture policy "Check" messages)))))
+          (should (visible last first))
+          (should-not (visible first))
+          (should-not (visible last))
+          (should-not (visible first (ende-tool-call 'read_file (list :path path :start_line 2 :char_offset 5)
+                                                    root policy)))
+          (dolist (bad (list (cons :source_version "old") (cons :path (concat "/elsewhere/" path))))
+            (let ((other (copy-tree last)))
+              (setf (plist-get (plist-get other :result) (car bad)) (cdr bad))
+              (should-not (visible first other)))))))))
+
 (ert-deftest ende-test/skills-capture-bounds-catalog-not-explicit-selection ()
   (ende-test--with-project (root)
     (let ((names '("a" "b" "c" "d" "e" "f"))

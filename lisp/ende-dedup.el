@@ -59,10 +59,11 @@ When EXPECTED is supplied, require that tool name from the calling turn."
     (let ((path (gethash "path" result)) (case-fold-search nil))
       (make-ende-dedup-input
        :kind (if (and (equal tool "read_file") (stringp path)
-                      (string-match-p "\\`\\.agents/skills/[^/]+/SKILL\\.md\\'" path)
-                      (equal (gethash "start_line" result) 1) (equal (gethash "char_offset" result) 0)
-                      (eq (gethash "truncated" result) :false))
-                 "skill_file" tool)
+                      (string-match-p "\\(?:\\`\\|/\\)\\.agents/skills/[^/]+/SKILL\\.md\\'" path))
+                 (if (and (equal (gethash "start_line" result) 1) (equal (gethash "char_offset" result) 0)
+                          (eq (gethash "truncated" result) :false))
+                     "skill_file" "skill_page")
+               tool)
        :envelope object :fields fields))))
 
 (defun ende-dedup-render (input changes)
@@ -185,6 +186,8 @@ Start afresh after selection or compaction; no references survive a call."
                     ((<= (string-bytes text) (* 1024 1024)))
                     ((string-prefix-p "{\"ok\":true,\"tool\":\"" text))
                     (input (ende-dedup-tool-input text tool))
+                    ;; The catalog may rely on several literal pages for one skill.
+                    ((not (equal (ende-dedup-input-kind input) "skill_page")))
                     (state (or index (setq index (ende-dedup-index-create :range-limit ende-dedup-copies))))
                     (replacement (ende-dedup--project state input text id occurrence)))
           (setq changed t message (plist-put (copy-sequence message) :content replacement))))
