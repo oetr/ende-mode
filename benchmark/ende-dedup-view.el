@@ -58,7 +58,7 @@
                        ((or "read_file" "read_buffer" "web_fetch") '("content"))
                        ((or "run_host_command" "run_sandbox_command") '("stdout" "stderr"))))
               (fields (cl-loop for name in names for value = (gethash name result)
-                               when (and (stringp value) (>= (length value) ende-dedup-match--minimum))
+                               when (and (stringp value) (>= (length value) ende-dedup-minimum))
                                collect (list name value (ende-dedup-view--source tool result)))))
     (let ((path (gethash "path" result)) (case-fold-search nil))
       (ende-dedup-view--input
@@ -73,7 +73,7 @@
   "Classify recorded ROLE and TEXT without reading Lisp from the archive.
 Require the recorder's exact host snapshot identity PAYLOAD-HASH for skills;
 user-authored text can contain an identical catalog heading."
-  (when (>= (length text) ende-dedup-match--minimum)
+  (when (>= (length text) ende-dedup-minimum)
     (pcase role
       ("tool" (ende-dedup-view--tool text))
       ("user"
@@ -137,7 +137,7 @@ when never used.  A mixed field is not a target for subsequent matches."
             (cl-incf copies (if (plist-get replacement :same_as) 1
                               (cl-count-if #'consp (plist-get replacement :parts))))
             (push (cons field replacement) changes)))
-        (when (and changes (<= copies ende-dedup-match--copies))
+        (when (and changes (<= copies ende-dedup-copies))
           (setq candidate (concat prefix (ende-dedup-view--render input changes))))
         (unless (and candidate (<= (* 2 (string-bytes candidate)) (string-bytes text)))
           (setq changes nil copies 0 candidate (concat prefix text)))

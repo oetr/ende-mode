@@ -168,7 +168,7 @@ This never reads historical Lisp as code or issues provider requests."
   (let ((gc-cons-threshold (max gc-cons-threshold (* 32 1024 1024))))
     (append (list :version 1 :scope "work_string_messages" :from from :until until
                   :directory_filtered (if directory t :false) :unit (if counter "tokens" "utf8_bytes")
-                  :tokenizer tokenizer :minimum_chars ende-dedup-match--minimum :minimum_savings_percent 50)
+                  :tokenizer tokenizer :minimum_chars ende-dedup-minimum :minimum_savings_percent 50)
             (ende-activity-plot--read
              file (lambda (db) (ende-dedup-benchmark--replay db (vector from until directory)
                                                              (or counter #'string-bytes)))))))
