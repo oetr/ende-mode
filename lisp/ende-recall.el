@@ -354,16 +354,23 @@ BOTH allows a search to resume between a tool's result and arguments."
             (when (and preview size)
               (list :samples (or (plist-get h :samples) (ende-tool-store-samples size read)))))))
 
+(defun ende-recall--page-limit (args tool fields default)
+  "Validate ARGS for TOOL with extra FIELDS and return the limit or DEFAULT."
+  (when (ende-tools--argument args "page_size")
+    (error "page_size is output only; use max_results (1 to %d) instead" ende-recall--max-page))
+  (ende-tools--assert-properties args (append fields '("cursor" "max_results" "kind" "tool" "status" "since" "until")) tool)
+  (ende-tools--bounded-integer args "max_results" default ende-recall--max-page))
+
 (defun ende-recall-list (entries args)
   "Browse a page of selected ENTRIES according to ARGS."
-  (ende-tools--assert-properties args '("order" "anchor" "cursor" "max_results" "preview" "kind" "tool" "status" "since" "until") "list_history")
-  (let* ((order (ende-tools--enum args "order" '("top" "bottom") "bottom"))
+  (let* ((limit (ende-recall--page-limit args "list_history" '("order" "anchor" "preview") 12))
+         (order (ende-tools--enum args "order" '("top" "bottom") "bottom"))
          (preview (equal "samples" (ende-tools--enum args "preview" '("samples" "none") "none")))
          (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor"))
          (anchor (ende-tools--argument args "anchor"))
-         (limit (ende-tools--bounded-integer args "max_results" 12 ende-recall--max-page))
          (step (if (equal order "top") 1 -1)))
-    (when (and anchor cursor) (error "Choose either anchor or cursor, or omit both for the first page"))
+    (when (and anchor cursor)
+      (error "To resume, pass next_cursor as cursor without anchor. To jump to an ID, pass anchor without cursor"))
     (pcase-let* ((`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'list filters order)))
                  (size (length rows))
                  (at (cond (pos (car pos)) (anchor (+ step (or (cl-position anchor rows :test #'equal :key (lambda (e) (plist-get e :id)))
@@ -425,9 +432,8 @@ match stays pending until we know whether the arguments match as well."
 
 (defun ende-recall-search (entries args)
   "Search selected ENTRIES for a literal, returning one hit per event."
-  (ende-tools--assert-properties args '("query" "field" "cursor" "max_results" "kind" "tool" "status" "since" "until") "search_history")
-  (pcase-let* ((query (ende-tools--literal-query args t)) (only (ende-tools--enum args "field" ende-recall--fields))
-               (limit (ende-tools--bounded-integer args "max_results" 8 ende-recall--max-page))
+  (pcase-let* ((limit (ende-recall--page-limit args "search_history" '("query" "field") 8))
+               (query (ende-tools--literal-query args t)) (only (ende-tools--enum args "field" ende-recall--fields))
                (filters (ende-recall--filters args entries)) (cursor (ende-tools--argument args "cursor"))
                (`(,rows ,sig ,pos) (ende-recall--page-state entries cursor (list 'search filters query only) (not only)))
                (`(,hits ,resume) (ende-recall--scan rows pos filters query only limit))
@@ -456,18 +462,20 @@ match stays pending until we know whether the arguments match as well."
                 (:description . "Messages and compactions use complete.")))
     (:since . ((:type . "string") (:description . "Inclusive UTC time YYYY-MM-DDTHH:MM:SSZ or elapsed since first request (+0s, +2h30m, +3d); undated entries excluded.")))
     (:until . ((:type . "string") (:description . "Exclusive UTC time or elapsed offset in the same formats.")))
-    (:cursor . ((:type . "string") (:description . "Pass next_cursor with unchanged filters and order or query and field.")))
-    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-page)))))
+    (:cursor . ((:type . "string") (:minLength . 1)
+                (:description . "Pass next_cursor here with unchanged filters and order or query and field.")))
+    (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-page)
+                     (:description . "Limit events per page. The returned count (page_size) is output only.")))))
 
 (ende-tool-register
  'list_history
  (concat "Browse selected compacted events outside the active context. Default: 12 newest first (bottom); top starts oldest. "
-         "IDs are conversation positions and can have gaps. Omit anchor and cursor for the first page; never send both. "
-         "Use max_results to limit events per page. The response includes the total number of matches.")
+         "IDs are conversation positions and can have gaps. max_results limits a page; visible_count counts all matches. "
+         "Omit anchor and cursor to start. To resume, send next_cursor as cursor and omit anchor.")
  `((:type . "object")
    (:properties . ((:order . ((:type . "string") (:enum . ["bottom" "top"])))
                    (:anchor . ((:type . "string") (:minLength . 1)
-                               (:description . "Start just before this history ID (bottom) or just after it (top).")))
+                               (:description . "Jump before this history ID (bottom) or after it (top). Never combine with cursor.")))
                    (:preview . ((:type . "string") (:enum . ["samples" "none"])
                                 (:description . "Default none. Samples add first, middle and last excerpts of text, summary or result.")))
                    ,@ende-recall--filters-schema))
