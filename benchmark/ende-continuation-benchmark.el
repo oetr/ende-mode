@@ -131,11 +131,14 @@ even across partial pages, not call arguments or just line numbers."
                          '((:name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
                            (:name "read_evidence" :arguments "{\"id\":\"42\"}")))))
 
+(defconst ende-continuation--origin "2026-01-01T00:00:00Z"
+  "Fixed history snapshot time so cursors survive independent batch replays.")
+
 (defun ende-continuation--past (job messages)
   "Build JOB's unfenced history following MESSAGES, without answer labels."
   (let ((tape (ende-job-ensure-transcript job)))
     (cl-flet ((exchange (id name args result)
-                (ende-compact-benchmark--exchange tape id result name args)))
+                (ende-compact-benchmark--exchange tape id result name args ende-continuation--origin)))
       (append messages
               (exchange "formats" "user_guidance" '(:id "1") "Use XML for invoices and refunds.")
               (exchange "source" "read_file" '(:path "codec.el")
@@ -352,7 +355,8 @@ No code change is verified.  Use only in disposable batch jobs."
                          :resources `((fixture :type file :include ,files :include-regexps ,(mapcar #'wildcard-to-regexp files)))
                          :tool-resources '((read_file fixture)))))
          (job (ende--make-job :type 'agent :state 'running :id 1 :request-phase 'work
-                              :family (ende--make-job-family) :enqueued-at (float-time) :access-policy policy
+                              :family (ende--make-job-family) :enqueued-at (float-time (date-to-time ende-continuation--origin))
+                              :access-policy policy
                               :instruction (plist-put instruction :tool-store-file (expand-file-name "tools.sqlite" root))
                               :profile '(:api openai-chat-completions :model "offline" :context-window 64000))))
     (unwind-protect
@@ -387,6 +391,50 @@ Optional COUNTER measures summary text only.  Unknown usage remains nil."
                (cl-loop for target in ende-compact-benchmark--targets append
                         (list (trial 'short target) (trial 'structured target)))
                (mapcar #'trial ende-continuation--handoffs)))))
+
+(defun ende-continuation--batch-reply (batch round)
+  "Convert a JSON array BATCH of name/args objects to a work reply for ROUND."
+  (let ((calls (json-parse-string batch)))
+    (unless (and (vectorp calls) (<= 1 (length calls) 8)) (error "Expected 1 to 8 calls"))
+    (list :tool-calls
+          (cl-loop for call across calls for i from 1
+                   for name = (gethash "name" call) for args = (gethash "args" call)
+                   unless (and (stringp name) (hash-table-p args)) do (error "Expected name and args")
+                   collect (list :id (format "work-%d-%d" round i) :name name :arguments (json-serialize args))))))
+
+(cl-defun ende-continuation-benchmark-replay (variant batches &key checkpoint answer target counter)
+  "Replay a blind worker's JSON BATCHES on VARIANT with optional CHECKPOINT.
+Each string is one array of objects with name and args.  Without ANSWER,
+return the next native work input, never a score or the compactor input.
+With a final JSON ANSWER string, return the trial report.  TARGET and
+COUNTER measure the supplied checkpoint.  Timings are local replay only."
+  (unless (or checkpoint (memq variant ende-continuation--handoffs)) (error "Missing checkpoint"))
+  (unless (<= (length batches) 8) (error "Too many work rounds"))
+  (let ((replies (cl-loop for batch in batches for i from 1 collect (ende-continuation--batch-reply batch i))))
+    (catch 'ende-continuation-input
+      (let ((report (ende-continuation-benchmark-trial
+                     variant
+                     (lambda (phase input _tools)
+                       (unless (eq phase 'work) (error "Unexpected summary request"))
+                       (cond (replies (pop replies)) (answer (list :content answer))
+                             (t (throw 'ende-continuation-input input))))
+                     :initial-checkpoint checkpoint :target target :counter counter)))
+        (unless (and answer (not replies)) (error "Incomplete continuation replay"))
+        report))))
+
+(defun ende-continuation-benchmark-tools ()
+  "Serve a blind worker's latest batch in disposable batch Emacs.
+Pass the variant then one JSON array per round so far, as literal argv.
+Only the latest tool observations are printed.  The checkpoint is not
+needed: these tools read the fixture, not the worker's instructions."
+  (let* ((args (prog1 command-line-args-left (setq command-line-args-left nil)))
+         (variant (intern-soft (car args))) (batches (cdr args))
+         (checkpoint (unless (memq variant ende-continuation--handoffs) "Replay")))
+    (unless batches (error "Supply at least one tool batch"))
+    (let ((input (ende-continuation-benchmark-replay variant batches :checkpoint checkpoint)))
+      (dolist (message (last input (length (json-parse-string (car (last batches))))))
+        (unless (equal (ende-content-role message) "tool") (error "Missing tool result"))
+        (princ (ende-content-body message)) (terpri)))))
 
 (provide 'ende-continuation-benchmark)
 ;;; ende-continuation-benchmark.el ends here

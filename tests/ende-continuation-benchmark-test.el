@@ -191,6 +191,22 @@
       (should (eq (plist-get informed :appropriate) :false))
       (should (equal (plist-get informed :wrong_fields) ["strategy" "diagnostic" "cause"])))))
 
+(ert-deftest ende-continuation-replays-blind-worker-choices-without-revealing-the-key ()
+  (let* ((batch "[{\"name\":\"list_history\",\"args\":{\"kind\":\"guidance\",\"max_results\":1}}]")
+         (command-line-args-left (list "history" batch))
+         (wire (with-output-to-string (ende-continuation-benchmark-tools)))
+         (page (plist-get (json-parse-string wire :object-type 'plist) :result))
+         (next (json-serialize (vector (list :name "list_history" :args
+                                             (list :kind "guidance" :cursor (plist-get page :next_cursor))))))
+         (report (ende-continuation-benchmark-replay
+                  'history (list batch next) :checkpoint "Resume the review."
+                  :answer "{\"invoices\":\"CSV\",\"refunds\":\"XML\"}")))
+    (should (string-search "CSV" wire))
+    (should-not (string-match-p "XML\\|INV-247\\|recovered_fields" wire))
+    (should (plist-get page :next_cursor))
+    (should (= (plist-get report :history_calls) 2))
+    (should (equal (plist-get report :recovered_fields) ["invoices" "refunds"]))))
+
 (ert-deftest ende-continuation-resumes-slow-startup-on-an-isolated-queue ()
   (let ((execute (symbol-function 'ende-tools-call-async)) (work 0) (generations nil)
         (ende-queue '(outer)) (ende-queue-paused t) (ende--dispatch-timer nil))

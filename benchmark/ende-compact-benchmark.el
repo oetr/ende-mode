@@ -48,14 +48,14 @@
     (9 nil "codec.el b2] 83 checks passed") (13 nil "Who approves release?"))
   "Probes: first round, first stale round, literal, optional original evidence.")
 
-(defun ende-compact-benchmark--exchange (tape id result &optional tool arguments)
-  "Record ID's TOOL, ARGUMENTS and RESULT in TAPE and return native messages."
+(defun ende-compact-benchmark--exchange (tape id result &optional tool arguments time)
+  "Record ID's TOOL, ARGUMENTS and RESULT at TIME in TAPE and return messages."
   (let* ((call (list :name (or tool "read_file") :id id :execution-id id
                      :arguments (json-serialize (or arguments (list :path (concat id ".log"))))))
          (calls (list call)))
     (ende-transcript-begin-response tape)
     (ende-transcript-accept tape nil calls (list :continuation-calls calls))
-    (ende-transcript-tool-result tape call result)
+    (ende-transcript-tool-result tape call result time)
     (list (list :role "assistant" :content "" :tool-calls calls)
           (list :role "tool" :tool-call-id id :content result))))
 
