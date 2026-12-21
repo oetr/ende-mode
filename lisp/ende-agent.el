@@ -1171,7 +1171,7 @@ by the following host capability snapshot."
           :recent recent)))
 
 (defun ende-agent--compaction-messages (snapshot summary)
-  "Fill child SNAPSHOT's checkpoint with SUMMARY and its selected complete exchange."
+  "Build the child checkpoint from SUMMARY and SNAPSHOT's selected exchange."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "Compaction returned no summary text"))
   (append (mapcar (lambda (message)
