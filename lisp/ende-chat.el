@@ -1976,22 +1976,16 @@ FOLLOWING permits only FENCE's immediately following sibling task."
                    (lambda (node)
                      (and (ende-chat--tool-result-protocol-p document node)
                           (member (ende-chat--property document node :tool-execution-id) ids)))
-                   children)))
+                   children))
+         (selected (cl-remove-if-not (lambda (node) (or (memq node group) (memq node results))) children))
+         (paired 0))
+    ;; Replay consumes an eligible call only once, and only at a later result.
+    (ende-chat--map-complete-calls document selected (lambda (_call _result) (cl-incf paired)))
     (unless (and (stringp response) calls
                  (= (length ids) (length (delete-dups (copy-sequence ids))))
-                 (= (length calls) (length results))
-                 (cl-every
-                  (lambda (id)
-                    (= 1 (cl-count id results :test #'equal
-                                   :key (lambda (node)
-                                          (ende-chat--property document node :tool-execution-id)))))
-                  ids)
-                 (cl-every (lambda (node) (ende-chat--eligible-p document node))
-                           (append calls results)))
+                 (= (length calls) (length results) paired))
       (error "Incomplete retained tool batch"))
-    (list :children (cl-remove-if-not (lambda (node) (or (memq node group) (memq node results)))
-                                     children)
-          :executions ids)))
+    (list :children selected :executions ids)))
 
 (defun ende-chat--tool-batch-messages (document work batch)
   "Replay the selected BATCH from WORK using the canonical reader."
