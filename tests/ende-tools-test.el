@@ -2013,6 +2013,11 @@
               (should-not (plist-get stale :ok)) (should (string-match-p "Source changed" (plist-get stale :error))))
             (set-buffer-modified-p nil) (kill-buffer (current-buffer))
             (should-not (plist-get (ende-tool-call 'read_buffer args root config) :ok))
+            (let* ((item (car (ende-evidence-resolve owner (list id))))
+                   (row (ende-evidence--header item 0)))
+              (should (equal (plist-get row :buffer_id) buffer-id))
+              (should (equal (plist-get row :source_version) version))
+              (should (string-search (format "buffer_id=\"%s\"" buffer-id) (ende-evidence-catalog (list item)))))
             (should (equal (plist-get (ende-test--read-capture owner id :start prefix) :content) tail))))))))
 
 (ert-deftest ende-test/buffer-capture-bounds-the-selected-text-and-the-receipt-separately ()
