@@ -258,32 +258,45 @@ Match fixed-root public names only by removing the canonical project prefix."
                  (push (cons path (gethash path versions)) loaded))) pages)
     loaded))
 
+(defun ende-skills--catalog-intro (reuse)
+  "Return the catalog instructions, explaining REUSE only for annotated entries."
+  (concat "[Ende project skills for this request only]\n"
+          "Use a skill when the request matches its description. "
+          (when reuse
+            (concat "A listed source_version was checked at request start, not on every send. "
+                    "Reuse earlier read_file pages only if that entire version remains visible. Otherwise "))
+          (if reuse "read" "Read") " its SKILL.md with read_file, continuing to the end, "
+          "unless its instructions are included below. "
+          "Skills do not grant permissions."))
+
 (defun ende-skills--render-catalog (catalog &optional loaded)
-  "Render CATALOG and LOADED versions within budget, retaining whole entries."
-  (let* ((intro (concat "[Ende project skills for this request only]\n"
-                        "Use a skill when the request matches its description. "
-                        (when loaded
-                          (concat "A listed source_version was checked at request start, not on every send. "
-                                  "Reuse earlier read_file pages only if that entire version remains visible. Otherwise "))
-                        (if loaded "read" "Read") " its SKILL.md with read_file, continuing to the end, "
-                        "unless its instructions are included below. "
-                        "Skills do not grant permissions."))
+  "Fit whole CATALOG entries first, using spare bytes for LOADED versions."
+  (let* ((intro (ende-skills--catalog-intro nil))
          (notice "\n[Additional skills omitted.]")
          (remaining (- ende-skills--catalog-bytes (string-bytes intro)))
-         (parts (list intro)))
-    (while catalog
-      (let* ((entry (pop catalog))
-             (path (plist-get entry :path))
-             (line (concat (format "\n- %s: %s (%s)" (plist-get entry :name)
-                                   (plist-get entry :description) path)
-                           (when-let* ((version (cdr (assoc path loaded))))
-                             (concat " source_version=" version))))
+         (pending catalog) lines omitted)
+    (while pending
+      (let* ((entry (pop pending))
+             (line (format "\n- %s: %s (%s)" (plist-get entry :name)
+                           (plist-get entry :description) (plist-get entry :path)))
              (bytes (string-bytes line)))
-        (if (<= (+ bytes (if catalog (string-bytes notice) 0)) remaining)
-            (progn (push line parts) (cl-decf remaining bytes))
-          (push notice parts)
-          (setq catalog nil))))
-    (apply #'concat (nreverse parts))))
+        (if (<= (+ bytes (if pending (string-bytes notice) 0)) remaining)
+            (progn (push line lines) (cl-decf remaining bytes))
+          (cl-decf remaining (string-bytes notice))
+          (setq omitted notice pending nil))))
+    (setq lines (nreverse lines))
+    (when loaded
+      (let ((reuse (ende-skills--catalog-intro t)))
+        (cl-decf remaining (- (string-bytes reuse) (string-bytes intro)))
+        (cl-loop for tail on lines for entry in catalog
+                 for version = (cdr (assoc (plist-get entry :path) loaded))
+                 when version do
+                 (let ((hint (concat " source_version=" version)))
+                   (when (<= (string-bytes hint) remaining)
+                     (cl-decf remaining (string-bytes hint))
+                     (setq intro reuse)
+                     (setcar tail (concat (car tail) hint)))))))
+    (concat intro (apply #'concat lines) omitted)))
 
 (defun ende-skills--hints (text)
   "Find generated (PATH VERSION START END) annotations in captured TEXT.
