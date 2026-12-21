@@ -48,10 +48,10 @@
     (9 nil "codec.el b2] 83 checks passed") (13 nil "Who approves release?"))
   "Probes: first round, first stale round, literal, optional original evidence.")
 
-(defun ende-compact-benchmark--exchange (tape id result)
-  "Record one synthetic tool exchange in TAPE and return its native messages."
-  (let* ((call (list :name "read_file" :id id :execution-id id
-                     :arguments (json-serialize (list :path (concat id ".log")))))
+(defun ende-compact-benchmark--exchange (tape id result &optional tool arguments)
+  "Record ID's TOOL, ARGUMENTS and RESULT in TAPE and return native messages."
+  (let* ((call (list :name (or tool "read_file") :id id :execution-id id
+                     :arguments (json-serialize (or arguments (list :path (concat id ".log"))))))
          (calls (list call)))
     (ende-transcript-begin-response tape)
     (ende-transcript-accept tape nil calls (list :continuation-calls calls))

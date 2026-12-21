@@ -1,0 +1,70 @@
+;;; ende-continuation-benchmark-test.el --- Check behavioral replay -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Code:
+
+(require 'ert)
+(require 'ende-continuation-benchmark)
+
+(defconst ende-continuation-test--answer
+  '(:invoices "CSV" :refunds "XML" :strategy "scanner" :diagnostic "INV-247"
+    :rounding "half-even" :delimiter "pipe" :cause "reconnect"))
+
+(ert-deftest ende-continuation-scores-decisions-and-actual-retrieval-after-the-fence ()
+  (dolist (variant '(history short structured))
+    (let* ((work 0) (compact 0) (ende-agent-auto-compact '(:tokens 20))
+           (report
+            (ende-continuation-benchmark-trial
+             variant
+             (lambda (phase messages _tools)
+               (let ((text (mapconcat (lambda (m) (ende-content-body m)) messages "\n")))
+                 (append '(:usage (:prompt_tokens 40 :completion_tokens 10 :prompt_tokens_details (:cached_tokens 12)))
+                         (cond
+                          ((eq phase 'compact)
+                           (when (= 1 (cl-incf compact))
+                             (should (string-search "Correction:" text))
+                             (should (eq (not (eq variant 'history)) (not (null (string-search "2000 tokens" text))))))
+                           '(:content "Check the failed split and read the changed codec."))
+                          ((= (cl-incf work) 1)
+                           (should-not (string-search "INV-247" text))
+                           '(:tool-calls ((:id "past" :name "search_history" :arguments "{\"query\":\"split\"}")
+                                          (:id "now" :name "read_file" :arguments "{\"path\":\"codec.el\"}"))))
+                          (t
+                           (should (string-search "INV-247" text))
+                           (should (string-search "pipe" text))
+                           (list :content (json-serialize ende-continuation-test--answer))))))))))
+      (should (eq (plist-get report :correct) t))
+      (should (= (plist-get report :history_calls) 1))
+      (should (= (plist-get report :subsequent_compactions) 1))
+      (should (equal (plist-get report :reported_tokens) '(:generated 40 :cached 48 :uncached 112)))
+      (should (natnump (plist-get report :verified_ms))))))
+
+(ert-deftest ende-continuation-rejects-guesses-reruns-and-superseded-decisions ()
+  (let* ((answer (json-serialize ende-continuation-test--answer))
+         (guess (ende-continuation-benchmark-trial 'checkpoint (lambda (&rest _) (list :content answer))))
+         (work 0)
+         (bad (ende-continuation-benchmark-trial
+               'checkpoint
+               (lambda (phase _messages _tools)
+                 (cond ((eq phase 'compact) '(:content "The correction and original log were lost."))
+                       ((= (cl-incf work) 1)
+                        '(:tool-calls ((:id "old" :name "read_history" :arguments "{\"id\":\"1\"}")
+                                       (:id "rerun" :name "run_host_command" :arguments "{}")
+                                       (:id "repeat" :name "read_file" :arguments "{\"path\":\"rules.el\"}"))))
+                       (t '(:content "{\"invoices\":\"XML\",\"strategy\":\"split\",\"delimiter\":\"comma\"}")))))))
+    (should (eq (plist-get guess :correct) :false))
+    (should (equal (plist-get guess :wrong_fields) []))
+    (should (eq (plist-get guess :inspected_current) :false))
+    (should (eq (plist-get bad :correct) :false))
+    (should (= (plist-get bad :reruns) 1))
+    (should (= (plist-get bad :denied) 2))
+    (should (= (plist-get bad :repeat_reads) 1))
+    (should-not (plist-get bad :verified_ms))
+    (should-not (plist-get (plist-get bad :reported_tokens) :cached))
+    (dolist (field '("invoices" "strategy" "delimiter"))
+      (should (seq-contains-p (plist-get bad :wrong_fields) field #'equal)))))
+
+(provide 'ende-continuation-benchmark-test)
+;;; ende-continuation-benchmark-test.el ends here
