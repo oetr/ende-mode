@@ -161,10 +161,24 @@ Only an explicit unknown on a field without evidence is an abstention."
             :sources (cl-loop for (key) in expected for via = (gethash key coverage) when via append (list key via))))))
 
 (defun ende-continuation--run (job variant target respond)
-  "Run one isolated JOB under VARIANT with TARGET and local RESPOND."
-  (let* ((ende--active-jobs (list job)) (ende--retained-jobs (make-hash-table))
-         (ende-dev-recording-enabled nil) (ende-job-event-functions nil)
-         (ende-agent-max-tool-rounds 8)
+  "Run JOB on a private queue so even a slow synchronous batch can yield."
+  (with-temp-buffer
+    (let ((ende-queue nil) (ende--queue-tail nil) (ende--queue-suspended nil) (ende-queue-paused nil)
+          (ende--dispatching nil) (ende--dispatch-generation 0) (ende--next-dispatch-order 0)
+          (ende--dispatch-timer nil) (ende--dispatch-fallback nil) (ende-queue-event-functions nil)
+          (ende--active-jobs (list job)) (ende--retained-jobs (make-hash-table))
+          (ende-dev-recording-enabled nil) (ende-job-event-functions nil))
+      (setf (ende-job-target job) (ende-target-create :buffer (current-buffer) :start 1 :end 1 :cursor 1)
+            (ende-job-started-at job) (float-time)
+            (ende-job-family-root (ende-job-family job)) job)
+      (ende--queue-push (ende-job-family job))
+      (puthash (ende-job-id job) job ende--retained-jobs)
+      (unwind-protect (ende-continuation--replay job variant target respond)
+        (ende--cancel-dispatch)))))
+
+(defun ende-continuation--replay (job variant target respond)
+  "Replay JOB under VARIANT with TARGET and local RESPOND."
+  (let* ((ende-agent-max-tool-rounds 8)
          (handoff (memq variant ende-continuation--handoffs))
          (policy (ende-job-access-policy job)) (task (plist-get (ende-job-instruction job) :task))
          (startup (plist-get (ende-job-instruction job) :startup-calls))
@@ -185,7 +199,6 @@ Only an explicit unknown on a field without evidence is an abstention."
                 (when (> (cl-incf rounds) ende-agent-max-tool-rounds) (throw 'ende-continuation-limit 'rounds)))
               (funcall (plist-get callbacks :on-done) reply))))
          (start (float-time)))
-    (puthash (ende-job-id job) job ende--retained-jobs)
     (setf (ende-transcript-task (ende-job-ensure-transcript job)) task)
     (cl-labels
         ((execute (call config done)
@@ -213,6 +226,12 @@ Only an explicit unknown on a field without evidence is an abstention."
                        :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
                        :on-final (lambda (_child reply _input) (setq answer (plist-get reply :content))))
                  startup)
+                ;; Local responses and tools complete synchronously, but a
+                ;; second yield inside dispatch can defer resumption to a timer.
+                (let ((deadline (+ (float-time) 5)))
+                  (while (and (not answer) (ende-job-live-p job) ende--dispatch-timer
+                              (< (float-time) deadline))
+                    (accept-process-output nil 0.02)))
                 (if answer 'answered 'incomplete)))
              (expected (if handoff (seq-filter (lambda (pair) (memq (car pair) '(:diagnostic :strategy :cause)))
                                                ende-continuation--expected)

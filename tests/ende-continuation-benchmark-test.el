@@ -122,5 +122,22 @@
       (should (eq (plist-get informed :appropriate) :false))
       (should (equal (plist-get informed :wrong_fields) ["strategy" "diagnostic" "cause"])))))
 
+(ert-deftest ende-continuation-resumes-slow-startup-on-an-isolated-queue ()
+  (let ((execute (symbol-function 'ende-tools-call-async)) (work 0) (generations nil)
+        (ende-queue '(outer)) (ende-queue-paused t) (ende--dispatch-timer nil))
+    (cl-letf (((symbol-function 'ende-tools-call-async)
+               (lambda (&rest args)
+                 (push (or (ende-job-execution-generation (car ende--active-jobs)) 0) generations)
+                 (sleep-for 0.025)
+                 (apply execute args))))
+      (let ((report (ende-continuation-benchmark-trial
+                     'startup (lambda (&rest _)
+                                (cl-incf work) (list :content (json-serialize ende-continuation-test--answer))))))
+        (should (equal generations '(1 0)))
+        (should (= work 1))
+        (should (eq (plist-get report :correct) t))))
+    (should (equal ende-queue '(outer)))
+    (should-not ende--dispatch-timer)))
+
 (provide 'ende-continuation-benchmark-test)
 ;;; ende-continuation-benchmark-test.el ends here
