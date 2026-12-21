@@ -131,7 +131,7 @@ If STRUCTURED, reserve space for all current state before adding detail."
   (let ((args (list :query clue :field "result" :max_results 1)) hit (more t))
     (while (and more (not hit))
       (let ((page (ende-recall-search rows args)))
-        (when (> (plist-get page :page_size) 0) (setq hit (aref (plist-get page :hits) 0)))
+        (when (> (plist-get page :returned_count) 0) (setq hit (aref (plist-get page :hits) 0)))
         (setq more (plist-get page :next_cursor))
         (when more (setq args (plist-put args :cursor more)))))
     (when hit

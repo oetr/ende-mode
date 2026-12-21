@@ -77,14 +77,14 @@ Counts and ranges belong to the original page.  Never follow a reference."
      (t
       (when-let* ((keys (plist-get outcome :keys)) ((vectorp keys)) ((<= (length keys) ende-recall--max-page))
                   (more (plist-get outcome :more)) ((memq more '(t :false))))
-        (list :page_size (length keys) :more more
+        (list :returned_count (length keys) :more more
               :ids (vconcat (cl-loop for key across keys for id = (gethash key positions) when id collect id))))))))
 
 (defun ende-recall--outcome-subject (outcome)
   "Describe a previous lookup from its currently visible OUTCOME."
   (cond ((null outcome) "unavailable")
-        ((plist-get outcome :page_size)
-         (format "%d returned%s" (plist-get outcome :page_size) (if (eq t (plist-get outcome :more)) "; more" "")))
+        ((plist-get outcome :returned_count)
+         (format "%d returned%s" (plist-get outcome :returned_count) (if (eq t (plist-get outcome :more)) "; more" "")))
         ((plist-get outcome :id)
          (concat (plist-get outcome :id) "/" (plist-get outcome :field)
                  (when-let* ((start (plist-get outcome :start))) (format "[%d:%d]" start (plist-get outcome :end)))))))
@@ -364,8 +364,9 @@ BOTH allows a search to resume between a tool's result and arguments."
 
 (defun ende-recall--page-limit (args tool fields default)
   "Validate ARGS for TOOL with extra FIELDS and return the limit or DEFAULT."
-  (when (ende-tools--argument args "page_size")
-    (error "page_size is output only; use max_results (1 to %d) instead" ende-recall--max-page))
+  (dolist (name '("page_size" "returned_count"))
+    (when (ende-tools--argument args name)
+      (error "Remove %s; use max_results (1 to %d) to limit events" name ende-recall--max-page)))
   (ende-tools--assert-properties args (append fields '("cursor" "max_results" "kind" "tool" "status" "since" "until")) tool)
   (ende-tools--bounded-integer args "max_results" default ende-recall--max-page))
 
@@ -396,7 +397,7 @@ BOTH allows a search to resume between a tool's result and arguments."
              (headers (cl-loop for i in indices repeat n collect (ende-recall--header (aref rows i) preview))))
         (ende-recall--fit
          'list_history (min 1 n) n
-         (lambda (k) (append (list :items (vconcat (seq-take headers k)) :page_size k :visible_count visible)
+         (lambda (k) (append (list :items (vconcat (seq-take headers k)) :returned_count k :visible_count visible)
                              (when (or (nth 3 filters) (nth 4 filters)) (list :undated_excluded undated))
                              (when-let* ((next (nth k indices))) (list :next_cursor (ende-tools--page-cursor size sig (list next 0 0)))))))))))
 
@@ -467,7 +468,7 @@ until we know whether the arguments match as well."
      (lambda (k)
        (let* ((omitted (nth k hits)) (next (if omitted (list (car omitted) 0 0) resume))
               (token (ende-tools--page-cursor (length rows) sig next)))
-         (append (list :hits (vconcat (mapcar #'cdr (seq-take hits k))) :page_size k)
+         (append (list :hits (vconcat (mapcar #'cdr (seq-take hits k))) :returned_count k)
                  (when (or (nth 3 filters) (nth 4 filters)) (list :undated_policy "excluded"))
                  (when token (list :next_cursor token))))))))
 
@@ -489,7 +490,7 @@ until we know whether the arguments match as well."
     (:cursor . ((:type . "string") (:minLength . 1)
                 (:description . "Pass next_cursor here with unchanged filters and order or query and field.")))
     (:max_results . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-page)
-                     (:description . "Limit events per page. The returned count (page_size) is output only.")))))
+                     (:description . "Limit events per page. The response reports returned_count for this page.")))))
 
 (ende-tool-register
  'list_history

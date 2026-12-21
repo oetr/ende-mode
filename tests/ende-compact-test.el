@@ -511,7 +511,7 @@
     (ende-transcript-record-context-fence tape "Next checkpoint")
     (let ((rows (ende-recall-scope job t)))
       (cl-flet ((outcome (id) (json-parse-string (plist-get (ende-recall-read rows (list :id id)) :text) :object-type 'plist)))
-        (should (equal (outcome "3") '(:page_size 0 :more t :ids [])))
+        (should (equal (outcome "3") '(:returned_count 0 :more t :ids [])))
         (should (equal (outcome "4") '(:id "1" :field "result" :start 0 :end 13)))
         (should (equal (outcome "5") '(:status "failed")))
         (should (equal (outcome "6") '(:available :false))))
