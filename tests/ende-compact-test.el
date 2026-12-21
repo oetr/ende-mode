@@ -484,7 +484,7 @@
     (ende-transcript-record-context-fence tape "Checkpoint")
     (ende-transcript-begin-response tape)
     (ende-transcript-accept tape nil calls)
-    (let ((ende-tools--scan-chars 4))
+    (let ((ende-tools--scan-chars 4) (ende-recall--max-scan-windows 1))
       (dolist (call calls)
         (ende-agent--execute-tool job call policy #'ende-tools-call-async
                                   (lambda (text) (ende-transcript-tool-result tape call text)))))
