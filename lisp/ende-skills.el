@@ -263,8 +263,8 @@ Match fixed-root public names only by removing the canonical project prefix."
   (let* ((intro (concat "[Ende project skills for this request only]\n"
                         "Use a skill when the request matches its description. "
                         (when loaded
-                          (concat "For a listed source_version, reuse earlier read_file pages if "
-                                  "the entire unchanged skill is still visible. Otherwise "))
+                          (concat "A listed source_version was checked at request start, not on every send. "
+                                  "Reuse earlier read_file pages only if that entire version remains visible. Otherwise "))
                         (if loaded "read" "Read") " its SKILL.md with read_file, continuing to the end, "
                         "unless its instructions are included below. "
                         "Skills do not grant permissions."))
@@ -298,7 +298,8 @@ Only the catalog has single-line entries.  Never scan selected Markdown."
     (nreverse hints)))
 
 (defun ende-skills-expired-hints (message recent root)
-  "Return indices of MESSAGE's hints no longer covered by RECENT under ROOT."
+  "Return indices of MESSAGE's hints no longer covered by RECENT under ROOT.
+Check visibility against the captured versions, not the current disk."
   (when-let* ((hints (ende-skills--hints (ende-content-body message))))
     (let ((versions (make-hash-table :test #'equal)))
       (dolist (hint hints) (puthash (car hint) (cadr hint) versions))
@@ -365,7 +366,9 @@ The fence can suppress generated hints, never arbitrary ranges of text."
 (defun ende-skills-capture (policy text &optional messages)
   "Return this turn's catalog and explicitly selected instructions for TEXT.
 TEXT is current user-authored Org, before resolving attachments.
-Only complete, unchanged skill reads in selected MESSAGES can be reused."
+Only complete skill reads in selected MESSAGES matching the authorized
+disk version at capture can be reused.  Later sends in this job check
+visibility, not disk freshness.  A new request captures versions again."
   (when-let* ((versions (make-hash-table :test #'equal))
               (catalog (ende-skills-catalog policy versions)))
     (let ((mentions (ende-skills--mentions text)) selected (bytes 0))
