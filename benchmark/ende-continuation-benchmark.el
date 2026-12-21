@@ -142,20 +142,28 @@ even across partial pages, not call arguments or just line numbers."
                                    (number-sequence 1 1600) "\n"))
               (exchange "revision" "file_info" '(:path "codec.el") "codec.el is now revision B.")))))
 
-(defun ende-continuation--resume (job messages target structured)
-  "Summarize JOB's MESSAGES with TARGET and optional STRUCTURED guidance."
+(defun ende-continuation--resume (job messages)
+  "Summarize JOB's MESSAGES with the trial's compaction instruction."
   (let* ((task (cl-find-if #'ende-content-user-task-p messages))
          (input (ende-continuation--past job messages))
          (snapshot (ende-agent--compaction-context job input task))
-         (instruction (concat ende-chat-compact-instruction
-                              (when structured "\nOrganize by current decisions and scope, rejected approaches, evidence, revisions and next actions.")
-                              (when target (format "\nAim for at most %d tokens." target))))
          summary failure)
     (ende-compact-summarize job (ende-compact-benchmark--present job input)
                             (lambda (text _metadata) (setq summary text))
-                            (lambda (err) (setq failure err)) instruction)
+                            (lambda (err) (setq failure err)))
     (unless summary (error "Continuation checkpoint failed: %s" failure))
     (ende-agent--apply-compaction job snapshot summary)))
+
+(defun ende-continuation--checkpoints (job target counter)
+  "Measure accepted fences in JOB against TARGET with optional COUNTER."
+  (vconcat
+   (cl-loop for entry in (ende-transcript-entries (ende-job-transcript job))
+            when (eq (ende-transcript-entry-kind entry) 'context-fence)
+            collect (let* ((text (ende-transcript-entry-text entry))
+                           (bytes (length (encode-coding-string text 'utf-8-unix)))
+                           (size (if counter (funcall counter text) (ceiling bytes 4))))
+                      (list :chars (length text) :utf8_bytes bytes :tokens size
+                            :over_target (and target (if (> size target) t :false)))))))
 
 (defun ende-continuation--usage (replies)
   "Sum only fully reported Chat Completions counts across REPLIES."
@@ -183,7 +191,7 @@ Only an explicit unknown on a field without evidence is an abstention."
             :grounded (if missing :false t) :missing_evidence (vconcat (nreverse missing))
             :sources (cl-loop for (key) in expected for via = (gethash key coverage) when via append (list key via))))))
 
-(defun ende-continuation--run (job variant target respond)
+(defun ende-continuation--run (job variant target respond counter)
   "Run JOB on a private queue so even a slow synchronous batch can yield."
   (with-temp-buffer
     (let ((ende-queue nil) (ende--queue-tail nil) (ende--queue-suspended nil) (ende-queue-paused nil)
@@ -196,19 +204,24 @@ Only an explicit unknown on a field without evidence is an abstention."
             (ende-job-family-root (ende-job-family job)) job)
       (ende--queue-push (ende-job-family job))
       (puthash (ende-job-id job) job ende--retained-jobs)
-      (unwind-protect (ende-continuation--replay job variant target respond)
+      (unwind-protect (ende-continuation--replay job variant target respond counter)
         (ende--cancel-dispatch)))))
 
-(defun ende-continuation--replay (job variant target respond)
+(defun ende-continuation--replay (job variant target respond counter)
   "Replay JOB under VARIANT with TARGET and local RESPOND."
   (let* ((ende-agent-max-tool-rounds 8)
+         (ende-chat-compact-instruction
+          (concat ende-chat-compact-instruction
+                  (when (eq variant 'structured)
+                    "\nOrganize by current decisions and scope, rejected approaches, evidence, revisions and next actions.")
+                  (when target (format "\nAim for at most %d tokens." target))))
          (handoff (memq variant ende-continuation--handoffs))
          (policy (ende-job-access-policy job)) (task (plist-get (ende-job-instruction job) :task))
          (startup (plist-get (ende-job-instruction job) :startup-calls))
          (coverage (make-hash-table))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
          (messages (list (cons "system" ende-agent--system-prompt) (cons "user" task) (ende-content-capabilities caps)))
-         (calls nil) (usage nil) (summaries 0) (rounds 0) (denied 0) (reruns 0) (answer nil)
+         (calls nil) (work-usage nil) (compact-usage nil) (rounds 0) (denied 0) (reruns 0) (answer nil)
          (visible nil) (reads 0) (repeats 0) (overlap 0) (failed 0)
          (ende-llm-function
           (lambda (input callbacks profile)
@@ -216,8 +229,8 @@ Only an explicit unknown on a field without evidence is an abstention."
                    (reply (progn
                             (when (eq phase 'work) (setq visible (ende-continuation--delivered coverage input)))
                             (funcall respond phase input (plist-get profile :tool-definitions)))))
-              (when (eq phase 'compact) (cl-incf summaries))
-              (push (ende--usage-token-counts (plist-get reply :usage)) usage)
+              (let ((counts (ende--usage-token-counts (plist-get reply :usage))))
+                (if (eq phase 'compact) (push counts compact-usage) (push counts work-usage)))
               (when (plist-get reply :tool-calls)
                 (when (> (length (plist-get reply :tool-calls)) 8) (throw 'ende-continuation-limit 'batch))
                 (when (> (cl-incf rounds) ende-agent-max-tool-rounds) (throw 'ende-continuation-limit 'rounds)))
@@ -245,7 +258,7 @@ Only an explicit unknown on a field without evidence is an abstention."
                   (funcall done wire)))))))
       (let* ((status
               (catch 'ende-continuation-limit
-                (unless handoff (setq messages (ende-continuation--resume job messages target (eq variant 'structured))))
+                (unless handoff (setq messages (ende-continuation--resume job messages)))
                 (ende-agent-run
                  job messages policy
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
@@ -265,7 +278,8 @@ Only an explicit unknown on a field without evidence is an abstention."
                          ende-continuation--expected))
              (score (ende-continuation--score answer expected coverage denied))
              (fresh (gethash :delimiter coverage))
-             (elapsed (ende-duration-ms start)))
+             (elapsed (ende-duration-ms start))
+             (checkpoints (ende-continuation--checkpoints job target counter)))
         (append score
           (list :variant (symbol-name variant) :target target :status (symbol-name status)
               :inspected_current (unless handoff (if fresh t :false))
@@ -273,14 +287,19 @@ Only an explicit unknown on a field without evidence is an abstention."
               :evidence_calls (cl-count-if (lambda (name) (member name '("list_evidence" "read_evidence"))) calls)
               :history_calls (cl-count-if #'ende-tools-history-name-p calls) :denied denied :reruns reruns
               :failed_calls failed :file_reads reads :repeat_reads repeats :repeated_chars overlap :calls (vconcat (nreverse calls))
-              :subsequent_compactions (if handoff summaries (max 0 (1- summaries))) :elapsed_ms elapsed
+              :checkpoints checkpoints :checkpoint_unit (if counter "supplied_tokens" "estimated_tokens_4_utf8_bytes")
+              :subsequent_compactions (max 0 (- (length checkpoints) (if handoff 0 1))) :elapsed_ms elapsed
               :verified_ms (and (eq (plist-get score :correct) t) elapsed)
-              :reported_tokens (ende-continuation--usage usage)))))))
+              :work_tokens (ende-continuation--usage work-usage)
+              :compact_tokens (ende-continuation--usage compact-usage)
+              :reported_tokens (ende-continuation--usage (append compact-usage work-usage))))))))
 
-(cl-defun ende-continuation-benchmark-trial (variant respond &key target)
+(cl-defun ende-continuation-benchmark-trial (variant respond &key target counter)
   "Run an offline continuation with local RESPOND, without a provider.
 VARIANT is `checkpoint', `history', `short' or `structured'.  TARGET is
 an optional checkpoint token goal, defaulting to 2000 for the latter two.
+COUNTER counts tokens in one accepted summary; absent it, checkpoint sizes
+are estimated at four UTF-8 bytes per token, separately from reported usage.
 Handoff variants `task', `ids', `startup' and `automatic' compare the same
 review without a checkpoint.  Count model calls separately from startup.
 Report :correct for complete grounded recovery and :appropriate for using
@@ -314,15 +333,16 @@ token counts are supplied, not inferred.  Use only in disposable batch jobs."
           (unless handoff
             (with-temp-file (expand-file-name "codec.el" root) (insert "(defconst delimiter \"pipe\")\n"))
             (with-temp-file (expand-file-name "rules.el" root) (insert "(defconst rounding \"half-even\")\n")))
-          (ende-continuation--run job variant (or target (and (memq variant '(short structured)) 2000)) respond))
+          (ende-continuation--run job variant (or target (and (memq variant '(short structured)) 2000)) respond counter))
       (delete-directory root t))))
 
-(defun ende-continuation-benchmark-data (factory)
+(defun ende-continuation-benchmark-data (factory &optional counter)
   "Compare checkpoint budgets and handoffs using fresh local replies.
 FACTORY takes a variant and target and returns a responder as documented
-in `ende-continuation-benchmark-trial'.  Unknown usage remains nil."
+in `ende-continuation-benchmark-trial'.  Optional COUNTER measures summary
+text only.  Unknown reported usage remains nil."
   (cl-flet ((trial (variant &optional target)
-              (ende-continuation-benchmark-trial variant (funcall factory variant target) :target target)))
+              (ende-continuation-benchmark-trial variant (funcall factory variant target) :target target :counter counter)))
     (vconcat (list (trial 'checkpoint) (trial 'history))
              (cl-loop for target in ende-compact-benchmark--targets append
                       (list (trial 'short target) (trial 'structured target)))
