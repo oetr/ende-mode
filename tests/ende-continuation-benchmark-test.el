@@ -85,6 +85,44 @@
     (should (eq (plist-get report :correct) :false))
     (should (eq (plist-get report :grounded) :false))))
 
+(ert-deftest ende-continuation-checkpoints-cannot-manufacture-handoff-evidence ()
+  (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
+         (report
+          (ende-continuation-benchmark-trial
+           'task
+           (lambda (phase _input _tools)
+             (cond ((eq phase 'compact) '(:content "Use scanner. INV-247. Cause: reconnect."))
+                   ((= 1 (cl-incf work))
+                    '(:usage (:prompt_tokens 40) :tool-calls ((:id "list" :name "list_evidence" :arguments "{}"))))
+                   (t (list :content (json-serialize ende-continuation-test--answer))))))))
+    (should (= (plist-get report :subsequent_compactions) 1))
+    (should (zerop (plist-get report :denied)))
+    (should (equal (plist-get report :missing_evidence) ["strategy" "diagnostic" "cause"]))
+    (should (eq (plist-get report :correct) :false))))
+
+(ert-deftest ende-continuation-retrieved-checkpoints-keep-their-original-support ()
+  (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
+         (report
+          (ende-continuation-benchmark-trial
+           'history
+           (lambda (phase input _tools)
+             (cond ((eq phase 'compact)
+                    (if (= work 1) '(:content "INV-247. Rounding: half-even.") '(:content "Look up the checkpoint.")))
+                   ((= (cl-incf work) 1)
+                    '(:usage (:prompt_tokens 40) :tool-calls ((:id "rules" :name "read_file" :arguments "{\"path\":\"rules.el\"}"))))
+                   ((= work 2)
+                    '(:usage (:prompt_tokens 40) :tool-calls ((:id "codec" :name "read_file" :arguments "{\"path\":\"codec.el\"}"))))
+                   ((= work 3)
+                    '(:tool-calls ((:id "list" :name "list_history" :arguments "{\"kind\":\"compaction\"}")
+                                   (:id "past" :name "search_history" :arguments "{\"kind\":\"compaction\",\"query\":\"INV-247\"}"))))
+                   (t
+                    (should (string-search "INV-247. Rounding: half-even." (ende-content-body (car (last input)))))
+                    (list :content (json-serialize ende-continuation-test--answer)))))
+           :initial-checkpoint "Review the rules.")))
+    (should (= (plist-get report :subsequent_compactions) 2))
+    (should (equal (plist-get report :delivered_fields) ["rounding" "delimiter"]))
+    (should (equal (plist-get report :sources) '(:rounding "list_history" :delimiter "read_file")))))
+
 (ert-deftest ende-continuation-credits-a-discarded-checkpoint-only-after-retrieval ()
   (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
          (report
@@ -107,7 +145,8 @@
               (t
                (should (string-search "INV-247" (ende-content-body (car (last input)))))
                (list :content (json-serialize ende-continuation-test--answer)))))
-           :initial-checkpoint (concat (make-string 110 ?x) " INV-247."))))
+           :initial-checkpoint (concat "Invoices CSV. Refunds XML. Use scanner. Cause: reconnect. Rounding: half-even. "
+                                       (make-string 110 ?x) " INV-247."))))
     (should (eq (plist-get report :correct) t))
     (should (equal (plist-get (plist-get report :sources) :diagnostic) "read_history"))
     (should (seq-contains-p (plist-get report :retrieved_after_compaction) "diagnostic" #'equal))))
@@ -188,8 +227,8 @@
                   (pcase-dolist (`(,start ,end) ranges)
                     (ende-continuation--collect-page
                      coverage windows "read_history"
-                     (list :kind "compaction" :id "1" :start start :text (substring text start end))))
-                  (ende-continuation--observe-windows coverage windows)
+                     (list :kind "guidance" :id "1" :start start :text (substring text start end)) (make-hash-table)))
+                  (ende-continuation--observe-windows coverage windows (make-hash-table))
                   (ende-continuation--fields ende-continuation--expected coverage))))
       (dolist (ranges '(((0 nil)) ((0 13) (13 nil)) ((13 nil) (0 13)) ((0 18) (12 nil))))
         (should (equal (facts ranges) ["refunds"]))))))

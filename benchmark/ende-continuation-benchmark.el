@@ -105,7 +105,7 @@ Attribute each span to the tool that completed it."
   "Identify the versioned line of PAGE.  Both fixtures are single lines."
   (list 'file (plist-get page :path) (plist-get page :source_version) (plist-get page :start_line)))
 
-(defun ende-continuation--collect-page (coverage windows tool page)
+(defun ende-continuation--collect-page (coverage windows tool page provenance)
   "Collect TOOL's PAGE in WINDOWS, scoring only unaddressable subjects now."
   (pcase tool
     ("read_file"
@@ -121,20 +121,34 @@ Attribute each span to the tool that completed it."
                   (or (member (plist-get row :kind) '("guidance" "compaction"))
                       (member (plist-get row :tool) '("run_host_command" "spawn_agent" "read_file"))))
          ;; Subjects are display text, not addressable excerpts.
-         (ende-continuation--observe coverage tool (plist-get row :subject))
+         (when-let* ((subject (plist-get row :subject)))
+           (if (equal (plist-get row :kind) "compaction")
+               (ende-continuation--observe-summary coverage tool subject (gethash (plist-get row :id) provenance))
+             (ende-continuation--observe coverage tool subject)))
          (let ((key (list 'history (plist-get row :id) (or (plist-get row :field) (ende-recall--default-field row)))))
            (seq-doseq (part (or (plist-get row :samples) (list row)))
              (when-let* ((text (or (plist-get part :text) (plist-get part :snippet)))
                          (start (or (plist-get part :snippet_start) (plist-get part :start))))
                (ende-continuation--join-window windows key start text tool)))))))))
 
-(defun ende-continuation--observe-windows (coverage windows)
+(defun ende-continuation--observe-summary (coverage source text support)
+  "Credit only claims in TEXT also established by the fence's SUPPORT."
+  (when support
+    (let ((claims (make-hash-table)))
+      (ende-continuation--observe claims source text)
+      (maphash (lambda (key via)
+                 (when (and (gethash key support) (not (gethash key coverage)))
+                   (puthash key via coverage)))
+               claims))))
+
+(defun ende-continuation--observe-windows (coverage windows provenance)
   "Score final contiguous passages in WINDOWS, not superseded prefixes."
   (maphash
    (lambda (key spans)
      (pcase-dolist (`(,_ ,text ,tool) spans)
        (pcase key
          (`(file "codec.el" . ,_) (when (string-search "pipe" text) (puthash :delimiter tool coverage)))
+         (`(history ,id "summary") (ende-continuation--observe-summary coverage tool text (gethash id provenance)))
          (_ (ende-continuation--observe coverage tool text)))))
    windows))
 
@@ -145,24 +159,41 @@ Attribute each span to the tool that completed it."
              sum (cl-loop for i from (max start at) below (min end (+ at (length part)))
                           count (eql (aref text (- i start)) (aref part (- i at)))))))
 
-(defun ende-continuation--delivered (coverage messages)
-  "Record work evidence and return the windows visible in these MESSAGES."
-  (let ((match (ende-content-tool-matcher)) (visible (make-hash-table :test #'equal)))
+(defun ende-continuation--delivered (coverage messages provenance)
+  "Record evidence in MESSAGES using fence PROVENANCE and return visible windows."
+  (let ((match (ende-content-tool-matcher)) (visible (make-hash-table :test #'equal))
+        (task (cl-find-if #'ende-content-user-task-p messages)))
     (dolist (message messages)
       (let ((tool (funcall match message)) (body (ende-content-body message)))
         (cond
          ;; Child fences insert plain assistant messages.  Model tool turns
          ;; are native plists and their prose and arguments are not evidence.
-         ((equal (car message) "assistant") (ende-continuation--observe coverage "checkpoint" body))
-         ((equal (car message) "user") (ende-continuation--observe coverage "preview" body))
+         ((equal (car message) "assistant")
+          (ende-continuation--observe-summary coverage "checkpoint" body (gethash :current provenance)))
+         ((eq message task) (ende-continuation--observe coverage "preview" body))
          ((and (keywordp (car message)) (eq (plist-get message :host-kind) 'startup-observation))
           (ende-continuation--observe coverage "startup" body))
          (tool
           (when-let* ((wire (ignore-errors (json-parse-string body :object-type 'plist)))
                       ((eq (plist-get wire :ok) t)) (page (plist-get wire :result)))
-            (ende-continuation--collect-page coverage visible tool page))))))
-    (ende-continuation--observe-windows coverage visible)
+            (ende-continuation--collect-page coverage visible tool page provenance))))))
+    (ende-continuation--observe-windows coverage visible provenance)
     visible))
+
+(defun ende-continuation--record-fence (job provenance support)
+  "Bind the accepted fence to its input SUPPORT, archiving its predecessor.
+Only after acceptance does the previous fence have a public history ID."
+  (when-let* ((previous (gethash :current provenance)))
+    (let ((row (cl-find "compaction" (ende-recall-scope job t) :key (lambda (r) (plist-get r :kind))
+                        :test #'equal :from-end t)))
+      (unless row (error "Missing preceding continuation checkpoint"))
+      (puthash (plist-get row :id) previous provenance)))
+  (let ((fence (cl-find 'context-fence (ende-transcript-entries (ende-job-transcript job))
+                        :key #'ende-transcript-entry-kind :from-end t))
+        (facts (make-hash-table)))
+    ;; A partial history excerpt must not revive a claim corrected later in the summary.
+    (ende-continuation--observe-summary facts "checkpoint" (ende-transcript-entry-text fence) support)
+    (puthash :current facts provenance)))
 
 (defun ende-continuation--denied-p (reason)
   "Recognize resource refusals from the fixture's enabled tools."
@@ -270,12 +301,17 @@ resource grants and disk versions, including changes within this trial."
                                    (number-sequence 1 1600) "\n"))
               (exchange "revision" "file_info" '(:path "codec.el") "codec.el is now revision B.")))))
 
-(defun ende-continuation--resume (job messages)
-  "Summarize JOB's MESSAGES with the trial's compaction instruction."
+(defun ende-continuation--resume (job messages support)
+  "Summarize JOB's MESSAGES and collect SUPPORT from the original fixture."
   (let* ((task (cl-find-if #'ende-content-user-task-p messages))
          (input (ende-continuation--past job messages))
          (snapshot (ende-agent--compaction-context job input task))
          (summary (plist-get (ende-job-instruction job) :initial-checkpoint)) failure)
+    ;; Only the initial fixture has plain text results, including user guidance.
+    ;; Replayed first checkpoints have the same sources as generated ones.
+    (dolist (message input)
+      (when (equal (ende-content-role message) "tool")
+        (ende-continuation--observe support "fixture" (ende-content-body message))))
     (unless summary
       (ende-compact-summarize job (ende-compact-benchmark--present job input)
                               (lambda (text _metadata) (setq summary text))
@@ -370,6 +406,7 @@ Only an explicit unknown on a field without evidence is an abstention."
                                                       (mapconcat #'ende-evidence-item-id items ", ") ".\n")))
                                            task)))
          (coverage (make-hash-table)) (delivered (make-hash-table)) (retrieved (make-hash-table))
+         (provenance (make-hash-table :test #'equal)) (pending-support (unless handoff (make-hash-table)))
          (after-fence nil)
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job) t))
          (messages (list (cons "system" ende-agent--system-prompt) task-message (ende-content-capabilities caps)))
@@ -378,13 +415,20 @@ Only an explicit unknown on a field without evidence is an abstention."
          (ende-llm-function
           (lambda (input callbacks profile)
             (let ((phase (plist-get profile :request-phase)))
+              (when (and (eq phase 'compact) first-work)
+                ;; The latest tool results may be new even to the previous work request.
+                (setq pending-support (make-hash-table))
+                (ende-continuation--delivered pending-support input provenance))
               (when (eq phase 'work)
                 (unless first-work (setq first-work (float-time)))
+                (when pending-support
+                  (ende-continuation--record-fence job provenance pending-support)
+                  (setq pending-support nil))
                 ;; Only this input can ground its reply.  The compactor sees
                 ;; material that the answering agent may never receive.
                 (let ((previous coverage))
                   (setq coverage (make-hash-table)
-                        visible (ende-continuation--delivered coverage input))
+                        visible (ende-continuation--delivered coverage input provenance))
                   (maphash (lambda (key source)
                              (puthash key t delivered)
                              (when (and after-fence (not (gethash key previous))
@@ -427,7 +471,7 @@ Only an explicit unknown on a field without evidence is an abstention."
                   (funcall done wire)))))))
       (let* ((status
               (catch 'ende-continuation-limit
-                (unless handoff (setq messages (ende-continuation--resume job messages)))
+                (unless handoff (setq messages (ende-continuation--resume job messages pending-support)))
                 (ende-agent-run
                  job messages configuration
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
@@ -484,6 +528,7 @@ Handoff variants compare the same review without a checkpoint: `task'
 alone, `ids' alone, `startup' reads plus IDs, `automatic' previews, or
 `combined' reads and previews.  Count model calls separately from startup.
 Score :correct and :appropriate against the final work input only.
+Checkpoint claims must also be supported by that checkpoint's input.
 Report :visible_fields and the subset supplied by its :checkpoint_fields.
 :delivered_fields covers all work inputs; :retrieved_after_compaction
 tracks facts newly visible via a lookup requested after a checkpoint.
