@@ -205,14 +205,17 @@ Keep disjoint windows separate until a delivered page fills the gap."
 (defconst ende-continuation--origin "2026-01-01T00:00:00Z"
   "Fixed history snapshot time so cursors survive independent batch replays.")
 
+(defconst ende-continuation--public-root "/ende-continuation/"
+  "Logical project root advertised across disposable fixture directories.")
+
 (defconst ende-continuation--files
   '(("codec.el" . "(defconst delimiter \"pipe\")\n")
     ("rules.el" . "(defconst rounding \"half-even\")\n")))
 
 (defun ende-continuation--fixture-tools (root)
   "Write the fixtures in ROOT and return a trial-local tool registry.
-Translate replay tokens to the original disk versions so the real reader
-still checks for changes, including changes within this trial."
+Translate public paths and version tokens before the real reader checks
+resource grants and disk versions, including changes within this trial."
   (let* ((tools (copy-alist ende-tools--registry))
          (reader (copy-ende-tool (alist-get 'read_file tools)))
          versions)
@@ -224,8 +227,11 @@ still checks for changes, including changes within this trial."
     (setf (alist-get 'read_file tools) reader
           (ende-tool-handler reader)
           (lambda (args directory)
+            (setq args (copy-hash-table args))
+            (when-let* ((path (gethash "path" args)) ((stringp path))
+                        ((string-prefix-p ende-continuation--public-root path)))
+              (puthash "path" (string-remove-prefix ende-continuation--public-root path) args))
             (when-let* ((disk (cdr (assoc (gethash "expected_version" args) versions))))
-              (setq args (copy-hash-table args))
               (puthash "expected_version" disk args))
             (let* ((page (ende-tools--read-file args directory))
                    (token (car (rassoc (plist-get page :source_version) versions))))
@@ -345,6 +351,8 @@ Only an explicit unknown on a field without evidence is an abstention."
          (start (float-time)) (first-work nil) (answered nil)
          (handoff (memq variant ende-continuation--handoffs))
          (policy (ende-job-access-policy job)) (task (plist-get (ende-job-instruction job) :task))
+         (configuration (if handoff policy
+                          (plist-put (copy-sequence policy) :root (plist-get (ende-job-instruction job) :fixture-root))))
          (items (plist-get (ende-job-instruction job) :assigned-evidence))
          (startup (plist-get (ende-job-instruction job) :startup-calls))
          (task-message (cons "user" (concat (pcase variant
@@ -413,7 +421,7 @@ Only an explicit unknown on a field without evidence is an abstention."
               (catch 'ende-continuation-limit
                 (unless handoff (setq messages (ende-continuation--resume job messages)))
                 (ende-agent-run
-                 job messages policy
+                 job messages configuration
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
                        :after-startup (when (eq variant 'combined)
                                         (lambda (ranges) (setcdr task-message (concat (ende-evidence-catalog items ranges) task))))
@@ -484,13 +492,14 @@ No code change is verified.  Use only in disposable batch jobs."
   (let* ((root (make-temp-file "ende-continuation-" t))
          (handoff (memq variant ende-continuation--handoffs))
          (instruction (if handoff (ende-continuation--handoff variant)
-                        (list :task ende-continuation--task :initial-checkpoint initial-checkpoint)))
+                        (list :task ende-continuation--task :initial-checkpoint initial-checkpoint :fixture-root root)))
          (files (mapcar #'car ende-continuation--files))
          (policy (if handoff
                      (list :active-tools '(about_thinking list_evidence read_evidence)
                            :evidence-ids (mapcar #'ende-evidence-item-id (plist-get instruction :assigned-evidence)))
-                   (list :root root :active-tools (append '(about_thinking read_file)
-                                                          (unless (eq variant 'checkpoint) ende-tools-history-names))
+                   (list :root ende-continuation--public-root
+                         :active-tools (append '(about_thinking read_file)
+                                               (unless (eq variant 'checkpoint) ende-tools-history-names))
                          :resources `((fixture :type file :include ,files :include-regexps ,(mapcar #'wildcard-to-regexp files)))
                          :tool-resources '((read_file fixture)))))
          (family (ende--make-job-family))

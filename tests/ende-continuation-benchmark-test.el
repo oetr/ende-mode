@@ -346,6 +346,20 @@
     (should (= (plist-get report :history_calls) 2))
     (should (equal (plist-get report :recovered_fields) ["invoices" "refunds"]))))
 
+(ert-deftest ende-continuation-advertised-root-survives-replay-without-granting-neighbors ()
+  (dolist (variant '(checkpoint history))
+    (let* ((input (ende-continuation-benchmark-replay variant nil :checkpoint "Resume."))
+           (caps (ende-content-body (cl-find-if #'ende-content-capabilities-p input :from-end t))))
+      (should (string-match (rx "(root \"" (group (+ (not (any "\"")))) "\")") caps))
+      (let* ((root (match-string 1 caps))
+             (batch (json-serialize
+                     (vconcat (mapcar (lambda (file) (list :name "read_file" :args (list :path (concat root file))))
+                                      '("codec.el" "audit.log" "../codec.el")))))
+             (report (ende-continuation-benchmark-replay variant (list batch) :checkpoint "Resume." :answer "{}")))
+        (should (file-name-absolute-p root))
+        (should (equal (plist-get report :visible_fields) ["delimiter"]))
+        (should (= (plist-get report :denied) 2))))))
+
 (ert-deftest ende-continuation-resumes-file-pages-across-blind-replays ()
   (cl-flet ((batch (path args)
               (json-serialize (vector (list :name "read_file" :args (append (list :path path) args)))))
