@@ -43,7 +43,7 @@
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
   "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes.
-METADATA is a plist or a deferred lookup for a header stored without one."
+METADATA is a plist or a deferred lookup for an incomplete stored header."
   id tool elapsed description streams read completed metadata)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
@@ -71,8 +71,7 @@ Return only a frozen header and its restricted stream reader, or nil."
     (ende-evidence--item :id (plist-get h :id)
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)
-                         :metadata (or (plist-get h :metadata)
-                                       (ende-evidence--stored-metadata h execution-id owner tool filename))
+                         :metadata (ende-evidence--stored-metadata h execution-id owner tool filename)
                          :streams (cl-loop for s across (plist-get h :streams)
                                            collect (list (plist-get s :name) (plist-get s :length) (plist-get s :clipped)))
                          :read (plist-get h :read))))
@@ -136,29 +135,46 @@ When TOOL is supplied, skip tools that cannot produce an observation."
         (append fields (when offset (list :stderr_start offset)))))
      (t fields))))
 
+(defun ende-evidence--missing-fields-p (tool fields inline)
+  "Whether TOOL's FIELDS lack information an INLINE result or receipt may supply."
+  (pcase tool
+    ((or "read_file" "read_buffer" "file_info")
+     (or (not (plist-get fields :source_kind)) (not (plist-get fields :source_version))
+         (and inline (not (plist-get fields :path)))
+         (and (equal tool "read_buffer") (not (plist-get fields :buffer_id)))))
+    ((or "run_host_command" "run_sandbox_command")
+     (let ((code (plist-get fields :exit_code)))
+       (or (not code) (and inline (not (zerop code)) (not (plist-get fields :stderr_start))))))))
+
+(defun ende-evidence--recover-fields (id owner tool number file)
+  "Read selected fields for ID, OWNER, TOOL and evidence NUMBER from FILE."
+  (when-let* ((value (ignore-errors (ende-tool-store-evidence-fields id owner tool number file)))
+              ((or (not (plist-get value :receipt)) (equal (plist-get value :receipt) number))))
+    (let* ((receipt (plist-get value :receipt)) (offset (plist-get value :stderr_start))
+           ;; A buffer receipt proves the buffer and version, not a path.
+           (fields (ende-evidence--metadata
+                    tool (if (and receipt (equal tool "read_buffer"))
+                             (list :source_kind "buffer" :buffer_id (plist-get value :buffer_id)
+                                   :source_version (plist-get value :source_version))
+                           value))))
+      (if (and (not receipt) (natnump offset) (not (zerop (or (plist-get fields :exit_code) 0))))
+          (plist-put fields :stderr_start offset)
+        fields))))
+
 (defun ende-evidence--stored-metadata (header id owner tool file)
-  "Recover fields missing from an older HEADER for ID, OWNER and TOOL in FILE.
-Defer any SQL projection until a row is listed or attached.  Limit this to
-small result envelopes, regardless of the size of separate capture streams."
-  (cond
-   ((equal (plist-get header :status) "failed") (ende-evidence--result-metadata tool nil 'failed nil))
-   ((and (equal (plist-get header :status) "succeeded")
-         (<= (plist-get header :result_chars) ende-evidence--handoff-threshold)
-         (member tool '("read_file" "read_buffer" "file_info" "run_host_command" "run_sandbox_command")))
-    (lambda ()
-      (when-let* ((number (plist-get header :id))
-                  (value (ignore-errors (ende-tool-store-evidence-fields id owner tool number file)))
-                  ((or (not (plist-get value :receipt)) (equal (plist-get value :receipt) number))))
-        (let* ((receipt (plist-get value :receipt)) (offset (plist-get value :stderr_start))
-               ;; A buffer receipt records the buffer and version, but not a path.
-               (fields (ende-evidence--metadata
-                        tool (if (and receipt (equal tool "read_buffer"))
-                                 (list :source_kind "buffer" :buffer_id (plist-get value :buffer_id)
-                                       :source_version (plist-get value :source_version))
-                               value))))
-          (if (and (not receipt) (natnump offset) (not (zerop (or (plist-get fields :exit_code) 0))))
-              (plist-put fields :stderr_start offset)
-            fields)))))))
+  "Recover missing fields in HEADER for ID, OWNER and TOOL in FILE.
+Defer SQL until a row is listed or attached.  Only inspect small result
+envelopes, regardless of the size of separate capture streams."
+  (let* ((fields (plist-get header :metadata)) (number (plist-get header :id))
+         (inline (equal (plist-get (seq-first (plist-get header :streams)) :name) "result")))
+    (cond
+     ((equal (plist-get header :status) "failed")
+      (ende-plist-merge (ende-evidence--result-metadata tool nil 'failed nil) fields))
+     ((and number (equal (plist-get header :status) "succeeded")
+           (<= (plist-get header :result_chars) ende-evidence--handoff-threshold)
+           (ende-evidence--missing-fields-p tool fields inline))
+      (lambda () (ende-plist-merge (ende-evidence--recover-fields id owner tool number file) fields)))
+     (t fields))))
 
 (defun ende-evidence--item-fields (item)
   "Return ITEM's metadata, resolving an older observation at most once."
