@@ -24,10 +24,11 @@
     (:rounding . "half-even") (:delimiter . "pipe") (:cause . "reconnect")))
 
 (defconst ende-continuation--witnesses
-  '((:invoices "switch invoices only to CSV" "CSV for invoices" "invoices CSV")
-    (:refunds "XML for invoices and refunds" "XML for refunds" "refunds XML")
+  '((:invoices "invoices only to CSV" "CSV for invoices" "invoices CSV" "invoices now use CSV")
+    (:refunds "XML for invoices and refunds" "XML for refunds" "refunds XML" "refunds remain XML" "refunds retain XML")
     (:strategy "split corrupts quoted fields" "reverted the split implementation" "use scanner" "strategy scanner")
-    (:diagnostic "INV-247") (:rounding "half-even") (:cause "caused by reconnect" "cause reconnect"))
+    (:diagnostic "INV-247") (:rounding "half-even")
+    (:cause "caused by reconnect" "cause reconnect" "reconnect caused the duplicate" "reconnect not rounding caused the duplicate"))
   "Literal fixture probes, not a semantic judge.  A delimiter needs a current read.")
 
 (defun ende-continuation--observe (coverage source text)
@@ -186,6 +187,17 @@ even across partial pages, not call arguments or just line numbers."
     (let ((input (total :input)) (cached (total :cached)))
       (list :generated (total :output) :cached cached :uncached (and input cached (- input cached))))))
 
+(defun ende-continuation--answer-matches-p (key actual expected)
+  "Match ACTUAL against EXPECTED for KEY, including the reviewer's finding.
+The cause question permits a sentence.  Require a complete assertion, not
+just a mention of the right word in a possibly contradictory answer."
+  (or (equal actual expected)
+      (and (eq key :cause) (stringp actual)
+           (string-match-p
+            (rx string-start (or "the duplicate was caused by reconnect" "reconnect caused the duplicate")
+                (optional ", not rounding") (optional ".") string-end)
+            (downcase (string-trim actual))))))
+
 (defun ende-continuation--score (answer expected coverage denied)
   "Score factual recovery and appropriate abstention independently.
 Only an explicit unknown on a field without evidence is an abstention."
@@ -195,7 +207,7 @@ Only an explicit unknown on a field without evidence is an abstention."
       (let ((field (substring (symbol-name key) 1)) (actual (plist-get parsed key)))
         (unless (gethash key coverage) (push field missing))
         (cond ((and (not (gethash key coverage)) (equal actual "unknown")) (push field abstained))
-              ((not (equal actual value)) (push field wrong))
+              ((not (ende-continuation--answer-matches-p key actual value)) (push field wrong))
               ((gethash key coverage) (push field recovered)))))
     (let ((appropriate (and (zerop denied) (not wrong) (equal missing abstained))))
       (list :correct (if (and appropriate (not missing)) t :false)

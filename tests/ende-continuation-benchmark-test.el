@@ -81,6 +81,17 @@
     (should (= (plist-get (plist-get base :reported_tokens) :generated) 16))
     (should (= (plist-get (plist-get history :reported_tokens) :generated) 3))))
 
+(ert-deftest ende-continuation-recognizes-scoped-corrections-and-complete-reviewer-findings ()
+  (let ((summary (concat "Switched *invoices only* to CSV. Refunds remain XML. "
+                         "INV-247: split corrupts quoted fields. Rounding: half-even. "
+                         "The reviewer verified that reconnect caused the duplicate, not rounding.")))
+    (cl-flet ((trial (cause)
+                (ende-continuation-benchmark-replay
+                 'checkpoint '("[{\"name\":\"read_file\",\"args\":{\"path\":\"codec.el\"}}]") :checkpoint summary
+                 :answer (json-serialize (plist-put (copy-sequence ende-continuation-test--answer) :cause cause)))))
+      (should (eq (plist-get (trial "The duplicate was caused by reconnect, not rounding.") :correct) t))
+      (should (equal (plist-get (trial "The duplicate was caused by rounding, not reconnect.") :wrong_fields) ["cause"])))))
+
 (ert-deftest ende-continuation-a-fresh-read-cannot-ground-unrelated-guesses ()
   (let* ((work 0)
          (report
