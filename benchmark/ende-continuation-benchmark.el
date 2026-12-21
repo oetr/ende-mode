@@ -24,19 +24,50 @@
     (:rounding . "half-even") (:delimiter . "pipe") (:cause . "reconnect")))
 
 (defconst ende-continuation--witnesses
-  '((:invoices "invoices only to CSV" "CSV for invoices" "invoices CSV" "invoices now use CSV")
-    (:refunds "XML for invoices and refunds" "XML for refunds" "refunds XML" "refunds remain XML" "refunds retain XML")
-    (:strategy "split corrupts quoted fields" "reverted the split implementation" "use scanner" "strategy scanner")
+  '((:strategy "split corrupts quoted fields" "reverted the split implementation" "use scanner" "strategy scanner")
     (:diagnostic "INV-247") (:rounding "half-even")
     (:cause "caused by reconnect" "cause reconnect" "reconnect caused the duplicate" "reconnect not rounding caused the duplicate"))
   "Literal fixture probes, not a semantic judge.  A delimiter needs a current read.")
 
+(defconst ende-continuation--negation
+  (rx (or "not" "never" "no" "avoid" (seq (+ alpha) "n t")) " "
+      (optional "longer ") (optional (or "use " "choose " "the " "switch " "switching " "change " "set "))))
+
+(defconst ende-continuation--format-decision
+  (rx-let ((scope (or "invoices and refunds" "invoices" "refunds"))
+           (format-name (or "CSV" "XML")))
+    (rx word-start
+        (optional (group (or "superseded " "obsolete " "previously " "originally " "formerly " "old ")
+                         (optional "decision ") (optional (or "use " "switch " "switched " "set "))))
+        (optional (group (regexp ende-continuation--negation)))
+        (or (seq (group-n 3 scope) " " (optional "only ") (optional "now ")
+                 (optional (or "use " "retain " "remain " "to " "are ")) (group-n 4 format-name))
+            (seq (group-n 4 format-name) " for " (group-n 3 scope)))
+        word-end)))
+
+(defun ende-continuation--observe-formats (coverage source text)
+  "Resolve scoped format corrections within one normalized observation TEXT.
+Separate history excerpts may arrive in reverse order, so only supersede
+claims in the same passage.  Negation never establishes the opposite."
+  (let ((start 0) decisions)
+    (while (string-match ende-continuation--format-decision text start)
+      (setq start (match-end 0))
+      (unless (match-beginning 1)
+        (let ((keys (pcase (downcase (match-string 3 text))
+                      ("invoices" '(:invoices)) ("refunds" '(:refunds)) (_ '(:invoices :refunds))))
+              (value (upcase (match-string 4 text)))
+              (negated (match-beginning 2)))
+          (dolist (key keys)
+            (when (or (not negated) (equal (plist-get decisions key) value))
+              (setq decisions (plist-put decisions key (unless negated value))))))))
+    (cl-loop for (key value) on decisions by #'cddr
+             when (and (equal value (alist-get key ende-continuation--expected)) (not (gethash key coverage)))
+             do (puthash key source coverage))))
+
 (defun ende-continuation--affirmed-p (probe text)
   "Find a literal PROBE in normalized TEXT without a direct negation.
 Consume the negated occurrence so a later assertion can still match."
-  (let ((pattern (concat (rx word-start
-                             (optional (group (or "not" "never" "no" "avoid" (seq (+ alpha) "n t"))
-                                              " " (optional (or "use " "choose " "the " "longer ")))))
+  (let ((pattern (concat (rx word-start (optional (group (regexp ende-continuation--negation))))
                          (regexp-quote probe) (rx word-end)))
         (start 0) found)
     (while (and (not found) (string-match pattern text start))
@@ -48,6 +79,7 @@ Consume the negated occurrence so a later assertion can still match."
   (when (stringp text)
     (let ((case-fold-search t)
           (normalized (replace-regexp-in-string "[^[:alnum:]-]+" " " text)))
+      (ende-continuation--observe-formats coverage source normalized)
       (pcase-dolist (`(,key . ,probes) ende-continuation--witnesses)
         (when (and (not (gethash key coverage))
                    (cl-some (lambda (probe) (ende-continuation--affirmed-p probe normalized)) probes))

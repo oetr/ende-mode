@@ -160,6 +160,18 @@
       (should (equal (facts " Correction: use scanner. Reconnect, not rounding, caused the duplicate.")
                      ["strategy" "cause"])))))
 
+(ert-deftest ende-continuation-uses-the-last-applicable-format-decision-per-scope ()
+  (cl-flet ((facts (summary)
+              (plist-get (ende-continuation-benchmark-replay 'checkpoint nil :checkpoint summary
+                                                             :answer "{}") :visible_fields)))
+    (should (equal (facts "Do not switch invoices only to CSV. Refunds remain XML.") ["refunds"]))
+    (should (equal (facts "Superseded decision: switch invoices only to CSV. Never switch refunds to XML.") []))
+    (should (equal (facts "Invoices CSV. Refunds XML. Correction: use XML for invoices.") ["refunds"]))
+    (should (equal (facts "Invoices CSV. Refunds XML. Correction: switch refunds to CSV.") ["invoices"]))
+    (should (equal (facts "Invoices CSV. Correction: do not switch invoices only to CSV.") []))
+    (should (equal (facts "Use XML for invoices and refunds. Correction: switch invoices only to CSV.")
+                   ["invoices" "refunds"]))))
+
 (ert-deftest ende-continuation-a-fresh-read-cannot-ground-unrelated-guesses ()
   (let* ((work 0)
          (report
