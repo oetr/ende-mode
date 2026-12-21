@@ -339,7 +339,7 @@ resource grants and disk versions, including changes within this trial."
               (when (and replies (cl-every (lambda (row) (natnump (plist-get row key))) replies))
                 (cl-loop for row in replies sum (plist-get row key)))))
     (let ((input (total :input)) (cached (total :cached)))
-      (list :generated (total :output) :cached cached :uncached (and input cached (- input cached))))))
+      (list :input input :generated (total :output) :cached cached :uncached (and input cached (- input cached))))))
 
 (defun ende-continuation--answer-matches-p (key actual expected)
   "Match ACTUAL against EXPECTED for KEY, including the reviewer's finding.

@@ -50,10 +50,15 @@
       (should (= (plist-get report :history_calls) 1))
       (should (= (plist-get report :subsequent_compactions) 1))
       (should (= (length (plist-get report :checkpoints)) 2))
-      (should (equal (plist-get report :compact_tokens) '(:generated 20 :cached 24 :uncached 56)))
-      (should (equal (plist-get report :work_tokens) '(:generated 20 :cached 24 :uncached 56)))
-      (should (equal (plist-get report :reported_tokens) '(:generated 40 :cached 48 :uncached 112)))
+      (should (equal (plist-get report :compact_tokens) '(:input 80 :generated 20 :cached 24 :uncached 56)))
+      (should (equal (plist-get report :work_tokens) '(:input 80 :generated 20 :cached 24 :uncached 56)))
+      (should (equal (plist-get report :reported_tokens) '(:input 160 :generated 40 :cached 48 :uncached 112)))
       (should (<= 0 (plist-get report :first_work_ms) (plist-get report :answer_ms) (plist-get report :elapsed_ms))))))
+
+(ert-deftest ende-continuation-reports-input-without-assuming-cache-hits ()
+  (let ((report (ende-continuation-benchmark-trial
+                 'task (lambda (&rest _) '(:content "{}" :usage (:prompt_tokens 40 :completion_tokens 5))))))
+    (should (equal (plist-get report :reported_tokens) '(:input 40 :generated 5 :cached nil :uncached nil)))))
 
 (ert-deftest ende-continuation-scores-only-evidence-visible-after-recompaction ()
   (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
