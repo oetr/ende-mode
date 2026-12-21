@@ -454,7 +454,8 @@ clarification; do not proceed with the disputed change.\n\n"
          (messages (list (cons "system" ende-agent--system-prompt)
                          (cons "user" (concat (when role (concat "Role: " (symbol-name role) "\n"
                                                                 (when purpose (concat "Purpose: " purpose "\n")) "\n"))
-                                              (ende-evidence-catalog (plist-get instruction :assigned-evidence))
+                                              (ende-evidence-catalog (plist-get instruction :assigned-evidence)
+                                                                     (plist-get instruction :startup-calls))
                                               (when role "Task: ") task))
                          (ende-content-capabilities snapshot))))
     (ende-transcript-append (ende-job-ensure-transcript job)
