@@ -206,19 +206,14 @@ Return nil if access, path, limits, or current metadata no longer match."
 
 (defun ende-skills--loaded (messages versions)
   "Find complete skill reads in active MESSAGES, consuming matching VERSIONS."
-  (let (loaded calls)
+  (let ((match (ende-content-tool-matcher)) loaded)
     (dolist (message messages)
-      (unless (equal (ende-content-role message) "tool")
-        (setq calls (and (equal (ende-content-role message) "assistant") (plist-get message :tool-calls))))
-      (when-let* (((equal (ende-content-role message) "tool"))
+      (when-let* (((equal (funcall match message) "read_file"))
                   (text (plist-get message :content))
                   ((stringp text))
                   ;; Only decode candidate host envelopes, never arbitrary file contents.
                   ((string-prefix-p "{\"ok\":true,\"tool\":\"read_file\",\"result\":{\"path\":\".agents/skills/" text))
                   ((<= (string-bytes text) (* 2 ende-skills--file-bytes)))
-                  (id (plist-get message :tool-call-id))
-                  (call (cl-find id calls :test #'equal :key (lambda (c) (plist-get c :id))))
-                  ((equal (plist-get call :name) "read_file"))
                   (object (ignore-error json-error (json-parse-string text)))
                   (result (gethash "result" object)) ((hash-table-p result))
                   (path (gethash "path" result)) (version (gethash path versions))

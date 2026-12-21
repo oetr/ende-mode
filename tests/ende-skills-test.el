@@ -133,6 +133,8 @@
                            (puthash path version table)
                            (ende-skills--loaded
                             `((:role "assistant" :tool-calls ((:id "read" :name ,name)))
+                              (:role "assistant" :protocol-opaque t)
+                              (:role "assistant" :tool-calls ((:id "other" :name "about_thinking")))
                               (:role "tool" :tool-call-id "read" :content ,(json-serialize result))) table))))
              (should (loaded "read_file"))
              (should-not (loaded "user_guidance"))
