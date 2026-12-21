@@ -98,6 +98,23 @@
       (should (string-search "next_start=1100 start=5 content=" split))
       (should (string-search " start=50 content=" split)))))
 
+(ert-deftest ende-test/evidence-handoff-budgets-failures-before-ordinary-output ()
+  (let (reads)
+    (cl-flet ((item (id streams &optional metadata)
+                (ende-evidence--item :id id :tool "run_host_command" :elapsed "+1s" :description ""
+                                     :streams streams :metadata metadata
+                                     :read (lambda (name start count)
+                                             (push (list id name start count) reads) (make-string count ?x)))))
+      (let* ((items (list (item "1" '(("stdout" 5000) ("stderr" 5000)) '(:exit_code 0))
+                          (item "2" '(("result" 5000)))
+                          (item "3" '(("result" 5)))
+                          (item "4" '(("stdout" 5000) ("stderr" 5000)) '(:exit_code 7))
+                          (item "5" '(("result" 5000)) '(:command_failed t))))
+             (text (ende-evidence-catalog items '(("2" "result" 0 1024)))))
+        (should (string-search "stream=result length=5000 next_start=1024\n" text))
+        (should (equal (nreverse reads) '(("1" "stdout" 0 681) ("1" "stderr" 0 681) ("3" "result" 0 5)
+                                          ("4" "stdout" 0 681) ("4" "stderr" 0 1024) ("5" "result" 0 1024))))))))
+
 (ert-deftest ende-test/evidence-browses-granted-stored-streams-in-bounded-windows ()
   (ende-test--with-project (root)
     (let* ((file (expand-file-name "events.sqlite" root)) (name "read_buffer")
