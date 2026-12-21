@@ -405,7 +405,7 @@ Only an explicit unknown on a field without evidence is an abstention."
            (let ((name (plist-get call :name)))
              (if (not (memq (intern-soft name) (plist-get config :active-tools)))
                  (progn (cl-incf denied) (funcall done "{\"ok\":false,\"error\":\"Not permitted\"}"))
-               (ende-tools-call-async
+               (funcall (plist-get (ende-job-instruction job) :dispatch)
                 call config
                 (lambda (wire)
                   (let* ((result (json-parse-string wire :object-type 'plist)) (page (plist-get result :result)))
@@ -463,7 +463,8 @@ Only an explicit unknown on a field without evidence is an abstention."
               :compact_tokens (ende-continuation--usage compact-usage)
               :reported_tokens (ende-continuation--usage (append compact-usage work-usage))))))))
 
-(cl-defun ende-continuation-benchmark-trial (variant respond &key target counter initial-checkpoint)
+(cl-defun ende-continuation-benchmark-trial (variant respond &key target counter initial-checkpoint
+                                                    (dispatch #'ende-tools-call-async))
   "Run an offline continuation with local RESPOND, without a provider.
 VARIANT is `checkpoint', `history', `short' or `structured'.  TARGET is
 an optional checkpoint token goal, defaulting to 2000 for the latter two.
@@ -479,8 +480,9 @@ Report :visible_fields and the subset supplied by its :checkpoint_fields.
 :delivered_fields covers all work inputs; :retrieved_after_compaction
 tracks facts newly visible via a lookup requested after a checkpoint.
 RESPOND takes PHASE (`compact' or `work'), native messages and definitions.
-Return a synchronous normalized reply plist.  Do not share responder state
-between phases or trials.  Timings run from prompt preparation to first
+It returns a synchronous normalized reply plist.  Do not share responder
+state between phases or trials.  DISPATCH delivers tool results, normally
+via `ende-tools-call-async'.  Timings run from prompt preparation to first
 work request, final answer (regardless of correctness) and end of scoring.
 No code change is verified.  Use only in disposable batch jobs."
   (unless (and noninteractive (functionp respond)
@@ -507,7 +509,7 @@ No code change is verified.  Use only in disposable batch jobs."
                                  :instruction (list :tool-store-file (expand-file-name "tools.sqlite" root))))
          (job (ende--make-job :type 'agent :state 'running :id 1 :request-phase 'work
                               :family family :parent parent :enqueued-at (float-time (date-to-time ende-continuation--origin))
-                              :access-policy policy :instruction instruction
+                              :access-policy policy :instruction (plist-put instruction :dispatch dispatch)
                               :profile '(:api openai-chat-completions :model "offline" :context-window 64000))))
     (unwind-protect
         (let ((ende-tools--registry (if handoff ende-tools--registry (ende-continuation--fixture-tools root))))
@@ -549,39 +551,84 @@ Optional COUNTER measures summary text only.  Unknown usage remains nil."
                    unless (and (stringp name) (hash-table-p args)) do (error "Expected name and args")
                    collect (list :id (format "work-%d-%d" round i) :name name :arguments (json-serialize args))))))
 
-(cl-defun ende-continuation-benchmark-replay (variant batches &key checkpoint answer target counter)
-  "Replay a blind worker's JSON BATCHES on VARIANT with optional CHECKPOINT.
-Each string is one array of objects with name and args.  Without ANSWER,
-return the next native work input, never a score or the compactor input.
-With a final JSON ANSWER string, return the trial report.  TARGET and
-COUNTER measure the supplied checkpoint.  Timings are local replay only."
+(defun ende-continuation--batch-output (input calls)
+  "Collect the exact observation strings delivered in INPUT for CALLS."
+  (when (< (length input) (length calls)) (error "Missing continuation tool results"))
+  (cl-mapcar (lambda (call message)
+               (unless (and (equal (ende-content-role message) "tool")
+                            (equal (plist-get message :tool-call-id) (plist-get call :id)))
+                 (error "Missing continuation tool result"))
+               (ende-content-body message))
+             calls (last input (length calls))))
+
+(defun ende-continuation--recorded-reply (round index frozen)
+  "Pair evaluator ROUND's saved observations with its calls at INDEX in FROZEN."
+  (let* ((reply (ende-continuation--batch-reply (car round) index))
+         (calls (plist-get reply :tool-calls))
+         (lines (split-string (string-trim-right (cdr round) "\n") "\n")))
+    (unless (= (length calls) (length lines)) (error "Incomplete observation batch %d" index))
+    (cl-loop for call in calls for line in lines
+             for result = (json-parse-string line :object-type 'plist)
+             for tool = (plist-get result :tool)
+             unless (and (memq (plist-get result :ok) '(t :false))
+                         (or (equal tool (plist-get call :name)) (and (not tool) (eq (plist-get result :ok) :false))))
+             do (error "Mismatched observation in batch %d" index)
+             do (puthash (plist-get call :id) line frozen))
+    reply))
+
+(cl-defun ende-continuation-benchmark-replay (variant rounds &key checkpoint batch answer target counter)
+  "Resume VARIANT from the evaluator's recorded ROUNDS and CHECKPOINT.
+Each round pairs a JSON call array with the exact JSON lines returned by
+`ende-continuation-benchmark-tools'.  Keep these pairs in the evaluator;
+never accept observations from the blind worker.  Only the new BATCH
+executes.  Return the next native work input, or, with a final JSON
+ANSWER instead of BATCH, the trial report.  TARGET and COUNTER measure
+the supplied checkpoint.  Timings are local replay only."
   (unless (or checkpoint (memq variant ende-continuation--handoffs)) (error "Missing checkpoint"))
-  (unless (<= (length batches) 8) (error "Too many work rounds"))
-  (let ((replies (cl-loop for batch in batches for i from 1 collect (ende-continuation--batch-reply batch i))))
+  (when (and batch answer) (error "Supply either a batch or a final answer"))
+  (when (> (+ (length rounds) (if batch 1 0)) 8) (error "Too many work rounds"))
+  (let* ((frozen (make-hash-table :test #'equal))
+         (replies (cl-loop for round in rounds for i from 1 collect (ende-continuation--recorded-reply round i frozen)))
+         (fresh (and batch (ende-continuation--batch-reply batch (1+ (length rounds)))))
+         previous)
     (catch 'ende-continuation-input
       (let ((report (ende-continuation-benchmark-trial
                      variant
                      (lambda (phase input _tools)
                        (unless (eq phase 'work) (error "Unexpected summary request"))
-                       (cond (replies (pop replies)) (answer (list :content answer))
+                       ;; Phase and grant denials can bypass the executor.
+                       (when previous
+                         (unless (equal (ende-continuation--batch-output input previous)
+                                        (mapcar (lambda (call) (gethash (plist-get call :id) frozen)) previous))
+                           (error "Continuation input differs from recorded observations"))
+                         (setq previous nil))
+                       (cond (replies (setq previous (plist-get (car replies) :tool-calls)) (pop replies))
+                             (fresh (prog1 fresh (setq fresh nil)))
+                             (answer (list :content answer))
                              (t (throw 'ende-continuation-input input))))
+                     :dispatch (lambda (call config done)
+                                 (if-let* ((wire (gethash (plist-get call :id) frozen)))
+                                     (funcall done wire)
+                                   (ende-tools-call-async call config done)))
                      :initial-checkpoint checkpoint :target target :counter counter)))
-        (unless (and answer (not replies)) (error "Incomplete continuation replay"))
+        (unless (and answer (not replies) (not previous) (equal (plist-get report :status) "answered"))
+          (error "Incomplete continuation replay"))
         report))))
 
 (defun ende-continuation-benchmark-tools ()
   "Serve a blind worker's latest batch in disposable batch Emacs.
-Pass the variant then one JSON array per round so far, as literal argv.
-Only the latest tool observations are printed.  The checkpoint is not
-needed: these tools read the fixture, not the worker's instructions."
+Pass the variant, then each prior batch and its saved stdout as paired
+literal arguments, then the new batch.  Save stdout before forwarding it
+to the worker.  Only the new observations are printed."
   (let* ((args (prog1 command-line-args-left (setq command-line-args-left nil)))
-         (variant (intern-soft (car args))) (batches (cdr args))
+         (variant (intern-soft (pop args))) (batch (car (last args)))
          (checkpoint (unless (memq variant ende-continuation--handoffs) "Replay")))
-    (unless batches (error "Supply at least one tool batch"))
-    (let ((input (ende-continuation-benchmark-replay variant batches :checkpoint checkpoint)))
-      (dolist (message (last input (length (json-parse-string (car (last batches))))))
-        (unless (equal (ende-content-role message) "tool") (error "Missing tool result"))
-        (princ (ende-content-body message)) (terpri)))))
+    (unless (cl-oddp (length args)) (error "Expected recorded pairs and a new batch"))
+    (let* ((rounds (cl-loop for (request output) on args by #'cddr while output collect (cons request output)))
+           (input (ende-continuation-benchmark-replay variant rounds :checkpoint checkpoint :batch batch))
+           (calls (plist-get (ende-continuation--batch-reply batch (1+ (length rounds))) :tool-calls)))
+      (dolist (wire (ende-continuation--batch-output input calls))
+        (princ wire) (terpri)))))
 
 (provide 'ende-continuation-benchmark)
 ;;; ende-continuation-benchmark.el ends here

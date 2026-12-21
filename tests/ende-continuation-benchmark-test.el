@@ -12,6 +12,14 @@
   '(:invoices "CSV" :refunds "XML" :strategy "scanner" :diagnostic "INV-247"
     :rounding "half-even" :delimiter "pipe" :cause "reconnect"))
 
+(defun ende-continuation-test--record (variant batches &optional rounds)
+  "Run BATCHES using the evaluator CLI, extending recorded ROUNDS for VARIANT."
+  (dolist (batch batches rounds)
+    (let ((command-line-args-left (append (list (symbol-name variant))
+                                         (cl-loop for (request . output) in rounds append (list request output))
+                                         (list batch))))
+      (setq rounds (append rounds (list (cons batch (with-output-to-string (ende-continuation-benchmark-tools)))))))))
+
 (ert-deftest ende-continuation-scores-decisions-and-actual-retrieval-after-the-fence ()
   (dolist (variant '(history short structured))
     (let* ((work 0) (compact 0) (ende-agent-auto-compact '(:tokens 20))
@@ -142,10 +150,11 @@
 (ert-deftest ende-continuation-recognizes-scoped-corrections-and-complete-reviewer-findings ()
   (let ((summary (concat "Switched *invoices only* to CSV. Refunds remain XML. "
                          "INV-247: split corrupts quoted fields. Rounding: half-even. "
-                         "The reviewer verified that reconnect caused the duplicate, not rounding.")))
+                         "The reviewer verified that reconnect caused the duplicate, not rounding."))
+        (rounds (ende-continuation-test--record 'checkpoint '("[{\"name\":\"read_file\",\"args\":{\"path\":\"codec.el\"}}]"))))
     (cl-flet ((trial (cause)
                 (ende-continuation-benchmark-replay
-                 'checkpoint '("[{\"name\":\"read_file\",\"args\":{\"path\":\"codec.el\"}}]") :checkpoint summary
+                 'checkpoint rounds :checkpoint summary
                  :answer (json-serialize (plist-put (copy-sequence ende-continuation-test--answer) :cause cause)))))
       (should (eq (plist-get (trial "The duplicate was caused by reconnect, not rounding.") :correct) t))
       (should (equal (plist-get (trial "The duplicate was caused by rounding, not reconnect.") :wrong_fields) ["cause"])))))
@@ -217,7 +226,7 @@
 
 (ert-deftest ende-continuation-grounds-split-file-history-and-evidence-reads ()
   (let* ((listing (ende-continuation-benchmark-replay
-                   'history '("[{\"name\":\"list_history\",\"args\":{\"tool\":\"run_host_command\"}}]") :checkpoint "Resume."))
+                   'history nil :batch "[{\"name\":\"list_history\",\"args\":{\"tool\":\"run_host_command\"}}]" :checkpoint "Resume."))
          (result (plist-get (json-parse-string (ende-content-body (car (last listing))) :object-type 'plist) :result))
          (id (plist-get (aref (plist-get result :items) 0) :id))
          (batch (json-serialize
@@ -225,7 +234,8 @@
                          '(:name "read_file" :args (:path "codec.el" :char_offset 23))
                          `(:name "read_history" :args (:id ,id :start 10))
                          `(:name "read_history" :args (:id ,id :count 11)))))
-         (report (ende-continuation-benchmark-replay 'history (list batch) :checkpoint "Resume."
+         (rounds (ende-continuation-test--record 'history (list batch)))
+         (report (ende-continuation-benchmark-replay 'history rounds :checkpoint "Resume."
                                                      :answer (json-serialize ende-continuation-test--answer))))
     (should (equal (plist-get report :recovered_fields) ["strategy" "diagnostic" "delimiter"])))
   (let* ((parts (mapcar (lambda (args)
@@ -233,8 +243,9 @@
                                                        (append '(:id "41" :stream "stderr") args)))))
                         '((:start 4) (:count 3) (:start 3 :count 1))))
          (answer (json-serialize ende-continuation-test--answer))
-         (gap (ende-continuation-benchmark-replay 'ids (butlast parts) :answer answer))
-         (joined (ende-continuation-benchmark-replay 'ids parts :answer answer)))
+         (rounds (ende-continuation-test--record 'ids parts))
+         (gap (ende-continuation-benchmark-replay 'ids (butlast rounds) :answer answer))
+         (joined (ende-continuation-benchmark-replay 'ids rounds :answer answer)))
     (should (equal (plist-get gap :recovered_fields) ["strategy"]))
     (should (equal (plist-get joined :recovered_fields) ["strategy" "diagnostic"]))))
 
@@ -332,19 +343,43 @@
 
 (ert-deftest ende-continuation-replays-blind-worker-choices-without-revealing-the-key ()
   (let* ((batch "[{\"name\":\"list_history\",\"args\":{\"kind\":\"guidance\",\"max_results\":1}}]")
-         (command-line-args-left (list "history" batch))
-         (wire (with-output-to-string (ende-continuation-benchmark-tools)))
+         (first (ende-continuation-test--record 'history (list batch)))
+         (wire (cdar first))
          (page (plist-get (json-parse-string wire :object-type 'plist) :result))
          (next (json-serialize (vector (list :name "list_history" :args
                                              (list :kind "guidance" :cursor (plist-get page :next_cursor))))))
          (report (ende-continuation-benchmark-replay
-                  'history (list batch next) :checkpoint "Resume the review."
+                  'history (ende-continuation-test--record 'history (list next) first) :checkpoint "Resume the review."
                   :answer "{\"invoices\":\"CSV\",\"refunds\":\"XML\"}")))
     (should (string-search "CSV" wire))
     (should-not (string-match-p "XML\\|INV-247\\|recovered_fields" wire))
     (should (plist-get page :next_cursor))
     (should (= (plist-get report :history_calls) 2))
     (should (equal (plist-get report :recovered_fields) ["invoices" "refunds"]))))
+
+(ert-deftest ende-continuation-scores-the-delivered-window-without-repeating-search ()
+  (let* ((batch "[{\"name\":\"search_history\",\"args\":{\"query\":\"INV-247\"}}]")
+         (search (symbol-function 'ende-recall-search)) (count 0))
+    (cl-letf (((symbol-function 'ende-recall-search)
+               (lambda (&rest args) (cl-incf count) (apply search args)))
+              ((symbol-function 'input-pending-p) #'ignore))
+      (let* ((ende-recall--scan-seconds 10)
+             (empty (let ((ende-recall--scan-seconds 0)) (ende-continuation-test--record 'history (list batch))))
+             (hit (ende-continuation-test--record 'history (list batch)))
+             (answer "{\"diagnostic\":\"INV-247\"}")
+             (later (ende-continuation-test--record 'history '("[{\"name\":\"read_file\",\"args\":{\"path\":\"codec.el\"}}]") empty)))
+        (should (string-search "next_cursor" (cdar empty)))
+        (should-not (string-search "INV-247" (cdar empty)))
+        (should (string-search "INV-247" (cdar hit)))
+        (should (equal (plist-get (ende-continuation-benchmark-replay 'history later :checkpoint "Resume." :answer answer)
+                                  :visible_fields) ["delimiter"]))
+        (let ((ende-recall--scan-seconds 0))
+          (should (equal (plist-get (ende-continuation-benchmark-replay 'history hit :checkpoint "Resume." :answer answer)
+                                    :recovered_fields) ["diagnostic"])))
+        (should (= count 2))
+        (should-error (ende-continuation-benchmark-replay 'history (list (cons batch "")) :checkpoint "Resume." :answer answer))
+        (should-error (ende-continuation-benchmark-replay 'history (list (cons batch (cdr (cadr later))))
+                                                         :checkpoint "Resume." :answer answer))))))
 
 (ert-deftest ende-continuation-advertised-root-survives-replay-without-granting-neighbors ()
   (dolist (variant '(checkpoint history))
@@ -355,29 +390,38 @@
              (batch (json-serialize
                      (vconcat (mapcar (lambda (file) (list :name "read_file" :args (list :path (concat root file))))
                                       '("codec.el" "audit.log" "../codec.el")))))
-             (report (ende-continuation-benchmark-replay variant (list batch) :checkpoint "Resume." :answer "{}")))
+             (rounds (ende-continuation-test--record variant (list batch)))
+             (report (ende-continuation-benchmark-replay variant rounds :checkpoint "Resume." :answer "{}")))
         (should (file-name-absolute-p root))
         (should (equal (plist-get report :visible_fields) ["delimiter"]))
         (should (= (plist-get report :denied) 2))))))
 
+(ert-deftest ende-continuation-replay-respects-phase-and-tool-denials ()
+  (let* ((batch "[{\"name\":\"generate_title\",\"args\":{}},{\"name\":\"run_host_command\",\"args\":{}}]")
+         (rounds (ende-continuation-test--record 'checkpoint (list batch)))
+         (report (ende-continuation-benchmark-replay 'checkpoint rounds :checkpoint "Resume." :answer "{}")))
+    (should (= (plist-get report :denied) 2))
+    (should (= (plist-get report :reruns) 1))
+    (should-error (ende-continuation-benchmark-replay 'checkpoint (list (cons batch "{\"ok\":false}"))
+                                                     :checkpoint "Resume." :answer "{}"))))
+
 (ert-deftest ende-continuation-resumes-file-pages-across-blind-replays ()
   (cl-flet ((batch (path args)
               (json-serialize (vector (list :name "read_file" :args (append (list :path path) args)))))
-            (page (&rest batches)
-              (let ((command-line-args-left (cons "checkpoint" batches)))
-                (plist-get (json-parse-string (with-output-to-string (ende-continuation-benchmark-tools))
-                                              :object-type 'plist) :result))))
-    (let* ((first (batch "codec.el" '(:char_count 5)))
+            (page (rounds)
+              (plist-get (json-parse-string (cdr (car (last rounds))) :object-type 'plist) :result)))
+    (let* ((first (ende-continuation-test--record 'checkpoint (list (batch "codec.el" '(:char_count 5)))))
            (start (page first))
            (position (plist-get start :next_position))
            (next (batch "codec.el" position))
-           (end (page first next))
-           (report (ende-continuation-benchmark-replay
-                    'checkpoint (list first next (batch "rules.el" position)) :checkpoint "Resume." :answer "{}")))
+           (second (ende-continuation-test--record 'checkpoint (list next) first))
+           (end (page second))
+           (rounds (ende-continuation-test--record 'checkpoint (list (batch "rules.el" position)) second))
+           (report (ende-continuation-benchmark-replay 'checkpoint rounds :checkpoint "Resume." :answer "{}")))
       (should (equal (plist-get start :content) "(defc"))
       (should (equal (plist-get end :content) "onst delimiter \"pipe\")\n"))
       (should (equal (plist-get start :source_version) (plist-get end :source_version)))
-      (should (equal (page next) end))
+      (should (equal (page (ende-continuation-test--record 'checkpoint (list next))) end))
       (should (= (plist-get report :file_reads) 2))
       (should (= (plist-get report :failed_calls) 1)))))
 
