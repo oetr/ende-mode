@@ -48,6 +48,15 @@ the log."
   :type 'string
   :group 'ende)
 
+(defun ende-compact-work-tool-p (name)
+  "Whether NAME is more than a display update when choosing a retained batch.
+History, evidence and user guidance can all carry substantive information."
+  (not (member name '("about_thinking" "generate_title"))))
+
+(defun ende-compact-work-batch-p (calls)
+  "Return non-nil if any of CALLS does more than update the display."
+  (cl-some (lambda (call) (ende-compact-work-tool-p (ende-tools-call-value call :name))) calls))
+
 (defun ende-compact-resume-instruction (tools)
   "Build checkpoint guidance, including only the history lookups in TOOLS."
   (let ((lookups

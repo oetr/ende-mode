@@ -2817,6 +2817,11 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
          (end (org-element-property :begin pending))
          (cap (and caps (ende-chat--latest-capability-reference document task end request-id t)))
          (sources (list :task question-id))
+         ;; Don't load progress payloads to decide whether to skip them.
+         (has-work (cl-some (lambda (message)
+                              (and (equal (ende-content-role message) "assistant")
+                                   (ende-compact-work-batch-p (plist-get message :tool-calls))))
+                            context))
          recent)
     (when skills (setq sources (plist-put sources :skills skills-id)))
     (when (and live-caps (not (equal live-caps caps)))
@@ -2825,10 +2830,13 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
       (unless (and cap (equal caps (ende-chat--protocol-host-message document cap)))
         (error "Current capabilities have no retained source"))
       (setq sources (plist-put sources :cap (ende-chat--property document cap :protocol-item-id))))
-    (dolist (node (reverse (ende-chat--document-headlines document)))
-      (when (and (not recent) (< (org-element-property :begin node) end)
-                 (eq (ende-chat--root document node) root)
-                 (ende-chat--tool-call-protocol-p document node) (ende-chat--eligible-p document node))
+    (cl-loop for node in (reverse (ende-chat--document-headlines document))
+             until recent
+             when (and (< (org-element-property :begin node) end)
+                       (ende-chat--tool-call-protocol-p document node)
+                       (or (not has-work) (ende-compact-work-tool-p (ende-chat--property document node :tool-name)))
+                       (eq (ende-chat--root document node) root) (ende-chat--eligible-p document node))
+             do
         (when-let* ((work (ende-chat--work-ancestor document node))
                     (id (ende-chat--property document work :id))
                     (response (ende-chat--property document node :response-id))
@@ -2838,7 +2846,7 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
           (setq recent events
                 sources (plist-put sources :work id)
                 sources (plist-put sources :response response)
-                sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
+                sources (plist-put sources :executions (vconcat (plist-get batch :executions))))))
     (let* ((canonical (cons system context))
            (retained (append (list system)
                              (ende-chat--job-file-context
@@ -2868,7 +2876,8 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
 (defun ende-chat-compaction-context (job messages)
   "Snapshot JOB's canonical input for explicit compaction, without checkpointing.
 Return :messages, :retained (system, full task, capabilities and skills),
-:recent (latest complete tool batch or nil), and opaque identity/source fields.
+:recent (latest complete batch, preferring work over display updates, or nil),
+and opaque identity/source fields.
 MESSAGES supplies the stable system prompt and authoritative capability check.
 The snapshot is valid only for this running job, generation and source input."
   (let ((ende-chat--snapshot-documents (or (plist-get (ende-job-instruction job) :work-documents)
@@ -2908,7 +2917,7 @@ content properties last; a prospective fence puts SOURCES last."
 
 (defun ende-chat-compaction-messages (snapshot summary)
   "Return SNAPSHOT's complete prospective input with SUMMARY, without effects.
-Retain the latest complete tool batch.  SUMMARY remains assistant content."
+Retain the selected complete tool batch.  SUMMARY remains assistant content."
   (let* ((retained (plist-get snapshot :retained))
          (source (ende-target-buffer (ende-job-target (plist-get snapshot :job))))
          (summary-messages
@@ -2938,7 +2947,7 @@ INSPECT receives the temporary document and its pending destination."
 (defun ende-chat-apply-compaction (job snapshot summary)
   "Validate SNAPSHOT, persist SUMMARY's fence and return its replacement input.
 Reject stale source input, execution generations and cancelled jobs before any
-write.  The latest complete tool batch is retained verbatim."
+write.  The selected complete tool batch is retained verbatim."
   (let ((ende-chat--snapshot-documents (copy-hash-table (plist-get snapshot :documents)))
         (candidate (ende--validate-messages (ende-chat-compaction-messages snapshot summary)))
         (sources (plist-get snapshot :sources)))

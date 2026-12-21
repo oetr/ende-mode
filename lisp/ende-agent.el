@@ -1147,7 +1147,7 @@ by the following host capability snapshot."
         (preamble (if (ende-tools-history-configured-p (ende-job-access-policy job))
                       "Continuation checkpoint:"
                     (ende-compact-resume-instruction nil)))
-        (tail messages) recent)
+        (tail messages) recent retained-work)
     (while tail
       (let* ((assistant (pop tail))
              (calls (and (equal (ende-content-role assistant) "assistant")
@@ -1155,7 +1155,7 @@ by the following host capability snapshot."
              (results tail)
              (ids (mapcar (lambda (call) (ende-tools-call-value call :id)) calls))
              batch)
-        (when calls
+        (when (and calls (or (not retained-work) (ende-compact-work-batch-p calls)))
           (while (and results (equal (ende-content-role (car results)) "tool"))
             (push (pop results) batch))
           (when (and (= (length ids) (length batch))
@@ -1163,14 +1163,15 @@ by the following host capability snapshot."
                      (null (cl-set-exclusive-or
                             ids (mapcar (lambda (message) (plist-get message :tool-call-id)) batch)
                             :test #'equal)))
-            (setq recent (cons assistant (nreverse batch)))))))
+            (setq recent (cons assistant (nreverse batch))
+                  retained-work (or retained-work (ende-compact-work-batch-p calls)))))))
     (list :job job :generation (or (ende-job-execution-generation job) 0)
           :messages messages :retained (append systems (list task (cons "assistant" (concat preamble "\n\n")))
                                                (when caps (list caps)))
           :recent recent)))
 
 (defun ende-agent--compaction-messages (snapshot summary)
-  "Fill child SNAPSHOT's checkpoint with SUMMARY and its latest complete exchange."
+  "Fill child SNAPSHOT's checkpoint with SUMMARY and its selected complete exchange."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "Compaction returned no summary text"))
   (append (mapcar (lambda (message)

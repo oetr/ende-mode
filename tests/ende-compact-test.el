@@ -422,9 +422,11 @@
          (ende-test--calls nil) (ende-test--fake-responses nil)
          (ende-llm-function (ende-test--fake-llm
                              '((:tool-calls ((:id "private" :name "read_file" :arguments "{\"path\":\"only-child-path\"}")))
-                               (:usage (:prompt_tokens 1001) :content "Retained explanation" :tool-calls
+                               (:content "Retained explanation" :tool-calls
                                 ((:id "private" :name "read_file" :arguments "{\"path\":\"only-child-path\"}")
-                                 (:id "progress" :name "about_thinking" :arguments "{}"))) "Child summary" "Done") t)))
+                                 (:id "progress" :name "about_thinking" :arguments "{}")))
+                               (:usage (:prompt_tokens 1001) :tool-calls
+                                ((:id "later" :name "about_thinking" :arguments "{}"))) "Child summary" "Done") t)))
     (setf (ende-job-family-root family) parent)
     (ende--queue-push family)
     (dolist (job ende--active-jobs) (puthash (ende-job-id job) job ende--retained-jobs))
@@ -439,7 +441,7 @@
                           :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
                           :on-final #'ignore))
     (let ((ende-tools--execution-owner 7))
-      (dotimes (index 4)
+      (dotimes (index 5)
         (let* ((call (ende-test--wait-for (lambda () (nth index ende-test--calls))))
                (options (plist-get call :options))
                (names (mapcar (lambda (d) (alist-get :name (alist-get :function d))) (plist-get options :tool-definitions)))
@@ -452,10 +454,13 @@
           (should-not (member "list_history" names))
           (should-not (string-search "list_history" instructions))
           (dolist (name '("read_history" "search_history"))
-            (should (eq (not (member name names)) (< index 3)))
-            (should (eq (not (string-search name instructions)) (< index 3)))
-            (should (eq (not (string-search name snapshot)) (< index 3))))
-          (if (< index 3) (should-not (plist-get hit :ok))
+            (should (eq (not (member name names)) (< index 4)))
+            (should (eq (not (string-search name instructions)) (< index 4)))
+            (should (eq (not (string-search name snapshot)) (< index 4))))
+          (if (< index 4) (should-not (plist-get hit :ok))
+            (should (equal (cl-loop for m in (plist-get call :messages)
+                                    when (equal (ende-content-role m) "tool") collect (plist-get m :tool-call-id))
+                           '("private" "progress")))
             (let* ((hits (plist-get (plist-get hit :result) :hits)) (id (plist-get (aref hits 0) :id))
                    (read (ende-tool-call 'read_history (list :id id)))
                    (tape (ende-job-transcript child)))

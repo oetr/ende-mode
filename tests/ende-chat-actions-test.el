@@ -2159,6 +2159,12 @@
              (ende-chat--record-response job (list :content "" :protocol-items protocol) calls)
              (dolist (call calls)
                (ende-chat--record-tool-result job call (concat "result-" (plist-get call :id))))
+             (when intact
+               (let ((progress (ende-chat--prepare-tool-call
+                                '(:id "status" :name "about_thinking" :arguments "{}") store nil)))
+                 (ende-transcript-begin-response (ende-job-transcript job))
+                 (ende-chat--record-response job '(:content "") (list progress))
+                 (ende-chat--record-tool-result job progress "Display updated")))
              (let* ((input (plist-get (cadr ende-test--calls) :messages))
                     (before (buffer-string))
                     (snapshot (ende-chat-compaction-context
