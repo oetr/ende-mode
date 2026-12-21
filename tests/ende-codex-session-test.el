@@ -296,7 +296,8 @@
       (cl-letf (((symbol-function 'ende-tools-call-async)
                  (lambda (_call _policy done) (funcall done "Tool result λ")))
                 ((symbol-function 'ende-skills-capture)
-                 (lambda (_policy text) (when (string-search "$review" text) "Captured review skill."))))
+                 (lambda (_policy text &optional _messages)
+                   (when (string-search "$review" text) "Captured review skill."))))
         (with-temp-buffer
           (org-mode)
           (insert "#+ENDE_CHAT_STORAGE: reply-only\n" (ende-test--chat-config-block '((skills t)))
