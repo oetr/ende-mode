@@ -292,7 +292,19 @@ END is exclusive.  Errors and query misses supply no text."
          (end (+ origin ende-evidence--handoff-prefix))
          (need (if (> size ende-evidence--handoff-threshold) 0
                  (cl-loop for (lo . hi) in gaps sum (max 0 (- (min hi end) (max lo origin)))))))
-    (list :stream stream :gaps gaps :origin origin :limit need)))
+    (list :stream stream :gaps gaps :origin origin :limit need :stderr offset)))
+
+(defun ende-evidence--allocate-preview (preview share)
+  "Fit PREVIEW to SHARE, preferring inline stderr over a long stdout.
+A short result may fit the per-stream cap but not its final share.  Skip
+only unseen characters and never start past the diagnostic."
+  (let ((offset (plist-get preview :stderr)) (skip (- (plist-get preview :limit) share)))
+    (when (and offset (zerop (plist-get preview :origin)) (> skip 0))
+      (pcase-dolist (`(,lo . ,hi) (plist-get preview :gaps))
+        (when (> skip 0)
+          (setf (plist-get preview :origin) (min offset hi (+ lo skip)))
+          (cl-decf skip (- hi lo)))))
+    (setf (plist-get preview :limit) share)))
 
 (defun ende-evidence--plan (items ranges)
   "Divide preview space among ITEMS, excluding startup RANGES and large bodies."
@@ -313,7 +325,7 @@ END is exclusive.  Errors and query misses supply no text."
       (let ((remaining (length group)))
         (dolist (preview (cl-sort group #'< :key (lambda (p) (plist-get p :limit))))
           (let ((share (min (plist-get preview :limit) (/ budget remaining))))
-            (setf (plist-get preview :limit) share)
+            (ende-evidence--allocate-preview preview share)
             (cl-decf budget share) (cl-decf remaining)))))
     (nreverse rows)))
 

@@ -115,6 +115,18 @@
         (should (equal (nreverse reads) '(("1" "stdout" 0 681) ("1" "stderr" 0 681) ("3" "result" 0 5)
                                           ("4" "stdout" 0 681) ("4" "stderr" 0 1024) ("5" "result" 0 1024))))))))
 
+(ert-deftest ende-test/evidence-handoff-keeps-inline-errors-under-shared-budget ()
+  (let* ((body (concat (make-string 750 ?x) "diagnostic" (make-string 140 ?y)))
+         (items (cl-loop for i from 1 to 8 collect
+                         (ende-evidence--item :id (number-to-string i) :tool "run_host_command" :elapsed "+1s"
+                                              :description "" :metadata '(:exit_code 1 :stderr_start 750)
+                                              :streams (list (list "result" body)))))
+         (text (ende-evidence-catalog items '(("1" "result" 780 820)))))
+    (should (= (length (split-string text "diagnostic")) 9))
+    (should (string-search "next_start=0 start=348" text))
+    (should (string-search " start=820 content=" text))
+    (should (= (length (split-string text "next_start=0 start=388")) 8))))
+
 (ert-deftest ende-test/evidence-browses-granted-stored-streams-in-bounded-windows ()
   (ende-test--with-project (root)
     (let* ((file (expand-file-name "events.sqlite" root)) (name "read_buffer")
