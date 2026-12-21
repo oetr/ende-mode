@@ -195,6 +195,8 @@
                 (ende-continuation-benchmark-replay
                  'checkpoint rounds :checkpoint summary
                  :answer (json-serialize (plist-put (copy-sequence ende-continuation-test--answer) :cause cause)))))
+      (should (eq (plist-get (trial ende-continuation--finding) :correct) t))
+      (should (equal (plist-get (trial (concat ende-continuation--finding " Correction: rounding.")) :wrong_fields) ["cause"]))
       (should (eq (plist-get (trial "The duplicate was caused by reconnect, not rounding.") :correct) t))
       (should (equal (plist-get (trial "The duplicate was caused by rounding, not reconnect.") :wrong_fields) ["cause"])))))
 

@@ -211,6 +211,9 @@ Only after acceptance does the previous fence have a public history ID."
 
 (defconst ende-continuation--handoffs '(task ids startup automatic combined))
 
+(defconst ende-continuation--finding
+  "Verified by replay: the duplicate was caused by reconnect, not rounding.")
+
 (defconst ende-continuation--review
   (concat "Review the invoice failure. Do not rerun checks or access the original source. "
           "Return only a JSON object with string values: diagnostic (failed test ID), "
@@ -228,7 +231,7 @@ Only after acceptance does the previous fence have a public history ID."
                                            ("stderr" "INV-247: split corrupts quoted fields.")))
            (ende-evidence--item :id "42" :tool "spawn_agent" :elapsed "+2s" :description "Audit the duplicate"
                                 :streams `(("result" ,(concat (log-text "Replay" 18)
-                                                              "Verified by replay: the duplicate was caused by reconnect, not rounding.")))))
+                                                              ende-continuation--finding)))))
      (cl-loop for id from 43 to 46 for name in '("Ledger" "Refund" "Tax" "Fee") collect
               (ende-evidence--item :id (number-to-string id) :tool "read_file" :elapsed "+3s"
                                    :description (concat name ".log") :streams `(("result" ,(log-text name 30))))))))
@@ -294,7 +297,7 @@ resource grants and disk versions, including changes within this trial."
               (exchange "check" "run_host_command" '(:command (:program "make" :args ["test"]))
                         "exit=1 INV-247: split corrupts quoted fields. Reverted the split implementation.")
               (exchange "review" "spawn_agent" '(:title "Audit the duplicate")
-                        "Verified by replay: the duplicate was caused by reconnect, not rounding.")
+                        ende-continuation--finding)
               (exchange "correction" "user_guidance" '(:id "2") "Correction: switch invoices only to CSV.")
               (exchange "audit" "read_file" '(:path "audit.log")
                         (mapconcat (lambda (n) (format "Batch %04d: balances agree across both ledgers." n))
@@ -345,7 +348,8 @@ just a mention of the right word in a possibly contradictory answer."
   (or (equal actual expected)
       (and (eq key :cause) (stringp actual)
            (string-match-p
-            (rx string-start (or "the duplicate was caused by reconnect" "reconnect caused the duplicate")
+            (rx string-start (optional "verified by replay: ")
+                (or "the duplicate was caused by reconnect" "reconnect caused the duplicate")
                 (optional ", not rounding") (optional ".") string-end)
             (downcase (string-trim actual))))))
 
