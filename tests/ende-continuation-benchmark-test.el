@@ -135,6 +135,29 @@
     (dolist (field '("invoices" "strategy" "delimiter"))
       (should (seq-contains-p (plist-get bad :wrong_fields) field #'equal)))))
 
+(ert-deftest ende-continuation-grounds-split-file-history-and-evidence-reads ()
+  (let* ((listing (ende-continuation-benchmark-replay
+                   'history '("[{\"name\":\"list_history\",\"args\":{\"tool\":\"run_host_command\"}}]") :checkpoint "Resume."))
+         (result (plist-get (json-parse-string (ende-content-body (car (last listing))) :object-type 'plist) :result))
+         (id (plist-get (aref (plist-get result :items) 0) :id))
+         (batch (json-serialize
+                 (vector '(:name "read_file" :args (:path "codec.el" :char_count 23))
+                         '(:name "read_file" :args (:path "codec.el" :char_offset 23))
+                         `(:name "read_history" :args (:id ,id :start 10))
+                         `(:name "read_history" :args (:id ,id :count 11)))))
+         (report (ende-continuation-benchmark-replay 'history (list batch) :checkpoint "Resume."
+                                                     :answer (json-serialize ende-continuation-test--answer))))
+    (should (equal (plist-get report :recovered_fields) ["strategy" "diagnostic" "delimiter"])))
+  (let* ((parts (mapcar (lambda (args)
+                          (json-serialize (vector (list :name "read_evidence" :args
+                                                       (append '(:id "41" :stream "stderr") args)))))
+                        '((:start 4) (:count 3) (:start 3 :count 1))))
+         (answer (json-serialize ende-continuation-test--answer))
+         (gap (ende-continuation-benchmark-replay 'ids (butlast parts) :answer answer))
+         (joined (ende-continuation-benchmark-replay 'ids parts :answer answer)))
+    (should (equal (plist-get gap :recovered_fields) ["strategy"]))
+    (should (equal (plist-get joined :recovered_fields) ["strategy" "diagnostic"]))))
+
 (ert-deftest ende-continuation-measures-only-reads-covered-in-the-requesting-input ()
   (let* ((work 0)
          (report

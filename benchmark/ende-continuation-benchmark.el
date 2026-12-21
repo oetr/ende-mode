@@ -41,40 +41,61 @@
                    (cl-some (lambda (probe) (string-match-p (concat "\\b" probe "\\b") normalized)) probes))
           (puthash key source coverage))))))
 
-(defun ende-continuation--observe-page (coverage tool page)
-  "Inspect only the returned payloads of TOOL's successful PAGE."
+(defun ende-continuation--join-window (windows key start text)
+  "Add TEXT at START in immutable KEY to WINDOWS and return its contiguous span.
+Keep disjoint windows separate until a delivered page fills the gap."
+  (let ((end (+ start (length text))) separate)
+    (pcase-dolist (`(,at . ,part) (gethash key windows))
+      (let ((to (+ at (length part))))
+        (if (or (< to start) (> at end))
+            (push (cons at part) separate)
+          (when (< at start)
+            (setq text (concat (substring part 0 (- start at)) text) start at))
+          (when (> to end)
+            (setq text (concat text (substring part (- end at))) end to)))))
+    (puthash key (cons (cons start text) separate) windows)
+    text))
+
+(defun ende-continuation--file-key (page)
+  "Identify the versioned line of PAGE.  Both fixtures are single lines."
+  (list 'file (plist-get page :path) (plist-get page :source_version) (plist-get page :start_line)))
+
+(defun ende-continuation--observe-page (coverage windows tool page)
+  "Check TOOL's successful PAGE against WINDOWS delivered in this input."
   (pcase tool
     ("read_file"
-     (let ((text (plist-get page :content)))
+     (let ((text (ende-continuation--join-window windows (ende-continuation--file-key page)
+                                                 (plist-get page :char_offset) (plist-get page :content))))
        (pcase (plist-get page :path)
          ("codec.el" (when (string-search "pipe" text) (puthash :delimiter tool coverage)))
          ("rules.el" (ende-continuation--observe coverage tool text)))))
-    ("read_evidence" (ende-continuation--observe coverage tool (plist-get page :content)))
+    ("read_evidence"
+     (when-let* ((text (plist-get page :content)))
+       (ende-continuation--observe
+        coverage tool (ende-continuation--join-window windows (list 'evidence (plist-get page :id) (plist-get page :stream))
+                                                       (plist-get page :start) text))))
     ((or "read_history" "search_history" "list_history")
      (seq-doseq (row (or (plist-get page :items) (plist-get page :hits) (list page)))
        (when (and (not (equal (plist-get row :field) "arguments"))
                   (or (equal (plist-get row :kind) "guidance")
                       (member (plist-get row :tool) '("run_host_command" "spawn_agent" "read_file"))))
-         (dolist (key '(:text :snippet :subject))
-           (ende-continuation--observe coverage tool (plist-get row key)))
-         (seq-doseq (sample (plist-get row :samples))
-           (ende-continuation--observe coverage tool (plist-get sample :text))))))))
+         ;; Subjects are display text, not addressable excerpts.
+         (ende-continuation--observe coverage tool (plist-get row :subject))
+         (let ((key (list 'history (plist-get row :id) (or (plist-get row :field) (ende-recall--default-field row)))))
+           (seq-doseq (part (or (plist-get row :samples) (list row)))
+             (when-let* ((text (or (plist-get part :text) (plist-get part :snippet)))
+                         (start (or (plist-get part :snippet_start) (plist-get part :start))))
+               (ende-continuation--observe coverage tool (ende-continuation--join-window windows key start text))))))))))
 
-(defun ende-continuation--file-overlap (page visible &optional index)
-  "Count characters of PAGE already VISIBLE, or add its positions for INDEX.
-Only the two tiny fixture files are readable.  Compare decoded characters
-even across partial pages, not call arguments or just line numbers."
-  (let ((path (plist-get page :path)) (version (plist-get page :source_version))
-        (line (plist-get page :start_line)) (offset (plist-get page :char_offset)) (count 0))
-    (seq-doseq (char (plist-get page :content))
-      (let ((key (list path version line offset)))
-        (if index (puthash key char visible)
-          (when (eql char (gethash key visible)) (cl-incf count))))
-      (if (= char ?\n) (setq line (1+ line) offset 0) (cl-incf offset)))
-    count))
+(defun ende-continuation--file-overlap (page visible)
+  "Count decoded characters of PAGE already in disjoint VISIBLE windows."
+  (let* ((text (plist-get page :content)) (start (plist-get page :char_offset)) (end (+ start (length text))))
+    (cl-loop for (at . part) in (gethash (ende-continuation--file-key page) visible)
+             sum (cl-loop for i from (max start at) below (min end (+ at (length part)))
+                          count (eql (aref text (- i start)) (aref part (- i at)))))))
 
 (defun ende-continuation--delivered (coverage messages)
-  "Record work evidence and return file positions visible in these MESSAGES."
+  "Record work evidence and return the windows visible in these MESSAGES."
   (let ((match (ende-content-tool-matcher)) (visible (make-hash-table :test #'equal)))
     (dolist (message messages)
       (let ((tool (funcall match message)) (body (ende-content-body message)))
@@ -88,8 +109,7 @@ even across partial pages, not call arguments or just line numbers."
          (tool
           (when-let* ((wire (ignore-errors (json-parse-string body :object-type 'plist)))
                       ((eq (plist-get wire :ok) t)) (page (plist-get wire :result)))
-            (when (equal tool "read_file") (ende-continuation--file-overlap page visible t))
-            (ende-continuation--observe-page coverage tool page))))))
+            (ende-continuation--observe-page coverage visible tool page))))))
     visible))
 
 (defun ende-continuation--denied-p (reason)
