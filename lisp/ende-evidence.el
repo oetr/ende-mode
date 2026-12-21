@@ -42,7 +42,8 @@
 (declare-function ende-chat-prior-evidence "ende-chat" (job))
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
-  "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes."
+  "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes.
+METADATA is a plist or a deferred lookup for a header stored without one."
   id tool elapsed description streams read completed metadata)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
@@ -70,7 +71,8 @@ Return only a frozen header and its restricted stream reader, or nil."
     (ende-evidence--item :id (plist-get h :id)
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)
-                         :metadata (plist-get h :metadata)
+                         :metadata (or (plist-get h :metadata)
+                                       (ende-evidence--stored-metadata h execution-id owner tool filename))
                          :streams (cl-loop for s across (plist-get h :streams)
                                            collect (list (plist-get s :name) (plist-get s :length) (plist-get s :clipped)))
                          :read (plist-get h :read))))
@@ -133,6 +135,35 @@ When TOOL is supplied, skip tools that cannot produce an observation."
       (let ((offset (string-match-p (rx "\"stderr\"" (* space) ":" (* space) "\"" (not (any "\""))) content)))
         (append fields (when offset (list :stderr_start offset)))))
      (t fields))))
+
+(defun ende-evidence--stored-metadata (header id owner tool file)
+  "Recover fields missing from an older HEADER for ID, OWNER and TOOL in FILE.
+Defer any SQL projection until a row is listed or attached.  Limit this to
+small result envelopes, regardless of the size of separate capture streams."
+  (cond
+   ((equal (plist-get header :status) "failed") (ende-evidence--result-metadata tool nil 'failed nil))
+   ((and (equal (plist-get header :status) "succeeded")
+         (<= (plist-get header :result_chars) ende-evidence--handoff-threshold)
+         (member tool '("read_file" "read_buffer" "file_info" "run_host_command" "run_sandbox_command")))
+    (lambda ()
+      (when-let* ((number (plist-get header :id))
+                  (value (ignore-errors (ende-tool-store-evidence-fields id owner tool number file)))
+                  ((or (not (plist-get value :receipt)) (equal (plist-get value :receipt) number))))
+        (let* ((receipt (plist-get value :receipt)) (offset (plist-get value :stderr_start))
+               ;; A buffer receipt records the buffer and version, but not a path.
+               (fields (ende-evidence--metadata
+                        tool (if (and receipt (equal tool "read_buffer"))
+                                 (list :source_kind "buffer" :buffer_id (plist-get value :buffer_id)
+                                       :source_version (plist-get value :source_version))
+                               value))))
+          (if (and (not receipt) (natnump offset) (not (zerop (or (plist-get fields :exit_code) 0))))
+              (plist-put fields :stderr_start offset)
+            fields)))))))
+
+(defun ende-evidence--item-fields (item)
+  "Return ITEM's metadata, resolving an older observation at most once."
+  (let ((fields (ende-evidence-item-metadata item)))
+    (if (functionp fields) (setf (ende-evidence-item-metadata item) (funcall fields)) fields)))
 
 (defun ende-evidence-observer (entry arguments)
   "Return an observer for call ENTRY using only selected fields of ARGUMENTS."
@@ -291,7 +322,7 @@ END is exclusive.  Errors and query misses supply no text."
   "Plan ITEM's STREAM preview from its header and delivered RANGES only."
   (let* ((size (ende-evidence--size (cadr stream)))
          (gaps (ende-evidence--gaps item stream ranges))
-         (offset (plist-get (ende-evidence-item-metadata item) :stderr_start))
+         (offset (plist-get (ende-evidence--item-fields item) :stderr_start))
          ;; A serialized failure can spend any space left by stderr on the
          ;; end of stdout.  Ordinary streams still offer only their prefix.
          (end (if offset size ende-evidence--handoff-prefix))
@@ -314,7 +345,7 @@ Skip only unseen characters and never start past the diagnostic."
   "Divide preview space among ITEMS, excluding startup RANGES and large bodies."
   (let ((budget ende-evidence--handoff-chars) diagnostics ordinary rows)
     (dolist (item items)
-      (let* ((fields (ende-evidence-item-metadata item))
+      (let* ((fields (ende-evidence--item-fields item))
              (failed (or (plist-get fields :command_failed) (not (zerop (or (plist-get fields :exit_code) 0)))))
              (streams (ende-evidence-item-streams item)) (err (assoc "stderr" streams)) previews)
         (dolist (stream streams)
@@ -350,7 +381,7 @@ Skip only unseen characters and never start past the diagnostic."
                 ((< (+ start (length text)) end) (setq next (+ start (length text))))))))
     (concat (format "\n  stream=%s length=%d" name size)
             (when (caddr stream) " clipped")
-            (when-let* ((offset (plist-get (ende-evidence-item-metadata item) :stderr_start)))
+            (when-let* ((offset (plist-get (ende-evidence--item-fields item) :stderr_start)))
               (format " stderr_start=%d" offset))
             (when next (format " next_start=%d" next))
             (if (zerop size) " content=\"\"" (string-join (nreverse pieces) "")))))
@@ -360,7 +391,7 @@ Skip only unseen characters and never start past the diagnostic."
   (let ((item (car row)))
     (concat (string-join (remove "" (list (ende-evidence-item-elapsed item) (ende-evidence-item-id item)
                                           (ende-evidence-item-tool item) (ende-evidence-item-description item))) " ")
-            (when-let* ((fields (ende-evidence-item-metadata item)) (version (plist-get fields :source_version)))
+            (when-let* ((fields (ende-evidence--item-fields item)) (version (plist-get fields :source_version)))
               (concat (format "\n  source_kind=%s source_version=%s" (plist-get fields :source_kind) (ende-tools--browse-json version))
                       (when-let* ((path (plist-get fields :path)))
                         (concat " path=" (ende-tools--browse-json path)))
@@ -446,7 +477,7 @@ The writer accepts streams, receipt metadata and an optional observed window."
   (append (list :index index)
           (cl-loop for (key . accessor) in ende-evidence--header-fields
                    append (list key (funcall accessor item)))
-          (ende-evidence-item-metadata item)
+          (ende-evidence--item-fields item)
           (list :streams (ende-evidence--stream-headers (ende-evidence-item-streams item)))))
 
 (defun ende-evidence--page (total signature rows resume)

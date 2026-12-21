@@ -534,6 +534,28 @@ The caller must select ID first.  Never unpack native items or media data."
              (ende-tool-store--text-window db id (if captured name "result") "$.content" start count owner tool captured))
        filename))))
 
+(defun ende-tool-store-evidence-fields (id owner tool number filename)
+  "Project source and command fields from a selected result in FILENAME.
+Recheck ID, OWNER, TOOL and evidence NUMBER.  Neither the result body nor
+any capture stream leaves SQLite.  Non-JSON results have no recoverable fields."
+  (ende-tool-store--call-with-database
+   nil (lambda (db)
+         (pcase (car (sqlite-select
+                      db (concat "WITH observation(wire) AS (SELECT json_extract(payload,'$.content') "
+                                 "FROM tool_payloads JOIN tool_headers USING(execution_id) "
+                                 "WHERE execution_id=? AND kind='result' AND json_extract(header,'$.owner')=? "
+                                 "AND json_extract(header,'$.tool')=? AND json_extract(header,'$.evidence.id')=?) "
+                                 "SELECT json_extract(wire,'$.ok','$.tool','$.result.source_kind','$.result.source_version',"
+                                 "'$.result.path','$.result.buffer_id','$.result.exit_code','$.result.evidence.id'), "
+                                 "CASE WHEN json_extract(wire,'$.result.stderr')<>'' THEN instr(wire,'\"stderr\":')-1 END "
+                                 "FROM observation WHERE json_valid(wire)")
+                      (vector id owner tool number)))
+           (`(,json ,offset)
+            (pcase (json-parse-string json :null-object nil)
+              (`[t ,(pred (equal tool)) ,kind ,version ,path ,buffer ,code ,receipt]
+               (list :source_kind kind :source_version version :path path :buffer_id buffer
+                     :exit_code code :receipt receipt :stderr_start offset)))))) filename))
+
 (defun ende-tool-store-selected-evidence (id owner tool filename)
   "Return the frozen observation for already-selected ID, OWNER and TOOL.
 FILENAME is the pinned chat store.  Return nil if no numbered header matches.
@@ -544,17 +566,19 @@ FILENAME is the pinned chat store.  Return nil if no numbered header matches.
   (ende-tool-store--call-with-database
    nil (lambda (db)
          (when (sqlite-select db "SELECT 1 FROM sqlite_schema WHERE name='tool_headers' AND type='table'")
-           (pcase (car (sqlite-select db (concat "SELECT json_extract(header,'$.evidence'), json_extract(header,'$.result_chars') "
+           (pcase (car (sqlite-select db (concat "SELECT json_extract(header,'$.evidence'), json_extract(header,'$.result_chars'), "
+                                                 "json_extract(header,'$.status') "
                                                  "FROM tool_headers WHERE execution_id=? AND json_extract(header,'$.owner')=? "
                                                  "AND json_extract(header,'$.tool')=?") (vector id owner tool)))
-             (`(,(and (pred stringp) encoded) ,(and (pred natnump) length))
+             (`(,(and (pred stringp) encoded) ,(and (pred natnump) length) ,status)
               (let* ((evidence (json-parse-string encoded :object-type 'plist :null-object nil))
                      (number (plist-get evidence :id))
                      (captured (plist-get evidence :streams))
                      (streams (or captured (vector (list :name "result" :length length :clipped nil)))))
                 (when (and (stringp number) (string-match-p "\\`[1-9][0-9]*\\'" number))
-                  (setq evidence (plist-put evidence :streams streams))
-                  (plist-put evidence :read (ende-tool-store--evidence-reader id owner tool filename streams captured)))))))) filename))
+                  (append (plist-put evidence :streams streams)
+                          (list :status status :result_chars length
+                                :read (ende-tool-store--evidence-reader id owner tool filename streams captured))))))))) filename))
 
 (defun ende-tool-store-load-execution (execution-id &optional filename)
   "Load and validate EXECUTION-ID from FILENAME as a semantic execution plist.
