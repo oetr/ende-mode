@@ -102,7 +102,8 @@ Return the outgoing bytes, encoded body, and optional capture record."
     (setq messages (ende-request-resolve-messages messages)))
   (let* ((ende-debugging-enabled (and debug t))
          (ende-debug--session-directory (or (plist-get preparation :directory) ende-debug--session-directory))
-         (body (funcall builder (if replay messages (ende-dedup-messages messages)) profile))
+         (body (funcall builder (if (and ende-dedup-enabled (not replay))
+                                    (ende-dedup-messages messages) messages) profile))
          (prepared (when debug
                      (if replay
                          (cons body preparation)
@@ -311,6 +312,7 @@ carry the already captured bytes, never a path to reopen."
           (when release-baseline (funcall release-baseline)))
       (let* (file wire full-file capture-file release-wire release-source
              (bindings (list (cons 'ende-debugging-enabled (and debug t))
+                             (cons 'ende-dedup-enabled ende-dedup-enabled)
                              (cons 'ende-max-request-chars ende-max-request-chars)
                              (cons 'ende-debug--session-directory (plist-get preparation :directory))
                              (cons 'ende-debug--sequence (or (plist-get preparation :sequence) 0))))

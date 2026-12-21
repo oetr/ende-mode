@@ -14,6 +14,14 @@
 (require 'json)
 (require 'ende-content)
 
+(defcustom ende-dedup-enabled nil
+  "Replace repeated tool output with references in provider requests.
+This experimental presentation requires the model to resolve references
+to earlier literal fields.  It never skips tool calls or changes stored
+observations.  Changing it mid-conversation can invalidate cached prefixes."
+  :type 'boolean
+  :group 'ende)
+
 (defconst ende-dedup-minimum 512)
 (defconst ende-dedup-copies 8)
 

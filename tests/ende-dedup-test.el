@@ -92,7 +92,8 @@
 
 (ert-deftest ende-dedup-worker-prepares-and-replays-the-inline-bytes ()
   :tags '(integration)
-  (let* ((text (make-string 2800 ?λ))
+  (let* ((ende-dedup-enabled t)
+         (text (make-string 2800 ?λ))
          (round (ende-dedup-test--round "one" "read_file" (list :path "a" :content text)))
          (messages (append round (ende-dedup-test--round "two" "read_buffer" (list :buffer_id "b" :content text))
                            (list (cons "user" (make-string ende-request--worker-threshold ?x)))))
@@ -110,6 +111,7 @@
                                 (lambda (data _body _record) (cl-incf deliveries) (setq prepared data)) finalization)
           (should-not prepared)
           (ende-test--wait-for (lambda () prepared))
+          (setq ende-dedup-enabled nil)
           (ende-request-reprepare session 'ende-codex (plist-get prepared :retained) profile nil
                                   (lambda (data _body _record) (cl-incf deliveries) (setq replay data)) finalization)
           (ende-test--wait-for (lambda () replay))
