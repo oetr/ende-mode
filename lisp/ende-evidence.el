@@ -43,7 +43,7 @@
 
 (cl-defstruct (ende-evidence-item (:constructor ende-evidence--item) (:copier nil))
   "Frozen streams are (NAME TEXT-OR-SIZE CLIPPED); READ supplies pinned windows for sizes."
-  id tool elapsed description streams read completed)
+  id tool elapsed description streams read completed metadata)
 
 (cl-defstruct (ende-evidence--index (:constructor ende-evidence--make-index))
   "ITEMS-TAIL points to the last cons of the published ITEMS.
@@ -70,6 +70,7 @@ Return only a frozen header and its restricted stream reader, or nil."
     (ende-evidence--item :id (plist-get h :id)
                          :tool (ende-observation-field tool) :completed (plist-get h :completed)
                          :description (plist-get h :description) :elapsed (plist-get h :elapsed)
+                         :metadata (plist-get h :metadata)
                          :streams (cl-loop for s across (plist-get h :streams)
                                            collect (list (plist-get s :name) (plist-get s :length) (plist-get s :clipped)))
                          :read (plist-get h :read))))
@@ -103,6 +104,25 @@ When TOOL is supplied, skip tools that cannot produce an observation."
           (setf (plist-get (ende-job-instruction root) :tool-store-file) file)))
       (ende-tool-store-reserve-private-id file))))
 
+(defun ende-evidence--metadata (name value)
+  "Freeze only the source identity or command outcome of NAME's VALUE."
+  (pcase name
+    ((or "read_file" "read_buffer" "file_info")
+     (when-let* ((kind (plist-get value :source_kind))
+                 (version (plist-get value :source_version))
+                 ((member kind '("file" "buffer")))
+                 ((stringp version)) ((<= 1 (length version) 128)))
+       (list :source_kind (copy-sequence kind) :source_version (substring-no-properties version))))
+    ((or "run_host_command" "run_sandbox_command")
+     (when-let* ((code (plist-get value :exit_code)) ((integerp code)))
+       (list :exit_code code)))))
+
+(defun ende-evidence--result-metadata (name note status)
+  "Return NAME's frozen metadata from NOTE, accounting for final STATUS."
+  (if (eq status 'failed)
+      (when (member name '("run_host_command" "run_sandbox_command")) '(:command_failed t))
+    (plist-get note :metadata)))
+
 (defun ende-evidence-observer (entry arguments)
   "Return an observer for call ENTRY using only selected fields of ARGUMENTS."
   (let ((name (plist-get (plist-get (ende-transcript-entry-data entry) :call) :name)))
@@ -113,6 +133,8 @@ When TOOL is supplied, skip tools that cannot produce an observation."
           (unless (plist-get (ende-transcript-entry-data entry) :observation)
             (setf (plist-get (ende-transcript-entry-data entry) :observation)
                   (list :time (float-time) :invocation invocation
+                        :metadata (when (plist-get result :ok)
+                                    (ende-evidence--metadata name (plist-get result :result)))
                         :description (when (plist-get result :ok)
                                        (ende-observation-description name invocation (plist-get result :result)))))))))))
 
@@ -120,7 +142,8 @@ When TOOL is supplied, skip tools that cannot produce an observation."
   "Freeze chat JOB's completed CALL and NOTE for the result transaction."
   (when (and (stringp content) (not (eq note 'receipt)) (ende-evidence--substantive-p (plist-get call :name)))
     (let ((time (or (plist-get note :time) (float-time))))
-      (append (list :completed time :elapsed (ende-evidence--offset job time) :description (ende-observation-detail note status))
+      (append (list :completed time :elapsed (ende-evidence--offset job time) :description (ende-observation-detail note status)
+                    :metadata (ende-evidence--result-metadata (plist-get call :name) note status))
               (when (and (not (eq status 'failed)) (plist-get note :capture)) (list :capture (plist-get note :capture)))))))
 
 (defun ende-evidence--call-store (job call)
@@ -149,6 +172,7 @@ When TOOL is supplied, skip tools that cannot produce an observation."
                                :tool (ende-observation-field name)
                                :completed time :elapsed (ende-evidence--offset job time)
                                :description (ende-observation-detail note status)
+                               :metadata (ende-evidence--result-metadata name note status)
                                :streams (list (list "result" (ende-transcript-entry-text entry))))))))))
 
 (defun ende-evidence--owned-index (job)
@@ -184,12 +208,13 @@ When TOOL is supplied, skip tools that cannot produce an observation."
         (push (list (substring-no-properties name) (substring-no-properties text) (car flags)) frozen)))
     (nreverse frozen)))
 
-(defun ende-evidence--register-capture (job id streams label detail)
-  "Publish frozen private STREAMS under JOB's reserved ID with LABEL and DETAIL."
+(defun ende-evidence--register-capture (job id streams label detail &optional metadata)
+  "Publish private STREAMS under JOB's ID with LABEL, DETAIL and frozen METADATA."
   (unless (and (or (null label) (stringp label)) (or (null detail) (stringp detail))) (error "Expected text labels"))
   (let* ((time (float-time))
          (item (ende-evidence--item :id id :tool (or (ende-observation-field label) "capture") :completed time :elapsed (ende-evidence--offset job time)
-                                    :description (or (ende-observation-field detail 512) "") :streams (ende-evidence--freeze-streams streams))))
+                                    :description (or (ende-observation-field detail 512) "") :metadata metadata
+                                    :streams (ende-evidence--freeze-streams streams))))
     (ende-evidence--append-items (ende-evidence--owned-index job) (list item))))
 
 (defun ende-evidence-register (job streams &optional label detail)
@@ -263,6 +288,8 @@ Use the symbol `unknown' in place of a pair for oversized arguments."
          (limit (min ende-evidence--handoff-prefix (/ budget (length streams)))))
     (concat (string-join (remove "" (list (ende-evidence-item-elapsed item) (ende-evidence-item-id item)
                                           (ende-evidence-item-tool item) (ende-evidence-item-description item))) " ")
+            (when-let* ((fields (ende-evidence-item-metadata item)) (version (plist-get fields :source_version)))
+              (format "\n  source_kind=%s source_version=%s" (plist-get fields :source_kind) (ende-tools--browse-json version)))
             (mapconcat (lambda (stream) (ende-evidence--handoff-stream item stream limit scheduled)) streams ""))))
 
 (defun ende-evidence-catalog (items &optional startup-calls)
@@ -316,12 +343,14 @@ The writer accepts streams, receipt metadata and an optional observed window."
         (when (and limit (> (ende-tools--browse-response-bytes tool receipt) limit))
           (error "Browse byte limit too small for an evidence receipt"))
         (let* ((detail (ende-observation-description name invocation (or window metadata)))
+               (fields (ende-evidence--metadata name (or window metadata)))
                (description (string-join (delq nil (list detail (unless (equal label name) label))) "; "))
                (note (if file
                          (list :time (float-time) :invocation invocation
+                               :metadata fields
                                :description (ende-observation-field description 512)
                                :capture (ende-evidence--freeze-streams streams))
-                       (ende-evidence--register-capture job id streams name description)
+                       (ende-evidence--register-capture job id streams name description fields)
                        'receipt)))
           (when entry
             (setf (plist-get (ende-transcript-entry-data entry) :observation) note))
@@ -339,6 +368,7 @@ The writer accepts streams, receipt metadata and an optional observed window."
   (append (list :index index)
           (cl-loop for (key . accessor) in ende-evidence--header-fields
                    append (list key (funcall accessor item)))
+          (ende-evidence-item-metadata item)
           (list :streams (ende-evidence--stream-headers (ende-evidence-item-streams item)))))
 
 (defun ende-evidence--page (total signature rows resume)

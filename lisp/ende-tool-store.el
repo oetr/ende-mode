@@ -443,14 +443,16 @@ READER accepts zero-based start and character count."
       (push (list :name name :length (length text) :clipped clipped) streams))
     (append (list :id number :completed (plist-get evidence :completed) :elapsed (plist-get evidence :elapsed)
                   :description (plist-get evidence :description))
+            (when-let* ((metadata (plist-get evidence :metadata))) (list :metadata metadata))
             (when captured (list :streams (vconcat (nreverse streams)))))))
 
 (defun ende-tool-store-store-result
     (execution-id provider-call-id content &optional filename publications owner time status evidence outcome)
   "Store CONTENT for EXECUTION-ID and PROVIDER-CALL-ID in FILENAME.
 PUBLICATIONS, request OWNER, completion TIME and STATUS are host metadata.
-Optional EVIDENCE supplies :completed, :elapsed and :description and, for
-explicit captures only, :capture streams of the form (NAME TEXT CLIPPED).
+Optional EVIDENCE supplies :completed, :elapsed and :description, optional
+source or command :metadata and, for explicit captures only, :capture
+streams of the form (NAME TEXT CLIPPED).
 For history calls, index only the body-free OUTCOME, not replay samples."
   (unless (and (stringp execution-id) (not (string-empty-p execution-id))
                (stringp provider-call-id) (not (string-empty-p provider-call-id)))

@@ -1335,6 +1335,7 @@
                          (row "run_host_command" '(:command (:program "make" :args ["check" "--token" "SECRET"]) :cwd "sub"))))
           (should (equal "shell script; cwd=.; failed"
                          (row "run_sandbox_command" '(:command "echo SECRET | other-command"))))
+          (should (plist-get (aref (plist-get (ende-evidence--list-tool nil nil) :items) 0) :command_failed))
           (ende-transcript-record-context-fence (ende-job-transcript owner) "Checkpoint")
           (let ((headers (plist-get (ende-recall-list (ende-recall-scope owner t) '(:order "top")) :items)))
             (should (string-search "1 hit; truncated" (plist-get (aref headers 0) :subject)))
@@ -1366,6 +1367,7 @@
             (should (= (length rows) 2)) (should (equal (aref rows 1) past-row))
             (dolist (r (list past-row row))
               (should (equal (plist-get r :tool) "run_host_command"))
+              (should (equal (plist-get r :exit_code) 7))
               (should (string-prefix-p "[\"sh\",\"…\"]; cwd=.; exit=7" (plist-get r :description)))
               (should-not (string-search "cat out" (plist-get r :description))))
             (should (string-suffix-p "clipped=stdout" (plist-get past-row :description)))
@@ -2013,6 +2015,9 @@
             (should (eq (plist-get stream :clipped) (> count 2)))
             (let ((row (aref (plist-get (ende-evidence--list-tool nil nil) :items) 0)))
               (should (string-search ":1[1:3]; continues" (plist-get row :description)))
+              (should (equal (plist-get row :source_version) (plist-get result :source_version)))
+              (should (string-search (format "source_kind=buffer source_version=\"%s\"" (plist-get result :source_version))
+                                     (ende-evidence-catalog (ende-evidence-resolve owner (list (plist-get evidence :id))))))
               (should (eq (plist-get (aref (plist-get row :streams) 0) :clipped) (> count 2))))
             (should (equal (plist-get (ende-test--read-capture owner (plist-get evidence :id)) :content) "bc"))))))))
 
