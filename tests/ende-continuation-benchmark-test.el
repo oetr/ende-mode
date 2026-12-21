@@ -81,11 +81,33 @@
     (should (eq (plist-get bad :correct) :false))
     (should (= (plist-get bad :reruns) 1))
     (should (= (plist-get bad :denied) 2))
-    (should (= (plist-get bad :repeat_reads) 1))
+    (should (= (plist-get bad :repeat_reads) 0))
     (should-not (plist-get bad :verified_ms))
     (should-not (plist-get (plist-get bad :reported_tokens) :cached))
     (dolist (field '("invoices" "strategy" "delimiter"))
       (should (seq-contains-p (plist-get bad :wrong_fields) field #'equal)))))
+
+(ert-deftest ende-continuation-measures-only-reads-covered-in-the-requesting-input ()
+  (let* ((work 0)
+         (report
+          (ende-continuation-benchmark-trial
+           'history
+           (lambda (phase _messages _tools)
+             (if (eq phase 'compact) '(:content "Read the rules.")
+               (pcase (cl-incf work)
+                 (1 '(:tool-calls ((:id "a" :name "read_file" :arguments "{\"path\":\"rules.el\",\"char_count\":5}")
+                                   (:id "b" :name "read_file" :arguments "{\"path\":\"rules.el\",\"char_count\":5}"))))
+                 (2 '(:tool-calls ((:id "c" :name "read_file" :arguments "{\"path\":\"rules.el\",\"char_count\":3}")
+                                   (:id "d" :name "read_file" :arguments "{\"path\":\"rules.el\",\"char_offset\":4}")
+                                   (:id "e" :name "read_file" :arguments "{\"path\":\"rules.el\",\"char_offset\":8}")
+                                   (:id "f" :name "read_file" :arguments "{\"path\":\"audit.log\"}")
+                                   (:id "g" :name "read_file" :arguments "{\"path\":\"rules.el\",\"expected_version\":\"old\"}"))))
+                 (_ '(:content "{}"))))))))
+    (should (= (plist-get report :file_reads) 5))
+    (should (= (plist-get report :repeat_reads) 1))
+    (should (= (plist-get report :repeated_chars) 4))
+    (should (= (plist-get report :denied) 1))
+    (should (= (plist-get report :failed_calls) 1))))
 
 (ert-deftest ende-continuation-compares-grounded-handoffs-and-denied-access ()
   (let ((answer '(:content "{\"diagnostic\":\"INV-247\",\"strategy\":\"scanner\",\"cause\":\"reconnect\"}")))
@@ -100,7 +122,8 @@
                    (cond
                     ((and (= 1 (cl-incf work)) (memq variant '(task ids)))
                      (should-not (string-search "INV-247" text))
-                     '(:tool-calls ((:id "log" :name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
+                     '(:tool-calls ((:id "list" :name "list_evidence" :arguments "{\"scope\":\"attached\"}")
+                                    (:id "log" :name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
                                     (:id "audit" :name "read_evidence" :arguments "{\"id\":\"42\"}"))))
                     (t
                      (dolist (fact '("INV-247" "reconnect"))
@@ -108,7 +131,7 @@
                      answer)))))))
         (should (eq (plist-get report :correct) (if (eq variant 'task) :false t)))
         (should (= (plist-get report :startup_calls) (if (eq variant 'startup) 2 0)))
-        (should (= (plist-get report :evidence_calls) (if (memq variant '(task ids)) 2 0)))
+        (should (= (plist-get report :evidence_calls) (if (memq variant '(task ids)) 3 0)))
         (should (= (plist-get report :denied) (if (eq variant 'task) 2 0)))))))
 
 (ert-deftest ende-continuation-distinguishes-abstention-from-recovery ()

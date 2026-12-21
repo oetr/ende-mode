@@ -59,9 +59,22 @@
          (seq-doseq (sample (plist-get row :samples))
            (ende-continuation--observe coverage tool (plist-get sample :text))))))))
 
+(defun ende-continuation--file-overlap (page visible &optional index)
+  "Count characters of PAGE already VISIBLE, or add its positions for INDEX.
+Only the two tiny fixture files are readable.  Compare decoded characters
+even across partial pages, not call arguments or just line numbers."
+  (let ((path (plist-get page :path)) (version (plist-get page :source_version))
+        (line (plist-get page :start_line)) (offset (plist-get page :char_offset)) (count 0))
+    (seq-doseq (char (plist-get page :content))
+      (let ((key (list path version line offset)))
+        (if index (puthash key char visible)
+          (when (eql char (gethash key visible)) (cl-incf count))))
+      (if (= char ?\n) (setq line (1+ line) offset 0) (cl-incf offset)))
+    count))
+
 (defun ende-continuation--delivered (coverage messages)
-  "Track facts in work MESSAGES, never the summarizer's input or model guesses."
-  (let ((match (ende-content-tool-matcher)))
+  "Record work evidence and return file positions visible in these MESSAGES."
+  (let ((match (ende-content-tool-matcher)) (visible (make-hash-table :test #'equal)))
     (dolist (message messages)
       (let ((tool (funcall match message)) (body (ende-content-body message)))
         (cond
@@ -74,7 +87,17 @@
          (tool
           (when-let* ((wire (ignore-errors (json-parse-string body :object-type 'plist)))
                       ((eq (plist-get wire :ok) t)) (page (plist-get wire :result)))
-            (ende-continuation--observe-page coverage tool page))))))))
+            (when (equal tool "read_file") (ende-continuation--file-overlap page visible t))
+            (ende-continuation--observe-page coverage tool page))))))
+    visible))
+
+(defun ende-continuation--denied-p (reason)
+  "Recognize resource refusals from the fixture's enabled tools."
+  (and (stringp reason)
+       (cl-some (lambda (prefix) (string-prefix-p prefix reason))
+                '("path is not authorized" "relative path is outside the project"
+                  "absolute paths require" "remote/TRAMP paths are not supported"
+                  "Evidence is not owned by or attached to this job"))))
 
 (defconst ende-continuation--handoffs '(task ids startup automatic))
 
@@ -185,12 +208,13 @@ Only an explicit unknown on a field without evidence is an abstention."
          (coverage (make-hash-table))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
          (messages (list (cons "system" ende-agent--system-prompt) (cons "user" task) (ende-content-capabilities caps)))
-         (calls nil) (usage nil) (summaries 0) (rounds 0) (denied 0) (reruns 0) (reads 0) (answer nil)
+         (calls nil) (usage nil) (summaries 0) (rounds 0) (denied 0) (reruns 0) (answer nil)
+         (visible nil) (reads 0) (repeats 0) (overlap 0) (failed 0)
          (ende-llm-function
           (lambda (input callbacks profile)
             (let* ((phase (plist-get profile :request-phase))
                    (reply (progn
-                            (when (eq phase 'work) (ende-continuation--delivered coverage input))
+                            (when (eq phase 'work) (setq visible (ende-continuation--delivered coverage input)))
                             (funcall respond phase input (plist-get profile :tool-definitions)))))
               (when (eq phase 'compact) (cl-incf summaries))
               (push (ende--usage-token-counts (plist-get reply :usage)) usage)
@@ -210,11 +234,14 @@ Only an explicit unknown on a field without evidence is an abstention."
                (ende-tools-call-async
                 call config
                 (lambda (wire)
-                  (when (equal name "read_file") (cl-incf reads))
-                  (when (and (equal name "read_evidence")
-                             (not (member (ignore-errors (gethash "id" (json-parse-string (plist-get call :arguments))))
-                                          (plist-get config :evidence-ids))))
-                    (cl-incf denied))
+                  (let* ((result (json-parse-string wire :object-type 'plist)) (page (plist-get result :result)))
+                    (cond ((not (eq (plist-get result :ok) t))
+                           (if (ende-continuation--denied-p (plist-get result :error)) (cl-incf denied) (cl-incf failed)))
+                          ((equal name "read_file")
+                           (cl-incf reads)
+                           (let ((seen (ende-continuation--file-overlap page visible)))
+                             (cl-incf overlap seen)
+                             (when (and (> seen 0) (= seen (length (plist-get page :content)))) (cl-incf repeats))))))
                   (funcall done wire)))))))
       (let* ((status
               (catch 'ende-continuation-limit
@@ -242,9 +269,10 @@ Only an explicit unknown on a field without evidence is an abstention."
         (append score
           (list :variant (symbol-name variant) :target target :status (symbol-name status)
               :inspected_current (unless handoff (if fresh t :false))
-              :startup_calls (length startup) :evidence_calls (cl-count "read_evidence" calls :test #'equal)
+              :startup_calls (length startup)
+              :evidence_calls (cl-count-if (lambda (name) (member name '("list_evidence" "read_evidence"))) calls)
               :history_calls (cl-count-if #'ende-tools-history-name-p calls) :denied denied :reruns reruns
-              :repeat_reads (- reads (if fresh 1 0)) :calls (vconcat (nreverse calls))
+              :failed_calls failed :file_reads reads :repeat_reads repeats :repeated_chars overlap :calls (vconcat (nreverse calls))
               :subsequent_compactions (if handoff summaries (max 0 (1- summaries))) :elapsed_ms elapsed
               :verified_ms (and (eq (plist-get score :correct) t) elapsed)
               :reported_tokens (ende-continuation--usage usage)))))))
