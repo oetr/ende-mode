@@ -156,10 +156,11 @@ even across partial pages, not call arguments or just line numbers."
   (let* ((task (cl-find-if #'ende-content-user-task-p messages))
          (input (ende-continuation--past job messages))
          (snapshot (ende-agent--compaction-context job input task))
-         summary failure)
-    (ende-compact-summarize job (ende-compact-benchmark--present job input)
-                            (lambda (text _metadata) (setq summary text))
-                            (lambda (err) (setq failure err)))
+         (summary (plist-get (ende-job-instruction job) :initial-checkpoint)) failure)
+    (unless summary
+      (ende-compact-summarize job (ende-compact-benchmark--present job input)
+                              (lambda (text _metadata) (setq summary text))
+                              (lambda (err) (setq failure err))))
     (unless summary (error "Continuation checkpoint failed: %s" failure))
     (ende-agent--apply-compaction job snapshot summary)))
 
@@ -315,12 +316,14 @@ Only an explicit unknown on a field without evidence is an abstention."
               :compact_tokens (ende-continuation--usage compact-usage)
               :reported_tokens (ende-continuation--usage (append compact-usage work-usage))))))))
 
-(cl-defun ende-continuation-benchmark-trial (variant respond &key target counter)
+(cl-defun ende-continuation-benchmark-trial (variant respond &key target counter initial-checkpoint)
   "Run an offline continuation with local RESPOND, without a provider.
 VARIANT is `checkpoint', `history', `short' or `structured'.  TARGET is
 an optional checkpoint token goal, defaulting to 2000 for the latter two.
 COUNTER counts tokens in one accepted summary; absent it, checkpoint sizes
 are estimated at four UTF-8 bytes per token, separately from reported usage.
+INITIAL-CHECKPOINT replays accepted text without another summary request
+or charge.  Later compactions still use the trial's own responder.
 Handoff variants `task', `ids', `startup' and `automatic' compare the same
 review without a checkpoint.  Count model calls separately from startup.
 Report :correct for complete grounded recovery and :appropriate for using
@@ -331,13 +334,15 @@ between phases or trials.  Timings run from prompt preparation to first
 work request, final answer (regardless of correctness) and end of scoring.
 No code change is verified.  Use only in disposable batch jobs."
   (unless (and noninteractive (functionp respond)
-               (if (memq variant ende-continuation--handoffs) (null target)
+               (if (memq variant ende-continuation--handoffs) (not (or target initial-checkpoint))
                  (and (memq variant '(checkpoint history short structured))
+                      (or (null initial-checkpoint) (and (stringp initial-checkpoint) (not (string-blank-p initial-checkpoint))))
                       (or (null target) (and (integerp target) (> target 0))))))
     (error "Invalid batch continuation trial"))
   (let* ((root (make-temp-file "ende-continuation-" t))
          (handoff (memq variant ende-continuation--handoffs))
-         (instruction (if handoff (ende-continuation--handoff variant) (list :task ende-continuation--task)))
+         (instruction (if handoff (ende-continuation--handoff variant)
+                        (list :task ende-continuation--task :initial-checkpoint initial-checkpoint)))
          (files '("codec.el" "rules.el"))
          (policy (if handoff
                      (list :active-tools '(about_thinking list_evidence read_evidence)
@@ -355,20 +360,33 @@ No code change is verified.  Use only in disposable batch jobs."
           (unless handoff
             (with-temp-file (expand-file-name "codec.el" root) (insert "(defconst delimiter \"pipe\")\n"))
             (with-temp-file (expand-file-name "rules.el" root) (insert "(defconst rounding \"half-even\")\n")))
-          (ende-continuation--run job variant (or target (and (memq variant '(short structured)) 2000)) respond counter))
+          (cons :reused_checkpoint
+                (cons (if initial-checkpoint t :false)
+                      (ende-continuation--run job variant (or target (and (memq variant '(short structured)) 2000)) respond counter))))
       (delete-directory root t))))
 
 (defun ende-continuation-benchmark-data (factory &optional counter)
   "Compare checkpoint budgets and handoffs using fresh local replies.
 FACTORY takes a variant and target and returns a responder as documented
-in `ende-continuation-benchmark-trial'.  Optional COUNTER measures summary
-text only.  Unknown reported usage remains nil."
-  (cl-flet ((trial (variant &optional target)
-              (ende-continuation-benchmark-trial variant (funcall factory variant target) :target target :counter counter)))
-    (vconcat (list (trial 'checkpoint) (trial 'history))
-             (cl-loop for target in ende-compact-benchmark--targets append
-                      (list (trial 'short target) (trial 'structured target)))
-             (mapcar #'trial ende-continuation--handoffs))))
+in `ende-continuation-benchmark-trial'.  The history arm reuses only the
+first checkpoint's text.  Its generation is charged to checkpoint alone;
+compare work usage and time after first work for the paired arms.
+Optional COUNTER measures summary text only.  Unknown usage remains nil."
+  (let (shared)
+    (cl-flet ((trial (variant &optional target)
+                (let ((respond (funcall factory variant target)))
+                  (ende-continuation-benchmark-trial
+                   variant
+                   (lambda (phase messages tools)
+                     (let ((reply (funcall respond phase messages tools)))
+                       (when (and (eq variant 'checkpoint) (eq phase 'compact) (not shared))
+                         (setq shared (ende-compact--summary reply)))
+                       reply))
+                   :initial-checkpoint (when (eq variant 'history) shared) :target target :counter counter))))
+      (vconcat (list (trial 'checkpoint) (trial 'history))
+               (cl-loop for target in ende-compact-benchmark--targets append
+                        (list (trial 'short target) (trial 'structured target)))
+               (mapcar #'trial ende-continuation--handoffs)))))
 
 (provide 'ende-continuation-benchmark)
 ;;; ende-continuation-benchmark.el ends here

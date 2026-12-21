@@ -59,6 +59,28 @@
     (should (= (plist-get (plist-get counted :compact_tokens) :generated) 17))
     (should-not (plist-get (plist-get counted :reported_tokens) :generated))))
 
+(ert-deftest ende-continuation-pairs-history-access-without-recharging-the-initial-summary ()
+  (let* ((summaries 0) (first-inputs nil)
+         (rows (ende-continuation-benchmark-data
+                (lambda (variant _target)
+                  (let ((work 0))
+                    (lambda (phase messages _tools)
+                      (if (eq phase 'compact)
+                          (list :content (format "Checkpoint %d" (cl-incf summaries)) :usage '(:completion_tokens 13))
+                        (should (= (cl-incf work) 1))
+                        (when (memq variant '(checkpoint history))
+                          (push (mapconcat #'ende-content-body messages "\n") first-inputs))
+                        '(:content "{}" :usage (:completion_tokens 3))))))))
+         (base (aref rows 0)) (history (aref rows 1)))
+    (should (= (length rows) 14))
+    (should (= summaries 9))
+    (should (= (length first-inputs) 2))
+    (dolist (input first-inputs) (should (string-search "Checkpoint 1" input)))
+    (should (equal (plist-get base :checkpoints) (plist-get history :checkpoints)))
+    (should (eq (plist-get history :reused_checkpoint) t))
+    (should (= (plist-get (plist-get base :reported_tokens) :generated) 16))
+    (should (= (plist-get (plist-get history :reported_tokens) :generated) 3))))
+
 (ert-deftest ende-continuation-a-fresh-read-cannot-ground-unrelated-guesses ()
   (let* ((work 0)
          (report
