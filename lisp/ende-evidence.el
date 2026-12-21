@@ -465,15 +465,19 @@ RESUME is the position following the scanned portion, or nil if exhausted."
              (lambda (n)
                (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))))
              #'fits))
-          ;; Drop optional metadata before giving up on a retrieval handle.
+          ;; A raw buffer stream cannot recover its own source identity.
+          ;; Try that without the potentially long path before handles alone.
           ;; Build from the original rows so the cursor still resumes at the
           ;; first omitted match even when the displayed index is absent.
           (when rows
-            (cl-loop for keys in '((:index :id :tool :streams :match) (:id :streams :match))
-                     for minimal = (cl-loop for key in keys for value = (plist-get (car rows) key)
-                                            when value append (list key value))
-                     for page = (build (list minimal))
-                     when (fits page) return page))
+            (let ((identity-keys (when (plist-get (car rows) :source_version)
+                                   '((:index :id :tool :source_kind :source_version :buffer_id :streams :match)
+                                     (:id :source_kind :source_version :buffer_id :streams :match)))))
+              (cl-loop for keys in (append identity-keys '((:index :id :tool :streams :match) (:id :streams :match)))
+                       for minimal = (cl-loop for key in keys for value = (plist-get (car rows) key)
+                                              when value append (list key value))
+                       for page = (build (list minimal))
+                       when (fits page) return page)))
           (error "Browse byte limit too small for an evidence listing")))))
 
 (defun ende-evidence--size (body)

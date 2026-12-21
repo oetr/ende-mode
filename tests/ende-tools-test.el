@@ -262,6 +262,8 @@
                         (ende-evidence--item :id "81" :tool "run_host_command" :elapsed "+2s" :description "make"
                                              :streams '(("stdout" "ok") ("stderr" "a needle" t)))
                         (ende-evidence--item :id "92" :tool "read_buffer" :elapsed "+3s" :description "draft"
+                                             :metadata (list :source_kind "buffer" :source_version "107" :buffer_id "draft-5"
+                                                             :path (make-string 256 ?雪))
                                              :streams '(("content" "a needle")))))
            (args '(:scope "attached" :query "needle" :search_in "streams")) cursor)
       (setf (plist-get (ende-job-instruction child) :assigned-evidence) items)
@@ -274,6 +276,11 @@
             (should (equal (plist-get row :id) id))
             (should (equal (mapcar (lambda (s) (plist-get s :name)) (plist-get row :streams)) names))
             (should (equal match (list :stream hit :offset 2)))
+            (when (equal id "92")
+              (should-not (plist-member row :path))
+              (should (equal (plist-get row :source_kind) "buffer"))
+              (should (equal (plist-get row :source_version) "107"))
+              (should (equal (plist-get row :buffer_id) "draft-5")))
             (should (equal (plist-get (ende-evidence--read-tool (list :id id :stream hit :start 2) nil) :content) "needle"))
             (setq cursor (plist-get page :next_cursor))))
         (should-not cursor))
