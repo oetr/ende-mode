@@ -2705,12 +2705,19 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
 
 (defun ende-chat--pending-context (job document pending &optional bind-input)
   "Read JOB's input before PENDING in DOCUMENT.  Optionally BIND-INPUT for work."
-  (ende-chat--job-file-context
-   job document
-   (lambda ()
-     (ende-chat--request-context
-      document (ende-chat--context-source document pending :id (plist-get (ende-job-instruction job) :question-id))
-      pending)) bind-input))
+  (let* ((id (plist-get (ende-job-instruction job) :question-id))
+         (messages (ende-chat--job-file-context
+                    job document
+                    (lambda () (ende-chat--request-context document (ende-chat--context-source document pending :id id) pending))
+                    bind-input)))
+    ;; Reselecting a prefix can drop supporting reads without creating a
+    ;; fence.  Project only this turn's catalog, not its stored capture.
+    (if-let* ((entry (ende-chat--skills-entry job))
+              (skills (cl-find 'skills messages :from-end t :key (lambda (m) (plist-get m :host-kind))))
+              ((equal (ende-content-body skills) (ende-transcript-entry-content entry)))
+              (omit (ende-skills-expired-hints skills messages (plist-get (ende-job-access-policy job) :root))))
+        (cl-substitute (ende-skills-omit-hints skills omit) skills messages :test #'eq)
+      messages)))
 
 (defun ende-chat--selection-preamble (begin)
   "Identify the preamble unless a block crosses the root at BEGIN."

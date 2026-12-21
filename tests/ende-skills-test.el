@@ -132,11 +132,12 @@
   (ende-test--reset)
   (ende-test--with-project (root)
     (let* ((path ".agents/skills/review/SKILL.md")
+           (ende-auto-compact '(:tokens 90000))
            (ende-tool-store-file (expand-file-name "payloads.sqlite3" root))
            (ende-llm-function
             (ende-test--fake-llm
              `((:tool-calls ((:id "read" :name "read_file" :arguments ,(json-encode (list :path path)))))
-               "First answer" "Next answer") t)))
+               "First answer" (:tool-calls ((:id "files" :name "list_project_files" :arguments "{}"))) "Next answer") t)))
       (ende-test--write-skill root "review" "---\ndescription: Check.\n---\nOriginal instructions.\n")
       (ende-test--with-buffer
        (concat (ende-test--chat-config-block
@@ -177,7 +178,15 @@
              (should-not (loaded "read_file")))
            (let ((job (ende-ask)))
              (should (equal (last-catalog (plist-get (nth 2 ende-test--calls) :messages)) catalog))
+             (setq-local ende-chat-context-policy 'current-section-only)
              (ende-test--complete-call (nth 2 ende-test--calls))
+             (let* ((call (ende-test--wait-for (lambda () (nth 3 ende-test--calls))))
+                    (input (plist-get call :messages)))
+               (should (equal (last-catalog input) (string-replace (concat " source_version=" version) "" catalog)))
+               (should (equal (ende-transcript-entry-content (ende-chat--skills-entry job)) catalog))
+               (setq-local ende-chat-context-policy 'root-prefix)
+               (should (equal (last-catalog (ende-chat--live-input job input)) catalog))
+               (ende-test--complete-call call))
              (should (eq (ende-job-state job) 'completed)))
            (ende-test--write-skill root "review" "---\ndescription: Check.\n---\nChanged.\n")
            (ende-test--chat-goto "** Later")
