@@ -138,7 +138,7 @@ Keep disjoint windows separate until a delivered page fills the gap."
                     when (and via (or (not source) (equal source via)))
                     collect (substring (symbol-name key) 1))))
 
-(defconst ende-continuation--handoffs '(task ids startup automatic))
+(defconst ende-continuation--handoffs '(task ids startup automatic combined))
 
 (defconst ende-continuation--review
   (concat "Review the invoice failure. Do not rerun checks or access the original source. "
@@ -166,7 +166,7 @@ Keep disjoint windows separate until a delivered page fills the gap."
   "Build the same review under different evidence grants for VARIANT."
   (list :task ende-continuation--review
         :assigned-evidence (unless (eq variant 'task) (ende-continuation--observations))
-        :startup-calls (when (eq variant 'startup)
+        :startup-calls (when (memq variant '(startup combined))
                          '((:name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
                            (:name "read_evidence" :arguments "{\"id\":\"42\"}")))))
 
@@ -317,8 +317,9 @@ Only an explicit unknown on a field without evidence is an abstention."
          (startup (plist-get (ende-job-instruction job) :startup-calls))
          (task-message (cons "user" (concat (pcase variant
                                              ('automatic (ende-evidence-catalog items))
-                                             ('ids (concat "Assigned evidence IDs: "
-                                                           (mapconcat #'ende-evidence-item-id items ", ") ".\n")))
+                                             ((or 'ids 'startup)
+                                              (concat "Assigned evidence IDs: "
+                                                      (mapconcat #'ende-evidence-item-id items ", ") ".\n")))
                                            task)))
          (coverage (make-hash-table)) (delivered (make-hash-table)) (retrieved (make-hash-table))
          (after-fence nil)
@@ -382,7 +383,7 @@ Only an explicit unknown on a field without evidence is an abstention."
                 (ende-agent-run
                  job messages policy
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
-                       :after-startup (when startup
+                       :after-startup (when (eq variant 'combined)
                                         (lambda (ranges) (setcdr task-message (concat (ende-evidence-catalog items ranges) task))))
                        :on-tool-request #'requested :tool-name (lambda (call) (plist-get call :name)) :execute-tool #'execute
                        :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
@@ -430,8 +431,9 @@ COUNTER counts tokens in one accepted summary; absent it, checkpoint sizes
 are estimated at four UTF-8 bytes per token, separately from reported usage.
 INITIAL-CHECKPOINT replays accepted text without another summary request
 or charge.  Later compactions still use the trial's own responder.
-Handoff variants `task', `ids', `startup' and `automatic' compare the same
-review without a checkpoint.  Count model calls separately from startup.
+Handoff variants compare the same review without a checkpoint: `task'
+alone, `ids' alone, `startup' reads plus IDs, `automatic' previews, or
+`combined' reads and previews.  Count model calls separately from startup.
 Score :correct and :appropriate against the final work input only.
 Report :visible_fields and the subset supplied by its :checkpoint_fields.
 :delivered_fields covers all work inputs; :retrieved_after_compaction

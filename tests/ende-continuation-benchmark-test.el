@@ -102,7 +102,8 @@
                           (push (mapconcat #'ende-content-body messages "\n") first-inputs))
                         '(:content "{}" :usage (:completion_tokens 3))))))))
          (base (aref rows 0)) (history (aref rows 1)))
-    (should (= (length rows) 14))
+    (should (equal (mapcar (lambda (row) (plist-get row :variant)) (seq-drop rows 10))
+                   '("task" "ids" "startup" "automatic" "combined")))
     (should (= summaries 9))
     (should (= (length first-inputs) 2))
     (dolist (input first-inputs) (should (string-search "Checkpoint 1" input)))
@@ -222,7 +223,7 @@
 
 (ert-deftest ende-continuation-compares-grounded-handoffs-and-denied-access ()
   (let ((answer '(:content "{\"diagnostic\":\"INV-247\",\"strategy\":\"scanner\",\"cause\":\"reconnect\"}")))
-    (dolist (variant '(task ids startup automatic))
+    (dolist (variant '(task ids startup automatic combined))
       (let* ((work 0)
              (report
               (ende-continuation-benchmark-trial
@@ -242,14 +243,17 @@
                                     (:id "audit" :name "read_evidence" :arguments "{\"id\":\"42\"}"))))
                     (t
                      (when (eq variant 'startup)
-                       (should (string-search "Ledger.log" text))
+                       (should (string-search "41, 42, 43, 44, 45, 46" text))
+                       (should-not (string-search "Ledger.log" text)))
+                     (when (eq variant 'combined) (should (string-search "Ledger.log" text)))
+                     (when (memq variant '(startup combined))
                        (should (= (length (split-string text "Replay 001")) 2)))
                      (dolist (fact '("INV-247" "reconnect"))
                        (should (= (length (split-string text fact)) (if (eq variant 'task) 1 2))))
                      answer)))))))
         (should (eq (plist-get report :correct) (if (eq variant 'task) :false t)))
-        (should (= (plist-get report :startup_calls) (if (eq variant 'startup) 2 0)))
-        (should (= (plist-get report :evidence_calls) (pcase variant ('automatic 1) ('startup 0) (_ 3))))
+        (should (= (plist-get report :startup_calls) (if (memq variant '(startup combined)) 2 0)))
+        (should (= (plist-get report :evidence_calls) (pcase variant ('automatic 1) ((or 'startup 'combined) 0) (_ 3))))
         (when (eq variant 'automatic)
           (should (equal (plist-get report :sources) '(:strategy "preview" :diagnostic "preview" :cause "read_evidence"))))
         (should (= (plist-get report :denied) (if (eq variant 'task) 2 0)))))))
@@ -333,7 +337,7 @@
                  (sleep-for 0.025)
                  (apply execute args))))
       (let ((report (ende-continuation-benchmark-trial
-                     'startup (lambda (&rest _)
+                     'combined (lambda (&rest _)
                                 (cl-incf work) (list :content (json-serialize ende-continuation-test--answer))))))
         (should (equal generations '(1 0)))
         (should (= work 1))
