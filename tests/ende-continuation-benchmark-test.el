@@ -90,6 +90,25 @@
     (should (eq (plist-get report :correct) :false))
     (should (eq (plist-get report :grounded) :false))))
 
+(ert-deftest ende-continuation-credits-new-lookup-facts-also-in-the-next-checkpoint ()
+  (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
+         (report
+          (ende-continuation-benchmark-trial
+           'history
+           (lambda (phase input _tools)
+             (cond ((eq phase 'compact) '(:content "Use scanner. INV-247."))
+                   ((= 1 (cl-incf work))
+                    '(:usage (:prompt_tokens 40)
+                      :tool-calls ((:id "failure" :name "search_history"
+                                    :arguments "{\"query\":\"INV-247\",\"tool\":\"run_host_command\"}"))))
+                   (t
+                    (should (string-search "INV-247" (ende-content-body (car (last input)))))
+                    '(:content "{}"))))
+           :initial-checkpoint "Use scanner.")))
+    (should (= (plist-get report :subsequent_compactions) 1))
+    (should (equal (plist-get report :checkpoint_fields) ["strategy" "diagnostic"]))
+    (should (equal (plist-get report :retrieved_after_compaction) ["diagnostic"]))))
+
 (ert-deftest ende-continuation-checkpoints-cannot-manufacture-handoff-evidence ()
   (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
          (report

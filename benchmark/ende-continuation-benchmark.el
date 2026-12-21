@@ -172,9 +172,12 @@ Attribute each span to the tool that completed it."
              sum (cl-loop for i from (max start at) below (min end (+ at (length part)))
                           count (eql (aref text (- i start)) (aref part (- i at)))))))
 
-(defun ende-continuation--delivered (coverage messages provenance)
-  "Record evidence in MESSAGES using fence PROVENANCE and return visible windows."
+(defun ende-continuation--delivered (coverage messages provenance &optional lookups)
+  "Record evidence in MESSAGES using fence PROVENANCE and return visible windows.
+Also record tool-delivered facts in LOOKUPS, even when a checkpoint
+supplies the same fact first in COVERAGE."
   (let ((match (ende-content-tool-matcher)) (visible (make-hash-table :test #'equal))
+        (tools (or lookups coverage))
         (task (cl-find-if #'ende-content-user-task-p messages)))
     (dolist (message messages)
       (let ((tool (funcall match message)) (body (ende-content-body message)))
@@ -189,8 +192,10 @@ Attribute each span to the tool that completed it."
          (tool
           (when-let* ((wire (ignore-errors (json-parse-string body :object-type 'plist)))
                       ((eq (plist-get wire :ok) t)) (page (plist-get wire :result)))
-            (ende-continuation--collect-page coverage visible tool page provenance))))))
-    (ende-continuation--observe-windows coverage visible provenance)
+            (ende-continuation--collect-page tools visible tool page provenance))))))
+    (ende-continuation--observe-windows tools visible provenance)
+    (when lookups
+      (maphash (lambda (key source) (unless (gethash key coverage) (puthash key source coverage))) lookups))
     visible))
 
 (defun ende-continuation--record-fence (job provenance support)
@@ -443,14 +448,12 @@ Only an explicit unknown on a field without evidence is an abstention."
                   (setq pending-support nil))
                 ;; Only this input can ground its reply.  The compactor sees
                 ;; material that the answering agent may never receive.
-                (let ((previous coverage))
+                (let ((previous coverage) (lookups (make-hash-table)))
                   (setq coverage (make-hash-table)
-                        visible (ende-continuation--delivered coverage input provenance))
-                  (maphash (lambda (key source)
+                        visible (ende-continuation--delivered coverage input provenance lookups))
+                  (maphash (lambda (key _source)
                              (puthash key t delivered)
-                             (when (and after-fence (not (gethash key previous))
-                                        (or (ende-tools-history-name-p source)
-                                            (member source '("read_file" "read_evidence"))))
+                             (when (and after-fence (not (gethash key previous)) (gethash key lookups))
                                (puthash key t retrieved)))
                            coverage))
                 (setq after-fence (or (not handoff) compact-usage)))
