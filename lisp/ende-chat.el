@@ -301,6 +301,8 @@ assistant role of its enclosing section."
   "Live (BUFFER . DOCUMENT) owning message text during archive projection.")
 (defvar ende-chat--capability-origin nil
   "Optional cell for the last capability item ID read from selected history.")
+(defvar ende-chat--skills-origin nil
+  "Optional cell for the last skills item ID read from selected history.")
 
 (cl-defstruct (ende-chat--document (:constructor ende-chat--make-document))
   "Parsed Org document and its headline relationships."
@@ -1212,14 +1214,14 @@ INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
   "Replay HEADLINE's exact host input, never regenerating it."
   (let* ((work (ende-chat--parent document headline))
          (kind (ende-chat--validate-host-reference document work headline))
+         (id (ende-chat--property document headline :protocol-item-id))
          (text (ende-tool-store-load-host-text
-                kind (ende-chat--property document headline :protocol-item-id)
-                (ende-chat--property document work :request-id)
-                (ende-chat--property document work :reply-to))))
-    (if (equal kind "skills") (ende-content-skills text)
-      (when ende-chat--capability-origin
-        (setcar ende-chat--capability-origin (ende-chat--property document headline :protocol-item-id)))
-      (ende-content-capabilities text))))
+                kind id (ende-chat--property document work :request-id)
+                (ende-chat--property document work :reply-to)))
+         (skills (equal kind "skills"))
+         (origin (if skills ende-chat--skills-origin ende-chat--capability-origin)))
+    (when origin (setcar origin id))
+    (if skills (ende-content-skills text) (ende-content-capabilities text))))
 
 (defun ende-chat--validate-opaque-reference (document work headline)
   "Validate opaque protocol HEADLINE under WORK."
@@ -2008,6 +2010,11 @@ FOLLOWING permits only FENCE's immediately following sibling task."
   (when-let* ((transcript (ende-job-transcript job)))
     (cl-find 'skills (ende-transcript-entries transcript) :key #'ende-transcript-entry-kind)))
 
+(defun ende-chat--skills-id (job)
+  "Return the protocol item ID of JOB's captured skills, if any."
+  (when-let* ((entry (ende-chat--skills-entry job)))
+    (plist-get (ende-transcript-entry-data entry) :item-id)))
+
 (defun ende-chat--owned-skills-message (document owner reference)
   "Replay REFERENCE only if it holds the skills for OWNER's exact request."
   (unless (and (equal (ende-chat--property document reference :protocol-item-kind) "skills")
@@ -2700,15 +2707,16 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
 (defun ende-chat--pending-context (job document pending &optional bind-input)
   "Read JOB's input before PENDING in DOCUMENT.  Optionally BIND-INPUT for work."
   (let* ((id (plist-get (ende-job-instruction job) :question-id))
+         (ende-chat--skills-origin (list nil))
          (messages (ende-chat--job-file-context
                     job document
                     (lambda () (ende-chat--request-context document (ende-chat--context-source document pending :id id) pending))
                     bind-input)))
-    ;; Reselecting a prefix can drop supporting reads without creating a
-    ;; fence.  Project only this turn's catalog, not its stored capture.
-    (if-let* ((entry (ende-chat--skills-entry job))
+    ;; A fence can already have removed hints from this turn's catalog.
+    ;; Match its source, then check the remaining hints against this selection.
+    (if-let* ((origin (car ende-chat--skills-origin))
+              ((equal origin (ende-chat--skills-id job)))
               (skills (cl-find 'skills messages :from-end t :key (lambda (m) (plist-get m :host-kind))))
-              ((equal (ende-content-body skills) (ende-transcript-entry-content entry)))
               (omit (ende-skills-expired-hints skills messages (plist-get (ende-job-access-policy job) :root))))
         (cl-substitute (ende-skills-omit-hints skills omit) skills messages :test #'eq)
       messages)))
@@ -2813,8 +2821,7 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
          (system (car messages))
          (caps (cl-find-if #'ende-content-capabilities-p context :from-end t))
          (live-caps (cl-find-if #'ende-content-capabilities-p messages :from-end t))
-         (skills-id (when-let* ((entry (ende-chat--skills-entry job)))
-                      (plist-get (ende-transcript-entry-data entry) :item-id)))
+         (skills-id (ende-chat--skills-id job))
          (skills (ende-chat--retained-skills document pending skills-id))
          (root (ende-chat--root document pending))
          (end (org-element-property :begin pending))
