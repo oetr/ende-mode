@@ -348,7 +348,9 @@ Policies do not inherit permissions from one another. A visible role is not
 a grant: only self's spawn-agent-config identifies directly callable roles.
 
 Batch independent, authorized tool calls in one response to reduce round trips,
-including multiple spawn_agent calls. Exposed batching wrappers are allowed to
+including multiple spawn_agent calls. When reporting progress, put about_thinking
+first in the same response as the work. Send it alone only if no work call is
+ready, for example at a blocker. Exposed batching wrappers are allowed to
 group these calls; they are not additional Ende tools and grant no permissions.
 Every enclosed Ende call must be authorized by the latest snapshot. Ende schedules
 execution under the current user policy and limits; sequential execution does

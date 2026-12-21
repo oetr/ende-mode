@@ -3636,10 +3636,9 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'about_thinking
- (concat "Update your user-visible progress. Use at the start of substantive work, "
-	 " and when changing phases or encountering a blocker. "
-	 "Report current actions and progress. Avoid unchanged updates. "
-	 "Always available, without project permissions.")
+ (concat "Report progress at the start of work, phase changes or blockers. "
+         "Call first alongside ready work in the same response, not in a separate round. "
+         "Avoid unchanged updates. No project permissions needed.")
  (list
   (cons :type "object")
   (cons :properties
