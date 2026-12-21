@@ -135,6 +135,37 @@ even across partial pages, not call arguments or just line numbers."
 (defconst ende-continuation--origin "2026-01-01T00:00:00Z"
   "Fixed history snapshot time so cursors survive independent batch replays.")
 
+(defconst ende-continuation--files
+  '(("codec.el" . "(defconst delimiter \"pipe\")\n")
+    ("rules.el" . "(defconst rounding \"half-even\")\n")))
+
+(defun ende-continuation--fixture-tools (root)
+  "Write the fixtures in ROOT and return a trial-local tool registry.
+Translate replay tokens to the original disk versions so the real reader
+still checks for changes, including changes within this trial."
+  (let* ((tools (copy-alist ende-tools--registry))
+         (reader (copy-ende-tool (alist-get 'read_file tools)))
+         versions)
+    (pcase-dolist (`(,name . ,text) ende-continuation--files)
+      (let ((path (expand-file-name name root)))
+        (with-temp-file path (insert text))
+        (push (cons (secure-hash ende-tools--disk-version-hash (concat name "\0" text))
+                    (ende-tools--disk-version (file-attributes path))) versions)))
+    (setf (alist-get 'read_file tools) reader
+          (ende-tool-handler reader)
+          (lambda (args directory)
+            (when-let* ((disk (cdr (assoc (gethash "expected_version" args) versions))))
+              (setq args (copy-hash-table args))
+              (puthash "expected_version" disk args))
+            (let* ((page (ende-tools--read-file args directory))
+                   (token (car (rassoc (plist-get page :source_version) versions))))
+              (when token
+                (setf (plist-get page :source_version) token)
+                (when-let* ((next (plist-get page :next_position)))
+                  (setf (plist-get next :expected_version) token)))
+              page)))
+    tools))
+
 (defun ende-continuation--past (job messages)
   "Build JOB's unfenced history following MESSAGES, without answer labels."
   (let ((tape (ende-job-ensure-transcript job)))
@@ -358,7 +389,7 @@ No code change is verified.  Use only in disposable batch jobs."
          (handoff (memq variant ende-continuation--handoffs))
          (instruction (if handoff (ende-continuation--handoff variant)
                         (list :task ende-continuation--task :initial-checkpoint initial-checkpoint)))
-         (files '("codec.el" "rules.el"))
+         (files (mapcar #'car ende-continuation--files))
          (policy (if handoff
                      (list :active-tools '(about_thinking list_evidence read_evidence)
                            :evidence-ids (mapcar #'ende-evidence-item-id (plist-get instruction :assigned-evidence)))
@@ -372,10 +403,7 @@ No code change is verified.  Use only in disposable batch jobs."
                               :instruction (plist-put instruction :tool-store-file (expand-file-name "tools.sqlite" root))
                               :profile '(:api openai-chat-completions :model "offline" :context-window 64000))))
     (unwind-protect
-        (progn
-          (unless handoff
-            (with-temp-file (expand-file-name "codec.el" root) (insert "(defconst delimiter \"pipe\")\n"))
-            (with-temp-file (expand-file-name "rules.el" root) (insert "(defconst rounding \"half-even\")\n")))
+        (let ((ende-tools--registry (if handoff ende-tools--registry (ende-continuation--fixture-tools root))))
           (cons :reused_checkpoint
                 (cons (if initial-checkpoint t :false)
                       (ende-continuation--run job variant (or target (and (memq variant '(short structured)) 2000)) respond counter))))
