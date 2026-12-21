@@ -300,6 +300,30 @@
         (should (equal (plist-get row :source_version) "107"))
         (should (equal (plist-get row :buffer_id) "draft-5"))))))
 
+(ert-deftest ende-test/evidence-tight-pages-prefer-command-outcomes-over-display-fields ()
+  (ende-test--with-capture-job (child)
+    (let ((raw '(("stdout" "ok") ("stderr" "")))
+          (inline '(("result" "{\"exit_code\":2,\"stderr\":\"failed\"}")))
+          (failure '(:exit_code 2 :stderr_start 15)))
+      (cl-flet ((check (streams metadata keep)
+                  (let* ((item (ende-evidence--item :id "1" :tool "run_host_command" :elapsed "+1s" :description "make"
+                                                    :metadata metadata :streams streams))
+                         (expected (append (list :id "1" :streams (ende-evidence--stream-headers streams)) keep))
+                         (ende-tools-max-browse-output-bytes
+                          (ende-tools--browse-response-bytes 'list_evidence (list :total 1 :items (vector expected)))))
+                    (setf (plist-get (ende-job-instruction child) :assigned-evidence) (list item))
+                    (let* ((page (ende-evidence--list-tool '(:scope "attached") nil))
+                           (row (aref (plist-get page :items) 0)))
+                      (should (<= (ende-tools--browse-response-bytes 'list_evidence page) ende-tools-max-browse-output-bytes))
+                      (dolist (key '(:id :streams :exit_code :command_failed :stderr_start))
+                        (should (equal (plist-get row key) (plist-get expected key))))))))
+        (check raw '(:exit_code 0) '(:exit_code 0))
+        (check raw '(:exit_code 7) '(:exit_code 7))
+        (check '(("result" "failed")) '(:command_failed t) '(:command_failed t))
+        (check inline failure failure)
+        (check inline failure '(:exit_code 2))
+        (check inline failure nil)))))
+
 (defun ende-test--check-versioned-hit (root path text line offset)
   "Search for TEXT in PATH under ROOT, then follow its LINE and OFFSET on disk."
   (let* ((search (ende-test--tool-result 'search_project (list :glob path :query text) root))

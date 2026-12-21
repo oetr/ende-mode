@@ -514,6 +514,24 @@ The writer accepts streams, receipt metadata and an optional observed window."
           (ende-evidence--item-fields item)
           (list :streams (ende-evidence--stream-headers (ende-evidence-item-streams item)))))
 
+(defun ende-evidence--reduced-keys (row)
+  "Return candidate key lists for a reduced ROW, in preference order.
+Raw streams cannot reconstruct source identity or command outcomes, so
+drop display fields first at each level of detail."
+  (let ((groups (list nil)))
+    (cond
+     ((plist-get row :source_version)
+      (push '(:source_kind :source_version :buffer_id) groups)
+      (when (plist-get row :path)
+        (push '(:source_kind :source_version :path :buffer_id) groups)))
+     ((or (plist-get row :exit_code) (plist-get row :command_failed))
+      (push '(:exit_code :command_failed) groups)
+      (when (plist-get row :stderr_start)
+        (push '(:exit_code :command_failed :stderr_start) groups))))
+    (cl-loop for group in groups for tail = (append group '(:streams :match))
+             collect (append '(:index :id :tool) tail)
+             collect (cons :id tail))))
+
 (defun ende-evidence--page (total signature rows resume)
   "Fit ROWS and their continuation in the snapshot of TOTAL with SIGNATURE.
 RESUME is the position following the scanned portion, or nil if exhausted."
@@ -532,21 +550,12 @@ RESUME is the position following the scanned portion, or nil if exhausted."
              (lambda (n)
                (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))))
              #'fits))
-          ;; A raw buffer stream cannot recover its own source identity.
-          ;; Drop display fields before dropping the path, then keep handles alone.
-          ;; Build from the original rows so the cursor still resumes at the
-          ;; first omitted match even when the displayed index is absent.
-          (when rows
-            (let ((identity-keys (when (plist-get (car rows) :source_version)
-                                   '((:index :id :tool :source_kind :source_version :path :buffer_id :streams :match)
-                                     (:id :source_kind :source_version :path :buffer_id :streams :match)
-                                     (:index :id :tool :source_kind :source_version :buffer_id :streams :match)
-                                     (:id :source_kind :source_version :buffer_id :streams :match)))))
-              (cl-loop for keys in (append identity-keys '((:index :id :tool :streams :match) (:id :streams :match)))
-                       for minimal = (cl-loop for key in keys for value = (plist-get (car rows) key)
-                                              when value append (list key value))
-                       for page = (build (list minimal))
-                       when (fits page) return page)))
+          (when-let* ((row (car rows)))
+            (cl-loop for keys in (ende-evidence--reduced-keys row)
+                     for minimal = (cl-loop for key in keys for value = (plist-get row key)
+                                            when value append (list key value))
+                     for page = (build (list minimal))
+                     when (fits page) return page))
           (error "Browse byte limit too small for an evidence listing")))))
 
 (defun ende-evidence--size (body)
