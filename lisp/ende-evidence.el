@@ -334,8 +334,9 @@ END is exclusive.  Errors and query misses supply no text."
     (when (< pos size) (push (cons pos size) gaps))
     (nreverse gaps)))
 
-(defun ende-evidence--preview (item stream ranges)
-  "Plan ITEM's STREAM preview from its header and delivered RANGES only."
+(defun ende-evidence--preview (item stream ranges diagnostic)
+  "Plan ITEM's STREAM preview, prioritizing only unseen DIAGNOSTIC text.
+Use the header and delivered RANGES without reading the stream."
   (let* ((size (ende-evidence--size (cadr stream)))
          (gaps (ende-evidence--gaps item stream ranges))
          (offset (plist-get (ende-evidence--item-fields item) :stderr_start))
@@ -343,8 +344,12 @@ END is exclusive.  Errors and query misses supply no text."
          ;; end of stdout.  Ordinary streams still offer only their prefix.
          (end (if offset size ende-evidence--handoff-prefix))
          (need (if (> size ende-evidence--handoff-threshold) 0
-                 (cl-loop for (lo . hi) in gaps sum (max 0 (- (min hi end) lo))))))
-    (list :stream stream :gaps gaps :origin 0 :limit need :stderr offset)))
+                 (cl-loop for (lo . hi) in gaps sum (max 0 (- (min hi end) lo)))))
+         (priority (cond ((not diagnostic) 0)
+                         (offset (cl-loop for (lo . hi) in gaps sum (max 0 (- hi (max lo offset)))))
+                         (t need))))
+    (list :stream stream :gaps gaps :origin 0 :limit need :stderr offset
+          :priority (min need priority ende-evidence--handoff-prefix))))
 
 (defun ende-evidence--allocate-preview (preview share)
   "Fit PREVIEW to SHARE, preferring inline stderr over a long stdout.
@@ -357,27 +362,40 @@ Skip only unseen characters and never start past the diagnostic."
           (cl-decf skip (- hi lo)))))
     (setf (plist-get preview :limit) share)))
 
+(defun ende-evidence--share-previews (previews)
+  "Divide the handoff budget fairly, reserving diagnostics in PREVIEWS first.
+If diagnostics alone overflow, share among those only.  Otherwise the
+reservation counts toward each stream's share, not as extra allowance."
+  (let* ((budget ende-evidence--handoff-chars)
+         (overflow (> (cl-loop for p in previews sum (plist-get p :priority)) budget)))
+    (cl-labels ((share (p level)
+                  (let ((priority (plist-get p :priority)))
+                    (if overflow (min priority level)
+                      (max priority (min (plist-get p :limit) level ende-evidence--handoff-prefix)))))
+                (cost (level) (cl-loop for p in previews sum (share p level))))
+      (let* ((level (ende-tools--fit-window 0 ende-evidence--handoff-prefix #'identity
+                                            (lambda (n) (<= (cost n) budget))))
+             (extra (- budget (cost level))))
+        (dolist (p previews)
+          (let ((size (share p level)))
+            (when (and (> extra 0) (< size (share p (1+ level))))
+              (cl-incf size) (cl-decf extra))
+            (ende-evidence--allocate-preview p size)))))))
+
 (defun ende-evidence--plan (items ranges)
   "Divide preview space among ITEMS, excluding startup RANGES and large bodies."
-  (let ((budget ende-evidence--handoff-chars) diagnostics ordinary rows)
+  (let (all rows)
     (dolist (item items)
       (let* ((fields (ende-evidence--item-fields item))
              (failed (or (plist-get fields :command_failed) (not (zerop (or (plist-get fields :exit_code) 0)))))
              (streams (ende-evidence-item-streams item)) (err (assoc "stderr" streams)) previews)
         (dolist (stream streams)
-          (let ((preview (ende-evidence--preview item stream ranges)))
+          (let* ((diagnostic (and failed (or (null err) (eq stream err) (zerop (ende-evidence--size (cadr err))))))
+                 (preview (ende-evidence--preview item stream ranges diagnostic)))
             (push preview previews)
-            (if (and failed (or (null err) (eq stream err) (zerop (ende-evidence--size (cadr err)))))
-                (push preview diagnostics)
-              (push preview ordinary))))
+            (push preview all)))
         (push (cons item (nreverse previews)) rows)))
-    ;; Allocate short windows first so unused shares flow to longer ones.
-    (dolist (group (list diagnostics ordinary))
-      (let ((remaining (length group)))
-        (dolist (preview (cl-sort group #'< :key (lambda (p) (plist-get p :limit))))
-          (let ((share (min ende-evidence--handoff-prefix (plist-get preview :limit) (/ budget remaining))))
-            (ende-evidence--allocate-preview preview share)
-            (cl-decf budget share) (cl-decf remaining)))))
+    (ende-evidence--share-previews all)
     (nreverse rows)))
 
 (defun ende-evidence--handoff-stream (item preview)

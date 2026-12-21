@@ -178,6 +178,21 @@
     (should (string-search " start=820 content=" text))
     (should (= (length (split-string text "next_start=0 start=388")) 8))))
 
+(ert-deftest ende-test/evidence-handoff-does-not-reserve-stdout-for-delivered-errors ()
+  (let* ((body (concat (make-string 2000 ?x) "seen-error" "tail"))
+         (commands (cl-loop for id in '("1" "2" "3" "4") collect
+                            (ende-evidence--item :id id :tool "run_host_command" :elapsed "+1s" :description ""
+                                                 :metadata '(:exit_code 1 :stderr_start 2000)
+                                                 :streams (list (list "result" body)))))
+         (source (ende-evidence--item :id "5" :tool "read_file" :elapsed "+2s" :description ""
+                                      :streams '(("result" "small source")))))
+    (dolist (end (list 2010 (length body)))
+      (let* ((ranges (cl-loop for item in commands collect (list (ende-evidence-item-id item) "result" 2000 end)))
+             (text (ende-evidence-catalog (append commands (list source)) ranges)))
+        (should (string-search "small source" text))
+        (should-not (string-search "seen-error" text))
+        (should (= (length (split-string text "tail")) (if (= end 2010) 5 1)))))))
+
 (ert-deftest ende-test/evidence-browses-granted-stored-streams-in-bounded-windows ()
   (ende-test--with-project (root)
     (let* ((file (expand-file-name "events.sqlite" root)) (name "read_buffer")
