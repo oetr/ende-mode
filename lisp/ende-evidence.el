@@ -468,12 +468,14 @@ RESUME is the position following the scanned portion, or nil if exhausted."
                (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))))
              #'fits))
           ;; A raw buffer stream cannot recover its own source identity.
-          ;; Try that without the potentially long path before handles alone.
+          ;; Drop display fields before dropping the path, then keep handles alone.
           ;; Build from the original rows so the cursor still resumes at the
           ;; first omitted match even when the displayed index is absent.
           (when rows
             (let ((identity-keys (when (plist-get (car rows) :source_version)
-                                   '((:index :id :tool :source_kind :source_version :buffer_id :streams :match)
+                                   '((:index :id :tool :source_kind :source_version :path :buffer_id :streams :match)
+                                     (:id :source_kind :source_version :path :buffer_id :streams :match)
+                                     (:index :id :tool :source_kind :source_version :buffer_id :streams :match)
                                      (:id :source_kind :source_version :buffer_id :streams :match)))))
               (cl-loop for keys in (append identity-keys '((:index :id :tool :streams :match) (:id :streams :match)))
                        for minimal = (cl-loop for key in keys for value = (plist-get (car rows) key)

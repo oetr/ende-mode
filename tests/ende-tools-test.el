@@ -286,6 +286,20 @@
         (should-not cursor))
       (should (equal (plist-get (aref (plist-get (ende-evidence--list-tool args nil) :items) 0) :source_version) version)))))
 
+(ert-deftest ende-test/evidence-tight-page-prefers-source-path-over-display-fields ()
+  (ende-test--with-capture-job (child)
+    (let* ((path "client/export/monthly/reconciliation/ledger.txt")
+           (item (ende-evidence--item :id "1" :tool "read_buffer" :elapsed "+1s" :description "draft"
+                                      :metadata (list :source_kind "buffer" :source_version "107" :buffer_id "draft-5" :path path)
+                                      :streams '(("content" "raw text"))))
+           (ende-tools-max-browse-output-bytes 300))
+      (setf (plist-get (ende-job-instruction child) :assigned-evidence) (list item))
+      (let* ((page (ende-evidence--list-tool '(:scope "attached") nil)) (row (aref (plist-get page :items) 0)))
+        (should (<= (ende-tools--browse-response-bytes 'list_evidence page) 300))
+        (should (equal (plist-get row :path) path))
+        (should (equal (plist-get row :source_version) "107"))
+        (should (equal (plist-get row :buffer_id) "draft-5"))))))
+
 (defun ende-test--check-versioned-hit (root path text line offset)
   "Search for TEXT in PATH under ROOT, then follow its LINE and OFFSET on disk."
   (let* ((search (ende-test--tool-result 'search_project (list :glob path :query text) root))
