@@ -12,6 +12,7 @@
 
 (require 'cl-lib)
 (require 'json)
+(require 'ende-content)
 
 (defconst ende-dedup-minimum 512)
 (defconst ende-dedup-copies 8)
@@ -30,6 +31,12 @@
      (when-let* ((url (or (gethash "final_url" result) (gethash "ref" result))))
        (list :key (list tool url (gethash "view" result)))))))
 
+(defun ende-dedup--fields (tool)
+  (pcase tool
+    ((or "read_file" "read_buffer" "web_fetch" "read_evidence") '("content"))
+    ("read_history" '("text"))
+    ((or "run_host_command" "run_sandbox_command") '("stdout" "stderr"))))
+
 (defun ende-dedup-tool-input (text &optional expected)
   "Extract large decoded fields of a successful tool envelope in TEXT.
 When EXPECTED is supplied, require that tool name from the calling turn."
@@ -37,10 +44,7 @@ When EXPECTED is supplied, require that tool name from the calling turn."
               ((hash-table-p object)) ((eq (gethash "ok" object) t))
               (result (gethash "result" object)) ((hash-table-p result))
               (tool (gethash "tool" object)) ((or (not expected) (equal tool expected)))
-              (names (pcase tool
-                       ((or "read_file" "read_buffer" "web_fetch" "read_evidence") '("content"))
-                       ("read_history" '("text"))
-                       ((or "run_host_command" "run_sandbox_command") '("stdout" "stderr"))))
+              (names (ende-dedup--fields tool))
               (fields (cl-loop for name in names for value = (gethash name result)
                                when (and (stringp value) (>= (length value) ende-dedup-minimum))
                                collect (list name value (ende-dedup--source tool result)))))
@@ -120,6 +124,71 @@ When EXPECTED is supplied, require that tool name from the calling turn."
     (when parts
       (when (< pos (length text)) (push (substring text pos) parts))
       (cons copied (nreverse parts)))))
+
+(defun ende-dedup--replacement (index value source skill-key)
+  "Refer to a prior literal in INDEX for VALUE, or leave it unchanged."
+  (if-let* ((id (gethash (or skill-key value) (ende-dedup-index-exact index))))
+      (list :same_as id)
+    (when-let* (((not skill-key))
+                (spans (ende-dedup-overlap index value source))
+                (parts (cdr (ende-dedup-recipe value spans))))
+      (list :join "Concatenate strings and copies in order; start is zero-based in decoded characters."
+            :parts (vconcat parts)))))
+
+(defun ende-dedup--project (index input text id occurrence)
+  "Index literal fields of INPUT and return a smaller envelope or nil.
+TEXT is the original output for call ID at its one-based OCCURRENCE."
+  (let* ((fields (ende-dedup-input-fields input))
+         ;; A complete skill may only reference the same complete path,
+         ;; version and text.  Its catalog entry relies on that literal.
+         (skill-key (and (equal (ende-dedup-input-kind input) "skill_file")
+                         (cdar fields)))
+         changes candidate)
+    (pcase-dolist (`(,field ,value ,source) fields)
+      (when-let* ((replacement (ende-dedup--replacement index value source skill-key)))
+        (push (cons field replacement) changes)))
+    (when changes
+      (setq candidate (ende-dedup-render input changes))
+      (unless (<= (* 2 (string-bytes candidate)) (string-bytes text))
+        (setq candidate nil changes nil)))
+    ;; Never index a reference, including a partially literal recipe.
+    (pcase-dolist (`(,field ,value ,source) fields)
+      (unless (assoc field changes)
+        (let ((ref (list :tool_call_id id :occurrence occurrence :result_field field)))
+          (if skill-key (puthash skill-key ref (ende-dedup-index-exact index))
+            (ende-dedup-index-add index value source ref)))))
+    candidate))
+
+(defun ende-dedup-messages (messages)
+  "Project repeated observations in MESSAGES for provider encoding only.
+Build the index in prompt order so appending work never revises a prefix.
+Start afresh after selection or compaction; no references survive a call."
+  (let ((calls (make-hash-table :test 'equal))
+        (seen (make-hash-table :test 'equal))
+        index projected changed)
+    (dolist (message messages)
+      (let ((role (ende-content-role message)))
+        (if (not (equal role "tool"))
+            (progn
+              (clrhash calls)
+              (when (and (equal role "assistant") (not (stringp (car-safe message))))
+                (dolist (call (plist-get message :tool-calls))
+                  (let ((id (plist-get call :id)))
+                    (puthash id (if (gethash id calls) :ambiguous (plist-get call :name)) calls)))))
+          (when-let* ((id (plist-get message :tool-call-id)) ((stringp id))
+                      (occurrence (cl-incf (gethash id seen 0)))
+                      (tool (prog1 (gethash id calls) (remhash id calls)))
+                      ((ende-dedup--fields tool))
+                      (text (plist-get message :content)) ((stringp text))
+                      ((>= (length text) ende-dedup-minimum))
+                      ((<= (string-bytes text) (* 1024 1024)))
+                      ((string-prefix-p "{\"ok\":true,\"tool\":\"" text))
+                      (input (ende-dedup-tool-input text tool))
+                      (state (or index (setq index (ende-dedup-index-create :range-limit ende-dedup-copies))))
+                      (replacement (ende-dedup--project state input text id occurrence)))
+            (setq changed t message (plist-put (copy-sequence message) :content replacement))))
+        (push message projected)))
+    (if changed (nreverse projected) messages)))
 
 (provide 'ende-dedup)
 ;;; ende-dedup.el ends here

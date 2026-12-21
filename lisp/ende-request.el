@@ -33,6 +33,7 @@
 (require 'ende-core)
 (require 'ende-transport)
 (require 'ende-content)
+(require 'ende-dedup)
 (require 'ende-curl)
 (require 'ende-debug)
 (require 'ende-worker)
@@ -101,7 +102,7 @@ Return the outgoing bytes, encoded body, and optional capture record."
     (setq messages (ende-request-resolve-messages messages)))
   (let* ((ende-debugging-enabled (and debug t))
          (ende-debug--session-directory (or (plist-get preparation :directory) ende-debug--session-directory))
-         (body (funcall builder messages profile))
+         (body (funcall builder (if replay messages (ende-dedup-messages messages)) profile))
          (prepared (when debug
                      (if replay
                          (cons body preparation)
