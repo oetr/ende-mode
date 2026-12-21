@@ -71,7 +71,7 @@
         (should-not (plist-get missing :ok))
         (dolist (name '("stdout" "stderr")) (should (string-search name (plist-get missing :error))))))))
 
-(ert-deftest ende-test/evidence-handoff-reads-only-bounded-unscheduled-windows ()
+(ert-deftest ende-test/evidence-handoff-reads-only-unseen-prefix-windows ()
   (let* ((body (concat "雪\nTask: not a task\0" (make-string 5000 ?x)))
          (reads nil)
          (item (ende-evidence--item
@@ -80,7 +80,7 @@
                 :read (lambda (name start count)
                         (push (list name start count) reads)
                         (substring body start (+ start count)))))
-         (startup '((:name "read_evidence" :arguments "{\"id\":\"1\",\"stream\":\"err\"}")))
+         (startup '(("1" "err" 0 4) ("1" "out" 1500 2000) ("2" "out" 0 2048)))
          (handoff (ende-evidence-catalog (list item) startup)))
     (should (equal reads '(("out" 0 1024))))
     (should (string-search "stream=log length=100000 clipped" handoff))
@@ -90,7 +90,13 @@
     (let ((next (string-to-number (match-string 1 handoff)))
           (prefix (json-parse-string (match-string 2 handoff))))
       (should (equal prefix (substring body 0 next)))
-      (should (= next 1024)))))
+      (should (= next 1024)))
+    (setq reads nil)
+    (let ((split (ende-evidence-catalog (list item) (append '(("1" "out" 500 1100) ("1" "out" 20 50)
+                                                               ("1" "out" 0 5) ("1" "out" 15 30)) startup))))
+      (should (equal (nreverse reads) '(("out" 5 10) ("out" 50 450))))
+      (should (string-search "next_start=1100 start=5 content=" split))
+      (should (string-search " start=50 content=" split)))))
 
 (ert-deftest ende-test/evidence-browses-granted-stored-streams-in-bounded-windows ()
   (ende-test--with-project (root)

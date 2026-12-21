@@ -451,18 +451,25 @@ clarification; do not proceed with the disputed change.\n\n"
          (configuration (ende-job-access-policy job))
          (purpose (plist-get configuration :purpose))
          (snapshot (ende-chat-config-capabilities environment t))
+         (items (plist-get instruction :assigned-evidence))
+         (startup (plist-get instruction :startup-calls))
+         (handoff (lambda (ranges)
+                    (concat (when role (concat "Role: " (symbol-name role) "\n"
+                                               (when purpose (concat "Purpose: " purpose "\n")) "\n"))
+                            (ende-evidence-catalog items ranges) (when role "Task: ") task)))
+         ;; Finalize this private message once, before the first send.  The
+         ;; transcript and subsequent compactions retain the same task object.
+         (defer (and items startup))
+         (task-message (cons "user" (if defer task (funcall handoff nil))))
          (messages (list (cons "system" ende-agent--system-prompt)
-                         (cons "user" (concat (when role (concat "Role: " (symbol-name role) "\n"
-                                                                (when purpose (concat "Purpose: " purpose "\n")) "\n"))
-                                              (ende-evidence-catalog (plist-get instruction :assigned-evidence)
-                                                                     (plist-get instruction :startup-calls))
-                                              (when role "Task: ") task))
+                         task-message
                          (ende-content-capabilities snapshot))))
     (ende-transcript-append (ende-job-ensure-transcript job)
                             'capabilities snapshot nil 'complete)
     (ende-agent-run
      job (append messages (ende-agent--consume-user-guidance job)) configuration
      (list :tool-calls #'ende-agent--tool-call-list
+           :after-startup (when defer (lambda (ranges) (setcdr task-message (funcall handoff ranges))))
            :tool-name (lambda (call)
                         (ende-tools-call-value call :name))
            :tool-arguments (lambda (call)
@@ -491,7 +498,7 @@ clarification; do not proceed with the disputed change.\n\n"
                                  (ende-transcript-metadata transcript)
                                  result (ende-transcript-usage transcript))) t)
                (ende-job-finish child answer))))
-     (plist-get instruction :startup-calls))))
+     startup)))
 
 (ende-register-job-handler 'agent #'ende-agent--run-child)
 
@@ -1128,10 +1135,17 @@ by the following host capability snapshot."
 (defun ende-agent--start-with-tools (job specs messages configuration callbacks)
   "Run JOB's startup SPECS before sending its first work MESSAGES."
   (let* ((task (cl-position-if #'ende-content-user-task-p messages))
-         (calls (mapcar (apply-partially #'ende-agent--startup-call job) specs)))
+         (calls (mapcar (apply-partially #'ende-agent--startup-call job) specs))
+         (ranges nil)
+         (observe (lambda (child call content)
+                    (when-let* (((equal (plist-get call :name) "read_evidence"))
+                                (range (ende-evidence-startup-range content)))
+                      (push range ranges))
+                    (ende-agent--startup-observation child call content))))
     (ende-agent--run-tools
-     job calls configuration (plist-put (copy-sequence callbacks) :tool-result-message #'ende-agent--startup-observation)
+     job calls configuration (plist-put (copy-sequence callbacks) :tool-result-message observe)
      (lambda (observations)
+       (ende-agent--invoke callbacks :after-startup ranges)
        (let ((input (append (seq-take messages task) observations (nthcdr task messages)
                             (ende-agent--consume-user-guidance job))))
          (when (ende-job-current-p job)
@@ -1205,7 +1219,8 @@ CALLBACKS supplies :tool-calls, :execute-tool, :on-final,
 :assistant-message, :tool-request, and :tool-result-message functions, with
 optional :before-final and :after-tool-round message transforms.
 Chat persistence and guidance stay in those callbacks.  For a child, execute
-validated STARTUP-CALLS with its own tools before its first work request."
+validated STARTUP-CALLS with its own tools before its first work request.
+Optional :after-startup receives the returned evidence ranges before send."
   (let* ((image-profile (when (memq 'generate_image (plist-get configuration :active-tools))
                           (ende-image--profile)))
          (policy (ende-compact-policy (ende-job-type job)))
