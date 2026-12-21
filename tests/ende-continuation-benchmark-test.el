@@ -47,6 +47,36 @@
       (should (equal (plist-get report :reported_tokens) '(:generated 40 :cached 48 :uncached 112)))
       (should (<= 0 (plist-get report :first_work_ms) (plist-get report :answer_ms) (plist-get report :elapsed_ms))))))
 
+(ert-deftest ende-continuation-scores-only-evidence-visible-after-recompaction ()
+  (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
+         (report
+          (ende-continuation-benchmark-trial
+           'history
+           (lambda (phase input _tools)
+             (let ((text (mapconcat #'ende-content-body input "\n")))
+               (cond
+                ((eq phase 'compact)
+                 (should (string-search "INV-247" text))
+                 '(:content "Invoices CSV. Refunds XML. Use scanner. Cause: reconnect. Rounding: half-even."))
+                ((= (cl-incf work) 1)
+                 '(:tool-calls ((:id "failure" :name "search_history" :arguments "{\"query\":\"INV-247\",\"tool\":\"run_host_command\"}"))))
+                ((= work 2)
+                 (should (string-search "INV-247" text))
+                 '(:usage (:prompt_tokens 40) :tool-calls ((:id "codec" :name "read_file" :arguments "{\"path\":\"codec.el\"}"))))
+                (t
+                 (should-not (string-search "INV-247" text))
+                 (list :content (json-serialize ende-continuation-test--answer))))))
+           :initial-checkpoint "Invoices CSV. Refunds XML. Cause: reconnect. Rounding: half-even.")))
+    (should (= (plist-get report :subsequent_compactions) 1))
+    (should (equal (plist-get report :delivered_fields) ["invoices" "refunds" "strategy" "diagnostic" "rounding" "delimiter" "cause"]))
+    (should (equal (plist-get report :retrieved_after_compaction) ["strategy" "diagnostic" "delimiter"]))
+    (should (equal (plist-get report :checkpoint_fields) ["invoices" "refunds" "strategy" "rounding" "cause"]))
+    (should (equal (plist-get report :visible_fields) ["invoices" "refunds" "strategy" "rounding" "delimiter" "cause"]))
+    (should (equal (plist-get report :missing_evidence) ["diagnostic"]))
+    (should-not (plist-get (plist-get report :sources) :diagnostic))
+    (should (eq (plist-get report :correct) :false))
+    (should (eq (plist-get report :grounded) :false))))
+
 (ert-deftest ende-continuation-measures-accepted-text-not-requested-or-reported-size ()
   (let* ((respond (lambda (phase _messages _tools)
                     (if (eq phase 'compact) '(:content "  café\n" :usage (:completion_tokens 17))

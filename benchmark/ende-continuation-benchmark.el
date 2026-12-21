@@ -120,6 +120,12 @@ Keep disjoint windows separate until a delivered page fills the gap."
                   "absolute paths require" "remote/TRAMP paths are not supported"
                   "Evidence is not owned by or attached to this job"))))
 
+(defun ende-continuation--fields (expected coverage &optional source)
+  "List EXPECTED fields in COVERAGE, optionally restricted to SOURCE."
+  (vconcat (cl-loop for (key) in expected for via = (gethash key coverage)
+                    when (and via (or (not source) (equal source via)))
+                    collect (substring (symbol-name key) 1))))
+
 (defconst ende-continuation--handoffs '(task ids startup automatic))
 
 (defconst ende-continuation--review
@@ -302,25 +308,37 @@ Only an explicit unknown on a field without evidence is an abstention."
                                              ('ids (concat "Assigned evidence IDs: "
                                                            (mapconcat #'ende-evidence-item-id items ", ") ".\n")))
                                            task)))
-         (coverage (make-hash-table))
+         (coverage (make-hash-table)) (delivered (make-hash-table)) (retrieved (make-hash-table))
+         (after-fence nil)
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job) t))
          (messages (list (cons "system" ende-agent--system-prompt) task-message (ende-content-capabilities caps)))
          (calls nil) (work-usage nil) (compact-usage nil) (rounds 0) (denied 0) (reruns 0) (answer nil)
          (visible nil) (reads 0) (repeats 0) (overlap 0) (failed 0)
          (ende-llm-function
           (lambda (input callbacks profile)
-            (let* ((phase (plist-get profile :request-phase))
-                   (reply (progn
-                            (when (eq phase 'work)
-                              (unless first-work (setq first-work (float-time)))
-                              (setq visible (ende-continuation--delivered coverage input)))
-                            (funcall respond phase input (plist-get profile :tool-definitions)))))
-              (let ((counts (ende--usage-token-counts (plist-get reply :usage))))
-                (if (eq phase 'compact) (push counts compact-usage) (push counts work-usage)))
-              (when (plist-get reply :tool-calls)
-                (when (> (length (plist-get reply :tool-calls)) 8) (throw 'ende-continuation-limit 'batch))
-                (when (> (cl-incf rounds) ende-agent-max-tool-rounds) (throw 'ende-continuation-limit 'rounds)))
-              (funcall (plist-get callbacks :on-done) reply)))))
+            (let ((phase (plist-get profile :request-phase)))
+              (when (eq phase 'work)
+                (unless first-work (setq first-work (float-time)))
+                ;; Only this input can ground its reply.  The compactor sees
+                ;; material that the answering agent may never receive.
+                (let ((previous coverage))
+                  (setq coverage (make-hash-table)
+                        visible (ende-continuation--delivered coverage input))
+                  (maphash (lambda (key source)
+                             (puthash key t delivered)
+                             (when (and after-fence (not (gethash key previous))
+                                        (or (ende-tools-history-name-p source)
+                                            (member source '("read_file" "read_evidence"))))
+                               (puthash key t retrieved)))
+                           coverage))
+                (setq after-fence (or (not handoff) compact-usage)))
+              (let ((reply (funcall respond phase input (plist-get profile :tool-definitions))))
+                (let ((counts (ende--usage-token-counts (plist-get reply :usage))))
+                  (if (eq phase 'compact) (push counts compact-usage) (push counts work-usage)))
+                (when (plist-get reply :tool-calls)
+                  (when (> (length (plist-get reply :tool-calls)) 8) (throw 'ende-continuation-limit 'batch))
+                  (when (> (cl-incf rounds) ende-agent-max-tool-rounds) (throw 'ende-continuation-limit 'rounds)))
+                (funcall (plist-get callbacks :on-done) reply))))))
     (setf (ende-transcript-task (ende-job-ensure-transcript job)) task)
     (cl-labels
         ((requested (child _reply batch)
@@ -370,11 +388,15 @@ Only an explicit unknown on a field without evidence is an abstention."
                                                ende-continuation--expected)
                          ende-continuation--expected))
              (score (ende-continuation--score answer expected coverage denied))
-             (fresh (gethash :delimiter coverage))
+             (fresh (gethash :delimiter delivered))
              (elapsed (ende-duration-ms start))
              (checkpoints (ende-continuation--checkpoints job target counter)))
         (append score
           (list :variant (symbol-name variant) :target target :status (symbol-name status)
+              :delivered_fields (ende-continuation--fields expected delivered)
+              :visible_fields (ende-continuation--fields expected coverage)
+              :checkpoint_fields (ende-continuation--fields expected coverage "checkpoint")
+              :retrieved_after_compaction (ende-continuation--fields expected retrieved)
               :inspected_current (unless handoff (if fresh t :false))
               :startup_calls (length startup)
               :evidence_calls (cl-count-if (lambda (name) (member name '("list_evidence" "read_evidence"))) calls)
@@ -398,8 +420,10 @@ INITIAL-CHECKPOINT replays accepted text without another summary request
 or charge.  Later compactions still use the trial's own responder.
 Handoff variants `task', `ids', `startup' and `automatic' compare the same
 review without a checkpoint.  Count model calls separately from startup.
-Report :correct for complete grounded recovery and :appropriate for using
-the available facts without guessing or making denied calls.
+Score :correct and :appropriate against the final work input only.
+Report :visible_fields and the subset supplied by its :checkpoint_fields.
+:delivered_fields covers all work inputs; :retrieved_after_compaction
+tracks facts newly visible via a lookup requested after a checkpoint.
 RESPOND takes PHASE (`compact' or `work'), native messages and definitions.
 Return a synchronous normalized reply plist.  Do not share responder state
 between phases or trials.  Timings run from prompt preparation to first
