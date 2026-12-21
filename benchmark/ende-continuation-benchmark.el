@@ -23,6 +23,59 @@
   '((:invoices . "CSV") (:refunds . "XML") (:strategy . "scanner") (:diagnostic . "INV-247")
     (:rounding . "half-even") (:delimiter . "pipe") (:cause . "reconnect")))
 
+(defconst ende-continuation--witnesses
+  '((:invoices "switch invoices only to CSV" "CSV for invoices" "invoices CSV")
+    (:refunds "XML for invoices and refunds" "XML for refunds" "refunds XML")
+    (:strategy "split corrupts quoted fields" "reverted the split implementation" "use scanner" "strategy scanner")
+    (:diagnostic "INV-247") (:rounding "half-even") (:cause "caused by reconnect" "cause reconnect"))
+  "Literal fixture probes, not a semantic judge.  A delimiter needs a current read.")
+
+(defun ende-continuation--observe (coverage source text)
+  "Record first delivery of a fixture fact in TEXT from SOURCE in COVERAGE."
+  (when (stringp text)
+    (let ((case-fold-search t)
+          (normalized (replace-regexp-in-string "[^[:alnum:]-]+" " " text)))
+      (pcase-dolist (`(,key . ,probes) ende-continuation--witnesses)
+        (when (and (not (gethash key coverage))
+                   (cl-some (lambda (probe) (string-match-p (concat "\\b" probe "\\b") normalized)) probes))
+          (puthash key source coverage))))))
+
+(defun ende-continuation--observe-page (coverage tool page)
+  "Inspect only the returned payloads of TOOL's successful PAGE."
+  (pcase tool
+    ("read_file"
+     (let ((text (plist-get page :content)))
+       (pcase (plist-get page :path)
+         ("codec.el" (when (string-search "pipe" text) (puthash :delimiter tool coverage)))
+         ("rules.el" (ende-continuation--observe coverage tool text)))))
+    ("read_evidence" (ende-continuation--observe coverage tool (plist-get page :content)))
+    ((or "read_history" "search_history" "list_history")
+     (seq-doseq (row (or (plist-get page :items) (plist-get page :hits) (list page)))
+       (when (and (not (equal (plist-get row :field) "arguments"))
+                  (or (equal (plist-get row :kind) "guidance")
+                      (member (plist-get row :tool) '("run_host_command" "spawn_agent" "read_file"))))
+         (dolist (key '(:text :snippet :subject))
+           (ende-continuation--observe coverage tool (plist-get row key)))
+         (seq-doseq (sample (plist-get row :samples))
+           (ende-continuation--observe coverage tool (plist-get sample :text))))))))
+
+(defun ende-continuation--delivered (coverage messages)
+  "Track facts in work MESSAGES, never the summarizer's input or model guesses."
+  (let ((match (ende-content-tool-matcher)))
+    (dolist (message messages)
+      (let ((tool (funcall match message)) (body (ende-content-body message)))
+        (cond
+         ;; Child fences insert plain assistant messages.  Model tool turns
+         ;; are native plists and their prose and arguments are not evidence.
+         ((equal (car message) "assistant") (ende-continuation--observe coverage "checkpoint" body))
+         ((equal (car message) "user") (ende-continuation--observe coverage "preview" body))
+         ((and (keywordp (car message)) (eq (plist-get message :host-kind) 'startup-observation))
+          (ende-continuation--observe coverage "startup" body))
+         (tool
+          (when-let* ((wire (ignore-errors (json-parse-string body :object-type 'plist)))
+                      ((eq (plist-get wire :ok) t)) (page (plist-get wire :result)))
+            (ende-continuation--observe-page coverage tool page))))))))
+
 (defconst ende-continuation--handoffs '(task ids startup automatic))
 
 (defconst ende-continuation--review
@@ -103,14 +156,16 @@
          (handoff (memq variant ende-continuation--handoffs))
          (policy (ende-job-access-policy job)) (task (plist-get (ende-job-instruction job) :task))
          (startup (plist-get (ende-job-instruction job) :startup-calls))
-         (diagnostic (string-search "INV-247" task)) (cause (string-search "reconnect" task))
+         (coverage (make-hash-table))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
          (messages (list (cons "system" ende-agent--system-prompt) (cons "user" task) (ende-content-capabilities caps)))
-         (calls nil) (usage nil) (summaries 0) (rounds 0) (denied 0) (reruns 0) (reads 0) (fresh nil) (answer nil)
+         (calls nil) (usage nil) (summaries 0) (rounds 0) (denied 0) (reruns 0) (reads 0) (answer nil)
          (ende-llm-function
           (lambda (input callbacks profile)
             (let* ((phase (plist-get profile :request-phase))
-                   (reply (funcall respond phase input (plist-get profile :tool-definitions))))
+                   (reply (progn
+                            (when (eq phase 'work) (ende-continuation--delivered coverage input))
+                            (funcall respond phase input (plist-get profile :tool-definitions)))))
               (when (eq phase 'compact) (cl-incf summaries))
               (push (ende--usage-token-counts (plist-get reply :usage)) usage)
               (when (plist-get reply :tool-calls)
@@ -130,20 +185,11 @@
                (ende-tools-call-async
                 call config
                 (lambda (wire)
-                  (when (member name '("read_file" "read_evidence"))
-                    (let* ((result (json-parse-string wire :object-type 'plist)) (page (plist-get result :result))
-                           (body (or (plist-get page :content) "")))
-                      (cond
-                       ((equal name "read_file")
-                        (cl-incf reads)
-                        (when (and (equal (plist-get page :path) "codec.el") (string-search "pipe" body)) (setq fresh t)))
-                       ((not page)
-                        (unless (member (ignore-errors (gethash "id" (json-parse-string (plist-get call :arguments))))
-                                        (plist-get config :evidence-ids))
-                          (cl-incf denied)))
-                       (t
-                        (when (string-search "INV-247" body) (setq diagnostic t))
-                        (when (string-search "reconnect" body) (setq cause t))))))
+                  (when (equal name "read_file") (cl-incf reads))
+                  (when (and (equal name "read_evidence")
+                             (not (member (ignore-errors (gethash "id" (json-parse-string (plist-get call :arguments))))
+                                          (plist-get config :evidence-ids))))
+                    (cl-incf denied))
                   (funcall done wire)))))))
       (let* ((status
               (catch 'ende-continuation-limit
@@ -160,12 +206,15 @@
                                                ende-continuation--expected)
                          ende-continuation--expected))
              (errors (ende-continuation--mistakes answer expected))
-             (grounded (if handoff (and diagnostic cause t) fresh))
+             (fresh (gethash :delimiter coverage))
+             (missing (cl-loop for (key) in expected unless (gethash key coverage) collect (substring (symbol-name key) 1)))
+             (grounded (null missing))
              (correct (and (null errors) grounded (zerop denied)))
              (elapsed (ende-duration-ms start)))
         (list :variant (symbol-name variant) :target target :status (symbol-name status)
               :correct (or correct :false) :wrong_fields (vconcat errors) :grounded (or grounded :false)
-              :inspected_current (unless handoff (or fresh :false))
+              :sources (cl-loop for (key) in expected for via = (gethash key coverage) when via append (list key via))
+              :missing_evidence (vconcat missing) :inspected_current (unless handoff (if fresh t :false))
               :startup_calls (length startup) :evidence_calls (cl-count "read_evidence" calls :test #'equal)
               :history_calls (cl-count-if #'ende-tools-history-name-p calls) :denied denied :reruns reruns
               :repeat_reads (- reads (if fresh 1 0)) :calls (vconcat (nreverse calls))

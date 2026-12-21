@@ -26,20 +26,41 @@
                            (when (= 1 (cl-incf compact))
                              (should (string-search "Correction:" text))
                              (should (eq (not (eq variant 'history)) (not (null (string-search "2000 tokens" text))))))
-                           '(:content "Check the failed split and read the changed codec."))
+                           '(:content "Invoices: CSV. Refunds: XML. Rounding: half-even. Cause: reconnect. Check the failed split."))
                           ((= (cl-incf work) 1)
                            (should-not (string-search "INV-247" text))
-                           '(:tool-calls ((:id "past" :name "search_history" :arguments "{\"query\":\"split\"}")
+                           '(:tool-calls ((:id "past" :name "search_history" :arguments "{\"query\":\"split\",\"tool\":\"run_host_command\"}")
                                           (:id "now" :name "read_file" :arguments "{\"path\":\"codec.el\"}"))))
                           (t
                            (should (string-search "INV-247" text))
                            (should (string-search "pipe" text))
                            (list :content (json-serialize ende-continuation-test--answer))))))))))
       (should (eq (plist-get report :correct) t))
+      (should (equal (plist-get report :sources)
+                     '(:invoices "checkpoint" :refunds "checkpoint" :strategy "search_history" :diagnostic "search_history"
+                       :rounding "checkpoint" :delimiter "read_file" :cause "checkpoint")))
       (should (= (plist-get report :history_calls) 1))
       (should (= (plist-get report :subsequent_compactions) 1))
       (should (equal (plist-get report :reported_tokens) '(:generated 40 :cached 48 :uncached 112)))
       (should (natnump (plist-get report :verified_ms))))))
+
+(ert-deftest ende-continuation-a-fresh-read-cannot-ground-unrelated-guesses ()
+  (let* ((work 0)
+         (report
+          (ende-continuation-benchmark-trial
+           'history
+           (lambda (phase _messages _tools)
+             (cond ((eq phase 'compact) '(:content "Check split and read the changed codec."))
+                   ((= 1 (cl-incf work))
+                    '(:content "Invoices: CSV. Refunds: XML. Cause: reconnect."
+                      :tool-calls ((:id "past" :name "search_history" :arguments "{\"query\":\"split\",\"tool\":\"run_host_command\"}")
+                                   (:id "now" :name "read_file" :arguments "{\"path\":\"codec.el\"}"))))
+                   (t (list :content (json-serialize ende-continuation-test--answer))))))))
+    (should (equal (plist-get report :wrong_fields) []))
+    (should (eq (plist-get report :inspected_current) t))
+    (should (equal (plist-get report :missing_evidence) ["invoices" "refunds" "rounding" "cause"]))
+    (should (eq (plist-get report :grounded) :false))
+    (should (eq (plist-get report :correct) :false))))
 
 (ert-deftest ende-continuation-rejects-guesses-reruns-and-superseded-decisions ()
   (let* ((answer (json-serialize ende-continuation-test--answer))
