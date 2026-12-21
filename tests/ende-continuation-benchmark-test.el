@@ -77,6 +77,33 @@
     (should (eq (plist-get report :correct) :false))
     (should (eq (plist-get report :grounded) :false))))
 
+(ert-deftest ende-continuation-credits-a-discarded-checkpoint-only-after-retrieval ()
+  (let* ((work 0) (ende-agent-auto-compact '(:tokens 20))
+         (report
+          (ende-continuation-benchmark-trial
+           'history
+           (lambda (phase input _tools)
+             (cond
+              ((eq phase 'compact)
+               '(:content "Invoices CSV. Refunds XML. Use scanner. Cause: reconnect. Rounding: half-even."))
+              ((= (cl-incf work) 1)
+               '(:usage (:prompt_tokens 40) :tool-calls ((:id "codec" :name "read_file" :arguments "{\"path\":\"codec.el\"}"))))
+              ((= work 2)
+               '(:tool-calls ((:id "list" :name "list_history" :arguments "{\"kind\":\"compaction\",\"preview\":\"none\"}"))))
+              ((= work 3)
+               (should-not (string-search "INV-247" (mapconcat #'ende-content-body input "\n")))
+               (let* ((wire (json-parse-string (ende-content-body (car (last input))) :object-type 'plist))
+                      (row (aref (plist-get (plist-get wire :result) :items) 0)))
+                 (list :tool-calls (list (list :id "recover" :name "read_history"
+                                               :arguments (json-serialize (list :id (plist-get row :id))))))))
+              (t
+               (should (string-search "INV-247" (ende-content-body (car (last input)))))
+               (list :content (json-serialize ende-continuation-test--answer)))))
+           :initial-checkpoint (concat (make-string 110 ?x) " INV-247."))))
+    (should (eq (plist-get report :correct) t))
+    (should (equal (plist-get (plist-get report :sources) :diagnostic) "read_history"))
+    (should (seq-contains-p (plist-get report :retrieved_after_compaction) "diagnostic" #'equal))))
+
 (ert-deftest ende-continuation-measures-accepted-text-not-requested-or-reported-size ()
   (let* ((respond (lambda (phase _messages _tools)
                     (if (eq phase 'compact) '(:content "  café\n" :usage (:completion_tokens 17))

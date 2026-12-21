@@ -89,7 +89,7 @@ Keep disjoint windows separate until a delivered page fills the gap."
     ((or "read_history" "search_history" "list_history")
      (seq-doseq (row (or (plist-get page :items) (plist-get page :hits) (list page)))
        (when (and (not (equal (plist-get row :field) "arguments"))
-                  (or (equal (plist-get row :kind) "guidance")
+                  (or (member (plist-get row :kind) '("guidance" "compaction"))
                       (member (plist-get row :tool) '("run_host_command" "spawn_agent" "read_file"))))
          ;; Subjects are display text, not addressable excerpts.
          (ende-continuation--observe coverage tool (plist-get row :subject))
