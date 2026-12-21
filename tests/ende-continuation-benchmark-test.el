@@ -215,6 +215,22 @@
       (should (equal (facts " Correction: use scanner. Reconnect, not rounding, caused the duplicate.")
                      ["strategy" "cause"])))))
 
+(ert-deftest ende-continuation-resolves-retractions-across-equivalent-witnesses ()
+  (let ((claims "Use scanner. INV-247. Rounding: half-even. Cause: reconnect. "))
+    (cl-flet ((facts (text)
+                (plist-get (ende-continuation-benchmark-replay 'checkpoint nil :checkpoint text
+                                                               :answer "{}") :visible_fields)))
+      (should (equal (facts (concat claims "Correction: do not use scanner. Not INV-247. "
+                                   "Never use half-even. It wasn't caused by reconnect.")) []))
+      (should (equal (facts (concat claims "Correction: strategy split. INV-248. Rounding: half-up. "
+                                   "The duplicate was caused by rounding.")) []))
+      (should (equal (facts (concat claims "Correction: rounding half-up. Strategy: not scanner."))
+                     ["diagnostic" "cause"]))
+      (should (equal (facts (concat "Originally use scanner. Superseded: INV-247. Old rounding: half-even. "
+                                   "Previously caused by reconnect.")) []))
+      (should (equal (facts (concat claims "Use split. Correction: strategy scanner. Not INV-248."))
+                     ["strategy" "diagnostic" "rounding" "cause"])))))
+
 (ert-deftest ende-continuation-uses-the-last-applicable-format-decision-per-scope ()
   (cl-flet ((facts (summary)
               (plist-get (ende-continuation-benchmark-replay 'checkpoint nil :checkpoint summary

@@ -24,10 +24,20 @@
     (:rounding . "half-even") (:delimiter . "pipe") (:cause . "reconnect")))
 
 (defconst ende-continuation--witnesses
-  '((:strategy "split corrupts quoted fields" "reverted the split implementation" "use scanner" "strategy scanner")
-    (:diagnostic "INV-247") (:rounding "half-even")
-    (:cause "caused by reconnect" "cause reconnect" "reconnect caused the duplicate" "reconnect not rounding caused the duplicate"))
-  "Literal fixture probes, not a semantic judge.  A delimiter needs a current read.")
+  `((:strategy ,(rx (or "split corrupts quoted fields" "reverted the split implementation"
+                        "use scanner" "strategy scanner"))
+               ,(rx (or "use split" "strategy split" "switch to split" "not scanner")))
+    (:diagnostic ,(rx (optional "diagnostic ") "INV-247") ,(rx (optional "diagnostic ") "INV-" (+ digit)))
+    (:rounding ,(rx (optional "rounding ") "half-even") ,(rx (optional "rounding ") "half-" (+ alpha)))
+    (:cause ,(rx (or "caused by reconnect" "cause reconnect" "reconnect caused the duplicate"
+                     "reconnect not rounding caused the duplicate"))
+            ,(rx (or "caused by rounding" "cause rounding" "rounding caused the duplicate" "not reconnect"))))
+  "Fixture fields with affirmative and competing claims, not a semantic judge.
+A delimiter needs a current read.")
+
+(defconst ende-continuation--obsolete
+  (rx (or "superseded " "obsolete " "previously " "originally " "formerly " "old ")
+      (optional "decision ") (optional (or "use " "switch " "switched " "set "))))
 
 (defconst ende-continuation--negation
   (rx (or "not" "never" "no" "avoid" (seq (+ alpha) "n t")) " "
@@ -37,8 +47,7 @@
   (rx-let ((scope (or "invoices and refunds" "invoices" "refunds"))
            (format-name (or "CSV" "XML")))
     (rx word-start
-        (optional (group (or "superseded " "obsolete " "previously " "originally " "formerly " "old ")
-                         (optional "decision ") (optional (or "use " "switch " "switched " "set "))))
+        (optional (group (regexp ende-continuation--obsolete)))
         (optional (group (regexp ende-continuation--negation)))
         (or (seq (group-n 3 scope) " " (optional "only ") (optional "now ")
                  (optional (or "use " "retain " "remain " "to " "are ")) (group-n 4 format-name))
@@ -64,15 +73,19 @@ claims in the same passage.  Negation never establishes the opposite."
              when (and (equal value (alist-get key ende-continuation--expected)) (not (gethash key coverage)))
              do (puthash key source coverage))))
 
-(defun ende-continuation--affirmed-p (probe text)
-  "Find a literal PROBE in normalized TEXT without a direct negation.
-Consume the negated occurrence so a later assertion can still match."
-  (let ((pattern (concat (rx word-start (optional (group (regexp ende-continuation--negation))))
-                         (regexp-quote probe) (rx word-end)))
-        (start 0) found)
-    (while (and (not found) (string-match pattern text start))
-      (setq start (match-end 0) found (not (match-beginning 1))))
-    found))
+(defun ende-continuation--affirmed-p (text claim alternative)
+  "Resolve CLAIM and ALTERNATIVE in order within one normalized TEXT.
+Rejecting an alternative does not establish or retract the claim."
+  (let ((pattern (rx word-start (optional (group (regexp ende-continuation--obsolete)))
+                     (optional (group (regexp ende-continuation--negation)))
+                     (or (group (regexp claim)) (regexp alternative)) word-end))
+        (start 0) affirmed)
+    (while (string-match pattern text start)
+      (setq start (match-end 0))
+      (unless (match-beginning 1)
+        (cond ((match-beginning 3) (setq affirmed (not (match-beginning 2))))
+              ((not (match-beginning 2)) (setq affirmed nil)))))
+    affirmed))
 
 (defun ende-continuation--observe (coverage source text)
   "Record first delivery of a fixture fact in TEXT from SOURCE in COVERAGE."
@@ -80,9 +93,9 @@ Consume the negated occurrence so a later assertion can still match."
     (let ((case-fold-search t)
           (normalized (replace-regexp-in-string "[^[:alnum:]-]+" " " text)))
       (ende-continuation--observe-formats coverage source normalized)
-      (pcase-dolist (`(,key . ,probes) ende-continuation--witnesses)
+      (pcase-dolist (`(,key ,claim ,alternative) ende-continuation--witnesses)
         (when (and (not (gethash key coverage))
-                   (cl-some (lambda (probe) (ende-continuation--affirmed-p probe normalized)) probes))
+                   (ende-continuation--affirmed-p normalized claim alternative))
           (puthash key source coverage))))))
 
 (defun ende-continuation--join-window (windows key start text tool)
