@@ -34,7 +34,7 @@
     (should (= (plist-get trial :over_target) rounds))
     (should (= (plist-get score :kept) rounds))
     (should (= (plist-get score :retrieved) rounds))
-    (should (< rounds (plist-get score :lookups)))))
+    (should (< rounds (plist-get score :lookup_probes)))))
 
 (ert-deftest ende-compact-benchmark-recent-notes-trade-retention-for-size ()
   (let* ((full (ende-compact-benchmark-trial nil))
@@ -46,6 +46,19 @@
     (should (= (plist-get all :retired) (plist-get all :stale)))
     (should (< (plist-get recent :kept) (plist-get all :kept)))
     (should (< (plist-get recent :retrieved) (plist-get all :retrieved)))))
+
+(ert-deftest ende-compact-benchmark-carries-current-state-within-the-budget ()
+  (let* ((only (ende-compact-benchmark-trial nil :structured t))
+         (small (ende-compact-benchmark-trial 2000 :structured t)))
+    (dolist (trial (list only small))
+      (let ((score (plist-get trial :literals)))
+        (should (= (plist-get score :kept) (plist-get score :active)))
+        (should (zerop (plist-get score :stale)))
+        (should (= (plist-get score :lookup_probes) (plist-get score :retrieved)))))
+    (should (zerop (plist-get (plist-get only :literals) :details)))
+    (should (> (plist-get (plist-get small :literals) :details) 0))
+    (should (< 0 (plist-get only :visible_output) (plist-get small :visible_output)))
+    (should (<= (plist-get small :peak) 2000))))
 
 (provide 'ende-compact-benchmark-test)
 ;;; ende-compact-benchmark-test.el ends here

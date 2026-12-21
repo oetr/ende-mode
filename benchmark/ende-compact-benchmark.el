@@ -80,17 +80,51 @@
   "Estimate TEXT's token count at four UTF-8 bytes per token."
   (ceiling (string-bytes text) 4))
 
-(defun ende-compact-benchmark--write (request target counter)
-  "Keep newest whole notes from REQUEST that fit TARGET using COUNTER."
+(defun ende-compact-benchmark--organize (lines)
+  "Fold labelled LINES into (CURRENT-STATE . TRACE-NOTES) in observation order.
+Only a change establishes a new source revision.  A late verification must
+not roll it back.  The previous checkpoint is the only persistent input."
+  (let (state revisions traces)
+    (dolist (line lines)
+      (if (string-prefix-p "[trace]" line) (push line traces)
+        (cl-destructuring-bind (kind key &optional version)
+            (split-string (substring line 1 (string-search "]" line)))
+          (let ((current (alist-get key revisions nil nil #'equal)))
+            (when (and (equal kind "change") (not (equal version current)))
+              (setf (alist-get key revisions nil nil #'equal) version
+                    (alist-get (cons "verified" key) state nil t #'equal) nil))
+            (cond
+             ((equal kind "resolved")
+              (setf (alist-get (cons "question" key) state nil t #'equal) nil))
+             ((or (not (equal kind "verified")) (not current) (equal current version))
+              (setf (alist-get (cons kind key) state nil nil #'equal) line)))))))
+    (cons (mapcar #'cdr (nreverse state)) (nreverse traces))))
+
+(defun ende-compact-benchmark--write (request target counter structured)
+  "Fit the newest whole notes in REQUEST to TARGET with COUNTER.
+If STRUCTURED, reserve space for all current state before adding detail."
   (let* ((lines (cl-loop for message in request
                          when (member (ende-content-role message) '("user" "assistant"))
                          append (cl-loop for line in (split-string (ende-content-body message) "\n" t)
                                          when (string-prefix-p "[" line) collect line)))
-         (n (length lines)))
+         (sections (and structured (ende-compact-benchmark--organize lines)))
+         (state (car sections))
+         (detail (cond ((not structured) lines) (target (cdr sections))))
+         (n (length detail)))
     (or (ende-tools--fit-window
-         1 n (lambda (k) (string-join (nthcdr (- n k) lines) "\n"))
+         (if state 0 1) n (lambda (k) (string-join (append state (nthcdr (- n k) detail)) "\n"))
          (lambda (text) (or (not target) (<= (funcall counter text) target))))
-        (error "Checkpoint target too small for one note"))))
+        (error "Checkpoint target too small for %s" (if state "current state" "one note")))))
+
+(defun ende-compact-benchmark--instruction (target structured)
+  "Request TARGET and optionally STRUCTURED state in the trailing control only."
+  (when (or target structured)
+    (concat ende-chat-compact-instruction
+            (when structured
+              (concat "\n\nCarry forward the labelled task state, replacing superseded decisions and closing"
+                      " resolved questions. Keep verification only for the current source revision."
+                      (if target " Use spare space for recent audit details." " Omit the audit trace.")))
+            (when target (format "\n\nAim for at most %d tokens." target)))))
 
 (defun ende-compact-benchmark--retrieve (rows clue proof)
   "Find CLUE in original tool results in ROWS and read the matching PROOF."
@@ -115,7 +149,7 @@
           (cl-incf (plist-get scores :active))
           (when found (cl-incf (plist-get scores :kept)))
           (when evidence
-            (cl-incf (plist-get scores :lookups))
+            (cl-incf (plist-get scores :lookup_probes))
             (when (and found (ende-compact-benchmark--retrieve rows literal (car evidence)))
               (cl-incf (plist-get scores :retrieved))))))))
   (cl-loop for i from 1 to round do
@@ -155,8 +189,10 @@ If REQUIRE-PREFIX, fail unless all previous rows and settings were preserved."
     (unless summary (error "Offline compaction %d failed: %s" round (ende-error-display-message failure)))
     (cons wire summary)))
 
-(cl-defun ende-compact-benchmark-trial (target &key respond (counter #'ende-compact-benchmark--estimate))
-  "Replay one checkpoint TARGET, nil for the current unbounded instruction.
+(cl-defun ende-compact-benchmark-trial (target &key structured respond (counter #'ende-compact-benchmark--estimate))
+  "Replay one checkpoint TARGET, nil for the current untargeted instruction.
+With STRUCTURED, keep state first and add trace details up to TARGET;
+nil TARGET then means state alone.  The state is part of the charged output.
 Optional local RESPOND takes a one-based round and full native request,
 returning a saved summary string or normalized provider reply.  Score the
 accepted text, never clipping an overrun.  COUNTER counts one string."
@@ -168,10 +204,11 @@ accepted text, never clipping an overrun.  COUNTER counts one string."
          (tape (ende-job-ensure-transcript job)) (task '("user" . "Update the reporting pipeline."))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
          (messages (list (cons "system" ende-agent--system-prompt) task (ende-content-capabilities caps)))
-         (instruction (when target (format "%s\n\nAim for at most %d tokens." ende-chat-compact-instruction target)))
-         (writer (or respond (lambda (_round request) (ende-compact-benchmark--write request target counter))))
+         (instruction (ende-compact-benchmark--instruction target structured))
+         (writer (or respond (lambda (_round request)
+                               (ende-compact-benchmark--write request target counter structured))))
          (compact (list :cached 0 :uncached 0)) (resume (list :cached 0 :uncached 0))
-         (score (list :active 0 :kept 0 :retired 0 :stale 0 :lookups 0 :retrieved 0 :detail_probes 0 :details 0))
+         (score (list :active 0 :kept 0 :retired 0 :stale 0 :lookup_probes 0 :retrieved 0 :detail_probes 0 :details 0))
          (output 0) (bytes 0) (peak 0) (over 0))
     (cl-loop for round from 1 to ende-compact-benchmark--rounds
              for work = (append messages (ende-compact-benchmark--work tape round))
@@ -190,7 +227,9 @@ accepted text, never clipping an overrun.  COUNTER counts one string."
                     (checkpoint (cl-find "assistant" next :key #'ende-content-role :test #'equal)))
                (ende-compact-benchmark--charge resume wire (ende-compact-benchmark--wire next (ende-job-profile job)) counter)
                (ende-compact-benchmark--score score round (ende-content-body checkpoint) (ende-recall-scope job t))))
-    (list :target target :writer (if respond "supplied" "recent") :prefix_checks ende-compact-benchmark--rounds
+    (list :target target :writer (if respond "supplied" "extractive")
+          :layout (cond ((not structured) "recent") (target "state_first") (t "state_only"))
+          :prefix_checks ende-compact-benchmark--rounds
           :compact_input compact :resume_input resume :visible_output output :output_bytes bytes
           :peak peak :over_target over :literals score)))
 
@@ -200,11 +239,15 @@ accepted text, never clipping an overrun.  COUNTER counts one string."
    encoding
    (lambda (counter)
      (list :rounds ende-compact-benchmark--rounds :unit (or encoding "estimated_tokens_4_utf8_bytes")
+           :fixture "Labelled updates, literal probes; surviving clues tested against original tool results"
            :input "Encoded message rows only; assumes exact whole-row prefix reuse, not provider cache hits"
            :output "Visible synthetic checkpoint only; no provider usage, fees, latency or continuation quality measured"
-           :trials (vconcat (cl-loop for target in (cons nil ende-compact-benchmark--targets)
-                                     collect (ende-compact-benchmark-trial
-                                              target :counter (or counter #'ende-compact-benchmark--estimate))))))))
+           :trials (vconcat
+                    (cl-loop for structured in '(nil t) append
+                             (cl-loop for target in (cons nil ende-compact-benchmark--targets)
+                                      collect (ende-compact-benchmark-trial
+                                               target :structured structured
+                                               :counter (or counter #'ende-compact-benchmark--estimate)))))))))
 
 (defun ende-compact-benchmark-run ()
   "Print offline JSON.  Optionally set DEDUP_TOKENIZER for cached tiktoken ranks."
