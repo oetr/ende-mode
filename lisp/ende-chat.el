@@ -2092,6 +2092,7 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
          (ende-chat--continuation-task (plist-get sources :task))
          (cap-id (plist-get sources :cap))
          (skills-id (plist-get sources :skills))
+         (omit-hints (plist-get sources :omit-skill-hints))
          (work-id (plist-get sources :work))
          (response (plist-get sources :response))
          (executions (plist-get sources :executions))
@@ -2104,7 +2105,8 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
                  (eq (ende-chat--effective-role document task) 'user)
                  (ende-chat--askable-p document task)
                  (cl-loop for (key _value) on sources by #'cddr
-                          always (memq key '(:task :cap :skills :work :response :executions :before-task)))
+                          always (memq key '(:task :cap :skills :omit-skill-hints :work :response :executions :before-task)))
+                 (or (not omit-hints) (and skills-id (proper-list-p omit-hints)))
                  (or (not before) (and (eq before t) (not cap-id) (not skills-id) (not work-id)))
                  (eq (not work) (not response))
                  (eq (not work) (not executions)))
@@ -2124,7 +2126,7 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
      (unless before
        (ende-chat--selected-task-messages document task))
      (when cap (list (ende-chat--protocol-host-message document cap)))
-     (when skills-id (list (ende-chat--retained-skills document fence skills-id)))
+     (when skills-id (list (ende-skills-omit-hints (ende-chat--retained-skills document fence skills-id) omit-hints)))
      (when batch (ende-chat--tool-batch-messages document work batch)))))
 
 (defun ende-chat--context-with-metadata (job messages)
@@ -2849,6 +2851,9 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
                        sources (plist-put sources :work id)
                        sources (plist-put sources :response response)
                        sources (plist-put sources :executions (vconcat (plist-get batch :executions)))))))
+    (when-let* ((omit (and skills (ende-skills-expired-hints skills recent (plist-get (ende-job-access-policy job) :root)))))
+      (setq sources (plist-put sources :omit-skill-hints (vconcat omit))
+            skills (ende-skills-omit-hints skills omit)))
     (let* ((canonical (cons system context))
            (retained (append (list system)
                              (ende-chat--job-file-context
@@ -2859,6 +2864,8 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
             :level (plist-get (ende-job-instruction job) :response-level)
             :before-task
             (and (not recent)
+                 ;; A preceding fence would replay the unfiltered skills capture.
+                 (not (plist-get sources :omit-skill-hints))
                  (not (ende-chat--reasoning-ancestors document task))
                  (eq (ende-chat--parent document task) (ende-chat--parent document pending))
                  (cl-every (lambda (entry) (memq (ende-transcript-entry-kind entry) '(capabilities skills)))

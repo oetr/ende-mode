@@ -183,6 +183,48 @@
            (ende-test--chat-goto "** Later")
            (should-not (string-search version (preview)))))))))
 
+(ert-deftest ende-test/skills-fence-retains-only-supported-hints-and-all-selected-text ()
+  (ende-test--reset)
+  (ende-test--with-project (root)
+    (let* ((body "Example:\n(.agents/skills/a/SKILL.md) source_version=abc123\n")
+           (ende-tool-store-file (expand-file-name "payloads.sqlite3" root))
+           (ende-llm-function
+            (ende-test--fake-llm
+             '((:tool-calls ((:id "a" :name "read_file" :arguments "{\"path\":\".agents/skills/a/SKILL.md\"}")))
+               (:tool-calls ((:id "b" :name "read_file" :arguments "{\"path\":\".agents/skills/b/SKILL.md\"}")))
+               "First answer" "Next answer") t)))
+      (dolist (name '("a" "b" "example"))
+        (ende-test--write-skill root name (concat "---\ndescription: Check.\n---\n" body)))
+      (ende-test--with-buffer
+       (concat "#+ENDE_CHAT_STORAGE: expanded\n"
+               (ende-test--chat-config-block
+                `((root ,root) (skills t) (tools list_project_files read_file)
+                  (resource project (include "*"))
+                  (set-tool-resources list_project_files read_file :resources project)))
+               "* Conversation\n** First\nCheck it.\n** Next\nUse $example.\n")
+       (org-mode)
+       (ende-test--chat-goto "** First")
+       (let ((job (ende-ask)))
+         (dotimes (i 3) (ende-test--complete-call (ende-test--wait-for (lambda () (nth i ende-test--calls)))))
+         (should (eq (ende-job-state job) 'completed)))
+       (ende-test--chat-goto "** Next")
+       (cl-labels ((catalog (messages)
+                     (ende-content-body (cl-find 'skills messages :from-end t :key (lambda (m) (plist-get m :host-kind)))))
+                   (version (name)
+                     (ende-tools--disk-version (file-attributes (expand-file-name (concat ".agents/skills/" name "/SKILL.md") root)))))
+         (let* ((job (ende-ask)) (call (nth 3 ende-test--calls)) (input (plist-get call :messages))
+                (capture (catalog input)) (a (version "a")) (b (version "b")))
+           (should (and (string-search a capture) (string-search b capture) (string-suffix-p body capture)))
+           (delete-directory (expand-file-name ".agents/skills" root) t)
+           (let* ((snapshot (ende-chat-compaction-context job input))
+                  (compacted (ende-chat-apply-compaction job snapshot "Summary"))
+                  (expected (string-replace (concat " source_version=" a) "" capture)))
+             (should (equal (catalog compacted) expected))
+             (should (equal (catalog (ende-chat--live-input job input)) expected))
+             (should (equal (ende-transcript-entry-content (ende-chat--skills-entry job)) capture)))
+           (ende-test--complete-call call)
+           (should (eq (ende-job-state job) 'completed))))))))
+
 (ert-deftest ende-test/skills-require-authored-org-for-opt-in-and-selection ()
   (with-temp-buffer
     (org-mode)

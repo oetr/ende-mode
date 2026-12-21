@@ -285,6 +285,38 @@ Match fixed-root public names only by removing the canonical project prefix."
           (setq catalog nil))))
     (apply #'concat (nreverse parts))))
 
+(defun ende-skills--hints (text)
+  "Find generated (PATH VERSION START END) annotations in captured TEXT.
+Only the catalog has single-line entries.  Never scan selected Markdown."
+  (let ((catalog (substring text 0 (string-search "\n\n" text)))
+        (case-fold-search nil) (pos 0) hints)
+    (while (string-match (rx "(" (group ".agents/skills/" (+ (any alnum "_-")) "/SKILL.md") ")"
+                             (group " source_version=" (group (+ xdigit))) line-end)
+                         catalog pos)
+      (setq pos (match-end 0))
+      (push (list (match-string 1 catalog) (match-string 3 catalog) (match-beginning 2) pos) hints))
+    (nreverse hints)))
+
+(defun ende-skills-expired-hints (message recent root)
+  "Return indices of MESSAGE's hints no longer covered by RECENT under ROOT."
+  (when-let* ((hints (ende-skills--hints (ende-content-body message))))
+    (let ((versions (make-hash-table :test #'equal)))
+      (dolist (hint hints) (puthash (car hint) (cadr hint) versions))
+      (let ((visible (ende-skills--loaded recent versions root)))
+        (cl-loop for hint in hints for i from 0 unless (assoc (car hint) visible) collect i)))))
+
+(defun ende-skills-omit-hints (message indices)
+  "Project a captured MESSAGE without the numbered hints in INDICES.
+The fence can suppress generated hints, never arbitrary ranges of text."
+  (if (not indices) message
+    (let* ((text (ende-content-body message)) (hints (ende-skills--hints text)) (pos 0) parts)
+      (cl-loop for (_path _version start end) in hints for i from 0
+               when (equal i (car indices)) do
+               (push (substring text pos start) parts)
+               (setq pos end indices (cdr indices)))
+      (when indices (error "Invalid retained skill hint indices"))
+      (ende-content-skills (apply #'concat (nreverse (cons (substring text pos) parts)))))))
+
 (defun ende-skills--mentions (text)
   "Return distinct skill names mentioned in authored Org prose in TEXT."
   (when (string-search "$" text)
