@@ -257,7 +257,8 @@ Only an explicit unknown on a field without evidence is an abstention."
           (ende-dev-recording-enabled nil) (ende-job-event-functions nil))
       (setf (ende-job-target job) (ende-target-create :buffer (current-buffer) :start 1 :end 1 :cursor 1)
             (ende-job-started-at job) (float-time)
-            (ende-job-family-root (ende-job-family job)) job)
+            (ende-job-family-root (ende-job-family job)) (ende-job-parent job)
+            (ende-job-children (ende-job-parent job)) (list job))
       (ende--queue-push (ende-job-family job))
       (puthash (ende-job-id job) job ende--retained-jobs)
       (unwind-protect (ende-continuation--replay job variant target respond counter)
@@ -282,7 +283,7 @@ Only an explicit unknown on a field without evidence is an abstention."
                                                            (mapconcat #'ende-evidence-item-id items ", ") ".\n")))
                                            task)))
          (coverage (make-hash-table))
-         (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
+         (caps (ende-chat-config-capabilities (ende-agent--capability-environment job) t))
          (messages (list (cons "system" ende-agent--system-prompt) task-message (ende-content-capabilities caps)))
          (calls nil) (work-usage nil) (compact-usage nil) (rounds 0) (denied 0) (reruns 0) (answer nil)
          (visible nil) (reads 0) (repeats 0) (overlap 0) (failed 0)
@@ -302,10 +303,15 @@ Only an explicit unknown on a field without evidence is an abstention."
               (funcall (plist-get callbacks :on-done) reply)))))
     (setf (ende-transcript-task (ende-job-ensure-transcript job)) task)
     (cl-labels
-        ((execute (call config done)
+        ((requested (child _reply batch)
+           (dolist (call batch)
+             (let ((name (ende-tools-call-value call :name)))
+               (push name calls)
+               (when (member name '("run_host_command" "run_sandbox_command")) (cl-incf reruns))
+               ;; The agent rejects phase violations before invoking the executor.
+               (unless (ende-tools-phase-allows-p name (ende-job-request-phase child)) (cl-incf denied)))))
+         (execute (call config done)
            (let ((name (plist-get call :name)))
-             (unless (eq (plist-get call :host-kind) 'startup) (push name calls))
-             (when (member name '("run_host_command" "run_sandbox_command")) (cl-incf reruns))
              (if (not (memq (intern-soft name) (plist-get config :active-tools)))
                  (progn (cl-incf denied) (funcall done "{\"ok\":false,\"error\":\"Not permitted\"}"))
                (ende-tools-call-async
@@ -328,7 +334,7 @@ Only an explicit unknown on a field without evidence is an abstention."
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
                        :after-startup (when startup
                                         (lambda (ranges) (setcdr task-message (concat (ende-evidence-catalog items ranges) task))))
-                       :tool-name (lambda (call) (plist-get call :name)) :execute-tool #'execute
+                       :on-tool-request #'requested :tool-name (lambda (call) (plist-get call :name)) :execute-tool #'execute
                        :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
                        :on-final (lambda (_child reply _input)
                                    (setq answer (plist-get reply :content) answered (float-time))))
@@ -397,10 +403,12 @@ No code change is verified.  Use only in disposable batch jobs."
                                                           (unless (eq variant 'checkpoint) ende-tools-history-names))
                          :resources `((fixture :type file :include ,files :include-regexps ,(mapcar #'wildcard-to-regexp files)))
                          :tool-resources '((read_file fixture)))))
+         (family (ende--make-job-family))
+         (parent (ende--make-job :type 'chat :state 'suspended :id 0 :family family
+                                 :instruction (list :tool-store-file (expand-file-name "tools.sqlite" root))))
          (job (ende--make-job :type 'agent :state 'running :id 1 :request-phase 'work
-                              :family (ende--make-job-family) :enqueued-at (float-time (date-to-time ende-continuation--origin))
-                              :access-policy policy
-                              :instruction (plist-put instruction :tool-store-file (expand-file-name "tools.sqlite" root))
+                              :family family :parent parent :enqueued-at (float-time (date-to-time ende-continuation--origin))
+                              :access-policy policy :instruction instruction
                               :profile '(:api openai-chat-completions :model "offline" :context-window 64000))))
     (unwind-protect
         (let ((ende-tools--registry (if handoff ende-tools--registry (ende-continuation--fixture-tools root))))

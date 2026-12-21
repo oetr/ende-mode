@@ -191,6 +191,28 @@
           (should (equal (plist-get report :sources) '(:strategy "preview" :diagnostic "preview" :cause "read_evidence"))))
         (should (= (plist-get report :denied) (if (eq variant 'task) 2 0)))))))
 
+(ert-deftest ende-continuation-counts-phase-denials-separately-from-startup-and-failures ()
+  (let* ((work 0)
+         (report
+          (ende-continuation-benchmark-trial
+           'startup
+           (lambda (_phase _input tools)
+             (let ((names (mapcar (lambda (tool) (alist-get :name (alist-get :function tool))) tools)))
+               (should (member "read_evidence" names))
+               (should-not (member "generate_title" names)))
+             (if (= 1 (cl-incf work))
+                 '(:tool-calls ((:id "title" :name "generate_title" :arguments "{\"title\":\"Invoice review\"}")
+                                (:id "missing-id" :name "read_evidence" :arguments "{}")))
+               '(:content "{\"diagnostic\":\"INV-247\",\"strategy\":\"scanner\",\"cause\":\"reconnect\"}"))))))
+    (should (equal (plist-get report :calls) ["generate_title" "read_evidence"]))
+    (should (= (plist-get report :startup_calls) 2))
+    (should (= (plist-get report :evidence_calls) 1))
+    (should (= (plist-get report :denied) 1))
+    (should (= (plist-get report :failed_calls) 1))
+    (should (eq (plist-get report :grounded) t))
+    (should (eq (plist-get report :appropriate) :false))
+    (should (eq (plist-get report :correct) :false))))
+
 (ert-deftest ende-continuation-distinguishes-abstention-from-recovery ()
   (let ((abstain (lambda (&rest _) '(:content "{\"diagnostic\":\"unknown\",\"strategy\":\"unknown\",\"cause\":\"unknown\"}"))))
     (let ((bare (ende-continuation-benchmark-trial 'task abstain))
