@@ -107,6 +107,22 @@
           (should (equal prefix (butlast projected 2)))
           (should (equal (gethash "tool_call_id" (gethash "same_as" (gethash "content" result))) "b")))))))
 
+(ert-deftest ende-dedup-keeps-literals-with-automatic-truncation ()
+  (let* ((ende-dedup-enabled t)
+         (result (list :path "a" :content (make-string 1200 ?x)))
+         (messages (append (ende-dedup-test--round "one" "read_file" result)
+                           (ende-dedup-test--round "two" "read_file" result))))
+    (cl-flet ((encode (parameters)
+                (car (ende-request--encode #'ende-responses--request-body messages
+                                           (list :api 'openai-responses :model "test" :parameters parameters)
+                                           nil nil))))
+      (dolist (parameters '((:truncation "auto") ("truncation" "auto")))
+        (let ((body (json-parse-string (encode parameters) :array-type 'list)))
+          (should (equal (gethash "truncation" body) "auto"))
+          (should (equal (gethash "output" (car (last (gethash "input" body))))
+                         (plist-get (car (last messages)) :content)))))
+      (should (string-search "same_as" (encode '(:truncation "disabled")))))))
+
 (ert-deftest ende-dedup-worker-prepares-and-replays-the-inline-bytes ()
   :tags '(integration)
   (let* ((ende-dedup-enabled t)

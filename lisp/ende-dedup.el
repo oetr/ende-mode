@@ -17,8 +17,10 @@
 (defcustom ende-dedup-enabled nil
   "Replace repeated tool output with references in provider requests.
 This experimental presentation requires the model to resolve references
-to earlier literal fields.  It never skips tool calls or changes stored
-observations.  Changing it mid-conversation can invalidate cached prefixes."
+to earlier literal fields.  With the raw parameter :truncation set to
+\"auto\", output stays literal because the provider may drop earlier fields.
+This option never skips tool calls or changes stored observations.
+Changing it mid-conversation can invalidate cached prefixes."
   :type 'boolean
   :group 'ende)
 
