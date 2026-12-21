@@ -111,5 +111,16 @@
         (should (= (plist-get report :evidence_calls) (if (memq variant '(task ids)) 2 0)))
         (should (= (plist-get report :denied) (if (eq variant 'task) 2 0)))))))
 
+(ert-deftest ende-continuation-distinguishes-abstention-from-recovery ()
+  (let ((abstain (lambda (&rest _) '(:content "{\"diagnostic\":\"unknown\",\"strategy\":\"unknown\",\"cause\":\"unknown\"}"))))
+    (let ((bare (ende-continuation-benchmark-trial 'task abstain))
+          (informed (ende-continuation-benchmark-trial 'automatic abstain)))
+      (should (eq (plist-get bare :appropriate) t))
+      (should (equal (plist-get bare :abstained_fields) ["strategy" "diagnostic" "cause"]))
+      (should (equal (plist-get bare :recovered_fields) []))
+      (should (eq (plist-get bare :correct) :false))
+      (should (eq (plist-get informed :appropriate) :false))
+      (should (equal (plist-get informed :wrong_fields) ["strategy" "diagnostic" "cause"])))))
+
 (provide 'ende-continuation-benchmark-test)
 ;;; ende-continuation-benchmark-test.el ends here

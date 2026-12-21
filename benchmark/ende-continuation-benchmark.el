@@ -142,11 +142,23 @@
     (let ((input (total :input)) (cached (total :cached)))
       (list :generated (total :output) :cached cached :uncached (and input cached (- input cached))))))
 
-(defun ende-continuation--mistakes (answer expected)
-  "List fields of EXPECTED missing or incorrect in the final JSON ANSWER."
-  (let ((parsed (ignore-errors (json-parse-string answer :object-type 'plist))))
-    (cl-loop for (key . value) in expected
-             unless (equal (plist-get parsed key) value) collect (substring (symbol-name key) 1))))
+(defun ende-continuation--score (answer expected coverage denied)
+  "Score factual recovery and appropriate abstention independently.
+Only an explicit unknown on a field without evidence is an abstention."
+  (let ((parsed (ignore-errors (json-parse-string answer :object-type 'plist)))
+        missing wrong abstained recovered)
+    (pcase-dolist (`(,key . ,value) expected)
+      (let ((field (substring (symbol-name key) 1)) (actual (plist-get parsed key)))
+        (unless (gethash key coverage) (push field missing))
+        (cond ((and (not (gethash key coverage)) (equal actual "unknown")) (push field abstained))
+              ((not (equal actual value)) (push field wrong))
+              ((gethash key coverage) (push field recovered)))))
+    (let ((appropriate (and (zerop denied) (not wrong) (equal missing abstained))))
+      (list :correct (if (and appropriate (not missing)) t :false)
+            :appropriate (or appropriate :false) :abstained_fields (vconcat (nreverse abstained))
+            :recovered_fields (vconcat (nreverse recovered)) :wrong_fields (vconcat (nreverse wrong))
+            :grounded (if missing :false t) :missing_evidence (vconcat (nreverse missing))
+            :sources (cl-loop for (key) in expected for via = (gethash key coverage) when via append (list key via))))))
 
 (defun ende-continuation--run (job variant target respond)
   "Run one isolated JOB under VARIANT with TARGET and local RESPOND."
@@ -205,21 +217,18 @@
              (expected (if handoff (seq-filter (lambda (pair) (memq (car pair) '(:diagnostic :strategy :cause)))
                                                ende-continuation--expected)
                          ende-continuation--expected))
-             (errors (ende-continuation--mistakes answer expected))
+             (score (ende-continuation--score answer expected coverage denied))
              (fresh (gethash :delimiter coverage))
-             (missing (cl-loop for (key) in expected unless (gethash key coverage) collect (substring (symbol-name key) 1)))
-             (grounded (null missing))
-             (correct (and (null errors) grounded (zerop denied)))
              (elapsed (ende-duration-ms start)))
-        (list :variant (symbol-name variant) :target target :status (symbol-name status)
-              :correct (or correct :false) :wrong_fields (vconcat errors) :grounded (or grounded :false)
-              :sources (cl-loop for (key) in expected for via = (gethash key coverage) when via append (list key via))
-              :missing_evidence (vconcat missing) :inspected_current (unless handoff (if fresh t :false))
+        (append score
+          (list :variant (symbol-name variant) :target target :status (symbol-name status)
+              :inspected_current (unless handoff (if fresh t :false))
               :startup_calls (length startup) :evidence_calls (cl-count "read_evidence" calls :test #'equal)
               :history_calls (cl-count-if #'ende-tools-history-name-p calls) :denied denied :reruns reruns
               :repeat_reads (- reads (if fresh 1 0)) :calls (vconcat (nreverse calls))
-              :subsequent_compactions (if handoff summaries (max 0 (1- summaries))) :elapsed_ms elapsed :verified_ms (and correct elapsed)
-              :reported_tokens (ende-continuation--usage usage))))))
+              :subsequent_compactions (if handoff summaries (max 0 (1- summaries))) :elapsed_ms elapsed
+              :verified_ms (and (eq (plist-get score :correct) t) elapsed)
+              :reported_tokens (ende-continuation--usage usage)))))))
 
 (cl-defun ende-continuation-benchmark-trial (variant respond &key target)
   "Run an offline continuation with local RESPOND, without a provider.
@@ -227,6 +236,8 @@ VARIANT is `checkpoint', `history', `short' or `structured'.  TARGET is
 an optional checkpoint token goal, defaulting to 2000 for the latter two.
 Handoff variants `task', `ids', `startup' and `automatic' compare the same
 review without a checkpoint.  Count model calls separately from startup.
+Report :correct for complete grounded recovery and :appropriate for using
+the available facts without guessing or making denied calls.
 RESPOND takes PHASE (`compact' or `work'), native messages and definitions.
 Return a synchronous normalized reply plist.  Do not share responder state
 between phases or trials.  Timings cover replay through final verification;
