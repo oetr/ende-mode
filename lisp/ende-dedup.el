@@ -11,9 +11,55 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'json)
 
 (defconst ende-dedup-minimum 512)
 (defconst ende-dedup-copies 8)
+
+(cl-defstruct ende-dedup-input kind envelope fields)
+
+(defun ende-dedup--source (tool result)
+  "Return matching hints for TOOL's RESULT, never evidence of equality."
+  (pcase tool
+    ((or "read_file" "read_buffer")
+     (when-let* ((id (gethash (if (equal tool "read_file") "path" "buffer_id") result)))
+       (list :key (list tool id) :version (gethash "source_version" result)
+             :line (when (equal (gethash "char_offset" result 0) 0)
+                     (gethash "start_line" result)))))
+    ("web_fetch"
+     (when-let* ((url (or (gethash "final_url" result) (gethash "ref" result))))
+       (list :key (list tool url (gethash "view" result)))))))
+
+(defun ende-dedup-tool-input (text &optional expected)
+  "Extract large decoded fields of a successful tool envelope in TEXT.
+When EXPECTED is supplied, require that tool name from the calling turn."
+  (when-let* ((object (ignore-error json-error (json-parse-string text)))
+              ((hash-table-p object)) ((eq (gethash "ok" object) t))
+              (result (gethash "result" object)) ((hash-table-p result))
+              (tool (gethash "tool" object)) ((or (not expected) (equal tool expected)))
+              (names (pcase tool
+                       ((or "read_file" "read_buffer" "web_fetch" "read_evidence") '("content"))
+                       ("read_history" '("text"))
+                       ((or "run_host_command" "run_sandbox_command") '("stdout" "stderr"))))
+              (fields (cl-loop for name in names for value = (gethash name result)
+                               when (and (stringp value) (>= (length value) ende-dedup-minimum))
+                               collect (list name value (ende-dedup--source tool result)))))
+    (let ((path (gethash "path" result)) (case-fold-search nil))
+      (make-ende-dedup-input
+       :kind (if (and (equal tool "read_file") (stringp path)
+                      (string-match-p "\\`\\.agents/skills/[^/]+/SKILL\\.md\\'" path)
+                      (equal (gethash "start_line" result) 1) (equal (gethash "char_offset" result) 0)
+                      (eq (gethash "truncated" result) :false))
+                 "skill_file" tool)
+       :envelope object :fields fields))))
+
+(defun ende-dedup-render (input changes)
+  "Replace just the fields in CHANGES without mutating tool INPUT."
+  (let* ((object (copy-hash-table (ende-dedup-input-envelope input)))
+         (result (copy-hash-table (gethash "result" object))))
+    (dolist (change changes) (puthash (car change) (cdr change) result))
+    (puthash "result" result object)
+    (decode-coding-string (json-serialize object) 'utf-8-unix)))
 
 (cl-defstruct (ende-dedup-index (:constructor ende-dedup-index-create))
   (exact (make-hash-table :test 'equal)) (ranges (make-hash-table :test 'equal)) range-limit)

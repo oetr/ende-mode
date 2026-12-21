@@ -33,53 +33,17 @@
               ('combined (ende-dedup-match-create 'exact))
               (_ (ende-dedup-match-create variant)))))
 
-(cl-defstruct (ende-dedup-input (:constructor ende-dedup-view--input))
-  kind envelope fields)
-
-(defun ende-dedup-view--source (tool result)
-  "Return matching hints for TOOL's RESULT, never evidence of equality."
-  (pcase tool
-    ((or "read_file" "read_buffer")
-     (when-let* ((id (gethash (if (equal tool "read_file") "path" "buffer_id") result)))
-       (list :key (list tool id) :version (gethash "source_version" result)
-             :line (when (equal (gethash "char_offset" result 0) 0)
-                     (gethash "start_line" result)))))
-    ("web_fetch"
-     (when-let* ((url (or (gethash "final_url" result) (gethash "ref" result))))
-       (list :key (list tool url (gethash "view" result)))))))
-
-(defun ende-dedup-view--tool (text)
-  "Extract large decoded fields of known successful tool envelopes in TEXT."
-  (when-let* ((object (ignore-error json-error (json-parse-string text)))
-              ((hash-table-p object)) ((eq (gethash "ok" object) t))
-              (result (gethash "result" object)) ((hash-table-p result))
-              (tool (gethash "tool" object))
-              (names (pcase tool
-                       ((or "read_file" "read_buffer" "web_fetch") '("content"))
-                       ((or "run_host_command" "run_sandbox_command") '("stdout" "stderr"))))
-              (fields (cl-loop for name in names for value = (gethash name result)
-                               when (and (stringp value) (>= (length value) ende-dedup-minimum))
-                               collect (list name value (ende-dedup-view--source tool result)))))
-    (let ((path (gethash "path" result)) (case-fold-search nil))
-      (ende-dedup-view--input
-       :kind (if (and (equal tool "read_file") (stringp path)
-                      (string-match-p "\\`\\.agents/skills/[^/]+/SKILL\\.md\\'" path)
-                      (equal (gethash "start_line" result) 1) (equal (gethash "char_offset" result) 0)
-                      (eq (gethash "truncated" result) :false))
-                 "skill_file" tool)
-       :envelope object :fields fields))))
-
 (defun ende-dedup-view-input (role text payload-hash)
   "Classify recorded ROLE and TEXT without reading Lisp from the archive.
 Require the recorder's exact host snapshot identity PAYLOAD-HASH for skills;
 user-authored text can contain an identical catalog heading."
   (when (>= (length text) ende-dedup-minimum)
     (pcase role
-      ("tool" (ende-dedup-view--tool text))
+      ("tool" (ende-dedup-tool-input text))
       ("user"
        (when (and (string-prefix-p "[Ende project skills for this request only]" text)
                   (equal payload-hash (secure-hash 'sha256 (ende-recorder--snapshot (ende-content-skills text)))))
-         (ende-dedup-view--input :kind "skill_catalog" :fields (list (list "skills" text nil))))))))
+         (make-ende-dedup-input :kind "skill_catalog" :fields (list (list "skills" text nil))))))))
 
 (defun ende-dedup-view--check (view text parts)
   "Require PARTS to reproduce TEXT using only VIEW's earlier literals."
@@ -110,11 +74,8 @@ user-authored text can contain an identical catalog heading."
 
 (defun ende-dedup-view--render (input changes)
   "Replace just the fields in CHANGES without mutating INPUT."
-  (if-let* ((original (ende-dedup-input-envelope input)))
-      (let* ((object (copy-hash-table original)) (result (copy-hash-table (gethash "result" object))))
-        (dolist (change changes) (puthash (car change) (cdr change) result))
-        (puthash "result" result object)
-        (decode-coding-string (json-serialize object) 'utf-8-unix))
+  (if (ende-dedup-input-envelope input)
+      (ende-dedup-render input changes)
     (format "Same project skills as %s. Apply for this request only."
             (plist-get (cdar changes) :same_as))))
 
