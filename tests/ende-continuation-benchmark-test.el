@@ -181,6 +181,19 @@
     (should (equal (facts "Use XML for invoices and refunds. Correction: switch invoices only to CSV.")
                    ["invoices" "refunds"]))))
 
+(ert-deftest ende-continuation-history-corrections-ignore-page-boundaries ()
+  (let ((text "Invoices CSV. Refunds XML. Correction: use XML for invoices."))
+    (cl-flet ((facts (ranges)
+                (let ((coverage (make-hash-table)) (windows (make-hash-table :test #'equal)))
+                  (pcase-dolist (`(,start ,end) ranges)
+                    (ende-continuation--collect-page
+                     coverage windows "read_history"
+                     (list :kind "compaction" :id "1" :start start :text (substring text start end))))
+                  (ende-continuation--observe-windows coverage windows)
+                  (ende-continuation--fields ende-continuation--expected coverage))))
+      (dolist (ranges '(((0 nil)) ((0 13) (13 nil)) ((13 nil) (0 13)) ((0 18) (12 nil))))
+        (should (equal (facts ranges) ["refunds"]))))))
+
 (ert-deftest ende-continuation-a-fresh-read-cannot-ground-unrelated-guesses ()
   (let* ((work 0)
          (report

@@ -85,39 +85,36 @@ Consume the negated occurrence so a later assertion can still match."
                    (cl-some (lambda (probe) (ende-continuation--affirmed-p probe normalized)) probes))
           (puthash key source coverage))))))
 
-(defun ende-continuation--join-window (windows key start text)
-  "Add TEXT at START in immutable KEY to WINDOWS and return its contiguous span.
-Keep disjoint windows separate until a delivered page fills the gap."
+(defun ende-continuation--join-window (windows key start text tool)
+  "Add TOOL's TEXT at START in immutable KEY to WINDOWS.
+Keep disjoint windows separate until a delivered page fills the gap.
+Attribute each span to the tool that completed it."
   (let ((end (+ start (length text))) separate)
-    (pcase-dolist (`(,at . ,part) (gethash key windows))
+    (pcase-dolist (`(,at ,part ,source) (gethash key windows))
       (let ((to (+ at (length part))))
         (if (or (< to start) (> at end))
-            (push (cons at part) separate)
+            (push (list at part source) separate)
+          (when (and (<= at start) (>= to end)) (setq tool source))
           (when (< at start)
             (setq text (concat (substring part 0 (- start at)) text) start at))
           (when (> to end)
             (setq text (concat text (substring part (- end at))) end to)))))
-    (puthash key (cons (cons start text) separate) windows)
-    text))
+    (puthash key (cons (list start text tool) separate) windows)))
 
 (defun ende-continuation--file-key (page)
   "Identify the versioned line of PAGE.  Both fixtures are single lines."
   (list 'file (plist-get page :path) (plist-get page :source_version) (plist-get page :start_line)))
 
-(defun ende-continuation--observe-page (coverage windows tool page)
-  "Check TOOL's successful PAGE against WINDOWS delivered in this input."
+(defun ende-continuation--collect-page (coverage windows tool page)
+  "Collect TOOL's PAGE in WINDOWS, scoring only unaddressable subjects now."
   (pcase tool
     ("read_file"
-     (let ((text (ende-continuation--join-window windows (ende-continuation--file-key page)
-                                                 (plist-get page :char_offset) (plist-get page :content))))
-       (pcase (plist-get page :path)
-         ("codec.el" (when (string-search "pipe" text) (puthash :delimiter tool coverage)))
-         ("rules.el" (ende-continuation--observe coverage tool text)))))
+     (ende-continuation--join-window windows (ende-continuation--file-key page)
+                                     (plist-get page :char_offset) (plist-get page :content) tool))
     ("read_evidence"
      (when-let* ((text (plist-get page :content)))
-       (ende-continuation--observe
-        coverage tool (ende-continuation--join-window windows (list 'evidence (plist-get page :id) (plist-get page :stream))
-                                                       (plist-get page :start) text))))
+       (ende-continuation--join-window windows (list 'evidence (plist-get page :id) (plist-get page :stream))
+                                       (plist-get page :start) text tool)))
     ((or "read_history" "search_history" "list_history")
      (seq-doseq (row (or (plist-get page :items) (plist-get page :hits) (list page)))
        (when (and (not (equal (plist-get row :field) "arguments"))
@@ -129,12 +126,22 @@ Keep disjoint windows separate until a delivered page fills the gap."
            (seq-doseq (part (or (plist-get row :samples) (list row)))
              (when-let* ((text (or (plist-get part :text) (plist-get part :snippet)))
                          (start (or (plist-get part :snippet_start) (plist-get part :start))))
-               (ende-continuation--observe coverage tool (ende-continuation--join-window windows key start text))))))))))
+               (ende-continuation--join-window windows key start text tool)))))))))
+
+(defun ende-continuation--observe-windows (coverage windows)
+  "Score final contiguous passages in WINDOWS, not superseded prefixes."
+  (maphash
+   (lambda (key spans)
+     (pcase-dolist (`(,_ ,text ,tool) spans)
+       (pcase key
+         (`(file "codec.el" . ,_) (when (string-search "pipe" text) (puthash :delimiter tool coverage)))
+         (_ (ende-continuation--observe coverage tool text)))))
+   windows))
 
 (defun ende-continuation--file-overlap (page visible)
   "Count decoded characters of PAGE already in disjoint VISIBLE windows."
   (let* ((text (plist-get page :content)) (start (plist-get page :char_offset)) (end (+ start (length text))))
-    (cl-loop for (at . part) in (gethash (ende-continuation--file-key page) visible)
+    (cl-loop for (at part) in (gethash (ende-continuation--file-key page) visible)
              sum (cl-loop for i from (max start at) below (min end (+ at (length part)))
                           count (eql (aref text (- i start)) (aref part (- i at)))))))
 
@@ -153,7 +160,8 @@ Keep disjoint windows separate until a delivered page fills the gap."
          (tool
           (when-let* ((wire (ignore-errors (json-parse-string body :object-type 'plist)))
                       ((eq (plist-get wire :ok) t)) (page (plist-get wire :result)))
-            (ende-continuation--observe-page coverage visible tool page))))))
+            (ende-continuation--collect-page coverage visible tool page))))))
+    (ende-continuation--observe-windows coverage visible)
     visible))
 
 (defun ende-continuation--denied-p (reason)
