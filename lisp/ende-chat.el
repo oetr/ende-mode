@@ -3205,16 +3205,17 @@ reference would obscure the inherited source at the reply destination."
                                            (ende-chat--property document latest :archive-capabilities)))))))
       (ende-content-capabilities text))))
 
-(defun ende-chat--capture-skills (document question policy)
-  "Capture skills under POLICY from QUESTION's Org before expanding attachments."
+(defun ende-chat--capture-skills (document question policy messages)
+  "Capture skills for QUESTION under POLICY using selected MESSAGES from DOCUMENT."
   (when-let* (((plist-get policy :skills))
               (text (ende-skills-capture
                      policy (ende-chat--current-text document question nil
-                                                     (ende-chat--reasoning-ancestors document question)))))
+                                                     (ende-chat--reasoning-ancestors document question))
+                     messages)))
     (ende-content-skills text)))
 
-(defun ende-chat--preview-skills (document question policy)
-  "Preview a draft QUESTION's skills, or replay its latest request's capture."
+(defun ende-chat--preview-skills (document question policy messages)
+  "Preview draft QUESTION's skills in MESSAGES, or replay its last capture."
   (when (and question (eq (ende-chat--effective-role document question) 'user)
              (ende-chat--askable-p document question))
     (let* ((id (ende-chat--property document question :id))
@@ -3226,10 +3227,10 @@ reference would obscure the inherited source at the reply destination."
                         (if (eq root question) (ende-chat--children document question)
                           (cdr (memq question (ende-chat--children document (ende-chat--parent document question)))))
                         :from-end t))))
-      (cond ((null owner) (ende-chat--capture-skills document question policy))
+      (cond ((null owner) (ende-chat--capture-skills document question policy messages))
             ((ende-chat--property document owner :archive)
              (ende-chat--expanded-projection document (list owner) question
-                                             (lambda (doc at) (ende-chat--preview-skills doc at policy))))
+                                             (lambda (doc at) (ende-chat--preview-skills doc at policy messages))))
             (t
         (let* ((request-id (ende-chat--property document owner :request-id))
                (refs (cl-remove-if-not
@@ -3261,7 +3262,7 @@ reference would obscure the inherited source at the reply destination."
       (let* ((environment (ende-chat--environment document headline))
              (snapshot (ende-chat--capability-update messages environment document headline))
              (policy (plist-get environment :access-policy))
-             (skills (ende-chat--preview-skills document headline policy))
+             (skills (ende-chat--preview-skills document headline policy messages))
              (input (append messages (delq nil (list snapshot skills)))))
         (if (and headline (ende-tools-history-configured-p policy)
                  (cl-some (lambda (node) (ende-chat--selected-fence-id document node))
@@ -5519,7 +5520,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
          (instruction (ende-job-instruction job))
          (environment (ende-chat--environment document question))
          (policy (plist-get environment :access-policy))
-         (skills (unless compact (ende-chat--capture-skills document question policy)))
+         (skills (unless compact (ende-chat--capture-skills document question policy messages)))
          (request (cons (cons "system" (ende-chat--system-prompt document)) messages))
          (snapshot (ende-chat--capability-update request environment document (unless compact question))))
     (unless messages (error "Chat question has no eligible content"))

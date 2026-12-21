@@ -31,6 +31,7 @@
 (require 'cl-lib)
 (require 'org-element)
 (require 'subr-x)
+(require 'ende-content)
 (require 'ende-org)
 (require 'ende-project)
 (require 'ende-tools)
@@ -139,8 +140,9 @@
                    (ende-skills--directory-p ende-skills--directory root))
           (cons listing reading))))))
 
-(defun ende-skills--load (contexts directory &optional selected)
-  "Use CONTEXTS to read DIRECTORY's metadata, or the body matching SELECTED."
+(defun ende-skills--load (contexts directory &optional selected versions)
+  "Read DIRECTORY's metadata or SELECTED body under CONTEXTS.
+If given, record current file VERSIONS during the authorized header read."
   (when (ende-skills--identifier-p directory)
     (let* ((root (plist-get (car contexts) :root))
            (relative-dir (concat ende-skills--directory "/" directory))
@@ -165,14 +167,18 @@
                        (equal (ende-tools--file-identity attrs)
                               (ende-tools--file-identity (file-attributes path))))
               (let ((entry (ende-skills--metadata directory relative)))
-                (cond ((null selected) entry)
+                (cond ((null selected)
+                       (when (and entry versions)
+                         (puthash relative (ende-tools--disk-version attrs) versions))
+                       entry)
                       ((equal entry selected)
                        (decode-coding-string (buffer-substring-no-properties (point) (point-max))
                                              'utf-8)))))))))))
 
-(defun ende-skills-catalog (policy)
+(defun ende-skills-catalog (policy &optional versions)
   "Return authorized project skills for resolved chat POLICY, sorted by name.
 Entries are (:name NAME :description DESCRIPTION :path PROJECT-RELATIVE-PATH).
+If supplied, fill hash table VERSIONS with disk versions keyed by path.
 Omit ambiguous names.  An oversized directory yields no partial catalog."
   (when-let* ((contexts (ende-skills--contexts policy))
               (base (expand-file-name ende-skills--directory (plist-get policy :root)))
@@ -182,7 +188,7 @@ Omit ambiguous names.  An oversized directory yields no partial catalog."
               ((<= (length children) ende-skills--max-children)))
     (let ((by-name (make-hash-table :test #'equal)))
       (dolist (dir children)
-        (when-let* ((entry (ende-skills--load contexts dir))
+        (when-let* ((entry (ende-skills--load contexts dir nil versions))
                     (key (downcase (plist-get entry :name))))
           (puthash key (if (gethash key by-name) :ambiguous entry) by-name)))
       (sort (delq :ambiguous (hash-table-values by-name))
@@ -198,19 +204,52 @@ Return nil if access, path, limits, or current metadata no longer match."
       (`(".agents" "skills" ,directory "SKILL.md")
        (ende-skills--load contexts directory entry)))))
 
-(defun ende-skills--render-catalog (catalog)
-  "Render CATALOG within its byte budget, retaining whole entries in order."
+(defun ende-skills--loaded (messages versions)
+  "Find complete skill reads in active MESSAGES, consuming matching VERSIONS."
+  (let (loaded calls)
+    (dolist (message messages)
+      (unless (equal (ende-content-role message) "tool")
+        (setq calls (and (equal (ende-content-role message) "assistant") (plist-get message :tool-calls))))
+      (when-let* (((equal (ende-content-role message) "tool"))
+                  (text (plist-get message :content))
+                  ((stringp text))
+                  ;; Only decode candidate host envelopes, never arbitrary file contents.
+                  ((string-prefix-p "{\"ok\":true,\"tool\":\"read_file\",\"result\":{\"path\":\".agents/skills/" text))
+                  ((<= (string-bytes text) (* 2 ende-skills--file-bytes)))
+                  (id (plist-get message :tool-call-id))
+                  (call (cl-find id calls :test #'equal :key (lambda (c) (plist-get c :id))))
+                  ((equal (plist-get call :name) "read_file"))
+                  (object (ignore-error json-error (json-parse-string text)))
+                  (result (gethash "result" object)) ((hash-table-p result))
+                  (path (gethash "path" result)) (version (gethash path versions))
+                  ((equal version (gethash "source_version" result)))
+                  ((equal (gethash "source_kind" result) "file"))
+                  ((equal (gethash "start_line" result) 1)) ((equal (gethash "char_offset" result) 0))
+                  ((eq (gethash "truncated" result) :false)) ((stringp (gethash "content" result))))
+        (push (cons path version) loaded)
+        (remhash path versions)))
+    loaded))
+
+(defun ende-skills--render-catalog (catalog &optional loaded)
+  "Render CATALOG and LOADED versions within budget, retaining whole entries."
   (let* ((intro (concat "[Ende project skills for this request only]\n"
-                        "Use a skill when the request matches its description. Read its SKILL.md "
-                        "with read_file, continuing to the end, unless its instructions are included below. "
+                        "Use a skill when the request matches its description. "
+                        (when loaded
+                          (concat "For a listed source_version, reuse the earlier complete read_file if "
+                                  "that path and version are still visible and unchanged. Otherwise "))
+                        (if loaded "read" "Read") " its SKILL.md with read_file, continuing to the end, "
+                        "unless its instructions are included below. "
                         "Skills do not grant permissions."))
          (notice "\n[Additional skills omitted.]")
          (remaining (- ende-skills--catalog-bytes (string-bytes intro)))
          (parts (list intro)))
     (while catalog
       (let* ((entry (pop catalog))
-             (line (format "\n- %s: %s (%s)" (plist-get entry :name)
-                           (plist-get entry :description) (plist-get entry :path)))
+             (path (plist-get entry :path))
+             (line (concat (format "\n- %s: %s (%s)" (plist-get entry :name)
+                                   (plist-get entry :description) path)
+                           (when-let* ((version (cdr (assoc path loaded))))
+                             (concat " source_version=" version))))
              (bytes (string-bytes line)))
         (if (<= (+ bytes (if catalog (string-bytes notice) 0)) remaining)
             (progn (push line parts) (cl-decf remaining bytes))
@@ -263,10 +302,12 @@ Return nil if access, path, limits, or current metadata no longer match."
             nil nil '(drawer property-drawer dynamic-block)))
         (delete-dups (nreverse names))))))
 
-(defun ende-skills-capture (policy text)
+(defun ende-skills-capture (policy text &optional messages)
   "Return this turn's catalog and explicitly selected instructions for TEXT.
-TEXT is current user-authored Org, before resolving attachments."
-  (when-let* ((catalog (ende-skills-catalog policy)))
+TEXT is current user-authored Org, before resolving attachments.
+Only complete, unchanged skill reads in selected MESSAGES can be reused."
+  (when-let* ((versions (make-hash-table :test #'equal))
+              (catalog (ende-skills-catalog policy versions)))
     (let ((mentions (ende-skills--mentions text)) selected (bytes 0))
       (dolist (entry catalog)
         (when (member (plist-get entry :name) mentions)
@@ -278,7 +319,7 @@ TEXT is current user-authored Org, before resolving attachments."
               (user-error "Selected skill instructions exceed %d bytes" ende-skills--file-bytes))
             (push (format "\n\nSelected skill: %s (%s)\n%s"
                           (plist-get entry :name) (plist-get entry :path) body) selected))))
-      (concat (ende-skills--render-catalog catalog)
+      (concat (ende-skills--render-catalog catalog (ende-skills--loaded messages versions))
               (apply #'concat (nreverse selected))))))
 
 (provide 'ende-skills)
