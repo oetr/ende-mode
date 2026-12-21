@@ -40,6 +40,10 @@
 
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
+(defconst ende-recall--max-scan-windows 4
+  "Maximum windows per history search, stopping at the first one with hits.")
+(defconst ende-recall--scan-seconds 0.01
+  "Soft elapsed time limit for searching beyond the first window.")
 (defconst ende-recall--kinds '("tool" "compaction" "user" "guidance" "assistant"))
 (defconst ende-recall--fields '("arguments" "result" "summary" "text"))
 
@@ -221,7 +225,11 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
                  (eq ende-tools--request-phase 'work) (memq name (plist-get (ende-job-access-policy job) :active-tools)))
       (error "History tool is not available in this job or phase"))
     (unless (ende-recall-scope job) (error "No committed context fence in selected history"))
-    (let* ((entries (ende-recall-scope job t)) (page (funcall function entries args))
+    (let* ((entries (ende-recall-scope job t))
+           (page (if-let* (((eq (ende-job-type job) 'chat))
+                           (file (plist-get (ende-job-instruction job) :tool-store-file)))
+                     (ende-tool-store-call-with-replay (lambda () (funcall function entries args)) file)
+                   (funcall function entries args)))
            (entry ende-tools--call-entry) (call (and entry (plist-get (ende-transcript-entry-data entry) :call))))
       (when (and call (equal (plist-get call :name) (symbol-name name))
                  (eq entry (ende-transcript-tool-call-entry (ende-job-transcript job) call)))
@@ -401,14 +409,24 @@ BOTH allows a search to resume between a tool's result and arguments."
     (append (ende-recall--identify entry field) (list :start at :snippet_start from :snippet snippet)
             (when also '(:also ["arguments"])))))
 
+(defun ende-recall--check-search-owner (job generation)
+  "Stop if JOB's GENERATION was cancelled during a field or snippet read."
+  (when (and job (not (ende-job-execution-current-p job generation)))
+    (error "History search cancelled")))
+
 (defun ende-recall--scan (rows pos filters query only limit)
   "Scan ROWS from POS for QUERY with FILTERS, restricting to ONLY if given.
-Return up to LIMIT indexed hits and the next scan position.  A tool result
-match stays pending until we know whether the arguments match as well."
-  (let ((index (or (car pos) (1- (length rows)))) (second (eql (cadr pos) 1))
-        (offset (or (caddr pos) 0)) (pending (nth 3 pos))
-        (budget ende-tools--scan-chars) (visits ende-tools--scan-fields) hits)
-    (while (and (>= index 0) (> visits 0) (> budget 0) (< (length hits) limit))
+Return up to LIMIT indexed hits and the next scan position.  Skip empty
+windows while time and input allow.  A tool result match stays pending
+until we know whether the arguments match as well."
+  (let* ((index (or (car pos) (1- (length rows)))) (second (eql (cadr pos) 1))
+         (offset (or (caddr pos) 0)) (pending (nth 3 pos))
+         (job (and ende-tools--execution-owner (ende-queue-live-job-by-id ende-tools--execution-owner)))
+         (generation (and job (or (ende-job-execution-generation job) 0)))
+         (deadline (+ (float-time) ende-recall--scan-seconds)) (window 1)
+         (budget ende-tools--scan-chars) (visits ende-tools--scan-fields) hits)
+    (while (and (>= index 0) (> visits 0) (> budget 0) (> limit 0)
+                (or (= window 1) (and (< (float-time) deadline) (not (input-pending-p)))))
       (cl-decf visits)
       (let* ((entry (aref rows index)) (eligible (ende-recall--matches entry filters))
              (both (and eligible (not only) (>= (or (ende-recall--entry-length entry "arguments") 0) (length query))))
@@ -420,14 +438,20 @@ match stays pending until we know whether the arguments match as well."
           (error "Invalid history search position"))
         (pcase-let ((`(,hit ,next ,span) (ende-tools--literal-window
                                           size offset query budget (lambda (i n) (ende-recall--excerpt entry field i n)))))
+          (ende-recall--check-search-owner job generation)
           (cl-decf budget span)
           (cond (next (setq offset next))
                 ((and both (not second)) (setq second t offset 0 pending hit))
                 (t
                  (when-let* ((start (or pending hit)))
-                   (push (cons index (ende-recall--hit entry (if pending "result" field) start query (and pending hit))) hits))
+                   (push (cons index (ende-recall--hit entry (if pending "result" field) start query (and pending hit))) hits)
+                   (ende-recall--check-search-owner job generation)
+                   (cl-decf limit))
                  (cl-decf index)
-                 (setq second nil offset 0 pending nil))))))
+                 (setq second nil offset 0 pending nil)))))
+      (when (and (null hits) (< window ende-recall--max-scan-windows) (or (zerop visits) (zerop budget)))
+        (cl-incf window)
+        (setq visits ende-tools--scan-fields budget ende-tools--scan-chars)))
     (list (nreverse hits) (append (list index (if second 1 0) offset) (when pending (list pending))))))
 
 (defun ende-recall-search (entries args)
