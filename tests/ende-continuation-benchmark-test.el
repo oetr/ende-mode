@@ -66,5 +66,29 @@
     (dolist (field '("invoices" "strategy" "delimiter"))
       (should (seq-contains-p (plist-get bad :wrong_fields) field #'equal)))))
 
+(ert-deftest ende-continuation-compares-grounded-handoffs-and-denied-access ()
+  (let ((answer '(:content "{\"diagnostic\":\"INV-247\",\"strategy\":\"scanner\",\"cause\":\"reconnect\"}")))
+    (dolist (variant '(task ids startup automatic))
+      (let* ((work 0)
+             (report
+              (ende-continuation-benchmark-trial
+               variant
+               (lambda (phase messages _tools)
+                 (should (eq phase 'work))
+                 (let ((text (mapconcat #'ende-content-body messages "\n")))
+                   (cond
+                    ((and (= 1 (cl-incf work)) (memq variant '(task ids)))
+                     (should-not (string-search "INV-247" text))
+                     '(:tool-calls ((:id "log" :name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
+                                    (:id "audit" :name "read_evidence" :arguments "{\"id\":\"42\"}"))))
+                    (t
+                     (dolist (fact '("INV-247" "reconnect"))
+                       (should (= (length (split-string text fact)) (if (eq variant 'task) 1 2))))
+                     answer)))))))
+        (should (eq (plist-get report :correct) (if (eq variant 'task) :false t)))
+        (should (= (plist-get report :startup_calls) (if (eq variant 'startup) 2 0)))
+        (should (= (plist-get report :evidence_calls) (if (memq variant '(task ids)) 2 0)))
+        (should (= (plist-get report :denied) (if (eq variant 'task) 2 0)))))))
+
 (provide 'ende-continuation-benchmark-test)
 ;;; ende-continuation-benchmark-test.el ends here

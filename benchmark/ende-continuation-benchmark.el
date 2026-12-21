@@ -23,6 +23,29 @@
   '((:invoices . "CSV") (:refunds . "XML") (:strategy . "scanner") (:diagnostic . "INV-247")
     (:rounding . "half-even") (:delimiter . "pipe") (:cause . "reconnect")))
 
+(defconst ende-continuation--handoffs '(task ids startup automatic))
+
+(defconst ende-continuation--review
+  (concat "Review the invoice failure. Do not rerun checks or access the original source. "
+          "Return only a JSON object with string values: diagnostic (failed test ID), "
+          "strategy (choose split or scanner), and cause (verified reviewer finding). Use unknown for missing facts."))
+
+(defun ende-continuation--handoff (variant)
+  "Build the same review under different evidence grants for VARIANT."
+  (let* ((items (unless (eq variant 'task)
+                  (list (ende-evidence--item :id "41" :tool "run_host_command" :elapsed "+1s" :description "make test; exit=1"
+                                             :metadata '(:exit_code 1)
+                                             :streams '(("stdout" "Build complete.") ("stderr" "INV-247: split corrupts quoted fields.")))
+                        (ende-evidence--item :id "42" :tool "spawn_agent" :elapsed "+2s" :description "Audit the duplicate"
+                                             :streams '(("result" "Verified by replay: the duplicate was caused by reconnect, not rounding."))))))
+         (prefix (pcase variant
+                   ('automatic (ende-evidence-catalog items))
+                   ((or 'ids 'startup) "Assigned evidence IDs: 41, 42.\n"))))
+    (list :task (concat prefix ende-continuation--review) :assigned-evidence items
+          :startup-calls (when (eq variant 'startup)
+                           '((:name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
+                             (:name "read_evidence" :arguments "{\"id\":\"42\"}"))))))
+
 (defun ende-continuation--past (job messages)
   "Build JOB's unfenced history following MESSAGES, without answer labels."
   (let ((tape (ende-job-ensure-transcript job)))
@@ -77,7 +100,10 @@
   (let* ((ende--active-jobs (list job)) (ende--retained-jobs (make-hash-table))
          (ende-dev-recording-enabled nil) (ende-job-event-functions nil)
          (ende-agent-max-tool-rounds 8)
+         (handoff (memq variant ende-continuation--handoffs))
          (policy (ende-job-access-policy job)) (task (plist-get (ende-job-instruction job) :task))
+         (startup (plist-get (ende-job-instruction job) :startup-calls))
+         (diagnostic (string-search "INV-247" task)) (cause (string-search "reconnect" task))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
          (messages (list (cons "system" ende-agent--system-prompt) (cons "user" task) (ende-content-capabilities caps)))
          (calls nil) (usage nil) (summaries 0) (rounds 0) (denied 0) (reruns 0) (reads 0) (fresh nil) (answer nil)
@@ -97,67 +123,103 @@
     (cl-labels
         ((execute (call config done)
            (let ((name (plist-get call :name)))
-             (push name calls)
+             (unless (eq (plist-get call :host-kind) 'startup) (push name calls))
              (when (member name '("run_host_command" "run_sandbox_command")) (cl-incf reruns))
              (if (not (memq (intern-soft name) (plist-get config :active-tools)))
                  (progn (cl-incf denied) (funcall done "{\"ok\":false,\"error\":\"Not permitted\"}"))
                (ende-tools-call-async
                 call config
                 (lambda (wire)
-                  (when (equal name "read_file")
-                    (cl-incf reads)
-                    (let ((page (plist-get (json-parse-string wire :object-type 'plist) :result)))
-                      (when (and (equal (plist-get page :path) "codec.el")
-                                 (string-search "pipe" (or (plist-get page :content) "")))
-                        (setq fresh t))))
+                  (when (member name '("read_file" "read_evidence"))
+                    (let* ((result (json-parse-string wire :object-type 'plist)) (page (plist-get result :result))
+                           (body (or (plist-get page :content) "")))
+                      (cond
+                       ((equal name "read_file")
+                        (cl-incf reads)
+                        (when (and (equal (plist-get page :path) "codec.el") (string-search "pipe" body)) (setq fresh t)))
+                       ((not page)
+                        (unless (member (ignore-errors (gethash "id" (json-parse-string (plist-get call :arguments))))
+                                        (plist-get config :evidence-ids))
+                          (cl-incf denied)))
+                       (t
+                        (when (string-search "INV-247" body) (setq diagnostic t))
+                        (when (string-search "reconnect" body) (setq cause t))))))
                   (funcall done wire)))))))
       (let* ((status
               (catch 'ende-continuation-limit
-                (setq messages (ende-continuation--resume job messages target (eq variant 'structured)))
+                (unless handoff (setq messages (ende-continuation--resume job messages target (eq variant 'structured))))
                 (ende-agent-run
                  job messages policy
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
                        :tool-name (lambda (call) (plist-get call :name)) :execute-tool #'execute
                        :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
-                       :on-final (lambda (_child reply _input) (setq answer (plist-get reply :content)))))
+                       :on-final (lambda (_child reply _input) (setq answer (plist-get reply :content))))
+                 startup)
                 (if answer 'answered 'incomplete)))
-             (errors (ende-continuation--mistakes answer ende-continuation--expected))
-             (correct (and (null errors) fresh (zerop denied)))
+             (expected (if handoff (seq-filter (lambda (pair) (memq (car pair) '(:diagnostic :strategy :cause)))
+                                               ende-continuation--expected)
+                         ende-continuation--expected))
+             (errors (ende-continuation--mistakes answer expected))
+             (grounded (if handoff (and diagnostic cause t) fresh))
+             (correct (and (null errors) grounded (zerop denied)))
              (elapsed (ende-duration-ms start)))
         (list :variant (symbol-name variant) :target target :status (symbol-name status)
-              :correct (or correct :false) :wrong_fields (vconcat errors) :inspected_current (or fresh :false)
+              :correct (or correct :false) :wrong_fields (vconcat errors) :grounded (or grounded :false)
+              :inspected_current (unless handoff (or fresh :false))
+              :startup_calls (length startup) :evidence_calls (cl-count "read_evidence" calls :test #'equal)
               :history_calls (cl-count-if #'ende-tools-history-name-p calls) :denied denied :reruns reruns
               :repeat_reads (- reads (if fresh 1 0)) :calls (vconcat (nreverse calls))
-              :subsequent_compactions (max 0 (1- summaries)) :elapsed_ms elapsed :verified_ms (and correct elapsed)
+              :subsequent_compactions (if handoff summaries (max 0 (1- summaries))) :elapsed_ms elapsed :verified_ms (and correct elapsed)
               :reported_tokens (ende-continuation--usage usage))))))
 
 (cl-defun ende-continuation-benchmark-trial (variant respond &key target)
   "Run an offline continuation with local RESPOND, without a provider.
 VARIANT is `checkpoint', `history', `short' or `structured'.  TARGET is
 an optional checkpoint token goal, defaulting to 2000 for the latter two.
+Handoff variants `task', `ids', `startup' and `automatic' compare the same
+review without a checkpoint.  Count model calls separately from startup.
 RESPOND takes PHASE (`compact' or `work'), native messages and definitions.
 Return a synchronous normalized reply plist.  Do not share responder state
 between phases or trials.  Timings cover replay through final verification;
 token counts are supplied, not inferred.  Use only in disposable batch jobs."
-  (unless (and noninteractive (memq variant '(checkpoint history short structured)) (functionp respond)
-               (or (null target) (and (integerp target) (> target 0))))
+  (unless (and noninteractive (functionp respond)
+               (if (memq variant ende-continuation--handoffs) (null target)
+                 (and (memq variant '(checkpoint history short structured))
+                      (or (null target) (and (integerp target) (> target 0))))))
     (error "Invalid batch continuation trial"))
   (let* ((root (make-temp-file "ende-continuation-" t))
+         (handoff (memq variant ende-continuation--handoffs))
+         (instruction (if handoff (ende-continuation--handoff variant) (list :task ende-continuation--task)))
          (files '("codec.el" "rules.el"))
-         (policy (list :root root :active-tools (append '(about_thinking read_file)
-                                                        (unless (eq variant 'checkpoint) ende-tools-history-names))
-                       :resources `((fixture :type file :include ,files :include-regexps ,(mapcar #'wildcard-to-regexp files)))
-                       :tool-resources '((read_file fixture))))
+         (policy (if handoff
+                     (list :active-tools '(about_thinking list_evidence read_evidence)
+                           :evidence-ids (mapcar #'ende-evidence-item-id (plist-get instruction :assigned-evidence)))
+                   (list :root root :active-tools (append '(about_thinking read_file)
+                                                          (unless (eq variant 'checkpoint) ende-tools-history-names))
+                         :resources `((fixture :type file :include ,files :include-regexps ,(mapcar #'wildcard-to-regexp files)))
+                         :tool-resources '((read_file fixture)))))
          (job (ende--make-job :type 'agent :state 'running :id 1 :request-phase 'work
                               :family (ende--make-job-family) :enqueued-at (float-time) :access-policy policy
-                              :instruction (list :task ende-continuation--task :tool-store-file (expand-file-name "tools.sqlite" root))
+                              :instruction (plist-put instruction :tool-store-file (expand-file-name "tools.sqlite" root))
                               :profile '(:api openai-chat-completions :model "offline" :context-window 64000))))
     (unwind-protect
         (progn
-          (with-temp-file (expand-file-name "codec.el" root) (insert "(defconst delimiter \"pipe\")\n"))
-          (with-temp-file (expand-file-name "rules.el" root) (insert "(defconst rounding \"half-even\")\n"))
+          (unless handoff
+            (with-temp-file (expand-file-name "codec.el" root) (insert "(defconst delimiter \"pipe\")\n"))
+            (with-temp-file (expand-file-name "rules.el" root) (insert "(defconst rounding \"half-even\")\n")))
           (ende-continuation--run job variant (or target (and (memq variant '(short structured)) 2000)) respond))
       (delete-directory root t))))
+
+(defun ende-continuation-benchmark-data (factory)
+  "Compare checkpoint budgets and handoffs using fresh local replies.
+FACTORY takes a variant and target and returns a responder as documented
+in `ende-continuation-benchmark-trial'.  Unknown usage remains nil."
+  (cl-flet ((trial (variant &optional target)
+              (ende-continuation-benchmark-trial variant (funcall factory variant target) :target target)))
+    (vconcat (list (trial 'checkpoint) (trial 'history))
+             (cl-loop for target in ende-compact-benchmark--targets append
+                      (list (trial 'short target) (trial 'structured target)))
+             (mapcar #'trial ende-continuation--handoffs))))
 
 (provide 'ende-continuation-benchmark)
 ;;; ende-continuation-benchmark.el ends here
