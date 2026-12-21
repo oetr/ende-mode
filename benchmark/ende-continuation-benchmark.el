@@ -106,21 +106,30 @@ even across partial pages, not call arguments or just line numbers."
           "Return only a JSON object with string values: diagnostic (failed test ID), "
           "strategy (choose split or scanner), and cause (verified reviewer finding). Use unknown for missing facts."))
 
+(defun ende-continuation--observations ()
+  "Build a handoff where the reviewer conclusion competes with audit logs."
+  (cl-flet ((log-text (name count)
+              (mapconcat (lambda (n) (format "%s %03d: totals agree before and after import.\n" name n))
+                         (number-sequence 1 count) "")))
+    (append
+     (list (ende-evidence--item :id "41" :tool "run_host_command" :elapsed "+1s" :description "make test; exit=1"
+                                :metadata '(:exit_code 1)
+                                :streams `(("stdout" ,(log-text "Batch" 30))
+                                           ("stderr" "INV-247: split corrupts quoted fields.")))
+           (ende-evidence--item :id "42" :tool "spawn_agent" :elapsed "+2s" :description "Audit the duplicate"
+                                :streams `(("result" ,(concat (log-text "Replay" 18)
+                                                              "Verified by replay: the duplicate was caused by reconnect, not rounding.")))))
+     (cl-loop for id from 43 to 46 for name in '("Ledger" "Refund" "Tax" "Fee") collect
+              (ende-evidence--item :id (number-to-string id) :tool "read_file" :elapsed "+3s"
+                                   :description (concat name ".log") :streams `(("result" ,(log-text name 30))))))))
+
 (defun ende-continuation--handoff (variant)
   "Build the same review under different evidence grants for VARIANT."
-  (let* ((items (unless (eq variant 'task)
-                  (list (ende-evidence--item :id "41" :tool "run_host_command" :elapsed "+1s" :description "make test; exit=1"
-                                             :metadata '(:exit_code 1)
-                                             :streams '(("stdout" "Build complete.") ("stderr" "INV-247: split corrupts quoted fields.")))
-                        (ende-evidence--item :id "42" :tool "spawn_agent" :elapsed "+2s" :description "Audit the duplicate"
-                                             :streams '(("result" "Verified by replay: the duplicate was caused by reconnect, not rounding."))))))
-         (prefix (pcase variant
-                   ('automatic (ende-evidence-catalog items))
-                   ((or 'ids 'startup) "Assigned evidence IDs: 41, 42.\n"))))
-    (list :task (concat prefix ende-continuation--review) :assigned-evidence items
-          :startup-calls (when (eq variant 'startup)
-                           '((:name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
-                             (:name "read_evidence" :arguments "{\"id\":\"42\"}"))))))
+  (list :task ende-continuation--review
+        :assigned-evidence (unless (eq variant 'task) (ende-continuation--observations))
+        :startup-calls (when (eq variant 'startup)
+                         '((:name "read_evidence" :arguments "{\"id\":\"41\",\"stream\":\"stderr\"}")
+                           (:name "read_evidence" :arguments "{\"id\":\"42\"}")))))
 
 (defun ende-continuation--past (job messages)
   "Build JOB's unfenced history following MESSAGES, without answer labels."
@@ -215,27 +224,35 @@ Only an explicit unknown on a field without evidence is an abstention."
                   (when (eq variant 'structured)
                     "\nOrganize by current decisions and scope, rejected approaches, evidence, revisions and next actions.")
                   (when target (format "\nAim for at most %d tokens." target))))
+         (start (float-time)) (first-work nil) (answered nil)
          (handoff (memq variant ende-continuation--handoffs))
          (policy (ende-job-access-policy job)) (task (plist-get (ende-job-instruction job) :task))
+         (items (plist-get (ende-job-instruction job) :assigned-evidence))
          (startup (plist-get (ende-job-instruction job) :startup-calls))
+         (task-message (cons "user" (concat (pcase variant
+                                             ('automatic (ende-evidence-catalog items))
+                                             ('ids (concat "Assigned evidence IDs: "
+                                                           (mapconcat #'ende-evidence-item-id items ", ") ".\n")))
+                                           task)))
          (coverage (make-hash-table))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
-         (messages (list (cons "system" ende-agent--system-prompt) (cons "user" task) (ende-content-capabilities caps)))
+         (messages (list (cons "system" ende-agent--system-prompt) task-message (ende-content-capabilities caps)))
          (calls nil) (work-usage nil) (compact-usage nil) (rounds 0) (denied 0) (reruns 0) (answer nil)
          (visible nil) (reads 0) (repeats 0) (overlap 0) (failed 0)
          (ende-llm-function
           (lambda (input callbacks profile)
             (let* ((phase (plist-get profile :request-phase))
                    (reply (progn
-                            (when (eq phase 'work) (setq visible (ende-continuation--delivered coverage input)))
+                            (when (eq phase 'work)
+                              (unless first-work (setq first-work (float-time)))
+                              (setq visible (ende-continuation--delivered coverage input)))
                             (funcall respond phase input (plist-get profile :tool-definitions)))))
               (let ((counts (ende--usage-token-counts (plist-get reply :usage))))
                 (if (eq phase 'compact) (push counts compact-usage) (push counts work-usage)))
               (when (plist-get reply :tool-calls)
                 (when (> (length (plist-get reply :tool-calls)) 8) (throw 'ende-continuation-limit 'batch))
                 (when (> (cl-incf rounds) ende-agent-max-tool-rounds) (throw 'ende-continuation-limit 'rounds)))
-              (funcall (plist-get callbacks :on-done) reply))))
-         (start (float-time)))
+              (funcall (plist-get callbacks :on-done) reply)))))
     (setf (ende-transcript-task (ende-job-ensure-transcript job)) task)
     (cl-labels
         ((execute (call config done)
@@ -262,9 +279,12 @@ Only an explicit unknown on a field without evidence is an abstention."
                 (ende-agent-run
                  job messages policy
                  (list :omit-source-metadata t :tool-calls #'ende-agent--tool-call-list
+                       :after-startup (when startup
+                                        (lambda (ranges) (setcdr task-message (concat (ende-evidence-catalog items ranges) task))))
                        :tool-name (lambda (call) (plist-get call :name)) :execute-tool #'execute
                        :assistant-message #'ende-agent--assistant-message :tool-result-message #'ende-agent--tool-result-message
-                       :on-final (lambda (_child reply _input) (setq answer (plist-get reply :content))))
+                       :on-final (lambda (_child reply _input)
+                                   (setq answer (plist-get reply :content) answered (float-time))))
                  startup)
                 ;; Local responses and tools complete synchronously, but a
                 ;; second yield inside dispatch can defer resumption to a timer.
@@ -289,7 +309,8 @@ Only an explicit unknown on a field without evidence is an abstention."
               :failed_calls failed :file_reads reads :repeat_reads repeats :repeated_chars overlap :calls (vconcat (nreverse calls))
               :checkpoints checkpoints :checkpoint_unit (if counter "supplied_tokens" "estimated_tokens_4_utf8_bytes")
               :subsequent_compactions (max 0 (- (length checkpoints) (if handoff 0 1))) :elapsed_ms elapsed
-              :verified_ms (and (eq (plist-get score :correct) t) elapsed)
+              :first_work_ms (and first-work (ende-duration-ms start first-work))
+              :answer_ms (and answer (ende-duration-ms start answered))
               :work_tokens (ende-continuation--usage work-usage)
               :compact_tokens (ende-continuation--usage compact-usage)
               :reported_tokens (ende-continuation--usage (append compact-usage work-usage))))))))
@@ -306,8 +327,9 @@ Report :correct for complete grounded recovery and :appropriate for using
 the available facts without guessing or making denied calls.
 RESPOND takes PHASE (`compact' or `work'), native messages and definitions.
 Return a synchronous normalized reply plist.  Do not share responder state
-between phases or trials.  Timings cover replay through final verification;
-token counts are supplied, not inferred.  Use only in disposable batch jobs."
+between phases or trials.  Timings run from prompt preparation to first
+work request, final answer (regardless of correctness) and end of scoring.
+No code change is verified.  Use only in disposable batch jobs."
   (unless (and noninteractive (functionp respond)
                (if (memq variant ende-continuation--handoffs) (null target)
                  (and (memq variant '(checkpoint history short structured))
