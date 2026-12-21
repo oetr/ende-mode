@@ -25,6 +25,7 @@ Keep help strings accurate. Comment only when the reason for a decision matters 
 
 Work through the plan in small, independently verifiable slices. Once a slice passes its checks, commit it with any tests it needs before starting the next. Group changes by intent, not by file; don't save a multi-step plan for one final commit. Keep messages short and specific: an imperative subject in plain language is usually enough. Work locally on the current checkout; do not stage unrelated changes, push, open a PR, or merge unless asked.
 
+
 ## Implementor checks
 
 - Match verification effort to risk, not diff size. What could this solution break even if the requested behavior works and the suite passes? Pick a plausible, consequential regression and identify the check that would catch it. Reuse existing coverage where it suffices; don't invent extra work for trivial changes.
@@ -33,6 +34,9 @@ Work through the plan in small, independently verifiable slices. Once a slice pa
 - Use disposable checks when permanent tests are prohibited. Before committing, inspect the actual diff against the intended change and preserved guarantees. Resolve material findings and repeat affected checks. Report significant gaps rather than treating an unverified assumption as established.
 - When Ende's loaded code or `require` graph changes, load the pre-change code in a disposable `emacs --batch` process. Run `ende-reload` against a temporary copy of the changed sources and exercise the affected behavior. If Ende requires a new project file, update the reload path as needed and verify that a second reload in the same session picks up an edit to that already-loaded file. A cold start is not a reload check. Never reload the user's running Emacs.
 - Run the full suite at the end (`make check` in Ende). Keep the actual results of focused checks, the full run, and the reload check for the report. Distinguish a failed check from one not run; neither is a pass.
+- Provide proof and measurable evidence artifacts that you have actually done the work.
+- Make sure to not break token cache, prove that it's not broken.
+
 
 ## Final response
 
