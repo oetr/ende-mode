@@ -7,6 +7,30 @@
 
 (require 'ert)
 (require 'ende-compact-benchmark)
+(require 'ende-memory)
+
+(ert-deftest ende-compact-benchmark-replays-keyed-facts-across-serialized-checkpoints ()
+  (let* (rejected snapshot
+         (trial
+          (ende-compact-benchmark-trial
+           nil :respond
+           (lambda (round _request)
+             (pcase-let* ((`(,files . ,args) (ende-compact-benchmark--memory-events round))
+                          (state (and snapshot (ende-memory-decode snapshot))))
+               (dolist (file files)
+                 (setq state (ende-memory-observe state (plist-get file :path) (plist-get file :source_version))))
+               (when args
+                 (condition-case nil
+                     (setq state (car (ende-memory-update state args)))
+                   (error (push round rejected))))
+               (setq snapshot (ende-memory-encode state))))))
+         (score (plist-get trial :literals)))
+    (should (equal rejected '(11)))
+    (should (= (plist-get trial :prefix_checks) 14))
+    (should (= (plist-get score :kept) (plist-get score :active) 111))
+    (should (= (plist-get score :retired) 27))
+    (should (zerop (plist-get score :stale)))
+    (should (= (plist-get score :retrieved) (plist-get score :lookup_probes) 22))))
 
 (ert-deftest ende-compact-benchmark-charges-only-the-unbroken-prefix ()
   (let ((usage (list :cached 0 :uncached 0))

@@ -38,6 +38,24 @@
     (13 "[question rollout] Who approves release?"))
   "New, already labelled work notes; the late verification is out of date.")
 
+(defun ende-compact-benchmark--memory-events (round)
+  "Translate only ROUND's new labels into (FILE-OBSERVATIONS . TOOL-ARGS).
+A change observes a new source version.  A verification merely asserts
+one; even delayed assertions are submitted, without consulting the probes."
+  (let (observations sets removes)
+    (dolist (line (cdr (assq round ende-compact-benchmark--updates)))
+      (pcase-let ((`(,kind ,key . ,version) (split-string (substring line 1 (string-search "]" line)))))
+        (if (equal kind "resolved")
+            (push (concat "question." key) removes)
+          (when (equal kind "change")
+            (push (list :path key :source_kind "file" :source_version (car version)) observations))
+          (push (append (list :key (concat kind "." key) :value line)
+                        (when (equal kind "verified") (list :path key :source_version (car version))))
+                sets))))
+    (cons (nreverse observations)
+          (append (when sets (list :set (vconcat (nreverse sets))))
+                  (when removes (list :remove (vconcat (nreverse removes))))))))
+
 (defconst ende-compact-benchmark--probes
   '((1 nil "hourly invoices") (1 nil "sources read-only") (1 4 "Emit XML")
     (1 7 "codec.el a1] 71 checks passed") (1 7 "Which timezone?")
