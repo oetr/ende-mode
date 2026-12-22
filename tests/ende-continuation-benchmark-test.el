@@ -55,6 +55,19 @@
       (should (equal (plist-get report :reported_tokens) '(:input 160 :generated 40 :cached 48 :uncached 112)))
       (should (<= 0 (plist-get report :first_work_ms) (plist-get report :answer_ms) (plist-get report :elapsed_ms))))))
 
+(ert-deftest ende-continuation-credits-supported-memory-but-still-requires-current-source ()
+  (let* ((state (car (ende-memory-update nil '(:set [(:key "check" :value "INV-247: split corrupts quoted fields.")
+                                                     (:key "format" :value "Invoices: CSV. Refunds: XML.")
+                                                     (:key "cause" :value "Reconnect caused the duplicate.")
+                                                     (:key "policy" :value "Rounding: half-even. Delimiter: pipe.")]))))
+         (checkpoint (ende-memory-checkpoint state "* Goal\nReview.\n* State\nPending.\n* Progress\nRead codec.el."))
+         (report (ende-continuation-benchmark-trial
+                  'history (lambda (&rest _) (list :content (json-serialize ende-continuation-test--answer)))
+                  :initial-checkpoint checkpoint)))
+    (should (equal (plist-get report :checkpoint_fields) ["invoices" "refunds" "strategy" "diagnostic" "rounding" "cause"]))
+    (should (equal (plist-get report :missing_evidence) ["delimiter"]))
+    (should (eq (plist-get report :correct) :false))))
+
 (ert-deftest ende-continuation-reports-input-without-assuming-cache-hits ()
   (let ((report (ende-continuation-benchmark-trial
                  'task (lambda (&rest _) '(:content "{}" :usage (:prompt_tokens 40 :completion_tokens 5))))))

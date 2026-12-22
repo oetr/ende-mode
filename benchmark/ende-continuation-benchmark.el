@@ -182,9 +182,11 @@ supplies the same fact first in COVERAGE."
     (dolist (message messages)
       (let ((tool (funcall match message)) (body (ende-content-body message)))
         (cond
-         ;; Child fences insert plain assistant messages.  Model tool turns
-         ;; are native plists and their prose and arguments are not evidence.
-         ((equal (car message) "assistant")
+         ;; A child fence can carry host-typed working memory.  Ordinary
+         ;; model tool turns still cannot supply checkpoint evidence.
+         ((or (equal (car message) "assistant")
+              (and (equal (ende-content-role message) "assistant")
+                   (plist-get message :working-memory) (not (plist-get message :tool-calls))))
           (ende-continuation--observe-summary coverage "checkpoint" body (gethash :current provenance)))
          ((eq message task) (ende-continuation--observe coverage "preview" body))
          ((and (keywordp (car message)) (eq (plist-get message :host-kind) 'startup-observation))
