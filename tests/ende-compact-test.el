@@ -112,16 +112,21 @@
         (should (equal (ende-compact-input-tokens input protocol) expected))))))
 
 (ert-deftest ende-compact-summary-preserves-prefix-and-host-gate ()
+  (dolist (policy '(nil (:active-tools (updated_memory))))
+    (ende-compact-test--check-prefix policy)))
+
+(defun ende-compact-test--check-prefix (policy)
   (let* ((names (list 'read_file (ende-chat-config--mcp-alias 'docs "lookup")
                       'list_history (ende-chat-config--mcp-alias 'docs "search/index")))
          (profile (list :model "test" :output-tokens 200 :job-id 7
                         :codex-session-id "session" :request-phase 'work
                         :tool-definitions
-                        (mapcar (lambda (name)
-                                  `((:type . "function")
-                                    (:function . ((:name . ,(symbol-name name)) (:description . "Read")
-                                                  (:parameters . ((:type . "object")))))))
-                                names)))
+                        (if policy (ende-tool-definitions policy)
+                          (mapcar (lambda (name)
+                                    `((:type . "function")
+                                      (:function . ((:name . ,(symbol-name name)) (:description . "Read")
+                                                    (:parameters . ((:type . "object")))))))
+                                  names))))
          (original-profile (copy-tree profile))
          (result (ende-tools--json-encode-tool-result
                   (list :ok t :tool "read_file" :result (list :path "a.el" :content (make-string 1500 ?λ)))))
@@ -136,7 +141,7 @@
                                       (list :role "tool" :tool-call-id "d" :content result)
                                       '("assistant" . "Work completed"))))
          (original (copy-tree messages))
-         (job (ende--make-job :id 7 :state 'running :profile profile :request-phase 'work))
+         (job (ende--make-job :id 7 :state 'running :profile profile :request-phase 'work :access-policy policy))
          (ende--active-jobs (list job))
          (ende-tools--request-phase 'work)
          request sent-profile summary failure resume-phase
@@ -150,7 +155,9 @@
     (ende-compact-summarize job messages
                             (lambda (value _metadata) (setq summary value resume-phase ende-tools--request-phase))
                             (lambda (value) (setq failure value)))
-    (should (equal summary "Useful summary"))
+    (if policy
+        (should (equal summary "Useful summary\n\nEnde working memory: {\"facts\":[],\"revisions\":[]}"))
+      (should (equal summary "Useful summary")))
     (should-not failure)
     (should (eq resume-phase 'work))
     (should (equal (butlast request 2) original))
@@ -159,7 +166,7 @@
     (should (eq (ende-job-request-phase job) 'work))
     (should (eq (plist-get sent-profile :request-phase) 'compact))
     (should (equal profile original-profile))
-    (should (equal (plist-put (copy-sequence sent-profile) :request-phase 'work) original-profile))
+    (should (ende-protocol-json-equal-p (plist-put (copy-sequence sent-profile) :request-phase 'work) original-profile))
     (should (equal (ende-content-role (car (last request 2))) "user"))
     (should (equal (car (last request))
                    (ende-content-capabilities

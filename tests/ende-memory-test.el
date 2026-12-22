@@ -100,6 +100,23 @@
         (should (= tokens (plist-get ack :estimated_tokens)))
         (should (eq t (plist-get ack :consolidation_recommended)))))))
 
+(ert-deftest ende-memory-checkpoint-reconciles-only-once-and-rejects-stale-deltas ()
+  (let* ((old '(:set [(:key "test" :value "passed" :path "a" :source_version "v1")]))
+         (state (car (ende-memory-update nil old)))
+         (body "* Goal\nShip\n* State\nChanged\n* Progress\nRetest")
+         (checkpoint (ende-memory-checkpoint state body))
+         (fence (ende-memory-fence-message (cons "assistant" checkpoint)))
+         (patch (list '(:role "assistant" :tool-calls ((:id "p" :name "apply_patch")))
+                      (list :role "tool" :tool-call-id "p" :content
+                            (json-encode '(:ok t :tool "apply_patch" :result (:files [(:path "a" :status "applied")]))))))
+         (changed (ende-memory-replay (cons fence patch))))
+    (should-not (ende-memory-replay (list (cons "user" checkpoint) (cons "assistant" checkpoint))))
+    (should (equal (plist-get (ende-memory-replay (list fence)) :facts) (plist-get state :facts)))
+    (should-not (plist-get changed :facts))
+    (dolist (delta (list "invalid" "{}" (json-encode old)))
+      (should-error (ende-memory-checkpoint changed (concat body "\nMemory delta: " delta))))
+    (should-error (ende-memory-checkpoint state "Memory delta: {\"remove\":[\"test\"]}"))))
+
 (provide 'ende-memory-test)
 
 ;;; ende-memory-test.el ends here

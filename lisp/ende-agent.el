@@ -1193,12 +1193,13 @@ WORK-PREFIX is the selected conversation through the current assistant turn."
   "Build the child checkpoint from SUMMARY and SNAPSHOT's selected exchange."
   (unless (and (stringp summary) (not (string-blank-p summary)))
     (error "Compaction returned no summary text"))
-  (append (mapcar (lambda (message)
-                    (if (equal (ende-content-role message) "assistant")
-                        (cons "assistant" (concat (ende-content-body message) summary))
-                      message))
-                  (plist-get snapshot :retained))
-          (plist-get snapshot :recent)))
+  (ende-memory-with-batch
+   (mapcar (lambda (message)
+             (if (equal (ende-content-role message) "assistant")
+                 (ende-memory-fence-message (cons "assistant" (concat (ende-content-body message) summary)))
+               message))
+           (plist-get snapshot :retained))
+   (plist-get snapshot :recent)))
 
 (defun ende-agent--apply-compaction (job snapshot summary)
   "Persist child JOB's validated SUMMARY fence, retaining its original transcript."

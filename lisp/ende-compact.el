@@ -245,12 +245,13 @@ Inspect normalized fields and retained provider items, not just visible text."
       (error "Compaction returned no summary text"))
     (string-trim text)))
 
-(defun ende-compact--controls (instructions)
-  "Return the trailing summary INSTRUCTIONS and empty capabilities snapshot."
+(defun ende-compact--controls (instructions &optional memory-instructions)
+  "Return trailing INSTRUCTIONS, MEMORY-INSTRUCTIONS and empty capabilities."
   (list
    (cons "user"
          (concat ende-chat--compact-system "\n\n"
                  (or instructions ende-chat-compact-instruction)
+                 (when memory-instructions (concat "\n\n" memory-instructions))
                  "\n\nUse the supplied conversation; do not call tools."))
    (ende-content-capabilities
     (ende-chat-config-capabilities '(:access-policy (:active-tools nil))))))
@@ -263,23 +264,27 @@ Inspect normalized fields and retained provider items, not just visible text."
      (cl-loop for key in '(:thinking :usage :model :provider :duration-ms :duration-kind)
               when (plist-member result key) append (list key (plist-get result key))))))
 
-(defun ende-compact-summarize (job messages on-done on-error &optional instructions)
+(defun ende-compact-summarize (job messages on-done on-error &optional instructions configuration)
   "Summarize JOB's complete native MESSAGES in one request.
 Append INSTRUCTIONS (default `ende-chat-compact-instruction') and a capability
 snapshot denying all tools.  Keep JOB's tool schemas in order for continuity.
+Use the work CONFIGURATION for manual compaction, otherwise JOB's policy.
 Only status events reach JOB.  Call ON-DONE with the summary and its private
 metadata, or ON-ERROR with the failure.  Never finish JOB or edit its history."
   (let* ((generation (or (ende-job-execution-generation job) 0))
          ;; A synchronous provider can resume work before its tool gate unwinds.
          (caller-phase ende-tools--request-phase)
-         metadata usage
+         (memory-p (memq 'updated_memory (plist-get (or configuration (ende-job-access-policy job)) :active-tools)))
+         memory metadata usage
          (callbacks
           (ende--llm-callbacks
            job
            (lambda (result)
              (let ((ende-tools--request-phase caller-phase))
                (condition-case value
-                   (list (ende-compact--summary result) (ende-compact--metadata result metadata usage))
+                   (let ((text (ende-compact--summary result)))
+                     (list (if memory-p (ende-memory-checkpoint memory text) text)
+                           (ende-compact--metadata result metadata usage)))
                  ((error quit) (funcall on-error value))
                  (:success (apply on-done value)))))
            (lambda (failure)
@@ -294,7 +299,11 @@ metadata, or ON-ERROR with the failure.  Never finish JOB or edit its history."
                (:status (ende--handle-llm-event job event generation))))
            (plist-get (ende-job-instruction job) :check-input))))
     (condition-case failure
-        (let ((request (append messages (ende-compact--controls instructions)))
+        (let ((request (append messages
+                               (ende-compact--controls
+                                instructions (when memory-p
+                                               (setq memory (ende-memory-replay messages))
+                                               (ende-memory-instructions memory)))))
               (profile (plist-put (ende-provider-config-copy (ende-job-profile job)) :request-phase 'compact))
               (llm-function ende-llm-function))
           (ende--validate-messages request)

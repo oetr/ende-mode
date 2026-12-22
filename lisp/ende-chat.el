@@ -1015,6 +1015,9 @@ Otherwise OMIT-P prunes subtrees before applying fences."
                         (ende-chat--content text)))))
                (when (or (plist-get message :reasoning-ref)
                          (not (ende-content-empty-p (ende-content-body message))))
+                 (when (and (eq message-role 'assistant) message-owner
+                            (ende-chat--context-fence-p document message-owner))
+                   (setq message (ende-memory-fence-message message)))
                  (push message messages)))
              (setq parts nil
                    message-owner nil
@@ -2122,12 +2125,11 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
                        (ende-chat--select-tool-batch document work response)))
       (unless (and batch (equal executions (plist-get batch :executions)))
         (error "Retained tool execution identities changed")))
-    (append
-     (ende-chat--fence-summary-messages document fence)
-     (unless before
-       (ende-chat--selected-task-messages document task))
-     (when cap (list (ende-chat--protocol-host-message document cap)))
-     (when skills-id (list (ende-skills-omit-hints (ende-chat--retained-skills document fence skills-id) omit-hints)))
+    (ende-memory-with-batch
+     (append (ende-chat--fence-summary-messages document fence)
+             (unless before (ende-chat--selected-task-messages document task))
+             (when cap (list (ende-chat--protocol-host-message document cap)))
+             (when skills-id (list (ende-skills-omit-hints (ende-chat--retained-skills document fence skills-id) omit-hints))))
      (when batch (ende-chat--tool-batch-messages document work batch)))))
 
 (defun ende-chat--context-with-metadata (job messages)
@@ -2944,8 +2946,8 @@ Retain the selected complete tool batch.  SUMMARY remains assistant content."
             (let* ((document (ende-chat--build-document))
                    (fence (car (ende-chat--document-headlines document))))
               (ende-chat--fence-summary-messages document fence)))))
-    (append (list (car retained)) summary-messages (cdr retained)
-            (plist-get snapshot :recent))))
+    (ende-memory-with-batch (append (list (car retained)) summary-messages (cdr retained))
+                            (plist-get snapshot :recent))))
 
 (defun ende-chat--validate-compaction (job snapshot inspect)
   "Validate JOB's SNAPSHOT, then INSPECT the same projected input.
@@ -5322,7 +5324,7 @@ SOURCE-FENCE uses the default, never the earlier summary as instructions."
       (lambda (summary metadata)
         (ende-chat--apply-compact-result job (plist-put metadata :content summary)))
       (lambda (failure) (ende-job-fail job failure))
-      instructions))))
+      instructions configuration))))
 
 (defun ende-chat--consume-user-guidance (job &optional assistant-result)
   "Consume JOB's pending guidance as a stored synthetic tool exchange.
