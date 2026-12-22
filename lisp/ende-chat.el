@@ -1762,7 +1762,7 @@ edited role boundary does not own a second copy of its native reasoning."
           (when-let* ((execution
                        (gethash (ende-chat--property
                                  document child :tool-execution-id) executions)))
-            (when (and ende-chat--history-capture (not (equal (plist-get execution :name) "about_thinking")))
+            (when (and ende-chat--history-capture (not (ende-tools-bookkeeping-p (plist-get execution :name))))
               (push (plist-get execution :execution-id) (car ende-chat--history-capture)))
             (funcall flush)
             (push (ende-chat--protocol-tool-result-message execution) messages)))
@@ -2502,7 +2502,7 @@ when supplied, COVERED restricts them to a compaction witness's source IDs."
              (lambda (call result)
                (let ((id (ende-chat--property doc result :tool-execution-id)) (name (ende-chat--property doc call :tool-name)))
                  (when (and (fresh id) (equal name (ende-chat--property doc result :tool-name))
-                            (not (equal name "about_thinking")) (or visit-text (not (equal name "user_guidance"))))
+                            (not (ende-tools-bookkeeping-p name)) (or visit-text (not (equal name "user_guidance"))))
                    (ende-chat--validate-tool-reference doc node result)
                    (ende-chat--validate-tool-reference doc node call)
                    (when (funcall visit-tool id (ende-chat--property doc node :request-id) name file)

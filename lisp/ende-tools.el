@@ -329,6 +329,10 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
 (defconst ende-tools-history-names '(list_history search_history read_history)
   "Opt-in tools whose schemas also require a selected, committed fence.")
 
+(defun ende-tools-bookkeeping-p (name)
+  "Whether NAME tracks progress rather than providing evidence."
+  (member name '("about_thinking" "updated_memory")))
+
 (defun ende-tools-history-name-p (name)
   "Whether string NAME identifies a fence-gated history tool."
   (and (stringp name) (memq (intern-soft name) ende-tools-history-names)))
@@ -339,11 +343,12 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
 
 (defun ende-tool-definitions (&optional access-config omit-internal api fenced local-tools)
   "Return tool schemas for ACCESS-CONFIG and API, including job-owned LOCAL-TOOLS.
-Omit host-only tools when OMIT-INTERNAL is non-nil.  FENCED enables only
-the history schemas explicitly granted in ACCESS-CONFIG."
+Omit host-only tools when OMIT-INTERNAL is non-nil.  Working memory is
+opt-in; opted-in history schemas additionally require FENCED."
   (cl-loop for (_ . tool) in (append local-tools ende-tools--registry)
            for name = (ende-tool-name tool)
            unless (or (and omit-internal (ende-tool-internal-only tool))
+                      (and (eq name 'updated_memory) (not (memq name (plist-get access-config :active-tools))))
                       (and (memq name ende-tools-history-names)
                            (not (and fenced (memq name (plist-get access-config :active-tools))))))
            collect
@@ -384,6 +389,7 @@ the history schemas explicitly granted in ACCESS-CONFIG."
            ;; Activity, title, and job-local evidence do not access the project.
            (unless (or (ende-tool-always-available tool)
                        (ende-tool-internal-only tool)
+                       (eq tool-name 'updated_memory)
                        (memq (ende-tool-resource-kind tool) '(job-evidence mcp))
                        (memq tool-name ende-tools-history-names))
              (or root

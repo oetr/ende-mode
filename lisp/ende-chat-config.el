@@ -37,6 +37,7 @@
 (require 'ende-project)
 (require 'ende-url)
 (require 'ende-tools)
+(require 'ende-memory)
 (require 'ende-curl)
 
 (declare-function ende-provider-names "ende-provider" ())

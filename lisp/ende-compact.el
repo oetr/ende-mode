@@ -49,12 +49,12 @@ the log."
   :group 'ende)
 
 (defun ende-compact-work-tool-p (name)
-  "Whether NAME is more than a display update when choosing a retained batch.
+  "Whether NAME does substantive work when choosing a retained batch.
 History, evidence and user guidance can all carry substantive information."
-  (not (member name '("about_thinking" "generate_title"))))
+  (not (or (ende-tools-bookkeeping-p name) (equal name "generate_title"))))
 
 (defun ende-compact-work-batch-p (calls)
-  "Return non-nil if any of CALLS does more than update the display."
+  "Return non-nil if any of CALLS does substantive work."
   (cl-some (lambda (call) (ende-compact-work-tool-p (ende-tools-call-value call :name))) calls))
 
 (defun ende-compact-resume-instruction (tools)

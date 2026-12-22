@@ -90,7 +90,8 @@ Return only a frozen header and its restricted stream reader, or nil."
 
 (defun ende-evidence--substantive-p (name)
   "Whether a text result from NAME can be an observation."
-  (not (or (member name '("about_thinking" "generate_title" "user_guidance" "list_evidence" "read_evidence"))
+  (not (or (ende-tools-bookkeeping-p name)
+           (member name '("generate_title" "user_guidance" "list_evidence" "read_evidence"))
            (ende-tools-history-name-p name))))
 
 (defun ende-evidence-reserve-private-id (job &optional tool)

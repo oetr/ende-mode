@@ -24,13 +24,14 @@
 
 ;;; Commentary:
 
-;; Pure transitions over keyed facts and observed source revisions.  Only
-;; paths used by facts need revision guards across a context fence.
+;; Replay accepted updates and observed source revisions from the selected
+;; conversation.  Only paths used by facts need guards across a fence.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'ende-content)
 (require 'ende-tools)
 (require 'ende-org)
 
@@ -141,22 +142,83 @@ modify STATE, which may be nil for an empty memory."
               revisions)))
     (car (ende-memory--merge (list :revisions (nreverse revisions)) facts []))))
 
-(defun ende-memory-update (state args)
-  "Atomically apply ARGS to STATE and return (NEW-STATE . ACK-PLIST).
-STATE may be nil.  ARGS supplies a set array of keyed facts, a remove
-array of keys, or both.  Signal on malformed or stale updates.  The token
-estimate is advisory and never causes eviction."
+(defun ende-memory--apply (state args)
+  "Validate ARGS and merge into STATE without generating an acknowledgment."
   (let* ((fields (ende-memory--fields args '("set" "remove") "updated_memory"))
          (sets (if (member "set" fields) (ende-tools--argument args "set") []))
          (removes (if (member "remove" fields) (ende-tools--argument args "remove") [])))
     (unless (and (vectorp sets) (vectorp removes) (> (+ (length sets) (length removes)) 0))
       (error "updated_memory expects set or remove arrays with at least one operation"))
-    (pcase-let* ((`(,next . ,removed) (ende-memory--merge state sets removes))
-                 (tokens (ceiling (string-bytes (ende-memory-encode next)) 4)))
-      (cons next (list :updated (length sets) :removed removed
-                       :estimated_tokens tokens :target_tokens ende-memory-target-tokens
-                       :consolidation_recommended
-                       (ende-tools--json-boolean-value (>= (* 10 tokens) (* 9 ende-memory-target-tokens))))))))
+    (ende-memory--merge state sets removes)))
+
+(defun ende-memory-update (state args)
+  "Atomically apply ARGS to STATE and return (NEW-STATE . ACK-PLIST).
+STATE may be nil.  ARGS supplies a set array of keyed facts, a remove
+array of keys, or both.  Signal on malformed or stale updates.  The token
+estimate is advisory and never causes eviction."
+  (pcase-let* ((`(,next . ,removed) (ende-memory--apply state args))
+               (tokens (ceiling (string-bytes (ende-memory-encode next)) 4)))
+    (cons next (list :updated (length (ende-tools--argument args "set")) :removed removed
+                     :estimated_tokens tokens :target_tokens ende-memory-target-tokens
+                     :consolidation_recommended
+                     (ende-tools--json-boolean-value (>= (* 10 tokens) (* 9 ende-memory-target-tokens)))))))
+
+(defconst ende-memory--reads '("read_file" "file_info" "list_project_files" "search_project"))
+(defconst ende-memory--writes '("create_file" "edit_file" "delete_file" "apply_patch" "copy_from_sandbox"))
+
+(defun ende-memory--result (state call content)
+  "Fold a paired CALL and its result CONTENT into STATE."
+  (let* ((name (plist-get call :name))
+         (write (member name ende-memory--writes))
+         (envelope (and (or write (member name ende-memory--reads) (equal name "updated_memory"))
+                        (stringp content) (ignore-errors (json-parse-string content))))
+         (result (and (hash-table-p envelope) (eq t (gethash "ok" envelope))
+                      (equal name (gethash "tool" envelope)) (gethash "result" envelope))))
+    (when (hash-table-p result)
+      (if (equal name "updated_memory")
+          (setq state (car (ende-memory--apply state (json-parse-string (plist-get call :arguments)))))
+        (seq-doseq (file (gethash "files" result (vector result)))
+          (when-let* (((hash-table-p file)) (path (gethash "path" file))
+                      (version (or write (gethash "source_version" file))))
+            (setq state (ende-memory-observe state path (unless write version)))))))
+    state))
+
+(defun ende-memory-replay (messages)
+  "Reconstruct working memory from selected native MESSAGES, without I/O."
+  (let ((match (ende-content-tool-matcher t)) state)
+    (dolist (message messages state)
+      (when-let* ((call (funcall match message)))
+        (setq state (ende-memory--result state call (ende-content-body message)))))))
+
+(defvar ende-memory--messages nil
+  "Selected work messages up to the update being dispatched, including prior results.")
+
+(defun ende-memory--tool (arguments _root)
+  "Validate ARGUMENTS in the current work turn and acknowledge the delta.
+The paired call and success result themselves commit the update."
+  (unless (and ende-tools--execution-owner ende-memory--messages
+               (memq 'updated_memory (plist-get ende-tools--access-config :active-tools)))
+    (error "updated_memory requires an opted-in work turn"))
+  (cdr (ende-memory-update (ende-memory-replay ende-memory--messages) arguments)))
+
+(ende-tool-register
+ 'updated_memory
+ (concat "Maintain concise working memory during work. Batch changed facts with ordinary calls. "
+         "Keep decisions, corrections, constraints, open issues and searchable evidence clues. "
+         "Set replaces by stable key; remove obsolete keys. Include both path and source_version "
+         "for revision-specific verification. Use at least one operation, once per key. "
+         "Consolidate when recommended (~1000 tokens); nothing is evicted for size.")
+ `((:type . "object")
+   (:properties . ((:set . ((:type . "array")
+                           (:items . ,(ende-tools--schema-choice
+                                       '((:key . ((:type . "string") (:minLength . 1)))
+                                         (:value . ((:type . "string") (:minLength . 1)))
+                                         (:path . ((:type . "string") (:minLength . 1)))
+                                         (:source_version . ((:type . "string") (:minLength . 1))))
+                                       '((:key :value) (:key :value :path :source_version))))))
+                   (:remove . ((:type . "array") (:items . ((:type . "string") (:minLength . 1)))))))
+   (:additionalProperties . :json-false))
+ #'ende-memory--tool '(:resource-kind none :requires-root nil))
 
 (provide 'ende-memory)
 

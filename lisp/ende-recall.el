@@ -191,7 +191,7 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
               (id (plist-get call :execution-id)) (media (plist-get data :media)) (status (ende-transcript-entry-status entry))
               (note (plist-get data :observation)))
          (when (and (stringp id) (stringp name) (stringp args) (memq status '(succeeded failed returned))
-                    (not (equal name "about_thinking")))
+                    (not (ende-tools-bookkeeping-p name)))
            (if (equal name "user_guidance") (ende-recall-text-row id "guidance" size reader time)
              (list :key id :kind "tool"
                    :header (append (list :time time :tool name :status (symbol-name status) :arguments_chars (length args)

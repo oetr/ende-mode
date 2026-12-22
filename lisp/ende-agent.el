@@ -919,7 +919,8 @@ Keep the snapshot beside its source without changing the stored messages."
                                                  job next-messages)
                              next-messages)))
                    (ende-agent--send job next-messages configuration callbacks
-                                     (1+ rounds) base-messages)))))))))))
+                                     (1+ rounds) base-messages))))
+             next-messages)))))))
 
 (defconst ende-agent--title-control
   "Ende temporary title phase. Call generate_title exactly once for the original
@@ -994,8 +995,9 @@ by the following host capability snapshot."
       "title generation was not requested"
     (format "Tool disabled during %s phase" phase)))
 
-(defun ende-agent--run-tools (job calls configuration callbacks done)
-  "Run bounded turns of sequential CALLS for JOB, returning results via DONE."
+(defun ende-agent--run-tools (job calls configuration callbacks done &optional work-prefix)
+  "Run bounded turns of sequential CALLS for JOB, returning results via DONE.
+WORK-PREFIX is the selected conversation through the current assistant turn."
   (let ((remaining (copy-sequence calls))
         (phase (or (ende-job-request-phase job) 'work))
         (web-bytes ende-web-round-bytes)
@@ -1078,6 +1080,9 @@ by the following host capability snapshot."
                                                ende-web-round-bytes))
                         (ende-tools--request-phase phase)
                         (ende-tools--execution-owner (ende-job-id job))
+                        (ende-memory--messages
+                         (and work-prefix (equal name "updated_memory")
+                              (append work-prefix (reverse messages))))
                         (ende-tools--diagnostics-context (ende-job-diagnostics-context job))
                         (ende-tools--generate-title-function
                          (lambda (title)

@@ -41,9 +41,10 @@
   "Return MESSAGE's string or ordered content parts."
   (if (stringp (car-safe message)) (cdr message) (plist-get message :content)))
 
-(defun ende-content-tool-matcher ()
+(defun ende-content-tool-matcher (&optional full-call)
   "Return a function consuming one selected message at a time in order.
 For each tool result return its unambiguous call name, otherwise nil.
+With FULL-CALL return the matching call instead of just its name.
 Org can split a native turn into consecutive assistant messages before
 the batch of results.  Never carry pending IDs into the next turn."
   (let ((calls (make-hash-table :test #'equal)) results)
@@ -54,13 +55,14 @@ the batch of results.  Never carry pending IDs into the next turn."
          (unless (stringp (car message))
            (dolist (call (plist-get message :tool-calls))
              (let ((id (plist-get call :id)))
-               (puthash id (if (gethash id calls) :ambiguous (plist-get call :name)) calls))))
+               (puthash id (if (gethash id calls) :ambiguous call) calls))))
          nil)
         ("tool"
          (setq results t)
-         (let* ((id (plist-get message :tool-call-id)) (name (gethash id calls)))
+         (let* ((id (plist-get message :tool-call-id)) (call (gethash id calls)))
            (remhash id calls)
-           (and (stringp id) (stringp name) name)))
+           (when (and (stringp id) (consp call) (stringp (plist-get call :name)))
+             (if full-call call (plist-get call :name)))))
         (_ (clrhash calls) (setq results nil))))))
 
 (defun ende-content-tool-media (content)
