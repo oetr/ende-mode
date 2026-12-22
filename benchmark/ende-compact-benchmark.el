@@ -85,8 +85,9 @@ Only host-injected guidance uses plain text rather than a tool envelope."
   "Return a stable fixture version for PATH containing TEXT."
   (secure-hash ende-tools--disk-version-hash (concat path "\0" text)))
 
-(defun ende-compact-benchmark--read (tape id path text &optional time)
-  "Record paged reads of PATH's TEXT under ID in TAPE at TIME."
+(defun ende-compact-benchmark--read (tape id path text &optional time record)
+  "Record paged reads of PATH's TEXT under ID in TAPE at TIME.
+Optional RECORD receives a page's ID, arguments and result to batch it."
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
@@ -96,10 +97,48 @@ Only host-injected guidance uses plain text rather than a tool envelope."
       (cl-loop for i from 1
                for args = (append (list :path path :line_count 200) position)
                for page = (ende-tools--read-at-point 'read_file metadata line offset 200 (length text))
-               append (ende-compact-benchmark--exchange tape (format "%s-%d" id i) 'read_file args page time)
+               for call-id = (format "%s-%d" id i)
+               append (if record (funcall record call-id args page)
+                        (ende-compact-benchmark--exchange tape call-id 'read_file args page time))
                while (setq position (plist-get page :next_position))
                do (forward-char (length (plist-get page :content)))
                (setq line (plist-get position :start_line) offset (plist-get position :char_offset))))))
+
+(defun ende-compact-benchmark--memory-batch (job prefix events usage counter)
+  "Record EVENTS alongside a fixture read for JOB following PREFIX.
+Only the fixture reads are canned.  Dispatch updated_memory normally and
+charge even failed updates to USAGE with COUNTER."
+  (lambda (id args page)
+    (let* ((tape (ende-job-ensure-transcript job))
+           (delta (json-serialize (cdr events)))
+           (reads (cons (list id "read_file" args page)
+                        (cl-loop for file in (car events) for i from 1
+                                 collect (list (format "%s-stat-%d" id i) "file_info"
+                                               (list :path (plist-get file :path)) file))))
+           (calls (append (cl-loop for (key name arguments) in reads
+                                   collect (list :id key :name name :arguments (json-serialize arguments)))
+                          (list (list :id (concat id "-memory") :name "updated_memory" :arguments delta))))
+           (policy (ende-job-access-policy job))
+           (ende-tools--execution-owner (ende-job-id job)))
+      (ende-transcript-begin-response tape)
+      (let* ((turn (ende-agent--assistant-tool-turn "" calls nil))
+             (stored (mapcar (lambda (c) (cons :execution-id (cons (plist-get c :id) c))) calls))
+             (messages (list turn)))
+        (ende-transcript-accept tape nil stored (list :continuation-calls (plist-get turn :tool-calls)))
+        (pcase-dolist (`(,_ ,name ,arguments ,value) reads)
+          (let* ((call (pop stored)) (result (ende-tool--success-result (intern name) value))
+                 (observe (ende-evidence-observer (ende-transcript-tool-call-entry tape call) arguments)))
+            (funcall observe result)
+            (push (ende-agent--tool-result-message job call (ende-tools--json-encode-tool-result result)) messages)))
+        (let ((ende-memory--messages (append prefix (reverse messages))) result)
+          (ende-tools-call-async (car stored) policy (lambda (text) (setq result text)))
+          (cl-incf (plist-get usage :calls))
+          (cl-incf (plist-get usage :arguments) (funcall counter delta))
+          (cl-incf (plist-get usage :results) (funcall counter result))
+          (unless (eq t (gethash "ok" (json-parse-string result)))
+            (cl-incf (plist-get usage :rejected)))
+          (push (ende-agent--tool-result-message job (car stored) result) messages))
+        (nreverse messages)))))
 
 (defun ende-compact-benchmark--work (tape round)
   "Generate ROUND's work input suffix, recording original evidence in TAPE."
@@ -219,36 +258,48 @@ If REQUIRE-PREFIX, fail unless all previous rows and settings were preserved."
   (ende-agent--work-capabilities job messages (ende-agent--set-tool-definitions job (ende-job-access-policy job))))
 
 (defun ende-compact-benchmark--summarize (job input instruction respond round)
-  "Return the wire request and accepted summary for ROUND, using local RESPOND."
-  (let* (wire summary failure
+  "Return wire request, accepted checkpoint and generated text for ROUND using RESPOND."
+  (let* (wire summary generated failure
          (ende-llm-function
           (lambda (request callbacks profile)
             (setq wire (ende-compact-benchmark--wire request profile))
-            (funcall (plist-get callbacks :on-done) (funcall respond round request)))))
+            (let ((reply (funcall respond round request)))
+              (setq generated (if (stringp reply) reply (ende--result-content reply)))
+              (funcall (plist-get callbacks :on-done) reply)))))
     (ende-compact-summarize job (ende-compact-benchmark--present job input)
                             (lambda (text _metadata) (setq summary text))
                             (lambda (err) (setq failure err)) instruction)
     (unless summary (error "Offline compaction %d failed: %s" round (ende-error-display-message failure)))
-    (cons wire summary)))
+    (list wire summary generated)))
 
-(cl-defun ende-compact-benchmark-trial (target &key structured respond (counter #'ende-compact-benchmark--estimate))
+(defun ende-compact-benchmark--checkpoint (round _request)
+  "Produce brief progress for ROUND without supplying any probed facts."
+  (format (concat "* Goal\nUpdate the reporting pipeline.\n* State\nAudit batch %d is complete.\n"
+                  "* Progress\nChecked reimport counts. Review the next batch before release.") round))
+
+(cl-defun ende-compact-benchmark-trial (target &key structured hybrid respond (counter #'ende-compact-benchmark--estimate))
   "Replay one checkpoint TARGET, nil for the current untargeted instruction.
 With STRUCTURED, keep state first and add trace details up to TARGET;
 nil TARGET then means state alone.  The state is part of the charged output.
+HYBRID instead batches runtime updates with reads and charges only generated
+prose and final corrections as summary output, not the copied snapshot.
 Optional local RESPOND takes a one-based round and full native request,
 returning a saved summary string or normalized provider reply.  Score the
 accepted text, never clipping an overrun.  COUNTER counts one string."
   (let* ((job (ende--make-job :type 'agent :state 'running :id 1 :request-phase 'work
                               :family (ende--make-job-family) :enqueued-at (float-time)
-                              :access-policy '(:active-tools (read_file search_history read_history))
+                              :access-policy (list :active-tools (append '(read_file search_history read_history)
+                                                                        (when hybrid '(file_info updated_memory))))
                               :profile '(:api openai-chat-completions :model "offline")))
          (ende--active-jobs (list job)) (ende-job-event-functions nil) (ende-dev-recording-enabled nil)
          (tape (ende-job-ensure-transcript job)) (task '("user" . "Update the reporting pipeline."))
          (caps (ende-chat-config-capabilities (ende-agent--capability-environment job)))
          (messages (list (cons "system" ende-agent--system-prompt) task (ende-content-capabilities caps)))
          (instruction (ende-compact-benchmark--instruction target structured))
-         (writer (or respond (lambda (_round request)
-                               (ende-compact-benchmark--write request target counter structured))))
+         (writer (or respond (and hybrid #'ende-compact-benchmark--checkpoint)
+                     (lambda (_round request)
+                       (ende-compact-benchmark--write request target counter structured))))
+         (updates (list :calls 0 :rejected 0 :arguments 0 :results 0 :copied 0 :peak_memory 0))
          (compact (list :cached 0 :uncached 0)) (resume (list :cached 0 :uncached 0))
          (score (list :active 0 :kept 0 :retired 0 :stale 0 :lookup_probes 0 :retrieved 0 :detail_probes 0 :details 0))
          (output 0) (bytes 0) (peak 0) (over 0))
@@ -256,23 +307,31 @@ accepted text, never clipping an overrun.  COUNTER counts one string."
              for work = (append messages (ende-compact-benchmark--work tape round))
              for presented = (ende-compact-benchmark--present job work)
              for before = (ende-compact-benchmark--wire presented (ende-job-profile job))
-             for latest = (ende-compact-benchmark--read tape (format "latest-%d" round) (format "latest-%d.log" round) "Ready")
+             for events = (and hybrid (ende-compact-benchmark--memory-events round))
+             for latest = (ende-compact-benchmark--read
+                           tape (format "latest-%d" round) (format "latest-%d.log" round) "Ready" nil
+                           (when (cdr events) (ende-compact-benchmark--memory-batch job work events updates counter)))
              for input = (append work latest)
              for snapshot = (ende-agent--compaction-context job input task)
-             for (wire . summary) = (ende-compact-benchmark--summarize job input instruction writer round)
-             for size = (funcall counter summary) do
+             for (wire summary generated) = (ende-compact-benchmark--summarize job input instruction writer round)
+             for size = (funcall counter generated) do
              (ende-compact-benchmark--charge compact before wire counter t)
-             (cl-incf output size) (cl-incf bytes (string-bytes summary))
+             (cl-incf output size) (cl-incf bytes (string-bytes generated))
              (setq peak (max peak size)) (when (and target (> size target)) (cl-incf over))
              (setq messages (ende-agent--apply-compaction job snapshot summary))
              (let* ((next (ende-compact-benchmark--present job messages))
                     (checkpoint (cl-find "assistant" next :key #'ende-content-role :test #'equal)))
+               (when hybrid
+                 (let ((copied (funcall counter (plist-get checkpoint :working-memory))))
+                   (cl-incf (plist-get updates :copied) copied)
+                   (setf (plist-get updates :peak_memory) (max copied (plist-get updates :peak_memory)))))
                (ende-compact-benchmark--charge resume wire (ende-compact-benchmark--wire next (ende-job-profile job)) counter)
                (ende-compact-benchmark--score score round (ende-content-body checkpoint) (ende-recall-scope job t))))
-    (list :target target :writer (if respond "supplied" "extractive")
-          :layout (cond ((not structured) "recent") (target "state_first") (t "state_only"))
+    (list :target target :writer (cond (respond "supplied") (hybrid "scripted") (t "extractive"))
+          :layout (cond (hybrid "hybrid") ((not structured) "recent") (target "state_first") (t "state_only"))
           :prefix_checks ende-compact-benchmark--rounds
           :compact_input compact :resume_input resume :visible_output output :output_bytes bytes
+          :updates (and hybrid updates) :generated_total (+ output (plist-get updates :arguments))
           :peak peak :over_target over :literals score)))
 
 (defun ende-compact-benchmark-data (&optional encoding)
@@ -283,13 +342,16 @@ accepted text, never clipping an overrun.  COUNTER counts one string."
      (list :rounds ende-compact-benchmark--rounds :unit (or encoding "estimated_tokens_4_utf8_bytes")
            :fixture "Labelled updates, literal probes; surviving clues tested against original tool results"
            :input "Encoded message rows only; assumes exact whole-row prefix reuse, not provider cache hits"
-           :output "Visible synthetic checkpoint only; no provider usage, fees, latency or continuation quality measured"
+           :output (concat "Generated checkpoint and update arguments separately; copied JSON is input only. "
+                           "No call framing, provider usage, fees, latency or continuation quality measured")
            :trials (vconcat
                     (cl-loop for structured in '(nil t) append
                              (cl-loop for target in (cons nil ende-compact-benchmark--targets)
                                       collect (ende-compact-benchmark-trial
                                                target :structured structured
-                                               :counter (or counter #'ende-compact-benchmark--estimate)))))))))
+                                               :counter (or counter #'ende-compact-benchmark--estimate))))
+                    (list (ende-compact-benchmark-trial nil :hybrid t
+                                                        :counter (or counter #'ende-compact-benchmark--estimate))))))))
 
 (defun ende-compact-benchmark-run ()
   "Print offline JSON.  Optionally set DEDUP_TOKENIZER for cached tiktoken ranks."
