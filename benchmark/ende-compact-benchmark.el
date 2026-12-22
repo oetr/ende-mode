@@ -258,7 +258,7 @@ If REQUIRE-PREFIX, fail unless all previous rows and settings were preserved."
   (ende-agent--work-capabilities job messages (ende-agent--set-tool-definitions job (ende-job-access-policy job))))
 
 (defun ende-compact-benchmark--summarize (job input instruction respond round)
-  "Return wire request, accepted checkpoint and generated text for ROUND using RESPOND."
+  "Use RESPOND to return ROUND's wire request, checkpoint and generated text."
   (let* (wire summary generated failure
          (ende-llm-function
           (lambda (request callbacks profile)

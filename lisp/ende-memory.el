@@ -242,7 +242,7 @@ Mark only the checkpoint, leaving the batch intact for source comparisons."
             (setq state (ende-memory--result state call (ende-content-body message)))))))))
 
 (defvar ende-memory--messages nil
-  "Selected work messages up to the update being dispatched, including prior results.")
+  "Selected work messages and prior results before the current update.")
 
 (defun ende-memory--tool (arguments _root)
   "Validate ARGUMENTS in the current work turn and acknowledge the delta.
