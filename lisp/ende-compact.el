@@ -62,14 +62,15 @@ History, evidence and user guidance can all carry substantive information."
   (let ((lookups
          (delq nil
                (list (when (memq 'search_history tools)
-                       "Use search_history for an exact phrase, path or error. Follow next_cursor even on an empty page.")
+                       "search_history finds an exact phrase, path or error. Follow next_cursor even on an empty page.")
                      (when (memq 'list_history tools)
-                       "Browse with list_history. Anchor at an ID to see earlier (bottom) or later (top) events.")
+                       "list_history browses events, optionally before (bottom) or after (top) an anchor ID.")
                      (when (memq 'read_history tools)
-                       "Use read_history for the exact passage you need, by id, field and start.")))))
+                       "read_history returns an exact passage by id, field and start.")))))
     (concat "Continue the user’s task from the checkpoint."
             (when lookups
-              (concat " Check earlier user messages and guidance for corrections. "
+              (concat " Consult history only to fill a gap, resolve ambiguity or recover needed evidence. "
+                      "Earlier user messages and guidance may contain corrections. "
                       "For evidence, prefer the original tool result. Prior history lookups retain their arguments "
                       "and a compact outcome, not the passages they retrieved.\n\n"
                       (string-join lookups " ")))
