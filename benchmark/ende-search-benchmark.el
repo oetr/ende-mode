@@ -157,16 +157,7 @@ Return an independent in-memory manifest of paths and block counts."
                   (cl-letf (((symbol-function 'ende-worker-run-prewarmed)
                              (symbol-function 'ende-worker-run)))
                     (funcall dispatch))
-                (let ((checkout (symbol-function 'ende-worker--checkout)) hit)
-                  (cl-letf (((symbol-function 'ende-worker--checkout)
-                             (lambda ()
-                               (let ((worker (funcall checkout)))
-                                 (unless (and worker (eq (ende-worker--worker-phase worker) 'ready))
-                                   (error "Search benchmark ready worker checkout missed"))
-                                 (setq hit t)
-                                 worker))))
-                    (funcall dispatch))
-                  (unless hit (error "Search benchmark ready worker checkout missed"))))
+                (funcall dispatch))
               (while (and (not done) (< (float-time) deadline))
                 (accept-process-output nil 0.01))
               (unless done (error "Search benchmark worker timed out"))
@@ -218,6 +209,38 @@ Return an independent in-memory manifest of paths and block counts."
                     (/ (+ (nth (1- (/ n 2)) values) (nth (/ n 2) values)) 2.0))
           :p95 (nth (1- (ceiling (* 0.95 n))) values))))
 
+(defun ende-search-benchmark--sample (layer arguments root configuration cache)
+  "Return (RAW . METRICS) for LAYER with ARGUMENTS, ROOT, CONFIGURATION and CACHE.
+Require a validated dispatch for `worker-json-ready'.  Use `worker-json-auto'
+to measure consecutive calls without waiting for standby replenishment."
+  (let* ((before (ende-worker-standby-stats))
+         (entries (hash-table-count (ende-project-cache-allowed cache)))
+         (lag 0.0) (interval 0.002) (next (+ (float-time) interval))
+         (timer (run-at-time interval interval
+                             (lambda ()
+                               (let ((now (float-time)))
+                                 (setq lag (max lag (- now next)) next (+ now interval))))))
+         raw sample)
+    (unwind-protect
+        (let ((gc-before gcs-done) (gc-time-before gc-elapsed) (start (float-time)))
+          (setq raw (ende-search-benchmark--invoke layer arguments root configuration cache))
+          (let ((ended (float-time)))
+            ;; A synchronous call can block every tick, including the last one.
+            (setq sample (list :wall (- ended start)
+                               :gc_count (- gcs-done gc-before)
+                               :gc_seconds (- gc-elapsed gc-time-before)
+                               :cache_entries_before entries
+                               :parent_timer_max_lag (max lag (- ended next))))))
+      (cancel-timer timer))
+    (let ((counts (cl-loop for (key value) on (ende-worker-standby-stats) by #'cddr
+                           append (list key (- value (plist-get before key))))))
+      (when (eq layer 'worker-json-ready)
+        (when (> (plist-get counts :rejected) 0)
+          (error "Search benchmark ready worker validation failed"))
+        (unless (and (= 1 (plist-get counts :consumed)) (zerop (plist-get counts :missed)))
+          (error "Search benchmark ready worker checkout missed")))
+      (cons raw (plist-put sample :standby counts)))))
+
 (defun ende-search-benchmark--case (root configuration manifest workload layer state)
   "Measure one WORKLOAD, LAYER and cache STATE in ROOT."
   (unwind-protect
@@ -238,33 +261,14 @@ Return an independent in-memory manifest of paths and block counts."
             (when (eq layer 'worker-json-ready) (ende-search-benchmark--ready))
             (ende-search-benchmark--validate
              (ende-search-benchmark--result
-              (ende-search-benchmark--invoke layer arguments root configuration cache) layer) expected))
+              (car (ende-search-benchmark--sample layer arguments root configuration cache)) layer) expected))
           (setq prewarmed-entries (hash-table-count (ende-project-cache-allowed cache)))
           (dotimes (_ ende-search-benchmark-samples)
             (when (eq state 'fresh) (setq cache (ende-project-cache-create)))
             (garbage-collect)
             (when (eq layer 'worker-json-ready) (ende-search-benchmark--ready))
-            (let* ((cache-entries (hash-table-count (ende-project-cache-allowed cache)))
-                   (lag 0.0) (next (+ (float-time) 0.01))
-                   (timer (unless (eq layer 'direct)
-                            (run-at-time 0.01 0.01
-                                         (lambda ()
-                                           (let ((now (float-time)))
-                                             (setq lag (max lag (- now next))
-                                                   next (+ now 0.01)))))))
-                   raw sample)
-              (unwind-protect
-                  (let ((gc-before gcs-done) (gc-time-before gc-elapsed)
-                        (start (float-time)))
-                    (setq raw (ende-search-benchmark--invoke layer arguments root configuration cache))
-                    (let ((ended (float-time)))
-                      (when timer (setq lag (max lag (- ended next))))
-                      (setq sample (list :wall (- ended start)
-                                         :gc_count (- gcs-done gc-before)
-                                         :gc_seconds (- gc-elapsed gc-time-before)
-                                         :cache_entries_before cache-entries
-                                         :parent_timer_max_lag lag))))
-                (when timer (cancel-timer timer)))
+            (pcase-let ((`(,raw . ,sample)
+                         (ende-search-benchmark--sample layer arguments root configuration cache)))
               (let* ((result (ende-search-benchmark--result raw layer))
                      (encoded (json-encode result)))
                 (ende-search-benchmark--validate result expected)
@@ -303,7 +307,8 @@ Return an independent in-memory manifest of paths and block counts."
 In batch mode also print JSON.  Configure `ende-search-benchmark-sizes',
 `ende-search-benchmark-samples' and `ende-search-benchmark-instrument' before
 calling.  Fresh refers to policy cache, never to a cold operating-system cache.
-Worker-json is cold; worker-json-ready excludes readiness waits."
+Worker-json is cold; worker-json-ready excludes readiness waits and
+requires a validated standby dispatch."
   (interactive)
   (ende-worker-shutdown)
   (unless (and (consp ende-search-benchmark-sizes)
@@ -361,9 +366,10 @@ Worker-json is cold; worker-json-ready excludes readiness waits."
                                  :os_cache "uncontrolled, fixtures recently written; fresh means policy cache only"
                                  :gc_scope "parent process only; worker GC excluded"
                                  :timing (concat "direct: prepared policy; worker-json: cold dispatch through JSON callback; "
-                                                 "worker-json-ready: ready checkout through JSON callback, "
+                                                 "worker-json-ready: validated hit from checkout through JSON callback, "
                                                  "including async replenishment; readiness waits untimed")
-                                 :timer "both worker-json layers, 10ms repeating parent timer"
+                                 :timer "all layers, 2ms repeating parent timer including final gap"
+                                 :standby "session counter deltas during each invocation, excluding readiness waits"
                                  :units "wall, gc_seconds, parent_timer_max_lag: seconds"
                                  :instrumentation "separate direct-only run; read-bytes counts decoded buffer bytes"
                                  :worker_timeout ende-search-benchmark-timeout)
