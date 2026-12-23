@@ -2273,6 +2273,10 @@ when all completed entries are already materialized."
       (push key (car ende-chat--history-capture)))
     (ende-chat--serialize document task)))
 
+(defun ende-chat--entry-fence-id (job entry)
+  "Return the durable recall identity for JOB's transcript fence ENTRY."
+  (format "%s-fence-%d" (plist-get (ende-job-instruction job) :request-id) (ende-transcript-entry-id entry)))
+
 (defun ende-chat--history-fence-id (doc node)
   "Return the durable recall identity of a completed generated fence in DOC."
   (when (and (ende-chat--context-fence-p doc node) (equal (ende-chat--property doc node :role) "assistant")
@@ -2524,11 +2528,13 @@ chain under PARENT."
               (puthash key t seen)
               (funcall visit-text key t))))))))
 
-(defun ende-chat--map-fence-history (doc fence seen visit-tool visit-text &optional batch)
+(defun ende-chat--map-fence-history (doc fence seen visit-tool visit-text &optional batch preview)
   "Visit FENCE's still-visible witnessed inputs in DOC, then FENCE itself.
-SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'."
+SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'.
+In a worker PREVIEW supplies the prospective outer fence's captured keys.
+That fence has no identity yet; all earlier fences still require witnesses."
   (let* ((id (ende-chat--history-fence-id doc fence)) (request (ende-chat--property doc fence :request-id))
-         (witness (ende-chat--history-witness doc fence))
+         (witness (unless preview (ende-chat--history-witness doc fence)))
          (covered (make-hash-table :test #'equal))
          (auto (ende-chat--property doc fence :context-sources))
          (task (when auto (ende-chat--find-by-property doc :id (ende-chat--property doc fence :reply-to) (ende-chat--root doc fence))))
@@ -2536,7 +2542,7 @@ SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'.
          (ende-chat--history-boundary fence)
          (nodes (unless (and auto (not task)) (ende-chat--history-nodes doc fence task)))
          (owners (cl-remove-if-not (lambda (h) (ende-chat--property doc h :archive)) nodes)))
-    (mapc (lambda (key) (puthash key t covered)) (gethash "sources" witness))
+    (mapc (lambda (key) (puthash key t covered)) (or preview (gethash "sources" witness)))
     ;; An archived turn's pre-fence Work is anchored to its later reply.
     (dolist (reply (ende-chat--request-final-replies doc request))
       (when (and (ende-chat--property doc reply :archive) (ende-chat--eligible-p doc reply)
@@ -2545,7 +2551,7 @@ SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'.
     (if (and owners (not batch))
         (ende-chat--expanded-projection
          doc (ende-chat--history-archive-batch doc fence nodes owners seen covered) fence
-         (lambda (d f) (ende-chat--map-fence-history d f seen visit-tool visit-text)))
+         (lambda (d f) (ende-chat--map-fence-history d f seen visit-tool visit-text nil preview)))
       (when batch
         ;; Only earlier siblings are guaranteed to stay behind FENCE in the
         ;; outer selection.  Other branches and later anchors expand in scope.
@@ -2554,8 +2560,9 @@ SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'.
                      (< (org-element-begin owner) (org-element-begin fence)))
             (cl-pushnew owner (cdr batch) :test #'eq))))
       (ende-chat--map-history-nodes doc nodes seen visit-tool visit-text covered batch)
-      (puthash id t seen)
-      (when visit-text (funcall visit-text id witness)))))
+      (unless preview
+        (puthash id t seen)
+        (when visit-text (funcall visit-text id witness))))))
 
 (defun ende-chat--history-active (doc nodes work)
   "Index identities still live in DOC's selected NODES and archived WORK.
@@ -2574,26 +2581,30 @@ Fences also keep explicit sources from before the context boundary."
           (mapc #'keep (plist-get sources :executions)))))
     active))
 
-(defun ende-chat--history-index (doc pending task)
+(defun ende-chat--history-index (doc pending task &optional preview)
   "Select recall headers before PENDING for TASK in projected DOC.
+PREVIEW describes a proposed fence in the worker's private projection.
 Return only portable data.  Readers must be bound to the live selection."
   (let* ((work (make-hash-table :test #'eq))
          (events (ende-chat--history-events doc pending work))
          (messages (make-hash-table :test #'equal))
          (nodes (ende-chat--history-nodes doc pending task))
          (active (ende-chat--history-active doc nodes work))
+         (seen (make-hash-table :test #'equal))
          (fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) nodes)) tools)
-    (ende-chat--map-history-nodes
-     doc fences (make-hash-table :test #'equal)
-     (lambda (id owner name file)
-       (when-let* (((not (gethash id active))) (h (ende-tool-store-history-header id file))
-                   ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
-         (push (cons id h) tools)))
-     (lambda (key witness)
-       (unless (gethash key active)
-         ;; A summary reader needs the text proof and header, not its source list.
-         (unless (eq witness t) (setq witness (copy-hash-table witness)) (remhash "sources" witness))
-         (puthash key witness messages))))
+    (cl-flet ((tool (id owner name file)
+                (when-let* (((not (gethash id active))) (h (ende-tool-store-history-header id file))
+                            ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
+                  (push (cons id h) tools)))
+              (text (key witness)
+                (unless (gethash key active)
+                  ;; A summary reader needs the text proof and header, not its source list.
+                  (unless (eq witness t) (setq witness (copy-hash-table witness)) (remhash "sources" witness))
+                  (puthash key witness messages))))
+      (if (not preview) (ende-chat--map-history-nodes doc fences seen #'tool #'text)
+        (unless (and (length= fences 1) (= (org-element-begin (car fences)) (plist-get preview :position)))
+          (error "Prospective history fence not selected"))
+        (ende-chat--map-fence-history doc (car fences) seen #'tool #'text nil (plist-get preview :history))))
     (list :events events :tools tools :messages messages :started (ende-chat--property doc (ende-chat--root doc pending) :time))))
 
 (defun ende-chat--history-rows (doc index)
@@ -2610,7 +2621,7 @@ Return only portable data.  Readers must be bound to the live selection."
 
 (defun ende-chat--history-stamp (&optional previous)
   "Identify the committed Org selection, reusing PREVIOUS syntax if possible."
-  (list (ende-chat--parse-settings (car previous)) (buffer-chars-modified-tick)
+  (list (buffer-chars-modified-tick) (ende-chat--parse-settings (cadr previous))
         ende-chat-context-policy ende-chat-include-reasoning (ende-tool-store--filename)))
 
 (defun ende-chat--cached-history (job key select)
@@ -2641,22 +2652,30 @@ SELECT takes a document, pending destination and eligible user task."
        doc nil at (lambda (d p) (ende-chat--history-index d p (ende-chat--context-source d p :id question)))
        (ende-chat--archive-groups (ende-chat--property doc at :request-id) question count)))))
 
-(defun ende-chat--history-worker (text position request question count file options)
+(defun ende-chat--history-worker (text position request question count file options preview)
   "Index REQUEST for QUESTION at POSITION in a private copy of TEXT.
-Read COUNT live archive events from FILE using the source's Org OPTIONS."
+Read COUNT live archive events from FILE using the source's Org OPTIONS.
+For PREVIEW the input already includes the projected Work."
   (with-temp-buffer
     (delay-mode-hooks (org-mode))
     (dolist (option options) (set (make-local-variable (car option)) (cdr option)))
     (setq-local ende-tool-store--local-file file)
     (insert text)
+    (when preview
+      (goto-char (plist-get preview :position))
+      (insert (plist-get preview :fence))
+      (cl-incf position (length (plist-get preview :fence))))
     (let* ((doc (ende-chat--snapshot-document request position))
            (at (ende-chat--request-state-headline doc request "pending"))
            (task (ende-chat--context-source doc at :id question)))
-      (ende-tool-store-call-with-replay (lambda () (ende-chat--project-history doc at task count))))))
+      (ende-tool-store-call-with-replay
+       (lambda () (if preview (ende-chat--history-index doc at task preview)
+                    (ende-chat--project-history doc at task count)))))))
 
-(defun ende-chat--run-history-worker (job position count callback register)
+(defun ende-chat--run-history-worker (job position count callback register &optional preview)
   "Index JOB's Org snapshot at POSITION with COUNT archived events.
-Pass the portable index or failure to CALLBACK and cancellation to REGISTER."
+Pass the portable index or failure to CALLBACK and cancellation to REGISTER.
+Optional PREVIEW contains a prospective fence and its captured identities."
   (let ((inst (ende-job-instruction job))
         (options (cl-loop for var in ende-chat--parse-options
                           when (and (boundp var) (not (memq var '(major-mode enable-multibyte-characters))))
@@ -2664,10 +2683,54 @@ Pass the portable index or failure to CALLBACK and cancellation to REGISTER."
     (ende-worker-run
      'ende-chat #'ende-chat--history-worker
      (list (buffer-substring-no-properties (point-min) (point-max)) position
-           (plist-get inst :request-id) (plist-get inst :question-id) count (ende-tool-store--filename) options)
+           (plist-get inst :request-id) (plist-get inst :question-id) count (ende-tool-store--filename) options preview)
      (list (cons 'ende-chat-context-policy ende-chat-context-policy)
            (cons 'ende-chat-include-reasoning ende-chat-include-reasoning))
      callback register)))
+
+(cl-defstruct (ende-chat--prefetch (:constructor ende-chat--make-prefetch))
+  "One speculative index, private to a compaction until its fence commits."
+  generation stamp fence cancel index receiver)
+
+(defun ende-chat--drop-prefetch (job)
+  "Release JOB's speculative worker without touching provider cancellation."
+  (when-let* ((build (plist-get (ende-job-instruction job) :history-prefetch)))
+    (setf (plist-get (ende-job-instruction job) :history-prefetch) nil)
+    (when-let* ((cancel (ende-chat--prefetch-cancel build))) (funcall cancel))))
+
+(defun ende-chat--history-read-async (job selection stamp count callback register)
+  "Deliver JOB's SELECTION at STAMP to CALLBACK, using COUNT archived events.
+Transfer the speculative worker to the first reader when it is still busy.
+REGISTER owns cancellation only while this tool is waiting."
+  (let* ((generation (or (ende-job-execution-generation job) 0))
+         (build (plist-get (ende-job-instruction job) :history-prefetch))
+         (matching (and build (= generation (ende-chat--prefetch-generation build))
+                        (equal (car selection) (ende-chat--prefetch-fence build))
+                        (equal stamp (ende-chat--prefetch-stamp build)))))
+    (cl-labels
+        ((finish (index failure)
+           (when (ende-job-execution-current-p job generation)
+             (condition-case result
+                 (unless failure (ende-chat--cache-history-index job selection stamp index))
+               ((error quit) (funcall callback nil result))
+               (:success (funcall callback result failure)))))
+         (cold () (ende-chat--run-history-worker job (org-element-begin (nth 2 selection)) count #'finish register)))
+      (if matching (setf (plist-get (ende-job-instruction job) :history-prefetch) nil)
+        (ende-chat--drop-prefetch job))
+      (cond
+       ((and matching (ende-chat--prefetch-index build)) (finish (ende-chat--prefetch-index build) nil))
+       ((and matching (ende-chat--prefetch-cancel build))
+        (let ((buffer (current-buffer)) (cancel (ende-chat--prefetch-cancel build)) cancelled)
+          (setf (ende-chat--prefetch-receiver build)
+                (lambda (index failure)
+                  (when register (funcall register nil))
+                  ;; A preview can fail even when the durable fence is usable.
+                  (if (and failure (not cancelled) (ende-job-execution-current-p job generation)
+                           (buffer-live-p buffer) (with-current-buffer buffer (equal stamp (ende-chat--history-stamp stamp))))
+                      (with-current-buffer buffer (org-with-wide-buffer (cold)))
+                    (finish index failure))))
+          (when register (funcall register (lambda () (setq cancelled t) (funcall cancel))))))
+       (t (cold))))))
 
 (defun ende-chat--cache-history-index (job selection stamp index)
   "Bind INDEX to JOB's live SELECTION only if STAMP still matches."
@@ -2692,21 +2755,11 @@ REGISTER with the active cancellation function, then nil on completion."
         (org-with-wide-buffer
          (let* ((inst (ende-job-instruction job)) (stamp (car (plist-get inst :history-fenced)))
                 (cached (plist-get inst :history-records))
-                (generation (or (ende-job-execution-generation job) 0))
                 (count (and (plist-get inst :reply-only) (plist-get inst :archive-count))))
            (ende-chat--check-archive-store inst)
            (cond
             ((equal stamp (car cached)) (if callback (funcall callback (cdr cached) nil) (cdr cached)))
-            (callback
-             (ende-chat--run-history-worker
-              job (org-element-begin (nth 2 selection)) count
-              (lambda (index failure)
-                (when (ende-job-execution-current-p job generation)
-                  (condition-case result
-                      (unless failure (ende-chat--cache-history-index job selection stamp index))
-                    ((error quit) (funcall callback nil result))
-                    (:success (funcall callback result failure)))))
-              register))
+            (callback (ende-chat--history-read-async job selection stamp count callback register))
             (t
              (ende-chat--cache-history-index
               job selection stamp
@@ -2992,8 +3045,42 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
                             request-id)))
             :identity (list canonical retained sources)))))
 
+(defun ende-chat--compaction-retained (snapshot)
+  "Return the retained references to write on SNAPSHOT's fence."
+  (let ((sources (plist-get snapshot :sources)))
+    (if (plist-get snapshot :before-task) (list :task (plist-get sources :task) :before-task t) sources)))
+
+(defun ende-chat--compaction-position (doc pending sources)
+  "Find the insertion point for SOURCES in DOC at PENDING."
+  (org-element-begin (if (plist-get sources :before-task)
+                         (ende-chat--context-source doc pending :id (plist-get sources :task))
+                       pending)))
+
+(defun ende-chat--prefetch-history (job snapshot doc pending)
+  "Start indexing SNAPSHOT from JOB's existing projection DOC at PENDING.
+Only the worker gets a placeholder summary.  Its output is not a cache hit
+until the real fence has passed both compaction and live selection checks."
+  (ende-chat--drop-prefetch job)
+  (when (ende-tools-history-configured-p (ende-job-access-policy job))
+    (let* ((sources (ende-chat--compaction-retained snapshot))
+           (preview (list :position (ende-chat--compaction-position doc pending sources)
+                          :fence (ende-chat--compaction-fence-text snapshot "Checkpoint" sources)
+                          :history (plist-get snapshot :history)))
+           (build (ende-chat--make-prefetch
+                   :generation (plist-get snapshot :generation)
+                   :stamp (with-current-buffer (ende-target-buffer (ende-job-target job)) (ende-chat--history-stamp)))))
+      (setf (plist-get (ende-job-instruction job) :history-prefetch) build)
+      (ende-chat--run-history-worker
+       job (org-element-begin pending) nil
+       (lambda (index failure)
+         (if-let* ((receive (ende-chat--prefetch-receiver build)))
+             (funcall receive index failure)
+           (setf (ende-chat--prefetch-index build) index)))
+       (lambda (cancel) (setf (ende-chat--prefetch-cancel build) cancel)) preview)
+      build)))
+
 (defun ende-chat-compaction-context (job messages)
-  "Snapshot JOB's canonical input for explicit compaction, without checkpointing.
+  "Snapshot JOB's canonical input and prefetch recall without checkpointing.
 Return :messages, :retained (system, full task, capabilities and skills),
 :recent (latest complete batch, preferring work over display updates, or nil),
 and opaque identity/source fields.
@@ -3002,9 +3089,12 @@ The snapshot is valid only for this running job, generation and source input."
   (let ((ende-chat--snapshot-documents (or (plist-get (ende-job-instruction job) :work-documents)
                                            (make-hash-table :test #'equal))))
     (setf (plist-get (ende-job-instruction job) :work-documents) nil)
-    (plist-put (ende-chat--context-projection
-                job (apply-partially #'ende-chat--compaction-snapshot job messages) nil t)
-               :documents ende-chat--snapshot-documents)))
+    (ende-chat--context-projection
+     job (lambda (doc pending)
+           (let ((snapshot (ende-chat--compaction-snapshot job messages doc pending)))
+             (setf (plist-get snapshot :documents) ende-chat--snapshot-documents
+                   (plist-get snapshot :prefetch) (ende-chat--prefetch-history job snapshot doc pending))
+             snapshot)) nil t)))
 
 (defun ende-chat--render-context-fence
     (level question-id request-id summary sources &optional transcript-properties)
@@ -3069,16 +3159,11 @@ Reject stale source input, execution generations and cancelled jobs before any
 write.  The selected complete tool batch is retained verbatim."
   (let ((ende-chat--snapshot-documents (copy-hash-table (plist-get snapshot :documents)))
         (candidate (ende--validate-messages (ende-chat-compaction-messages snapshot summary)))
-        (sources (plist-get snapshot :sources)))
-    (when (plist-get snapshot :before-task)
-      (setq sources (list :task (plist-get sources :task) :before-task t)))
+        (sources (ende-chat--compaction-retained snapshot)))
     (ende-chat--validate-compaction
      job snapshot
      (lambda (document pending)
-       (goto-char (org-element-property
-                   :begin (if (plist-get sources :before-task)
-                              (ende-chat--context-source document pending :id (plist-get sources :task))
-                            pending)))
+       (goto-char (ende-chat--compaction-position document pending sources))
        (insert (ende-chat--compaction-fence-text snapshot summary sources))
        (let* ((id (plist-get (ende-job-instruction job) :request-id))
               (updated (ende-chat--snapshot-document id (point)))
@@ -3086,10 +3171,23 @@ write.  The selected complete tool batch is retained verbatim."
               (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
          (unless (ende-chat--context-equal-p candidate projected)
            (error "Compaction candidate disagrees with its source projection")))))
-    (ende-chat--insert-context-fence job summary sources snapshot)
-    (let ((effective (ende-chat-refresh-context job candidate t)))
+    (let* ((build (plist-get snapshot :prefetch))
+           (stamp (and build (ende-chat--prefetch-stamp build)))
+           (buffer (ende-target-buffer (ende-job-target job)))
+           (unchanged (and build (eq build (plist-get (ende-job-instruction job) :history-prefetch))
+                           (with-current-buffer buffer (equal stamp (ende-chat--history-stamp stamp)))))
+           (entry (ende-chat--insert-context-fence job summary sources snapshot))
+           (committed (and unchanged (with-current-buffer buffer (ende-chat--history-stamp stamp))))
+           (fence (and committed (ende-chat--entry-fence-id job entry)))
+           (effective (ende-chat-refresh-context job candidate t)))
       (unless (ende-chat--context-equal-p candidate effective)
         (error "Compacted input disagrees with durable context"))
+      ;; Reuse the live parse already made by the durable context check.  A
+      ;; change even behind an earlier fence invalidates speculative selection.
+      (if (and committed (equal (cdr stamp) (cdr committed)) (equal (ende-chat-history job) fence))
+          (setf (ende-chat--prefetch-fence build) fence
+                (ende-chat--prefetch-stamp build) committed)
+        (ende-chat--drop-prefetch job))
       candidate)))
 
 (defun ende-chat--live-input (job messages &optional bind-input)
@@ -3840,6 +3938,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
 
 (defun ende-chat--release-request-markers (job)
   "Detach request-local markers owned by JOB."
+  (ende-chat--drop-prefetch job)
   (let ((instruction (ende-job-instruction job)))
     (when-let* ((marker (plist-get instruction :question-marker)))
       (set-marker marker nil)
@@ -3876,7 +3975,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
   "Render the durable fence at transcript INDEX from JOB's ENTRY."
   (let* ((instruction (ende-job-instruction job)) (request (plist-get instruction :request-id))
          (data (ende-transcript-entry-data entry))
-         (id (format "%s-fence-%d" request (ende-transcript-entry-id entry))))
+         (id (ende-chat--entry-fence-id job entry)))
     (list :fence id :beforeTask (plist-get (plist-get data :context-sources) :before-task)
           :fenceText (ende-chat--render-context-fence
                       (plist-get instruction :response-level) (plist-get instruction :question-id) request
@@ -4459,8 +4558,7 @@ input count, selected recall identities, and summary call provenance."
         (progn
           (when history
             (setf (plist-get (ende-transcript-entry-data entry) :history-item)
-                  (ende-chat--save-history job (format "%s-fence-%d" (plist-get (ende-job-instruction job) :request-id)
-                                                       (ende-transcript-entry-id entry))
+                  (ende-chat--save-history job (ende-chat--entry-fence-id job entry)
                                            history (plist-get (ende-transcript-entry-data entry) :completed-at)
                                            (ende-chat--normalize-response summary (plist-get (ende-job-instruction job) :response-level)))))
           (when sources
