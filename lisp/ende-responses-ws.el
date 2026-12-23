@@ -305,13 +305,15 @@ continuation to call with fresh validated handshake headers."
     (error "ende-responses-ws-max-overload-retries must be a nonnegative integer"))
   (ende-provider-config-validate-transport profile)
   (let* ((url (ende-curl--validated-url profile))
-         (owner (plist-get profile :job-id))
+         (phase (or (plist-get profile :request-phase) 'work))
+         ;; A correction forks before the pending tool exchange.  Use an
+         ;; ephemeral socket so it cannot replace the job's work continuation.
+         (owner (unless (eq phase 'spawn-correction) (plist-get profile :job-id)))
          (key (or owner (make-symbol "ende-responses-ephemeral")))
          (identity
-          (list (let ((phase (or (plist-get profile :request-phase) 'work)))
-                  ;; Compaction can append to work history.  Payload settings
-                  ;; and exact input/output prefixes still decide continuation.
-                  (if (eq phase 'compact) 'work phase)) url
+          ;; Compaction can append to work history.  Payload settings
+          ;; and exact input/output prefixes still decide continuation.
+          (list (if (eq phase 'compact) 'work phase) url
                 (plist-get profile :service) (plist-get profile :auth-method)
                 (plist-get profile :account) (plist-get profile :codex-binding)
                 (plist-get profile :credential-binding) authentication-identity

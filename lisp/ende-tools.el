@@ -226,7 +226,7 @@ the shared option in new setups."
 (defun ende-tools-phase-allows-p (name phase)
   "Return whether tool NAME may execute during host PHASE."
   (pcase phase
-    ('compact nil)
+    ((or 'compact 'spawn-correction) nil)
     ('title (equal (format "%s" name) "generate_title"))
     (_ (not (equal (format "%s" name) "generate_title")))))
 
