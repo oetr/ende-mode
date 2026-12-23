@@ -155,25 +155,27 @@ same path, but a newly resolved target must receive its own decision."
         (setq previous path))
       decision)))
 
+(defun ende-worker--signature-entry (file attributes)
+  "Snapshot FILE from ATTRIBUTES, following links and ignoring access times."
+  (let* ((link (file-attribute-type attributes))
+         (target (and (stringp link) (file-truename file)))
+         (resolved (if target (file-attributes target 'integer) attributes)))
+    (list file link target (file-attribute-size resolved)
+          (file-attribute-modification-time resolved)
+          (file-attribute-status-change-time resolved)
+          (file-attribute-inode-number resolved)
+          (file-attribute-device-number resolved))))
+
 (defun ende-worker--file-signature (files)
-  "Snapshot FILES and symlink targets, ignoring access times changed by loading."
-  (mapcar
-   (lambda (file)
-     (let* ((attributes (file-attributes file 'integer))
-            (link (file-attribute-type attributes))
-            (target (and (stringp link) (file-truename file)))
-            (resolved (if target (file-attributes target 'integer) attributes)))
-       (list file link target (file-attribute-size resolved)
-             (file-attribute-modification-time resolved)
-             (file-attribute-status-change-time resolved)
-             (file-attribute-inode-number resolved)
-             (file-attribute-device-number resolved))))
-   files))
+  "Snapshot FILES, including missing dependency alternatives."
+  (mapcar (lambda (file) (ende-worker--signature-entry file (file-attributes file 'integer)))
+          files))
 
 (defun ende-worker--source-signature ()
   "Snapshot local sources, bytecode, and directory membership."
-  (ende-worker--file-signature
-   (directory-files ende-worker--directory t "\\.elc?\\'")))
+  (cl-loop for (file . attributes) in (directory-files-and-attributes
+                                      ende-worker--directory t "\\.elc?\\'" nil 'integer)
+           collect (ende-worker--signature-entry file attributes)))
 
 (defun ende-worker--dependency-signature ()
   "Snapshot loaded libraries and their source/bytecode alternatives."

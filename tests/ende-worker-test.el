@@ -29,9 +29,11 @@
 ;;; Code:
 
 (require 'ert)
+(require 'bytecomp)
 (require 'ende-worker)
 (require 'ende-test-wait)
 (require 'ende-test-storage)
+(require 'ende-recorder)
 
 (ert-deftest ende-worker/round-trip-keeps-the-event-loop-free ()
   :tags '(integration)
@@ -272,6 +274,21 @@
       (let ((process (ende-worker--worker-process ende-worker--standby)))
         (should-not (= (process-id process)
                        (ende-worker-test--call #'ende-worker-run-prewarmed '(emacs-pid))))
+        (should-not (process-live-p process))))))
+
+(ert-deftest ende-worker/unloaded-local-files-and-link-targets-invalidate-standby ()
+  :tags '(integration)
+  (ende-worker-test--with-project nil
+    (with-temp-file "target" (insert ";; original"))
+    (make-symbolic-link "target" "unloaded.el")
+    (dolist (change '(membership target))
+      (let* ((worker (ende-worker-test--ready))
+             (process (ende-worker--worker-process worker))
+             (pid (process-id process)))
+        (pcase change
+          ('membership (with-temp-file "new.elc"))
+          ('target (with-temp-file "target" (insert ";; changed target"))))
+        (should-not (= pid (ende-worker-test--call #'ende-worker-run-prewarmed '(emacs-pid))))
         (should-not (process-live-p process))))))
 
 (ert-deftest ende-worker/child-validates-before-request-while-editor-timers-run ()
