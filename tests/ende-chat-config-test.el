@@ -1313,7 +1313,7 @@
          (hidden-delete (expand-file-name "tmp/hidden.txt" root))
          (denied-delete (expand-file-name "tmp/denied.txt" root)))
     (unwind-protect
-        (progn
+        (ende-test--with-private-trash
           (make-directory (file-name-directory source) t)
           (make-directory (file-name-directory mixed-delete) t)
           (with-temp-file source (insert "before\nold\n"))

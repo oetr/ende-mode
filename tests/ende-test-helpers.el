@@ -44,14 +44,23 @@
 (require 'ende-provider)
 (require 'ende)
 
+(defmacro ende-test--with-private-trash (&rest body)
+  "Run BODY with an empty Trash under the suite's temporary storage."
+  (declare (indent 0) (debug t))
+  `(let ((trash-directory (make-temp-file
+                           (expand-file-name "trash-" ende-test-storage-directory) t)))
+     ;; Platform backends take precedence over `trash-directory'.
+     (cl-letf (((symbol-function 'system-move-file-to-trash) nil))
+       ,@body)))
+
 (cl-defmacro ende-test--with-project ((root) &body body)
-  "Run BODY with ROOT bound to an owned temporary project directory.
+  "Run BODY with a temporary project directory ROOT and a private Trash.
 Dispose its visiting buffers and directory even when setup or BODY fails.
 Operations in BODY must cancel their own workers before returning."
   (declare (indent 1) (debug ((symbolp) body)))
   `(let ((,root (make-temp-file "ende-test-project-" t)))
      (unwind-protect
-         (progn ,@body)
+         (ende-test--with-private-trash ,@body)
        (unwind-protect
            (dolist (buffer (buffer-list))
              (when (buffer-live-p buffer)

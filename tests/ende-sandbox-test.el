@@ -462,7 +462,7 @@
          (owner (cl-incf ende-test--sandbox-owner))
          (sandbox nil))
     (unwind-protect
-        (progn
+        (ende-test--with-private-trash
           (make-directory (file-name-directory source) t)
           (make-directory (file-name-directory created) t)
           (with-temp-file source (insert "version A\n"))
@@ -949,7 +949,7 @@
              (set-tool-resources delete_file run_sandbox_command :resources source))
            ende-test--sandbox-pin)))
     (unwind-protect
-        (progn
+        (ende-test--with-private-trash
           (make-directory (file-name-directory source) t)
           (with-temp-file source (insert "source\n"))
           (setq sandbox (ende-test--sandbox-fixture owner root (list source)))

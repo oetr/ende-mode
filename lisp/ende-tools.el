@@ -2335,9 +2335,7 @@ Return canonical target and root-relative/public path details."
              (list (ignore-errors (ende-tools--file-current-identity path)))
              (ende-change-set-state change-set) 'applied))
       ('delete
-       (if delete-by-moving-to-trash
-           (move-file-to-trash path)
-         (delete-file path))
+       (move-file-to-trash path)
        (when (or (file-exists-p path) (file-symlink-p path))
          (error "delete operation did not remove the target: %s"
                 (ende-change-set-path change-set)))
@@ -2791,7 +2789,7 @@ No visiting buffer or review state is involved in this operation."
     result))
 
 (defun ende-tools--delete-file (arguments root)
-  "Delete one authorized regular file without touching visiting buffers."
+  "Move one authorized regular file to Trash without touching visiting buffers."
   (ende-tools--assert-properties
    arguments '("path" "expected_digest") "delete_file")
   (let* ((path (ende-tools--required-string arguments "path"))
@@ -3756,13 +3754,13 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'delete_file
- "Delete one authorized regular disk file without modifying visiting buffers."
+ "Move one authorized regular disk file to Trash without modifying visiting buffers."
  ende-tools--delete-file-schema
  #'ende-tools--delete-file '(:mutates-local t))
 
 (ende-tool-register
  'apply_patch
- "Apply an exact-context multi-file text patch to paths authorized for apply_patch."
+ "Apply an exact-context multi-file text patch to paths authorized for apply_patch. Deleted files go to Trash."
  ende-tools--apply-patch-schema
  #'ende-tools--apply-patch '(:mutates-local t))
 
