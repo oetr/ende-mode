@@ -951,6 +951,52 @@
       (should (equal (plist-get (aref (find-unit "sentence") 1) :content) "Set timeout here."))
       (should (equal (plist-get (aref (find-unit "code") 0) :content) "  timeout = 90\n  send()")))))
 
+(ert-deftest ende-test/web-fetch-nested-exits-continue-on-main ()
+  :tags '(integration)
+  (skip-unless (libxml-available-p))
+  (let* ((main (current-thread))
+         (real-make-process (symbol-function 'make-process))
+         (ende-web-current-cache (ende-web-cache-create))
+         (body (concat "<style>" (make-string 40000 ?x) "</style><a href='/next'>Next</a>"))
+         (response (ende-test--web-response "200 OK" "Content-Type: text/html\r\n" body))
+         exits curl-thread registrations cancel calls
+         ;; Dispatch each exit as if Emacs observed it during another worker's pipe write.
+         (on-writer
+          (lambda (sentinel process event)
+            (ende-worker-start-writer
+             (lambda ()
+               (let ((timer-list nil) (timer-idle-list nil))
+                 (push (current-thread) exits)
+                 (funcall sentinel process event)))
+             "web-fetch-test-writer"))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (when-let* ((output (pcase (car (plist-get args :command))
+                                           ("getent" "127.0.0.1 STREAM host\n")
+                                           ("curl" (setq curl-thread (current-thread)) response))))
+                       (setf (plist-get args :command) (list "printf" "%s" output)
+                             (plist-get args :sentinel)
+                             (apply-partially on-writer (plist-get args :sentinel))))
+                     (apply real-make-process args))))
+          (ende-web-request
+           (ende-tools--web-request '(:url "http://host.invalid/" :action "links"))
+           (lambda (_url) '(:allow-private-addresses t))
+           (lambda (result failure)
+             (push (list (current-thread) failure (plist-get result :items)) calls))
+           (lambda (function)
+             (when function (push (current-thread) registrations))
+             (setq cancel function)))
+          (ende-test--wait-for (lambda () calls) :timeout 5 :description "links from HTML worker")
+          (should (= (length exits) 2))
+          (should-not (memq main exits))
+          (should (eq main curl-thread))
+          ;; The second cancellation registration comes from the HTML worker at launch.
+          (should (equal registrations (list main main)))
+          (should-not cancel)
+          (should (equal calls (list (list main nil [(:link 1 :label "Next")])))))
+      (when cancel (funcall cancel)))))
+
 (ert-deftest ende-test/web-fetch-worker-views-sections-and-authorized-links ()
   (skip-unless (libxml-available-p))
   (let* ((body (concat "<head><style>" (make-string 80000 ?x) "</style><title>Docs</title></head>"
@@ -1268,6 +1314,8 @@
   (let* ((real-make-process (symbol-function 'make-process))
          (process nil)
          (stderr-process nil)
+         (sentinel nil)
+         (calls 0)
          (timer nil)
          (cancel nil)
          (transfer nil)
@@ -1288,6 +1336,7 @@
                                  (setq arguments
                                        (plist-put arguments :command
                                                   '("sleep" "30")))
+                                 (setq sentinel (plist-get arguments :sentinel))
                                  (setq stderr-process
                                        (plist-get arguments :stderr))
                                  (setq process
@@ -1296,7 +1345,9 @@
                           (ende-web-fetch
                            "http://slow.invalid/"
                            (lambda (_url) '(:allow-private-addresses t))
-                           callback
+                           (lambda (value error)
+                             (cl-incf calls)
+                             (funcall callback value error))
                            (lambda (function)
                              (when function
                                (setq cancel function
@@ -1306,6 +1357,8 @@
                   5))))
           (setq cancelled (string-match-p "cancelled" (cadr outcome)))
           (should cancelled)
+          (funcall sentinel process "killed\n")
+          (should (= calls 1))
           (should (processp process))
           (should-not (process-live-p process))
           (should (functionp cancel))

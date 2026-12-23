@@ -36,6 +36,7 @@
 (require 'url-expand)
 (require 'url-parse)
 (require 'ende-url)
+(require 'ende-worker)
 
 (defcustom ende-web-fetch-connect-timeout 10
   "Maximum seconds allowed for one HTTP connection attempt."
@@ -452,9 +453,9 @@ Unsupported or malformed forms signal rather than bypassing classification."
                    :filter (apply-partially
                             #'ende-web-fetch--append-resolver-output
                             buffer transfer)
-                   :sentinel (apply-partially
-                              #'ende-web-fetch--dns-sentinel
-                              transfer host buffer)))
+                   :sentinel (ende-worker-main-callback
+                              (apply-partially #'ende-web-fetch--dns-sentinel
+                                               transfer host buffer))))
             (setf (ende-web-fetch--transfer-process transfer) process
                   (ende-web-fetch--transfer-phase-timer transfer)
                   (run-at-time phase-duration nil
@@ -699,8 +700,9 @@ Unsupported or malformed forms signal rather than bypassing classification."
                  :connection-type 'pipe :coding 'binary :noquery t
                  :filter (apply-partially
                           #'ende-web-fetch--response-filter transfer hop)
-                 :sentinel (apply-partially
-                            #'ende-web-fetch--curl-sentinel transfer hop)))
+                 :sentinel (ende-worker-main-callback
+                            (apply-partially #'ende-web-fetch--curl-sentinel
+                                             transfer hop))))
           (setf (ende-web-fetch--transfer-process transfer) process))
       ((error quit)
        (let ((message (error-message-string caught)))
