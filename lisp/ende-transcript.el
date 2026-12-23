@@ -184,6 +184,7 @@ work round or changing the current work response."
                      (ende-transcript-append transcript 'response nil response-data 'complete)))
          (fence (ende-transcript-new-entry transcript 'context-fence summary
                                            (list :completed-at (ende-transcript-utc-now)
+                                                 :duration-ms (plist-get response-data :duration-ms)
                                                  :tokens-before tokens-before) 'complete)))
     (when response
       (setf (ende-transcript-entry-response-id fence) (ende-transcript-entry-id response)))

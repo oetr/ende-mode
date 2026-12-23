@@ -3806,6 +3806,7 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
                               (when-let* ((item (plist-get data :history-item)))
                                 (ende-chat--response-property ende-chat-history-item-property item))
                               (ende-chat--transcript-range-properties index index)
+                              (ende-org--duration-property (plist-get data :duration-ms))
                               (ende-chat--context-tokens-before-property (plist-get data :tokens-before)))))))
 
 (defun ende-chat--append-archive (job)
