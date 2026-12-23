@@ -516,27 +516,36 @@ The writer accepts streams, receipt metadata and an optional observed window."
           (push (append metadata detail buffer common) tails)))
       (cl-loop for tail in tails collect (append display tail) collect (append id tail)))))
 
+(defun ende-evidence--shorten-row (row budget)
+  "Return a shorter version of ROW within BUDGET encoded bytes, or nil."
+  (cl-flet ((fits (candidate) (<= (ende-tools--browse-json-bytes candidate) budget)))
+    (or (when-let* ((detail (plist-get row :description)) ((not (string-empty-p detail))))
+          (ende-tools--fit-window
+           0 (1- (length detail))
+           (lambda (n)
+             (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))
+           #'fits))
+        (seq-find #'fits (ende-evidence--reduced-rows row)))))
+
 (defun ende-evidence--page (total signature rows resume)
   "Fit ROWS and their continuation in the snapshot of TOTAL with SIGNATURE.
 RESUME is the position following the scanned portion, or nil if exhausted."
-  (let ((limit (ende-tools--browse-byte-limit "list_evidence")) (count (length rows)) (row (car rows)))
-    (cl-labels ((build (selected)
-                  ;; A byte-limited page must revisit the first omitted match.
-                  (let* ((omitted (nth (length selected) rows))
-                         (pos (if omitted (list (plist-get omitted :index) 0 0) resume)))
-                    (append (list :total total :items (vconcat selected))
-                            (when pos (list :next_cursor (ende-tools--page-cursor total signature pos))))))
-                (fits (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
-      (or (ende-tools--fit-window (min 1 count) count (lambda (n) (build (seq-take rows n))) #'fits)
-          (when-let* ((detail (plist-get row :description)) ((not (string-empty-p detail))))
-            (ende-tools--fit-window
-             0 (1- (length detail))
-             (lambda (n)
-               (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))))
-             #'fits))
-          (when row
-            (cl-loop for reduced in (ende-evidence--reduced-rows row)
-                     for page = (build (list reduced)) when (fits page) return page))
+  (let ((limit (ende-tools--browse-byte-limit "list_evidence")) (count (length rows)))
+    (cl-flet ((build (items omitted)
+                ;; A byte-limited page must revisit the first omitted match.
+                (let ((pos (if omitted (list (plist-get omitted :index) 0 0) resume)))
+                  (append (list :total total :items items)
+                          (when pos (list :next_cursor (ende-tools--page-cursor total signature pos))))))
+              (bytes (page) (ende-tools--browse-response-bytes 'list_evidence page)))
+      (or (ende-tools--fit-window
+           (min 1 count) count
+           (lambda (n) (build (vconcat (seq-take rows n)) (nth n rows)))
+           (lambda (page) (<= (bytes page) limit)))
+          ;; One row adds only its own encoded bytes inside the empty array.
+          (when-let* ((row (car rows))
+                      (page (build [] (cadr rows)))
+                      (short (ende-evidence--shorten-row row (- limit (bytes page)))))
+            (plist-put page :items (vector short)))
           (error "Browse byte limit too small for an evidence listing")))))
 
 (defun ende-evidence--size (body)
