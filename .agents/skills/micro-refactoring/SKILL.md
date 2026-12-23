@@ -1,11 +1,15 @@
 ---
 name: micro-refactoring
-description: Use for a micro-refactoring or cleanup review of named files or when asked to pick a source file to review. Recommend small behavior-preserving improvements without editing source, and record completed reviews in shared project history.
+description: Use for “Micro-refactor” or a micro-refactoring round. Pick a target or use the named files, implement behavior-preserving improvements, verify, commit locally and report the impact. For requests just to review, find or suggest cleanups, give recommendations without editing source or committing.
 ---
 
-# Micro-refactoring review
+# Micro-refactoring
 
-Review the files the user names, even if their current versions have already been reviewed. Stay within those targets. If no file is named, use the selection procedure below. Follow callers, data producers, and tests as needed to check a finding; reading a file for context does not count as reviewing it.
+**Own one round by default.** “Micro-refactor.” means choose a target and carry it through verified local commits and a short evidence-based report. “Micro-refactor `lisp/ende-chat.el`” does the same for that file. No extra invocation or approval of routine decisions is needed. Respect explicit limits such as “don't commit”. Before any writes, record the starting revision and check for existing work; preserve unrelated changes.
+
+**Review only** when the user asks just for a review, assessment, plan or suggestions, including “Pick a file and suggest improvements.” Use the same selection and analysis but stop at the review-only report. Do not edit source, launch implementation or commit. Only the permitted history update below is allowed; a no-writes request prohibits that too.
+
+Review all named targets even if already covered; don't substitute or add other targets. Otherwise use the selection procedure below. Trace callers, data producers and tests as needed. Reading a file for context is not reviewing it.
 
 The goal is to find **micro-level and modest macro-level improvements** that make the code easier to read, understand, maintain, extend, and, where relevant, more efficient.
 
@@ -13,20 +17,20 @@ Do not redesign the application or propose a different product architecture. Wor
 
 ## Shared review history
 
-Use the Git-tracked `.agents/skills/micro-refactoring/review-history.jsonl`. It starts empty. After each completed target review, append one JSON object on its own line with these fields:
+When permitted, append one JSON object per completed target review to the Git-tracked `.agents/skills/micro-refactoring/review-history.jsonl`, before changing the reviewed source:
 
 - `path`: project-relative path, as returned by the file listing.
-- `digest`: the full on-disk content digest from `read_file` for the version actually reviewed, not a commit ID or timestamp.
+- `digest`: the full `digest` from `file_info` with `include_content_metadata: true`. Match its `source_version` to the version actually read, not the result of the refactoring.
 - `outcome`: `clean` if nothing is worth recommending, otherwise `findings`. This records a review, not an applied change.
 
-Record named targets too. Never mark an unreadable, partially reviewed, or merely consulted file as covered. If the contents change between reads, don't record a review assembled from different versions. The history is the only file a review may write, and only with permission. Preserve existing entries; if an update fails, report what was not saved. Do not reset the history or commit on the user's behalf.
+Record named targets too. Never mark an unreadable, partially reviewed, mixed-version or merely consulted file as covered. Preserve existing entries. If unable to write, track completed reviews for this round in memory and report what wasn't saved. In an owned round, include only this round's entries with the first verified task commit when safely separable. Report any uncommitted history.
 
 ## Choosing a target when none is named
 
-1. **Exclude covered versions.** List the project-maintained source files you can read. Exclude generated or vendored files, build outputs, lockfiles, and the history itself. Read the complete history and compare it to the current on-disk digests from `list_project_files` with metadata or `file_info`. Skip a `(path, digest)` pair recorded with either outcome. A new path or new file contents can qualify; unrelated commits do not affect coverage. If history cannot be read reliably, say so rather than treating it as empty. Split a truncated listing by directory or glob before declaring coverage complete.
+1. **Exclude covered versions.** List the project-maintained source files you can read. Exclude generated or vendored files, build outputs, lockfiles, and the history itself. Read the complete history. For paths already recorded, compare the current digest obtained as above. Skip a `(path, digest)` pair recorded with either outcome. A new path or new file contents can qualify; unrelated commits do not affect coverage. If history cannot be read reliably, say so rather than treating it as empty. Split a truncated listing by directory or glob before declaring coverage complete.
 2. **Rank the remaining files, highest first.** Count distinct touches per file across the last 20 non-merge commits that touched project-maintained source. Count a saved working-tree change (staged, unstaged, or new) as one extra touch total. If Git history is unavailable or not permitted, omit this signal; don't infer it from checkout timestamps. Break activity ties by the number of distinct other project modules importing or calling the file's code, using observable references rather than raw match counts. Break remaining ties by on-disk line count, larger first. Pick randomly only among exact ties. These signals order the candidates; none is a reason to exclude a file or invent a finding.
 3. **Avoid a third consecutive review of the same path.** Start with the highest-ranked eligible path. If the last two history entries both name that path, choose the highest-ranked eligible alternative. If there is no alternative, keep the original pick. Count named reviews as well as automatic ones, regardless of outcome.
-4. **Review without a file-count limit.** After a `clean` review, record it and choose again from the remaining candidates in the same request using the updated history. Stop at the first target with worthwhile findings, record it, and give its normal review, naming the file in the opening assessment. If no eligible version remains, report exhaustion rather than recycling files or lowering the bar. Distinguish what was covered from anything you could not list or review; if no source is accessible, ask for a target.
+4. **Continue past clean files.** Record each `clean` review and choose again from the remaining candidates in the same request using the updated history, without a file-count limit. At the first target with worthwhile findings, record it and stop selecting. Continue with the owned round or the review-only report as requested. If no eligible version remains, report exhaustion rather than recycling files or lowering the bar. Distinguish what was covered from anything you could not list or review; if no source is accessible, ask for a target.
 
 ## What to examine
 
@@ -115,9 +119,7 @@ Prefer deletion when the answer indicates historical baggage.
 
 ## Preserve current behavior
 
-Behavioral changes to the **current version** should be minimal.
-
-Assume that current externally observable behavior is intentional unless there is strong evidence otherwise.
+Preserve the **current version's** observable behavior. Don't fold a behavior change or a suspected bug fix into a refactoring.
 
 This does **not** mean preserving compatibility with past versions. Historical behavior, deprecated APIs, obsolete representations, and migration paths should not constrain the review unless they are still part of the intended current UX.
 
@@ -230,7 +232,32 @@ At the same time, do not assume that a more sophisticated representation is auto
 
 Look across the supplied files rather than reviewing each file entirely in isolation. Some of the best improvements may concern the boundary between them.
 
-## Output
+## Owned round
+
+Rank the findings by value and choose a coherent, bounded set. Favor meaningful simplifications over cosmetic churn. Apply the risk and future-change tests above yourself; don't hand the user a proposal to approve. If nothing is worth doing safely, say why and stop without manufacturing a change.
+
+### Define success before editing source
+
+For each change identify the problem, what should improve, what callers must still observe, and a check that would catch a plausible regression. Capture a baseline while the original is available, including relevant working-tree changes. Prove two things separately:
+
+- **Improvement.** Show what state, duplication, branches, conversions or passes disappear and why the result is easier to change. Check that complexity hasn't just moved. Fewer lines and a green suite alone don't establish the benefit.
+- **Preservation.** Trace effects to consumers. Compare old and new behavior on the same representative inputs, including important boundaries and failures. Reuse existing checks where they cover the risk.
+
+Account for UI and token caching, including indirect effects. Choose evidence by what the target can affect, not a fixed battery of benchmarks:
+
+- For UI paths, check rendered results, interaction or ordering in batch Emacs. For prompt paths, compare serialized requests, tool definitions, cache keys and reusable prefixes, including a follow-up turn. If a path is unaffected, explain the boundary. Batch tests aren't graphical testing; equal requests aren't live provider cache hits.
+- For shared state, storage or asynchronous work, check the relevant readers, ordering, failure, cancellation or cleanup paths.
+- For a plausible cost change, compare like workloads before and after. Report units, sample sizes and relevant measures such as calls, bytes, tokens, CPU time or allocations. Disclose regressions and noise. Don't infer agent speed or token savings from a local benchmark.
+
+### Carry the work through
+
+Read and follow the project's `implement` skill using the selected improvements as the plan. Own the handoffs, checks and fixes. Keep edits to the targets and necessary caller/test updates. Verify and commit each independent slice locally before proceeding. Never build on failed checks; if bounded repairs fail, restore only your unverified work to the last good checkpoint and report the gap. Pause only for a material unresolved choice about scope, current behavior or acceptable risk. Use `close-implementation` for independent acceptance only when requested.
+
+### Completion report
+
+Give one short Org-mode report, not a review followed by an implementation log. Name the target and outcome. For each change explain the old problem, what changed, why it helps and the observed impact or trade-off. Cite concrete before/after evidence and local commit hashes. Summarize which invariants each check exercised and its actual result, including focused checks, reload and full suite as applicable. Distinguish passed, failed, unmeasured and not run, with reasons and any remaining gaps. Never claim an improvement you couldn't establish.
+
+## Review-only report
 
 Start with a short assessment of the overall quality and where the main opportunities lie.
 
@@ -275,4 +302,4 @@ Then provide a **Historical cruft to delete** section summarizing any obsolete c
 
 Finally provide a **Things I would leave alone** section for tempting refactorings that you considered but rejected because they add abstraction, increase UX risk, harm readability, or do not pay for themselves.
 
-Do not modify the code. This is a review intended to identify high-value simplification and maintainability improvements.
+End the review here. Recommendations alone do not authorize an implementation.
