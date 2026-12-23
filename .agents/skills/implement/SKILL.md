@@ -1,5 +1,5 @@
 ---
-name: implement-plan
+name: implement
 description: Use when the user asks to carry out an already agreed plan, for example "OK, implement it". For plans to create or change a skill, use improve-skill instead.
 ---
 
