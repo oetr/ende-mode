@@ -502,28 +502,24 @@ The writer accepts streams, receipt metadata and an optional observed window."
           (ende-evidence--item-fields item)
           (list :streams (ende-evidence--stream-headers (ende-evidence-item-streams item)))))
 
-(defun ende-evidence--reduced-keys (row)
-  "Return candidate key lists for a reduced ROW, in preference order.
-Raw streams cannot reconstruct source identity or command outcomes, so
-drop display fields first at each level of detail."
-  (let ((groups (list nil)))
-    (cond
-     ((plist-get row :source_version)
-      (push '(:source_kind :source_version :buffer_id) groups)
-      (when (plist-get row :path)
-        (push '(:source_kind :source_version :path :buffer_id) groups)))
-     ((or (plist-get row :exit_code) (plist-get row :command_failed))
-      (push '(:exit_code :command_failed) groups)
-      (when (plist-get row :stderr_start)
-        (push '(:exit_code :command_failed :stderr_start) groups))))
-    (cl-loop for group in groups for tail = (append group '(:streams :match))
-             collect (append '(:index :id :tool) tail)
-             collect (cons :id tail))))
+(defun ende-evidence--reduced-rows (row)
+  "Return smaller versions of ROW, dropping display fields before metadata."
+  (cl-flet ((field (key) (when-let* ((value (plist-get row key))) (list key value))))
+    (let* ((id (field :id)) (display (append (field :index) id (field :tool)))
+           (common (append (field :streams) (field :match))) (tails (list common))
+           (version (field :source_version)) (buffer (and version (field :buffer_id)))
+           (metadata (if version (append (field :source_kind) version)
+                       (append (field :exit_code) (field :command_failed)))))
+      (when metadata
+        (push (append metadata buffer common) tails)
+        (when-let* ((detail (field (if version :path :stderr_start))))
+          (push (append metadata detail buffer common) tails)))
+      (cl-loop for tail in tails collect (append display tail) collect (append id tail)))))
 
 (defun ende-evidence--page (total signature rows resume)
   "Fit ROWS and their continuation in the snapshot of TOTAL with SIGNATURE.
 RESUME is the position following the scanned portion, or nil if exhausted."
-  (let ((limit (ende-tools--browse-byte-limit "list_evidence")) (count (length rows)))
+  (let ((limit (ende-tools--browse-byte-limit "list_evidence")) (count (length rows)) (row (car rows)))
     (cl-labels ((build (selected)
                   ;; A byte-limited page must revisit the first omitted match.
                   (let* ((omitted (nth (length selected) rows))
@@ -532,18 +528,15 @@ RESUME is the position following the scanned portion, or nil if exhausted."
                             (when pos (list :next_cursor (ende-tools--page-cursor total signature pos))))))
                 (fits (value) (<= (ende-tools--browse-response-bytes 'list_evidence value) limit)))
       (or (ende-tools--fit-window (min 1 count) count (lambda (n) (build (seq-take rows n))) #'fits)
-          (when-let* ((row (car rows)) (detail (plist-get row :description)) ((not (string-empty-p detail))))
+          (when-let* ((detail (plist-get row :description)) ((not (string-empty-p detail))))
             (ende-tools--fit-window
              0 (1- (length detail))
              (lambda (n)
                (build (list (plist-put (copy-sequence row) :description (concat (substring detail 0 n) "…")))))
              #'fits))
-          (when-let* ((row (car rows)))
-            (cl-loop for keys in (ende-evidence--reduced-keys row)
-                     for minimal = (cl-loop for key in keys for value = (plist-get row key)
-                                            when value append (list key value))
-                     for page = (build (list minimal))
-                     when (fits page) return page))
+          (when row
+            (cl-loop for reduced in (ende-evidence--reduced-rows row)
+                     for page = (build (list reduced)) when (fits page) return page))
           (error "Browse byte limit too small for an evidence listing")))))
 
 (defun ende-evidence--size (body)
