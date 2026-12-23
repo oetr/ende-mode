@@ -2001,6 +2001,14 @@ Return canonical target and root-relative/public path details."
   "Return non-nil when CHANGE-SET expects an existing source."
   (eq (ende-change-set-expected-exists change-set) t))
 
+(defun ende-tools--delete-preconditions (path)
+  "Capture just the file identity and metadata for a standalone Trash move."
+  (ende-project-assert-readable-file path)
+  (let ((attributes (file-attributes path)))
+    (unless (and attributes (not (file-attribute-type attributes)))
+      (error "delete_file target is no longer a regular file: %s" path))
+    (list :identity (ende-tools--file-identity attributes))))
+
 (defun ende-tools--elisp-syntax-error (content)
   "Return a structural syntax error in CONTENT, or nil."
   (with-temp-buffer
@@ -2071,7 +2079,11 @@ Return canonical target and root-relative/public path details."
                "file disappeared after mutation preparation: %s")
              (ende-change-set-path change-set)))
     (when (ende-tools--mutation-existing-p change-set)
-      (let ((current (ende-tools--capture-file path)))
+      ;; Patch deletes and digest-guarded moves have a full source snapshot.
+      (let ((current (if (and (eq (ende-change-set-operation change-set) 'delete)
+                              (not (ende-change-set-raw-digest change-set)))
+                         (ende-tools--delete-preconditions path)
+                       (ende-tools--capture-file path))))
         (unless (and (equal (plist-get current :identity)
                             (ende-change-set-identity change-set))
                      (equal (plist-get current :raw-digest)
@@ -2813,7 +2825,9 @@ No visiting buffer or review state is involved in this operation."
         (error "file does not exist: %s" public-path))
       (unless (file-regular-p absolute)
         (error "delete_file only removes regular files: %s" public-path))
-      (let* ((snapshot (ende-tools--capture-file absolute))
+      (let* ((snapshot (if expected
+                           (ende-tools--capture-file absolute)
+                         (ende-tools--delete-preconditions absolute)))
              (change-set
               (ende-change-set--create
                :operation 'delete :root scope-root :project-root root
@@ -2827,7 +2841,9 @@ No visiting buffer or review state is involved in this operation."
                                       (ende-tools--snapshot-public-digest snapshot))))
           (error "expected_digest does not match the current file: %s" public-path))
         (ende-tools--set-snapshot change-set snapshot)
-        (ende-tools--commit-change-sets (list change-set))
+        ;; A single Trash move needs no staging or batch rollback copy.
+        (ende-tools--with-mutation
+         (list change-set) (lambda () (ende-tools--commit-change-set change-set)))
         (let* ((buffers (ende-change-set-visiting-buffers change-set))
                (present (and buffers t)))
           (list :operation "delete" :path public-path :status "applied"
@@ -3399,7 +3415,7 @@ defaults to the inline character limit for each stream."
                   (:description . "Project-relative path or authorized absolute path")))
         (:expected_digest . ((:type . "string")
                              (:pattern . "^[0-9a-fA-F]{64}$")
-                             (:description . "Optional decoded SHA-256 from file_info with include_content_metadata enabled.")))))
+                             (:description . "Optional decoded SHA-256 from file_info with include_content_metadata enabled. Requires reading the file within mutation size limits.")))))
     (:required . ("path"))
     (:additionalProperties . :json-false)))
 
@@ -3753,7 +3769,7 @@ defaults to the inline character limit for each stream."
 
 (ende-tool-register
  'delete_file
- "Move one authorized regular disk file to Trash without modifying visiting buffers."
+ "Move one authorized regular file to Trash without modifying visiting buffers. Use for binary or large files; only expected_digest requires a content read."
  ende-tools--delete-file-schema
  #'ende-tools--delete-file '(:mutates-local t))
 

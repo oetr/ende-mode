@@ -57,10 +57,10 @@ may also pass a root directly to its dispatcher."
   :group 'ende)
 
 (defcustom ende-project-max-file-bytes (* 10 1024 1024)
-  "Maximum source file size for disk mutations and skill loading.
+  "Maximum source file size for mutation content snapshots and skill loading.
 
 Nil disables this limit, not the separate mutation and skill limits.
-File browsing does not use this limit."
+File browsing and delete_file without an expected digest do not use it."
   :type '(choice (const :tag "Unlimited" nil)
                  (integer :tag "Maximum bytes"))
   :group 'ende)
