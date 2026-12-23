@@ -336,32 +336,21 @@ END is exclusive.  Errors and query misses supply no text."
     (nreverse gaps)))
 
 (defun ende-evidence--preview (item stream ranges diagnostic)
-  "Plan ITEM's STREAM preview, prioritizing only unseen DIAGNOSTIC text.
-Use the header and delivered RANGES without reading the stream."
+  "Count ITEM's unseen STREAM and DIAGNOSTIC text outside startup RANGES."
   (let* ((size (ende-evidence--size (cadr stream)))
          (gaps (ende-evidence--gaps item stream ranges))
          (offset (plist-get (ende-evidence--item-fields item) :stderr_start))
          ;; A serialized failure can spend any space left by stderr on the
          ;; end of stdout.  Ordinary streams still offer only their prefix.
          (end (if offset size ende-evidence--handoff-prefix))
-         (need (if (> size ende-evidence--handoff-threshold) 0
-                 (cl-loop for (lo . hi) in gaps sum (max 0 (- (min hi end) lo)))))
-         (priority (cond ((not diagnostic) 0)
-                         (offset (cl-loop for (lo . hi) in gaps sum (max 0 (- hi (max lo offset)))))
-                         (t need))))
-    (list :stream stream :gaps gaps :origin 0 :limit need :stderr offset
-          :priority (min need priority ende-evidence--handoff-prefix))))
-
-(defun ende-evidence--allocate-preview (preview share)
-  "Fit PREVIEW to SHARE, preferring inline stderr over a long stdout.
-Skip only unseen characters and never start past the diagnostic."
-  (let ((offset (plist-get preview :stderr)) (skip (- (plist-get preview :limit) share)))
-    (when (and offset (> skip 0))
-      (pcase-dolist (`(,lo . ,hi) (plist-get preview :gaps))
-        (when (> skip 0)
-          (setf (plist-get preview :origin) (min offset hi (+ lo skip)))
-          (cl-decf skip (- hi lo)))))
-    (setf (plist-get preview :limit) share)))
+         (need 0) (priority 0))
+    (when (<= size ende-evidence--handoff-threshold)
+      (pcase-dolist (`(,lo . ,hi) gaps)
+        (let ((stop (min hi end)))
+          (cl-incf need (max 0 (- stop lo)))
+          (when diagnostic
+            (cl-incf priority (max 0 (- stop (max lo (or offset 0)))))))))
+    (list :stream stream :gaps gaps :need need :priority (min priority ende-evidence--handoff-prefix) :share 0)))
 
 (defun ende-evidence--share-previews (previews)
   "Divide the handoff budget fairly, reserving diagnostics in PREVIEWS first.
@@ -372,7 +361,7 @@ reservation counts toward each stream's share, not as extra allowance."
     (cl-labels ((share (p level)
                   (let ((priority (plist-get p :priority)))
                     (if overflow (min priority level)
-                      (max priority (min (plist-get p :limit) level ende-evidence--handoff-prefix)))))
+                      (max priority (min (plist-get p :need) level ende-evidence--handoff-prefix)))))
                 (cost (level) (cl-loop for p in previews sum (share p level))))
       (let* ((level (ende-tools--fit-window 0 ende-evidence--handoff-prefix #'identity
                                             (lambda (n) (<= (cost n) budget))))
@@ -381,7 +370,7 @@ reservation counts toward each stream's share, not as extra allowance."
           (let ((size (share p level)))
             (when (and (> extra 0) (< size (share p (1+ level))))
               (cl-incf size) (cl-decf extra))
-            (ende-evidence--allocate-preview p size)))))))
+            (setf (plist-get p :share) size)))))))
 
 (defun ende-evidence--plan (items ranges)
   "Divide preview space among ITEMS, excluding startup RANGES and large bodies."
@@ -389,35 +378,35 @@ reservation counts toward each stream's share, not as extra allowance."
     (dolist (item items)
       (let* ((fields (ende-evidence--item-fields item))
              (failed (or (plist-get fields :command_failed) (not (zerop (or (plist-get fields :exit_code) 0)))))
-             (streams (ende-evidence-item-streams item)) (err (assoc "stderr" streams)) previews)
-        (dolist (stream streams)
-          (let* ((diagnostic (and failed (or (null err) (eq stream err) (zerop (ende-evidence--size (cadr err))))))
-                 (preview (ende-evidence--preview item stream ranges diagnostic)))
-            (push preview previews)
-            (push preview all)))
-        (push (cons item (nreverse previews)) rows)))
+             (streams (ende-evidence-item-streams item)) (err (assoc "stderr" streams))
+             (empty-stderr (or (not err) (zerop (ende-evidence--size (cadr err)))))
+             (previews (cl-loop for stream in streams
+                                for diagnostic = (and failed (or empty-stderr (eq stream err)))
+                                for preview = (ende-evidence--preview item stream ranges diagnostic)
+                                do (push preview all) collect preview)))
+        (push (cons item previews) rows)))
     (ende-evidence--share-previews all)
     (nreverse rows)))
 
 (defun ende-evidence--handoff-stream (item preview)
   "Render ITEM's PREVIEW, reporting the earliest unseen character."
   (let* ((stream (plist-get preview :stream)) (name (car stream)) (size (ende-evidence--size (cadr stream)))
-         (origin (plist-get preview :origin)) (limit (plist-get preview :limit)) pieces next)
+         (offset (plist-get (ende-evidence--item-fields item) :stderr_start))
+         (limit (plist-get preview :share)) (skip (- (plist-get preview :need) limit)) pieces next)
     (pcase-dolist (`(,lo . ,end) (plist-get preview :gaps))
-      (let* ((start (max lo origin))
-             (stop (min (+ start limit) end))
+      (let* ((start (if offset (max lo (min end offset (+ lo skip))) lo))
+             (count (min limit (- end start)))
              ;; A missing store must not prevent delegation.  Explicit reads report the error.
-             (text (and (< start stop) (ignore-errors (ende-evidence--window item stream start (- stop start))))))
-        (when (< start stop) (cl-decf limit (- stop start)))
+             (text (and (> count 0) (ignore-errors (ende-evidence--window item stream start count))))
+             (resume (if (= lo start) (+ lo (length text)) lo)))
+        (cl-decf skip (- start lo))
+        (cl-decf limit count)
         (when text
           (push (concat (when (> start 0) (format " start=%d" start)) " content=" (ende-tools--browse-json text)) pieces))
-        (unless next
-          (cond ((< lo start) (setq next lo))
-                ((< (+ start (length text)) end) (setq next (+ start (length text))))))))
+        (when (and (not next) (< resume end)) (setq next resume))))
     (concat (format "\n  stream=%s length=%d" name size)
             (when (caddr stream) " clipped")
-            (when-let* ((offset (plist-get (ende-evidence--item-fields item) :stderr_start)))
-              (format " stderr_start=%d" offset))
+            (when offset (format " stderr_start=%d" offset))
             (when next (format " next_start=%d" next))
             (if (zerop size) " content=\"\"" (string-join (nreverse pieces) "")))))
 

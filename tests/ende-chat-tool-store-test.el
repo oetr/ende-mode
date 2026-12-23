@@ -164,7 +164,12 @@
              (text (ende-evidence-catalog items '(("2" "result" 0 1024)))))
         (should (string-search "stream=result length=5000 next_start=1024\n" text))
         (should (equal (nreverse reads) '(("1" "stdout" 0 681) ("1" "stderr" 0 681) ("3" "result" 0 5)
-                                          ("4" "stdout" 0 681) ("4" "stderr" 0 1024) ("5" "result" 0 1024))))))))
+                                          ("4" "stdout" 0 681) ("4" "stderr" 0 1024) ("5" "result" 0 1024)))))
+      (setq reads nil)
+      (ende-evidence-catalog (cl-loop for i from 1 to 5 collect
+                                      (item (number-to-string i) '(("stdout" 5000) ("stderr" 5000)) '(:exit_code 1))))
+      (should (equal (nreverse reads) '(("1" "stderr" 0 819) ("2" "stderr" 0 819) ("3" "stderr" 0 819)
+                                        ("4" "stderr" 0 819) ("5" "stderr" 0 820)))))))
 
 (ert-deftest ende-test/evidence-handoff-keeps-inline-errors-under-shared-budget ()
   (let* ((body (concat (make-string 750 ?x) "diagnostic" (make-string 140 ?y)))
