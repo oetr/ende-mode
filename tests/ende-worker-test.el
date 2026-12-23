@@ -165,6 +165,22 @@
        (unwind-protect (progn ,@body)
          (ende-worker-shutdown)))))
 
+(defmacro ende-worker-test--with-project (setup &rest body)
+  "Run BODY in a temporary worker directory with SETUP in its ende-tools.el."
+  (declare (indent 1) (debug (form body)))
+  `(let* ((worker-source (expand-file-name "ende-worker.el" ende-worker--directory))
+          (fixture-root (make-temp-file "ende-worker-project-" t))
+          (default-directory (file-name-as-directory fixture-root))
+          (ende-worker--directory default-directory))
+     (unwind-protect
+         (progn
+           (copy-file worker-source "ende-worker.el")
+           (with-temp-file "ende-tools.el"
+             (prin1 ,setup (current-buffer))
+             (insert "\n(provide 'ende-tools)\n"))
+           (ende-worker-test--with-standby ,@body))
+       (delete-directory fixture-root t))))
+
 (defun ende-worker-test--ready ()
   "Return a ready standby after a bounded wait."
   (ende-worker-prewarm)
@@ -230,10 +246,10 @@
 
 (ert-deftest ende-worker/readiness-requires-one-complete-handshake ()
   (pcase-dolist (`(,line ,ending ,expected)
-                 '(("(:ready ((\"file\")))" "\n" ready)
-                   ("(:ready ((\"file\")))" "\njunk" finished)
-                   ("(:ready ())" "\n" finished)
-                   ("(:ready ((1)))" "\n" finished)))
+                 '((":rea" "dy\n" ready)
+                   (":ready" "\njunk" finished)
+                   (":ready" " \n" finished)
+                   (":" "fresh\n" finished)))
     (ende-worker-test--with-standby
       (let* ((process (make-pipe-process :name "test-standby" :buffer nil :noquery t))
              (worker (ende-worker--create :phase 'starting :process process
@@ -243,6 +259,148 @@
         (should (eq (ende-worker--worker-phase worker) 'starting))
         (ende-worker--ready-filter worker process ending)
         (should (eq (ende-worker--worker-phase worker) expected))))))
+
+(ert-deftest ende-worker/prelaunch-snapshot-includes-the-worker-itself ()
+  :tags '(integration)
+  (ende-worker-test--with-project nil
+    (let ((start (symbol-function 'ende-worker--start)))
+      (cl-letf (((symbol-function 'ende-worker--start)
+                 (lambda (worker &optional preload)
+                   (write-region "\n;; Changed before launch.\n" nil "ende-worker.el" t 'silent)
+                   (funcall start worker preload))))
+        (ende-worker-test--ready))
+      (let ((process (ende-worker--worker-process ende-worker--standby)))
+        (should-not (= (process-id process)
+                       (ende-worker-test--call #'ende-worker-run-prewarmed '(emacs-pid))))
+        (should-not (process-live-p process))))))
+
+(ert-deftest ende-worker/child-validates-before-request-while-editor-timers-run ()
+  :tags '(integration)
+  (dolist (stop '(nil t))
+    (ende-worker-test--with-project
+        '(advice-add 'ende-worker--source-signature :before
+                     (lambda ()
+                       (write-region "waiting" nil "checking" nil 'silent)
+                       (let ((deadline (+ (float-time) 5)))
+                         (while (and (not (file-exists-p "release")) (< (float-time) deadline))
+                           (sleep-for 0.01))
+                         (unless (file-exists-p "release") (error "Validation not released")))))
+      (let* ((worker (ende-worker-test--ready))
+             (process (ende-worker--worker-process worker))
+             (pid (process-id process))
+             (send (symbol-function 'ende-worker-send))
+             (bindings (list (cons 'ende-worker-test-setting 'original)))
+             (main (current-thread)) sent cancel timer tick replies)
+        (unwind-protect
+            (cl-letf (((symbol-function 'ende-worker-send)
+                       (lambda (target text &optional eof)
+                         (when (eq target process) (push text sent))
+                         (funcall send target text eof))))
+              (setq cancel
+                    (let ((ende-dev-recording-enabled t))
+                      (ende-worker-run-prewarmed
+                       'ende-tools 'eval
+                       '((list (emacs-pid) ende-worker-test-setting ende-dev-recording-enabled))
+                       bindings (lambda (value error) (push (list value error (current-thread)) replies)))))
+              (setcdr (car bindings) 'changed)
+              (ende-worker-shutdown)
+              (ende-test--wait-for (lambda () (file-exists-p "checking"))
+                                   :timeout 3 :description "child checking sources")
+              (setq timer (run-at-time 0 nil (lambda () (setq tick (current-thread)))))
+              (ende-test--wait-for (lambda () tick) :timeout 1 :description "editor timer during check")
+              (should (eq main tick))
+              (should (process-live-p process))
+              (should (eq (ende-worker--worker-phase worker) 'validating))
+              (should (equal sent '(":validate\n")))
+              (should-not replies)
+              (if stop (funcall cancel) (write-region "go" nil "release" nil 'silent))
+              (ende-test--wait-for (lambda () replies) :description "validation completion")
+              (funcall cancel)
+              (should (equal replies (list (if stop (list nil "worker cancelled" main)
+                                             (list (list pid 'original t) nil main)))))
+              (should-not (process-live-p process))
+              (should-not (ende-worker--worker-timer worker))
+              (should-not ende-worker--standby))
+          (when timer (cancel-timer timer))
+          (when cancel (funcall cancel)))))))
+
+(ert-deftest ende-worker/validation-failures-share-one-cancellable-cold-attempt ()
+  :tags '(integration)
+  (dolist (failure '(malformed pipe exit timeout))
+    (ende-worker-test--with-project nil
+      (let* ((worker (ende-worker-test--ready))
+             (process (ende-worker--worker-process worker))
+             (output (ende-worker--worker-output worker))
+             (stderr (ende-worker--worker-stderr worker))
+             (sentinel (process-sentinel process))
+             (send (symbol-function 'ende-worker-send))
+             (start (symbol-function 'ende-worker--start))
+             (ende-worker--validation-timeout (if (eq failure 'timeout) 0.03 5))
+             sent cold cancel registrations replies questions)
+        (unwind-protect
+            (cl-letf (((symbol-function 'ende-worker--start)
+                       (lambda (state &optional preload)
+                         (funcall start state preload)
+                         (unless preload (push (ende-worker--worker-process state) cold))))
+                      ((symbol-function 'ende-worker-send)
+                       (lambda (target text &optional eof)
+                         (if (not (eq process target)) (funcall send target text eof)
+                           (push text sent)
+                           (pcase failure
+                             ('malformed
+                              (funcall (process-filter target) target ":fre")
+                              (funcall (process-filter target) target "sh\njunk"))
+                             ('pipe (funcall send target (list text)))
+                             ('exit (delete-process target))
+                             ('timeout nil))))))
+              (setq cancel
+                    (ende-worker-run-prewarmed
+                     'ende-tools 'eval
+                     '((list (emacs-pid) (funcall (ende-worker-filename-decider t) "/file"))) nil
+                     (lambda (value error) (push (list value error) replies))
+                     (lambda (function) (push function registrations))
+                     (lambda (path)
+                       (push path questions)
+                       ;; A deferred exit from the rejected standby is now too late.
+                       (funcall sentinel process "late exit\n")
+                       (when (eq failure 'timeout) (funcall cancel))
+                       '(utf-8 . clean))))
+              (ende-test--wait-for (lambda () replies) :timeout 3 :description "cold attempt")
+              (funcall cancel)
+              (should (equal sent '(":validate\n")))
+              (should (equal questions '("/file")))
+              (should (equal registrations (list nil cancel)))
+              (should (= (length cold) 1))
+              (should (equal replies (if (eq failure 'timeout)
+                                         '((nil "worker cancelled"))
+                                       (list (list (list (process-id (car cold)) '(utf-8 . clean)) nil)))))
+              (should-not (process-live-p process))
+              (should-not (process-live-p stderr))
+              (should-not (buffer-live-p output))
+              (should-not (process-live-p (car cold)))
+              (should-not (ende-worker--worker-timer worker)))
+          (when cancel (funcall cancel)))))))
+
+(ert-deftest ende-worker/no-cold-retry-after-request-execution ()
+  :tags '(integration)
+  (ende-worker-test--with-project nil
+    (let* ((worker (ende-worker-test--ready))
+           (pid (process-id (ende-worker--worker-process worker)))
+           replies cancel)
+      (unwind-protect
+          (progn
+            (setq cancel
+                  (ende-worker-run-prewarmed
+                   'ende-tools 'eval
+                   '((progn (write-region (format "%d\n" (emacs-pid)) nil "executions" t 'silent)
+                            (kill-emacs 17))) nil
+                   (lambda (value error) (push (list value error) replies))))
+            (ende-test--wait-for (lambda () replies) :description "exit after dispatch")
+            (should (equal replies '((nil "Worker exited with status 17"))))
+            (with-temp-buffer
+              (insert-file-contents "executions")
+              (should (equal (buffer-string) (format "%d\n" pid)))))
+        (when cancel (funcall cancel))))))
 
 (ert-deftest ende-worker/starting-standby-falls-back-without-waiting ()
   :tags '(integration)
@@ -386,10 +544,12 @@
            (directory (make-temp-file "ende-worker-libraries-" t))
            (ende-worker--directory directory)
            (dependency (make-temp-file "ende-worker-dependency-" nil ".el"))
-           (linked-dependency (expand-file-name "dependency.el" directory)))
+           (linked-dependency (expand-file-name "lib/dependency.el" directory)))
       (unwind-protect
           (progn
             (copy-file source (expand-file-name "ende-worker.el" directory))
+            ;; Outside the local source glob, only loaded dependencies catch these changes.
+            (make-directory (file-name-directory linked-dependency))
             (make-symbolic-link dependency linked-dependency)
             (make-symbolic-link (byte-compile-dest-file dependency)
                                 (byte-compile-dest-file linked-dependency))

@@ -40,8 +40,11 @@
 (defconst ende-worker--idle-timeout 60
   "Seconds a ready standby may wait for its only request.")
 
+(defconst ende-worker--validation-timeout 10
+  "Seconds to wait for a claimed standby before falling back to a cold worker.")
+
 (cl-defstruct (ende-worker--worker (:constructor ende-worker--create))
-  process output stderr timer phase signature dependencies
+  process output stderr timer phase frame request
   callback register-cancellation filename-decider)
 
 (defvar ende-worker--standby nil
@@ -123,24 +126,6 @@ With ASCII-ONLY, escape non-ASCII filename characters for the batch terminal."
                                          (escape-multibyte . ,ascii-only) (escape-nonascii . ,ascii-only)))
           "\n"))
 
-(defun ende-worker--main (&optional preload)
-  "Execute one request from standard input after optionally loading PRELOAD."
-  (let ((result
-         (condition-case caught
-             (let ((load-prefer-newer t))
-               (when preload
-                 (require preload)
-                 (princ (ende-worker--print
-                         (list :ready (ende-worker--dependency-signature)))))
-               (pcase-let ((`(,library ,function ,arguments ,bindings)
-                            (read (read-string ""))))
-                 (require library)
-                 (list :value
-                       (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings)
-                         (apply function arguments)))))
-           ((error quit) (list :error (error-message-string caught))))))
-    (princ (ende-worker--print result))))
-
 (defvar ende-worker--filename-channel nil
   "Non-nil in a batch worker whose host accepts filename questions.")
 
@@ -186,7 +171,7 @@ same path, but a newly resolved target must receive its own decision."
    files))
 
 (defun ende-worker--source-signature ()
-  "Snapshot local sources, bytecode, and membership before worker startup."
+  "Snapshot local sources, bytecode, and directory membership."
   (ende-worker--file-signature
    (directory-files ende-worker--directory t "\\.elc?\\'")))
 
@@ -203,66 +188,98 @@ same path, but a newly resolved target must receive its own decision."
                            '(".el" ".elc" ".el.gz")))
                (list file))))))
 
-(defun ende-worker--sources-current-p (worker)
-  "Return non-nil if WORKER's sources and loaded dependencies are unchanged."
-  (let ((dependencies (ende-worker--worker-dependencies worker)))
-    (ignore-errors
-      (and (equal (ende-worker--worker-signature worker) (ende-worker--source-signature))
+(defun ende-worker--preload (library)
+  "Load LIBRARY in the child and check freshness when the host claims it."
+  ;; Only the host can snapshot ende-worker.el before the child loads it.
+  (let ((sources (read (read-string ""))))
+    (require library)
+    (let ((dependencies (ende-worker--dependency-signature)))
+      (princ ":ready\n")
+      (and (equal (read-string "") ":validate")
+           (equal sources (ende-worker--source-signature))
            (equal dependencies (ende-worker--file-signature (mapcar #'car dependencies)))))))
 
-(defun ende-worker--set-timeout (worker seconds)
-  "Replace WORKER's timeout with SECONDS, or cancel it when SECONDS is nil."
+(defun ende-worker--main (&optional preload)
+  "Execute one request from standard input after optionally loading PRELOAD."
+  (let ((result
+         (condition-case caught
+             (let ((load-prefer-newer t))
+               (if (and preload (not (ende-worker--preload preload)))
+                   :stale
+                 (when preload (princ ":fresh\n"))
+                 (pcase-let ((`(,library ,function ,arguments ,bindings)
+                              (read (read-string ""))))
+                   (require library)
+                   (list :value
+                         (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings)
+                           (apply function arguments))))))
+           ((error quit) (list :error (error-message-string caught))))))
+    (princ (ende-worker--print result))))
+
+(defun ende-worker--set-timeout (worker seconds &optional action)
+  "After SECONDS, call ACTION on WORKER, defaulting to `ende-worker--finish'.
+Cancel the previous timeout even if SECONDS is nil."
   (when-let* ((timer (ende-worker--worker-timer worker)))
     (cancel-timer timer))
   (setf (ende-worker--worker-timer worker)
-        (when seconds (run-at-time seconds nil #'ende-worker--finish worker))))
+        (when seconds (run-at-time seconds nil (or action #'ende-worker--finish) worker))))
+
+(defun ende-worker--dispose-process (worker)
+  "Release WORKER's process resources, not its request or cancellation."
+  (ende-worker--set-timeout worker nil)
+  (setf (ende-worker--worker-frame worker) nil)
+  (dolist (process (list (ende-worker--worker-process worker)
+                         (ende-worker--worker-stderr worker)))
+    (when (process-live-p process) (delete-process process)))
+  (let ((output (ende-worker--worker-output worker)))
+    (when (buffer-live-p output) (kill-buffer output))))
 
 (defun ende-worker--finish (worker &optional value error)
   "Dispose of WORKER and deliver VALUE or ERROR at most once."
   (unless (eq (ende-worker--worker-phase worker) 'finished)
     (let ((callback (ende-worker--worker-callback worker))
-          (register (ende-worker--worker-register-cancellation worker))
-          (output (ende-worker--worker-output worker)))
+          (register (ende-worker--worker-register-cancellation worker)))
       (setf (ende-worker--worker-phase worker) 'finished
+            (ende-worker--worker-request worker) nil
             (ende-worker--worker-callback worker) nil
             (ende-worker--worker-filename-decider worker) nil
             (ende-worker--worker-register-cancellation worker) nil)
       (when (eq worker ende-worker--standby)
         (setq ende-worker--standby nil))
-      (ende-worker--set-timeout worker nil)
-      (dolist (process (list (ende-worker--worker-process worker)
-                             (ende-worker--worker-stderr worker)))
-        (when (and (processp process) (process-live-p process))
-          (delete-process process)))
-      (when (buffer-live-p output) (kill-buffer output))
+      (ende-worker--dispose-process worker)
       (when register (ignore-errors (funcall register nil)))
       (when callback (funcall callback value error)))))
 
+(defun ende-worker--result (worker process)
+  "Read WORKER's reply after PROCESS exits."
+  (condition-case caught
+      (if (zerop (process-exit-status process))
+          (with-current-buffer (ende-worker--worker-output worker)
+            (goto-char (point-min))
+            (let ((value (read (current-buffer))))
+              (unless (or (plist-member value :value) (plist-member value :error))
+                (error "invalid worker result"))
+              value))
+        ;; A backtrace on stderr may contain the request itself.
+        (let ((write-error (process-get process :ende-write-error)))
+          (list :error
+                (cond ((eq write-error 'quit) "Quit")
+                      (write-error (format "Could not write to worker pipe (%s)" write-error))
+                      ((eq (process-status process) 'signal)
+                       (format "Worker terminated by signal %d" (process-exit-status process)))
+                      (t (format "Worker exited with status %d" (process-exit-status process)))))))
+    (error (list :error (error-message-string caught)))))
+
 (defun ende-worker--sentinel (worker process)
-  "Settle WORKER when PROCESS exits."
-  (when (and (not (eq (ende-worker--worker-phase worker) 'finished))
+  "Handle PROCESS exit unless WORKER has already replaced it."
+  (when (and (eq process (ende-worker--worker-process worker))
              (memq (process-status process) '(exit signal)))
-    (let ((reply
-           (condition-case caught
-               (if (and (eq (ende-worker--worker-phase worker) 'running)
-                        (zerop (process-exit-status process)))
-                   (with-current-buffer (ende-worker--worker-output worker)
-                     (goto-char (point-min))
-                     (let ((value (read (current-buffer))))
-                       (unless (or (plist-member value :value)
-                                   (plist-member value :error))
-                         (error "invalid worker result"))
-                       value))
-                 ;; A backtrace on stderr may contain the request itself.
-                 (let ((write-error (process-get process :ende-write-error)))
-                   (list :error
-                         (cond ((eq write-error 'quit) "Quit")
-                               (write-error (format "Could not write to worker pipe (%s)" write-error))
-                               ((eq (process-status process) 'signal)
-                                (format "Worker terminated by signal %d" (process-exit-status process)))
-                               (t (format "Worker exited with status %d" (process-exit-status process)))))))
-             (error (list :error (error-message-string caught))))))
-      (ende-worker--finish worker (plist-get reply :value) (plist-get reply :error)))))
+    (pcase (ende-worker--worker-phase worker)
+      ((or 'starting 'ready) (ende-worker--finish worker))
+      ('validating (ende-worker--fallback worker))
+      ('running
+       (let ((reply (ende-worker--result worker process)))
+         (ende-worker--finish worker (plist-get reply :value) (plist-get reply :error)))))))
 
 (defun ende-worker--filename-filter (worker process text)
   "Append TEXT for the sentinel, answering filename questions from WORKER.
@@ -284,27 +301,25 @@ The worker waits for each answer on PROCESS before emitting its next frame."
                   (process-send-string process (ende-worker--print decision)))))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))))
 
+(defun ende-worker--accept-frame (worker text expected)
+  "Match TEXT against WORKER's EXPECTED control line, keeping only a prefix.
+Return `complete', `invalid', or nil if more input is needed."
+  (let ((frame (concat (ende-worker--worker-frame worker) text)))
+    (cond ((equal frame expected) (setf (ende-worker--worker-frame worker) nil) 'complete)
+          ((string-prefix-p frame expected) (setf (ende-worker--worker-frame worker) frame) nil)
+          (t 'invalid))))
+
 (defun ende-worker--ready-filter (worker process text)
   "Accept only a complete readiness handshake from WORKER's PROCESS in TEXT."
-  (when (eq (ende-worker--worker-phase worker) 'starting)
-    (with-current-buffer (ende-worker--worker-output worker)
-      (goto-char (point-max))
-      (insert text)
-      (when (string-search "\n" text)
-        (goto-char (point-min))
-        (condition-case nil
-            (let ((dependencies (pcase (read (current-buffer))
-                                  (`(:ready ,entries) entries))))
-              (skip-chars-forward " \t\r\n")
-              (unless (and (eobp) (consp dependencies) (proper-list-p dependencies)
-                           (cl-every (lambda (entry) (stringp (car-safe entry))) dependencies))
-                (error "Invalid worker readiness handshake"))
-              (erase-buffer)
-              (set-process-filter process nil)
-              (setf (ende-worker--worker-dependencies worker) dependencies
-                    (ende-worker--worker-phase worker) 'ready)
-              (ende-worker--set-timeout worker ende-worker--idle-timeout))
-          (error (ende-worker--finish worker)))))))
+  (when (eq process (ende-worker--worker-process worker))
+    (pcase (ende-worker--worker-phase worker)
+      ('starting
+       (pcase (ende-worker--accept-frame worker text ":ready\n")
+         ('complete
+          (setf (ende-worker--worker-phase worker) 'ready)
+          (ende-worker--set-timeout worker ende-worker--idle-timeout))
+         ('invalid (ende-worker--finish worker))))
+      ('ready (ende-worker--finish worker)))))
 
 (defun ende-worker--start (worker &optional preload)
   "Start WORKER, optionally preloading project code before accepting input."
@@ -345,17 +360,16 @@ Startup failure or expiry never schedules a replacement."
     (let ((worker (ende-worker--create :phase 'starting)))
       (setq ende-worker--standby worker)
       (condition-case nil
-          (progn
-            (setf (ende-worker--worker-signature worker) (ende-worker--source-signature))
+          (let ((sources (ende-worker--source-signature)))
             (ende-worker--set-timeout worker ende-worker--startup-timeout)
-            (ende-worker--start worker t))
+            (ende-worker--start worker t)
+            (ende-worker-send (ende-worker--worker-process worker) (ende-worker--print sources t)))
         ((error quit) (ende-worker--finish worker))))))
 
 (defun ende-worker--checkout ()
-  "Detach a ready, live, source-compatible standby, or return nil immediately."
+  "Detach a ready, live standby for validation, or return nil immediately."
   (when-let* ((worker ende-worker--standby))
-    (if (and (process-live-p (ende-worker--worker-process worker))
-             (ende-worker--sources-current-p worker))
+    (if (process-live-p (ende-worker--worker-process worker))
         (when (eq (ende-worker--worker-phase worker) 'ready)
           (setq ende-worker--standby nil)
           (ende-worker--set-timeout worker nil)
@@ -363,34 +377,85 @@ Startup failure or expiry never schedules a replacement."
       (ende-worker--finish worker)
       nil)))
 
+(defun ende-worker--dispatch (worker)
+  "Commit WORKER to its only request.  Never retry once a write can start."
+  (let ((process (ende-worker--worker-process worker))
+        (decider (ende-worker--worker-filename-decider worker))
+        (request (ende-worker--worker-request worker)))
+    (ende-worker--set-timeout worker nil)
+    (setf (ende-worker--worker-phase worker) 'running
+          (ende-worker--worker-request worker) nil)
+    (condition-case nil
+        (if (not (process-live-p process))
+            (ende-worker--finish worker nil "Worker exited before dispatch")
+          (set-process-filter process
+                              (when decider
+                                (ende-worker-main-callback
+                                 (apply-partially #'ende-worker--filename-filter worker))))
+          (ende-worker-send process request (not decider)))
+      ((error quit) (ende-worker--finish worker nil "Could not write to worker pipe")))))
+
+(defun ende-worker--fallback (worker)
+  "Replace WORKER's unvalidated process without changing request ownership."
+  (when (eq (ende-worker--worker-phase worker) 'validating)
+    ;; Deleting the process can invoke its sentinel immediately.
+    (setf (ende-worker--worker-phase worker) 'preparing)
+    (ende-worker--dispose-process worker)
+    (unless (eq (ende-worker--worker-phase worker) 'finished)
+      (condition-case caught
+          (progn
+            (ende-worker--start worker)
+            (ende-worker--dispatch worker))
+        ((error quit) (ende-worker--finish worker nil (error-message-string caught)))))))
+
+(defun ende-worker--validation-filter (worker process text)
+  "Send the request only on an exact freshness reply in TEXT from PROCESS."
+  (when (and (eq process (ende-worker--worker-process worker))
+             (eq (ende-worker--worker-phase worker) 'validating))
+    (pcase (ende-worker--accept-frame worker text ":fresh\n")
+      ('complete (if (and (process-live-p process) (not (process-get process :ende-write-error)))
+                     (ende-worker--dispatch worker)
+                   (ende-worker--fallback worker)))
+      ('invalid (ende-worker--fallback worker)))))
+
+(defun ende-worker--validate (worker)
+  "Ask WORKER's standby to validate itself before dispatch."
+  (let ((process (ende-worker--worker-process worker)))
+    (setf (ende-worker--worker-phase worker) 'validating)
+    (condition-case nil
+        (if (not (process-live-p process))
+            (ende-worker--fallback worker)
+          (ende-worker--set-timeout worker ende-worker--validation-timeout #'ende-worker--fallback)
+          (set-process-filter process (ende-worker-main-callback
+                                       (apply-partially #'ende-worker--validation-filter worker)))
+          (ende-worker-send process ":validate\n"))
+      (error (ende-worker--fallback worker)))))
+
 (defun ende-worker--run
     (library function arguments bindings callback register-cancellation &optional worker filename-decider)
   "Dispatch one request to WORKER, or a new cold worker, using shared cleanup."
-  (let* ((worker (or worker (ende-worker--create)))
+  (let* ((warm worker)
+         (worker (or worker (ende-worker--create)))
          (cancel (lambda () (ende-worker--finish worker nil "worker cancelled"))))
-    (setf (ende-worker--worker-phase worker) 'running
+    (setf (ende-worker--worker-phase worker) 'preparing
           (ende-worker--worker-callback worker) callback
           (ende-worker--worker-filename-decider worker) filename-decider)
     (condition-case caught
         (progn
-          (unless (ende-worker--worker-process worker)
-            (ende-worker--start worker))
+          (unless warm (ende-worker--start worker))
           (when register-cancellation
             (setf (ende-worker--worker-register-cancellation worker) register-cancellation)
             (funcall register-cancellation cancel))
           (unless (eq (ende-worker--worker-phase worker) 'finished)
-            (let ((process (ende-worker--worker-process worker)))
-              (when (bound-and-true-p ende-dev-recording-enabled)
-                (push '(ende-dev-recording-enabled . t) bindings)
-                (when (boundp 'ende-dev-database-file)
-                  (push (cons 'ende-dev-database-file (expand-file-name ende-dev-database-file
-                                                                       user-emacs-directory)) bindings)))
-              (when filename-decider
-                (push '(ende-worker--filename-channel . t) bindings)
-                (set-process-filter process (ende-worker-main-callback
-                                             (apply-partially #'ende-worker--filename-filter worker))))
-              (ende-worker-send process (ende-worker--print (list library function arguments bindings))
-                                (not filename-decider)))))
+            (when (bound-and-true-p ende-dev-recording-enabled)
+              (push '(ende-dev-recording-enabled . t) bindings)
+              (when (boundp 'ende-dev-database-file)
+                (push (cons 'ende-dev-database-file (expand-file-name ende-dev-database-file
+                                                                     user-emacs-directory)) bindings)))
+            (when filename-decider (push '(ende-worker--filename-channel . t) bindings))
+            (setf (ende-worker--worker-request worker)
+                  (ende-worker--print (list library function arguments bindings)))
+            (if warm (ende-worker--validate worker) (ende-worker--dispatch worker))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))
     cancel))
 
@@ -408,7 +473,8 @@ clean or modified).  The function itself is never sent to the worker."
     (library function arguments bindings callback &optional register-cancellation filename-decider)
   "Like `ende-worker-run', using a ready single-use project standby if possible.
 Only LIBRARY `ende-tools' is eligible; all other libraries stay cold.
-An unready or incompatible standby never delays request dispatch."
+A claimed standby validates its code asynchronously before receiving the
+request.  On validation failure, run the request in a cold worker instead."
   (if (not (eq library 'ende-tools))
       (ende-worker-run library function arguments bindings callback register-cancellation filename-decider)
     (let* ((generation ende-worker--generation)
