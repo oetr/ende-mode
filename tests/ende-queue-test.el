@@ -666,10 +666,6 @@
         (setf (ende-job-access-policy root) '(:spawn-roles (worker)))
         (should-error (ende-agent--spawn-tool "{\"title\":\"Inspect\",\"task\":\"Check\",\"role\":\"worker\"}" nil #'ignore))
         (setf (ende-job-access-policy root) '(:active-tools (spawn_agent) :spawn-roles (worker)))
-        (should-error
-         (funcall (ende-tool-handler (ende-tool--find 'spawn_agent))
-                  (json-encode `(("title" . ,(concat title "x")) ("task" . ,task)))
-                  nil (lambda (&rest _) nil)))
         (dolist (calls (append '("null" "{}" "[{}]" "[{\"name\":\"read_file\"}]"
                                  "[{\"name\":\" \n\",\"arguments\":{}}]" "[{\"name\":\"read_file\",\"arguments\":[]}]"
                                  "[{\"name\":\"read_file\",\"arguments\":\"{}\"}]")
@@ -700,7 +696,15 @@
         (should (= settle-count 1))
         (should (string-match-p "skipped" (car answer)))
         (should-not (cdr answer))
-        (should-not (buffer-live-p (ende-job-owned-buffer child))))
+        (should-not (buffer-live-p (ende-job-owned-buffer child)))
+        (let ((object (make-hash-table :test #'equal)))
+          (puthash "title" (concat title "x") object)
+          (puthash "task" task object)
+          (ende-agent--spawn-tool object nil #'ignore)
+          (setq child (car (last (ende-job-children root))))
+          (should (equal (ende-job-title child) (concat (make-string 37 ?界) "...")))
+          (should (equal (plist-get (ende-job-instruction child) :task) task))
+          (should (equal (gethash "title" object) (concat title "x")))))
       (should (buffer-live-p (current-buffer)))
       (ende--cancel-live-jobs (list root)))))
 

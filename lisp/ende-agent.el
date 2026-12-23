@@ -214,8 +214,9 @@ Apply an explicit effort only to the resolved child model, before freezing."
                  (stringp (setq task (gethash "task" object)))
                  (not (string-blank-p task)))
       (error "spawn_agent expects nonblank title and task strings and optional role and model IDs"))
-    (unless (<= (length title) ende-agent--spawn-title-max-length)
-      (error "spawn_agent title must be at most %d characters" ende-agent--spawn-title-max-length))
+    (when (> (length title) ende-agent--spawn-title-max-length)
+      ;; A nonblank title made of control characters can normalize to nil.
+      (setq title (or (ende-bounded-single-line title ende-agent--spawn-title-max-length t) "...")))
     (unless (and (vectorp ids) (<= (length ids) ende-evidence-max-attachments))
       (error "evidence_ids must be an array of up to %d IDs" ende-evidence-max-attachments))
     (list title task (unless (eq role :absent) role) (unless (eq model :absent) model) (append ids nil)
