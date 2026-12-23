@@ -616,10 +616,31 @@ SYNTHETIC records a separate exchange without changing the provider response."
              (not (ende-agent-spawn-batch-launch-open batch)))
     (ende-job-resume-queued parent)))
 
-(defun ende-agent--launch-batch (parent calls launch done)
-  "Run LAUNCH for each CALL in one dispatch-suppressed batch transaction.
-LAUNCH receives CALL, POSITION, and a settlement callback.  DONE receives the
-ordered result slots only through the parent's saved scheduler continuation."
+(defun ende-agent--close-batch (parent batch done)
+  "Finish launching BATCH and deliver ordered results to DONE when ready."
+  (setf (ende-agent-spawn-batch-launch-open batch) nil
+        (ende-agent-spawn-batch-outstanding batch)
+        (cl-count nil (ende-agent-spawn-batch-settled-slots batch)))
+  (let ((deliver (lambda ()
+                   (setf (ende-job-active-spawn-batch parent) nil)
+                   (funcall done (append (ende-agent-spawn-batch-result-slots batch) nil)))))
+    (if (zerop (ende-agent-spawn-batch-outstanding batch))
+        (funcall deliver)
+      (ende-job-suspend
+       parent
+       (lambda ()
+         (unless (and (ende-agent--batch-live-p parent batch)
+                      (= (ende-job-execution-generation parent)
+                         (1+ (ende-agent-spawn-batch-generation batch))))
+           (error "spawn batch continuation is stale"))
+         (funcall deliver))))))
+
+(defun ende-agent--launch-batch (parent calls launch done &optional correct)
+  "Run LAUNCH with each CALL, its position and a settlement callback.
+For mixed launches, CORRECT may once return replacement calls for rejected
+positions.  It receives an alist of positions and errors and a continuation
+accepting an alist of positions and replacements.  DONE receives one result
+per original call, in order, while PARENT owns a scheduler slot."
   (unless (and (ende-job-current-p parent)
                (null (ende-job-active-spawn-batch parent)))
     (error "spawn batch requires a running parent with no active batch"))
@@ -628,63 +649,60 @@ ordered result slots only through the parent's saved scheduler continuation."
                  :result-slots (make-vector (length calls) nil)
                  :settled-slots (make-vector (length calls) nil)
                  :outstanding 0 :launch-open t))
-         (previous-suppression ende--queue-suspended)
-         (position 0))
+         (slots (ende-agent-spawn-batch-result-slots batch))
+         (settled (ende-agent-spawn-batch-settled-slots batch))
+         rejected)
     (setf (ende-job-active-spawn-batch parent) batch)
-    (let ((ende--queue-suspended t))
-      (unwind-protect
+    (cl-labels
+        ((open-p ()
+           (and (ende-agent--batch-live-p parent batch)
+                (ende-agent-spawn-batch-launch-open batch)
+                (ende-job-execution-current-p parent (ende-agent-spawn-batch-generation batch))))
+         (attempt (call index)
+           (condition-case caught
+               (funcall launch call index
+                        (lambda (result) (ende-agent--batch-settle parent batch index result)))
+             ((error quit)
+              (ende-agent--batch-settle parent batch index
+                                        (format "tool error: %s" (ende-error-display-message caught))))))
+         (finish (replacements)
+           (let ((ende--queue-suspended t))
+             (dolist (failure rejected)
+               (when-let* (((open-p)) (index (car failure)) (call (alist-get index replacements)))
+                 (aset settled index nil)
+                 (attempt call index)
+                 ;; A second rejection belongs to the private request, not the
+                 ;; provider call that will be replayed with the original args.
+                 (when (and (aref settled index)
+                            (not (eq (ende-transcript-result-status (aref slots index)) 'succeeded)))
+                   (aset slots index (cdr failure)))))
+             (when (open-p) (ende-agent--close-batch parent batch done)))
+           (ende-process-next)))
+      (let ((ende--queue-suspended t))
+        (cl-loop for call in calls for index from 0
+                 for before = (ende-job-next-child-index parent) while (open-p)
+                 do (attempt call index)
+                 ;; A published child can settle even inside its :queued hook.
+                 ;; Reservation precedes publication and is never rolled back.
+                 when (and correct (aref settled index)
+                           (equal before (ende-job-next-child-index parent))
+                           (eq (ende-transcript-result-status (aref slots index)) 'failed))
+                 do (push (cons index (aref slots index)) rejected)))
+      (if (and rejected (ende-job-children parent) (open-p))
           (progn
-            (dolist (call calls)
-              (when (ende-agent--batch-live-p parent batch)
-                (let ((index position))
-                  (cl-incf (ende-agent-spawn-batch-outstanding batch))
-                  (condition-case caught
-                      (funcall launch call index
-                               (lambda (result)
-                                 (ende-agent--batch-settle
-                                  parent batch index result)))
-                    ((error quit)
-                     (ende-agent--batch-settle
-                      parent batch index
-                      (format "tool error: %s"
-                              (ende-error-display-message caught)))))))
-              (setq position (1+ position)))
-            (setf (ende-agent-spawn-batch-launch-open batch) nil)
-            (setf (ende-agent-spawn-batch-outstanding batch)
-                  (cl-loop for settled across
-                           (ende-agent-spawn-batch-settled-slots batch)
-                           count (not settled)))
-            (when (ende-agent--batch-live-p parent batch)
-              (if (> (ende-agent-spawn-batch-outstanding batch) 0)
-                  (ende-job-suspend
-                   parent
-                   (lambda ()
-                     (unless (and (ende-agent--batch-live-p parent batch)
-                                  (= (or (ende-job-execution-generation parent) 0)
-                                     (1+ (ende-agent-spawn-batch-generation batch))))
-                       (error "spawn batch continuation is stale"))
-                     (let ((results (append
-                                     (ende-agent-spawn-batch-result-slots batch)
-                                     nil)))
-                       (setf (ende-job-active-spawn-batch parent) nil)
-                       (funcall done results))))
-                (progn
-                  (setf (ende-job-active-spawn-batch parent) nil)
-                  (funcall done
-                           (append
-                            (ende-agent-spawn-batch-result-slots batch)
-                            nil))))))
-        (setq ende--queue-suspended previous-suppression)))
-    (when (and (not previous-suppression)
-               (not ende-queue-paused)
-               (not ende--aborting))
-      (ende-process-next))
+            ;; Keep the parent's admitted worker and generation during repair.
+            (ende-process-next)
+            (when (open-p)
+              (setq rejected (nreverse rejected))
+              (funcall correct rejected #'finish)))
+        (finish nil)))
     batch))
 
-(defun ende-agent--execute-tool (job call configuration execute-tool callback)
-  "Execute CALL, retaining its duration before invoking CALLBACK."
+(defun ende-agent--execute-tool (job call configuration execute-tool callback &optional original)
+  "Execute CALL, retaining its duration before invoking CALLBACK.
+For a corrected launch, record against ORIGINAL, the accepted provider call."
   (let* ((transcript (ende-job-transcript job))
-         (entry (and transcript (ende-transcript-tool-call-entry transcript call)))
+         (entry (and transcript (ende-transcript-tool-call-entry transcript (or original call))))
          (ende-tools--call-entry entry)
          (ende-tools--observe-call-function (when entry (apply-partially #'ende-evidence-observer entry)))
          (ende-tools--model-profile (ende-job-profile job))
@@ -800,29 +818,31 @@ On any request or decoding failure, FINISH with the original errors."
               (ende--invoke-model job ende-llm-function request callbacks profile))
           ((error quit) (funcall (plist-get callbacks :on-error) failure)))))))
 
-(defun ende-agent--spawn-batch (job calls configuration execute-tool done)
+(defun ende-agent--spawn-batch (job calls configuration execute-tool done &optional input)
   "Execute adjacent spawn CALLS for JOB using EXECUTE-TOOL.
-DONE receives ordered tool messages after JOB is admitted again by the
-scheduler when asynchronous children have settled."
+INPUT is the work request preceding these calls, absent for startup tools.
+DONE receives ordered results when all children have settled."
   (unless (functionp execute-tool)
     (error "spawn batches require an asynchronous tool dispatcher"))
   (unless (ende-tools-phase-allows-p "spawn_agent" (ende-job-request-phase job))
     (error "spawn_agent is disabled during the title phase"))
-  (let ((generation (or (ende-job-execution-generation job) 0)))
+  (let ((generation (or (ende-job-execution-generation job) 0))
+        (originals (vconcat calls)))
     (ende-agent--launch-batch
      job calls
-     (lambda (call _position settle)
-       (ende-job-emit-event
-        job (list :type :tool-call-count
-                  :count (1+ (or (ende-job-tool-call-count job) 0))))
+     (lambda (call position settle)
+       (when (eq call (aref originals position))
+         (ende-job-emit-event
+          job (list :type :tool-call-count
+                    :count (1+ (or (ende-job-tool-call-count job) 0)))))
        (let ((ende-tools--execution-owner (ende-job-id job))
              (ende-tools--diagnostics-context (ende-job-diagnostics-context job))
              (ende-tools--request-phase 'work)
              (ende-tools--report-activity-function
               (lambda (title status)
                 (ende-job-report-activity job title status generation))))
-         (ende-agent--execute-tool job call configuration execute-tool settle)))
-     done)))
+         (ende-agent--execute-tool job call configuration execute-tool settle (aref originals position))))
+     done (when input (apply-partially #'ende-agent--correct-spawns job input originals)))))
 
 (defcustom ende-agent-max-tool-rounds 100000
   "Maximum model replies requesting tools for one agent job."
@@ -956,12 +976,12 @@ Keep the snapshot beside its source without changing the stored messages."
                                     (or (plist-get result :usage)
                                         (ende-transcript-usage (ende-job-transcript job)))))
             (ende-agent--handle-result
-             job result messages configuration callbacks rounds base-messages)))))
+             job result messages configuration callbacks rounds base-messages input)))))
      nil nil t)))
 
 (defun ende-agent--handle-result
-    (job result messages configuration callbacks rounds base-messages)
-  "Handle model RESULT for JOB under CONFIGURATION using CALLBACKS."
+    (job result messages configuration callbacks rounds base-messages input)
+  "Handle model RESULT for JOB's exact INPUT under CONFIGURATION using CALLBACKS."
   (if (eq (ende-job-request-phase job) 'title)
       (ende-agent--handle-title
        job result messages configuration callbacks rounds base-messages)
@@ -1003,7 +1023,7 @@ Keep the snapshot beside its source without changing the stored messages."
                              next-messages)))
                    (ende-agent--send job next-messages configuration callbacks
                                      (1+ rounds) base-messages))))
-             next-messages)))))))
+             next-messages input)))))))
 
 (defconst ende-agent--title-control
   "Ende temporary title phase. Call generate_title exactly once for the original
@@ -1078,9 +1098,10 @@ by the following host capability snapshot."
       "title generation was not requested"
     (format "Tool disabled during %s phase" phase)))
 
-(defun ende-agent--run-tools (job calls configuration callbacks done &optional work-prefix)
+(defun ende-agent--run-tools (job calls configuration callbacks done &optional work-prefix input)
   "Run bounded turns of sequential CALLS for JOB, returning results via DONE.
-WORK-PREFIX is the selected conversation through the current assistant turn."
+WORK-PREFIX is the selected conversation through the current assistant turn.
+INPUT is the work request before that turn, including temporary capabilities."
   (let ((remaining (copy-sequence calls))
         (phase (or (ende-job-request-phase job) 'work))
         (web-bytes ende-web-round-bytes)
@@ -1147,7 +1168,8 @@ WORK-PREFIX is the selected conversation through the current assistant turn."
                                               job call content))
                                            batch results))
                                          messages))
-                                  (next)))))
+                                  (next)))
+                              input))
                  (let* ((call (pop remaining))
                         (_count
                          (ende-job-emit-event

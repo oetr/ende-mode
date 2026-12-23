@@ -1129,7 +1129,7 @@
       (let ((callbacks
              (list :tool-name (lambda (call) (plist-get call :name))
                    :execute-spawn-batch
-                   (lambda (_job calls _configuration _execute-tool settle)
+                   (lambda (_job calls _configuration _execute-tool settle _input)
                      (push (mapcar (lambda (call) (plist-get call :id)) calls)
                            batches)
                      (funcall settle

@@ -1341,7 +1341,7 @@
        (should-not (ende-job-children root))
        (should (zerop (ende-job-next-child-index root)))
        ;; The only new request carries the rejection back to the parent.
-       (should (= (length ende-test--calls) 2))
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 2)))
        (let* ((retry (cadr ende-test--calls))
               (result (cl-find "tool" (plist-get retry :messages) :key #'ende-content-role :test #'equal)))
          (should (equal (plist-get result :tool-call-id) "null-role"))
@@ -1352,10 +1352,132 @@
        (let ((child (car (ende-job-children root))))
          (should child)
          (should (eq (plist-get (ende-job-instruction child) :role) 'worker))
+         (ende-test--wait-for (lambda () (= (length ende-test--calls) 3)))
          (ende-test--complete-call (nth 2 ende-test--calls))
          (should (equal (ende-job-result child) "Checked.")))
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 4)))
        (ende-test--complete-call (nth 3 ende-test--calls))
        (should (eq (ende-job-state root) 'completed))))))
+
+(defun ende-test--mixed-spawn-chat (check)
+  "Run CHECK with the parent, original calls, correction and child requests.
+Two provider slots allow one child to run during correction, not both."
+  (ende-test--reset)
+  (let* ((calls (list (list :id "A" :name "spawn_agent"
+                            :arguments (json-encode (list :title (make-string 41 ?x) :task "First")))
+                      '(:id "B" :name "spawn_agent"
+                        :arguments "{\"title\":\"Second\",\"task\":\"Check 界\",\"role\":\"typo\"}")
+                      '(:id "C" :name "spawn_agent"
+                        :arguments "{\"title\":\"Third\",\"task\":\"Last\"}")))
+         (ende-llm-function (ende-test--fake-llm (list (list :tool-calls calls)) t)))
+    (ende-test--with-buffer
+     (concat (ende-test--chat-config-block
+              '((tools spawn_agent) (spawn-agent-config worker) (agent-config worker)))
+             "* Conversation\n** Question\nDelegate.\n")
+     (org-mode)
+     (ende-test--chat-goto "** Question")
+     (let ((root (ende-ask (ende-test--request-profile
+                            '(:name remote :model "fixture" :parallel t :max-concurrency 2)))))
+       (ende-test--complete-call (car ende-test--calls))
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 3)))
+       (should (equal (mapcar #'ende-job-state (ende-job-children root)) '(running queued)))
+       (should (eq (ende-job-state root) 'running))
+       (let* ((pending (cdr ende-test--calls))
+              (repair (cl-find 'spawn-correction pending
+                               :key (lambda (item) (plist-get (plist-get item :options) :request-phase)))))
+         (should repair)
+         (funcall check root calls repair (car (remq repair pending))))))))
+
+(ert-deftest ende-test/chat-spawn-correction-overlaps-and-replays-original-batch ()
+  (ende-test--mixed-spawn-chat
+   (lambda (root calls repair child)
+     (let* ((first (car ende-test--calls))
+            (input (plist-get first :messages))
+            (request (plist-get repair :messages))
+            (tail (nthcdr (length input) request))
+            (reply '(:content "[{\"slot\":2,\"changes\":{\"role\":\"worker\"}}]")))
+       (should (equal input (seq-take request (length input))))
+       (should (equal (json-encode (plist-get (plist-get first :options) :tool-definitions))
+                      (json-encode (plist-get (plist-get repair :options) :tool-definitions))))
+       (should (equal (car (last tail)) (ende-content-capabilities
+                                         (ende-chat-config-capabilities '(:access-policy (:active-tools nil))))))
+       (should-not (cl-some (lambda (item) (plist-get item :tool-calls)) tail))
+       (dolist (text '("Check 界" "typo" "not allowed" "\"A\"" "\"C\"" "Third"))
+         (should (string-search text (ende-content-body (car tail)))))
+       (with-temp-buffer
+         (ende-test--callback repair :on-event '(:type :delta :channel :content :text "PRIVATE"))
+         (ende-test--callback repair :on-done reply)
+         (ende-test--callback repair :on-done reply))
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 4)))
+       (should (eq (ende-job-state root) 'suspended))
+       (should (equal (mapcar #'ende-job-state (ende-job-children root)) '(running running queued)))
+       (should (= (ende-job-tool-call-count root) 3))
+       ;; C frees a slot for B; A is still running throughout B's execution.
+       (ende-test--callback (nth 3 ende-test--calls) :on-done '(:content "third result"))
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 5)))
+       (should (equal (mapcar #'ende-job-state (ende-job-children root)) '(running running)))
+       (should (string-search "Check 界" (ende-test--user-message (plist-get (nth 4 ende-test--calls) :messages))))
+       (ende-test--callback (nth 4 ende-test--calls) :on-done '(:content "second result"))
+       (should (eq (ende-job-state root) 'suspended))
+       (ende-test--callback child :on-done '(:content "first result"))
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 6)))
+       (let* ((continuation (nth 5 ende-test--calls))
+              (messages (plist-get continuation :messages))
+              (batch (nthcdr (length input) messages))
+              (outputs (cdr batch)))
+         (should (equal input (seq-take messages (length input))))
+         (should (equal (plist-get (car batch) :tool-calls) calls))
+         (should (equal (mapcar (lambda (item) (plist-get item :tool-call-id)) outputs) '("A" "B" "C")))
+         (should (equal (mapcar (lambda (item) (gethash "result" (json-parse-string (plist-get item :content)))) outputs)
+                        '("first result" "second result" "third result")))
+         (ende-test--callback continuation :on-done '(:content "Done"))
+         (should (eq (ende-job-state root) 'completed))
+         (should-not (string-search "PRIVATE" (buffer-string)))
+         (goto-char (point-max))
+         (insert "\n** Follow up\nContinue\n")
+         (should (equal batch (cl-remove-if-not (lambda (item) (or (plist-get item :tool-calls)
+                                                                   (plist-get item :tool-call-id)))
+                                                  (ende-chat-context-at-point)))))))))
+
+(ert-deftest ende-test/chat-spawn-correction-falls-back-after-siblings-settle ()
+  (dolist (reply '(:error "[]" "not JSON"
+                   "[{\"slot\":1,\"changes\":{\"role\":\"worker\"}}]"
+                   "[{\"slot\":2,\"changes\":{\"role\":\"denied\"}}]"
+                   "[{\"slot\":2,\"changes\":{\"role\":\"worker\",\"task\":\"other\"}}]"
+                   (:content "[{\"slot\":2,\"changes\":{\"role\":\"worker\"}}]"
+                    :tool-calls ((:id "extra" :name "spawn_agent" :arguments "{}")))))
+    (ende-test--mixed-spawn-chat
+     (lambda (root _calls repair child)
+       (ende-test--callback child :on-error "child failed after publication")
+       (ende-test--wait-for (lambda () (= (length ende-test--calls) 4)))
+       (ende-test--callback (nth 3 ende-test--calls) :on-done '(:content "third"))
+       (should-not (ende-job-children root))
+       (should (= (length ende-test--calls) 4))
+       (ende-test--complete-call (plist-put (copy-sequence repair) :response reply))
+       (ende-test--callback repair :on-done '(:content "[{\"slot\":2,\"changes\":{\"role\":\"worker\"}}]"))
+       (should (= (length ende-test--calls) 5))
+       (should (= (ende-job-next-child-index root) 2))
+       (let* ((next (nth 4 ende-test--calls)) (outputs (last (plist-get next :messages) 3)))
+         (should (string-search "child failed after publication" (plist-get (car outputs) :content)))
+         (should (string-search "typo" (gethash "error" (json-parse-string (plist-get (cadr outputs) :content)))))
+         (ende-test--callback next :on-done '(:content "Done"))
+         (should (eq (ende-job-state root) 'completed)))))))
+
+(ert-deftest ende-test/chat-spawn-correction-cancellation-invalidates-late-reply ()
+  (ende-test--mixed-spawn-chat
+   (lambda (root _calls repair child)
+     (let ((children (copy-sequence (ende-job-children root))) (cancelled 0))
+       (ende-test--callback repair :on-start (lambda () (cl-incf cancelled)))
+       (ende-queue-cancel-ids (list (ende-job-id root)))
+       (ende-test--callback repair :on-done '(:content "[{\"slot\":2,\"changes\":{\"role\":\"worker\"}}]"))
+       (ende-test--callback child :on-done '(:content "late child"))
+       (should (= cancelled 1))
+       (should (equal (mapcar #'ende-job-state (cons root children)) '(cancelled cancelled cancelled)))
+       (should-not (ende-job-active-spawn-batch root))
+       (should-not (ende-running-jobs))
+       (should-not (ende-queued-jobs))
+       (should-not (ende-queue-family-markers))
+       (should (= (length ende-test--calls) 3))))))
 
 (ert-deftest ende-test/chat-cancelling-suspended-batch-invalidates-late-children ()
   (ende-test--reset)
