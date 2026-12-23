@@ -196,53 +196,9 @@ counts return nil.  PROTOCOL is the profile's canonical :api symbol."
            (write (ende-compact--usage-count usage :cache_creation_input_tokens 0)))
        (and input read write (+ input read write))))))
 
-(defun ende-compact--field (object key)
-  "Return keyword KEY from a plist, JSON object or wire alist OBJECT."
-  (cond
-   ((hash-table-p object) (ende--usage-get object key))
-   ((and (consp object) (proper-list-p object))
-    (if (keywordp (car object)) (plist-get object key)
-      (when (consp (car object))
-        (or (alist-get key object)
-            (cdr (assoc (substring (symbol-name key) 1) object))))))))
-
 (defun ende-compact--summary (result)
-  "Return usable summary text from RESULT, or signal a semantic failure.
-Inspect normalized fields and retained provider items, not just visible text."
-  (cl-labels
-      ((check (value depth)
-         (when (> depth 32) (error "Compaction result is too deeply nested"))
-         (when (or (consp value) (hash-table-p value))
-           (let ((finish (or (ende-compact--field value :finish-reason)
-                             (ende-compact--field value :finish_reason)
-                             (ende-compact--field value :stop_reason)))
-                 (status (ende-compact--field value :status))
-                 (type (ende-compact--field value :type)))
-             (when (or (ende-compact--field value :tool-calls)
-                       (ende-compact--field value :tool_calls)
-                       (ende-compact--field value :function_call)
-                       (member type '("function_call" "tool_use")))
-               (error "Compaction requested tools; no tools were executed"))
-             (when (or (ende-compact--field value :refusal)
-                       (ende-compact--field value :error)
-                       (ende-compact--field value :incomplete_details)
-                       (ende-compact--field value :incomplete-details)
-                       (member type '("refusal" :refusal))
-                       (and status (not (equal status "completed")))
-                       (and finish (not (member finish '("stop" "end_turn" "stop_sequence")))))
-               (error "Compaction response was refused or incomplete"))))
-         (cond
-          ((hash-table-p value)
-           (maphash (lambda (_key item) (check item (1+ depth))) value))
-          ((vectorp value) (mapc (lambda (item) (check item (1+ depth))) value))
-          ((consp value)
-           (if (proper-list-p value)
-               (dolist (item value) (check item (1+ depth)))
-             (check (car value) (1+ depth))
-             (check (cdr value) (1+ depth)))))))
-    (unless (stringp result) (check result 0)))
-  (let ((text (ende--result-content
-               (if (stringp result) (list :content result) result))))
+  "Return usable summary text from RESULT, or signal a semantic failure."
+  (let ((text (ende--private-response-text result "Compaction")))
     (unless (and (stringp text) (not (string-blank-p text)))
       (error "Compaction returned no summary text"))
     (string-trim text)))

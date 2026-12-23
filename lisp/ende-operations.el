@@ -415,6 +415,53 @@ MUTATION runs in TARGET's buffer and returns the generated review overlay."
       (error "completion exceeds ende-max-output-chars"))
     content))
 
+(defun ende--response-field (object key)
+  "Return keyword KEY from a plist, JSON object or wire alist OBJECT."
+  (cond
+   ((hash-table-p object) (ende--usage-get object key))
+   ((and (consp object) (proper-list-p object))
+    (if (keywordp (car object)) (plist-get object key)
+      (when (consp (car object))
+        (or (alist-get key object)
+            (cdr (assoc (substring (symbol-name key) 1) object))))))))
+
+(defun ende--private-response-text (result purpose)
+  "Extract tool-free text from a complete private RESULT for PURPOSE.
+Check retained provider items as well as normalized fields."
+  (cl-labels
+      ((check (value depth)
+         (when (> depth 32) (error "%s result is too deeply nested" purpose))
+         (when (or (consp value) (hash-table-p value))
+           (let ((finish (or (ende--response-field value :finish-reason)
+                             (ende--response-field value :finish_reason)
+                             (ende--response-field value :stop_reason)))
+                 (status (ende--response-field value :status))
+                 (type (ende--response-field value :type)))
+             (when (or (ende--response-field value :tool-calls)
+                       (ende--response-field value :tool_calls)
+                       (ende--response-field value :function_call)
+                       (member type '("function_call" "tool_use")))
+               (error "%s requested tools; no tools were executed" purpose))
+             (when (or (ende--response-field value :refusal)
+                       (ende--response-field value :error)
+                       (ende--response-field value :incomplete_details)
+                       (ende--response-field value :incomplete-details)
+                       (member type '("refusal" :refusal))
+                       (and status (not (equal status "completed")))
+                       (and finish (not (member finish '("stop" "end_turn" "stop_sequence")))))
+               (error "%s response was refused or incomplete" purpose))))
+         (cond
+          ((hash-table-p value)
+           (maphash (lambda (_key item) (check item (1+ depth))) value))
+          ((vectorp value) (mapc (lambda (item) (check item (1+ depth))) value))
+          ((consp value)
+           (if (proper-list-p value)
+               (dolist (item value) (check item (1+ depth)))
+             (check (car value) (1+ depth))
+             (check (cdr value) (1+ depth)))))))
+    (unless (stringp result) (check result 0)))
+  (ende--result-content (if (stringp result) (list :content result) result)))
+
 (defun ende--application-error (error)
   "Return ERROR as an application error suitable for job settlement."
   (if (ende-error-p error)
