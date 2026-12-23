@@ -2,6 +2,7 @@
 
 (require 'ert)
 (require 'ende-recall)
+(require 'ende-test-helpers)
 
 (cl-defun ende-test--recall-item (id text &optional time (arguments "{}"))
   (list :id id :kind "tool" :revision text
@@ -125,11 +126,11 @@
          (ende--active-jobs (list job)) (ende--retained-jobs (make-hash-table :test #'eql))
          (ende-tools--execution-owner 12) (ende-tools--request-phase 'work))
     (puthash 12 job ende--retained-jobs)
-    (should-not (plist-get (ende-tool-call 'list_history nil) :ok))
+    (should-not (plist-get (ende-test--tool-call 'list_history nil nil) :ok))
     (ende-transcript-record-context-fence (ende-job-ensure-transcript job) "Active checkpoint")
-    (should (equal (plist-get (plist-get (ende-tool-call 'list_history nil) :result) :items) []))
-    (should (equal (plist-get (plist-get (ende-tool-call 'search_history '(:query "checkpoint")) :result) :hits) []))
-    (let ((ende-tools--request-phase 'compact)) (should-not (plist-get (ende-tool-call 'list_history nil) :ok)))))
+    (should (equal (plist-get (plist-get (ende-test--tool-call 'list_history nil nil) :result) :items) []))
+    (should (equal (plist-get (plist-get (ende-test--tool-call 'search_history '(:query "checkpoint") nil) :result) :hits) []))
+    (let ((ende-tools--request-phase 'compact)) (should-not (plist-get (ende-test--tool-call 'list_history nil nil) :ok)))))
 
 (ert-deftest ende-test/recall-search-skips-empty-windows-until-a-page-has-hits-or-exhausts ()
   (cl-letf* (((symbol-function 'input-pending-p) #'ignore)

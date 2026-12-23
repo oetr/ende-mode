@@ -65,6 +65,7 @@
 (require 'ende-provider)
 (require 'ende-tool-store)
 (require 'ende-queue)
+(require 'ende-worker)
 (require 'ende-work-buffer)
 (require 'ende-agent)
 (require 'ende-image)
@@ -2607,17 +2608,18 @@ Return only portable data.  Readers must be bound to the live selection."
     (ende-recall-number (plist-get index :events) (nconc rows (ende-chat--history-live-rows doc (plist-get index :messages)))
                         (plist-get index :started))))
 
-(defun ende-chat--history-stamp ()
-  "Identify the committed Org selection in the current buffer."
-  (list (buffer-chars-modified-tick) ende-chat-context-policy ende-chat-include-reasoning (ende-tool-store--filename)))
+(defun ende-chat--history-stamp (&optional previous)
+  "Identify the committed Org selection, reusing PREVIOUS syntax if possible."
+  (list (ende-chat--parse-settings (car previous)) (buffer-chars-modified-tick)
+        ende-chat-context-policy ende-chat-include-reasoning (ende-tool-store--filename)))
 
 (defun ende-chat--cached-history (job key select)
   "Cache SELECT's result for JOB's committed Org selection under KEY.
 SELECT takes a document, pending destination and eligible user task."
   (with-current-buffer (ende-target-buffer (ende-job-target job))
     (org-with-wide-buffer
-     (let* ((inst (ende-job-instruction job)) (stamp (ende-chat--history-stamp))
-            (cached (plist-get inst key)))
+     (let* ((inst (ende-job-instruction job)) (cached (plist-get inst key))
+            (stamp (ende-chat--history-stamp (car cached))))
        (if (equal stamp (car cached)) (cdr cached)
          (pcase-let* ((`(,doc ,at) (ende-chat--resolve-request-destination job 'snapshot))
                       (task (and at (ende-chat--context-source doc at :id (plist-get inst :question-id))))
@@ -2639,21 +2641,77 @@ SELECT takes a document, pending destination and eligible user task."
        doc nil at (lambda (d p) (ende-chat--history-index d p (ende-chat--context-source d p :id question)))
        (ende-chat--archive-groups (ende-chat--property doc at :request-id) question count)))))
 
-(defun ende-chat-history (job &optional full)
+(defun ende-chat--history-worker (text position request question count file options)
+  "Index REQUEST for QUESTION at POSITION in a private copy of TEXT.
+Read COUNT live archive events from FILE using the source's Org OPTIONS."
+  (with-temp-buffer
+    (delay-mode-hooks (org-mode))
+    (dolist (option options) (set (make-local-variable (car option)) (cdr option)))
+    (setq-local ende-tool-store--local-file file)
+    (insert text)
+    (let* ((doc (ende-chat--snapshot-document request position))
+           (at (ende-chat--request-state-headline doc request "pending"))
+           (task (ende-chat--context-source doc at :id question)))
+      (ende-tool-store-call-with-replay (lambda () (ende-chat--project-history doc at task count))))))
+
+(defun ende-chat--run-history-worker (job position count callback register)
+  "Index JOB's Org snapshot at POSITION with COUNT archived events.
+Pass the portable index or failure to CALLBACK and cancellation to REGISTER."
+  (let ((inst (ende-job-instruction job))
+        (options (cl-loop for var in ende-chat--parse-options
+                          when (and (boundp var) (not (memq var '(major-mode enable-multibyte-characters))))
+                          collect (cons var (symbol-value var)))))
+    (ende-worker-run
+     'ende-chat #'ende-chat--history-worker
+     (list (buffer-substring-no-properties (point-min) (point-max)) position
+           (plist-get inst :request-id) (plist-get inst :question-id) count (ende-tool-store--filename) options)
+     (list (cons 'ende-chat-context-policy ende-chat-context-policy)
+           (cons 'ende-chat-include-reasoning ende-chat-include-reasoning))
+     callback register)))
+
+(defun ende-chat--cache-history-index (job selection stamp index)
+  "Bind INDEX to JOB's live SELECTION only if STAMP still matches."
+  (with-current-buffer (ende-target-buffer (ende-job-target job))
+    (org-with-wide-buffer
+     (unless (equal stamp (ende-chat--history-stamp stamp)) (error "History selection changed"))
+     (let ((rows (ende-chat--history-rows (cadr selection) index)))
+       (setf (plist-get (ende-job-instruction job) :history-records) (cons stamp rows))
+       rows))))
+
+(defun ende-chat-history (job &optional full callback register)
   "Check JOB's committed Org fence selection, or return its FULL recall scope.
-Unmaterialized transcript fences are not authority, including after Org undo."
-  (when-let* ((selection (ende-chat--cached-history job :history-fenced #'ende-chat--history-selection)))
-    (if (not full) (car selection)
+Unmaterialized transcript fences are not authority, including after Org undo.
+For asynchronous FULL reads, deliver rows and failure to CALLBACK and supply
+REGISTER with the active cancellation function, then nil on completion."
+  (let ((selection (ende-chat--cached-history job :history-fenced #'ende-chat--history-selection)))
+    (cond
+     ((not full) (car selection))
+     ((not selection) (when callback (funcall callback nil "No committed context fence in selected history")))
+     (t
       (with-current-buffer (ende-target-buffer (ende-job-target job))
         (org-with-wide-buffer
-         (let* ((inst (ende-job-instruction job)) (stamp (ende-chat--history-stamp)) (cached (plist-get inst :history-records)))
-           (if (equal stamp (car cached)) (cdr cached)
-             (ende-chat--check-archive-store inst)
-             (let* ((count (and (plist-get inst :reply-only) (plist-get inst :archive-count)))
-                    (index (ende-tool-store-call-with-replay (lambda () (apply #'ende-chat--project-history (append (cdr selection) (list count))))))
-                    (rows (ende-chat--history-rows (cadr selection) index)))
-               (setf (plist-get (ende-job-instruction job) :history-records) (cons stamp rows))
-               rows))))))))
+         (let* ((inst (ende-job-instruction job)) (stamp (car (plist-get inst :history-fenced)))
+                (cached (plist-get inst :history-records))
+                (generation (or (ende-job-execution-generation job) 0))
+                (count (and (plist-get inst :reply-only) (plist-get inst :archive-count))))
+           (ende-chat--check-archive-store inst)
+           (cond
+            ((equal stamp (car cached)) (if callback (funcall callback (cdr cached) nil) (cdr cached)))
+            (callback
+             (ende-chat--run-history-worker
+              job (org-element-begin (nth 2 selection)) count
+              (lambda (index failure)
+                (when (ende-job-execution-current-p job generation)
+                  (condition-case result
+                      (unless failure (ende-chat--cache-history-index job selection stamp index))
+                    ((error quit) (funcall callback nil result))
+                    (:success (funcall callback result failure)))))
+              register))
+            (t
+             (ende-chat--cache-history-index
+              job selection stamp
+              (ende-tool-store-call-with-replay
+               (lambda () (apply #'ende-chat--project-history (append (cdr selection) (list count)))))))))))))))
 
 (defun ende-chat--prior-evidence-at (doc pending task)
   "Return earlier frozen observations selected before PENDING for TASK in DOC."

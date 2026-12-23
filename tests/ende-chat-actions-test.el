@@ -2334,7 +2334,7 @@
                       (enabled (memq index '(4 6)))
                       (ende-tools--execution-owner (ende-job-id job))
                       (ende-tools--request-phase (plist-get options :request-phase))
-                      (listed (ende-tool-call 'list_history nil nil (ende-job-access-policy job))))
+                      (listed (ende-test--tool-call 'list_history nil nil (ende-job-access-policy job))))
                  (if (eq ende-tools--request-phase 'title)
                      (should (equal names '("generate_title")))
                    (should (member "about_thinking" names)))
@@ -2347,7 +2347,7 @@
                  (should (eq (not (plist-get listed :ok)) (not enabled)))
                  (when enabled
                    (let* ((items (plist-get (plist-get listed :result) :items))
-                          (read (ende-tool-call 'read_history (list :id (plist-get (aref items 0) :id)))))
+                          (read (ende-test--tool-call 'read_history (list :id (plist-get (aref items 0) :id)) nil)))
                      (should (equal (mapcar (lambda (item) (plist-get item :kind)) items)
                                     (if (= index 4) '("user") '("compaction" "user"))))
                      (if (= index 4)

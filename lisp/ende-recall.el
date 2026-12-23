@@ -36,7 +36,7 @@
 (require 'ende-tools)
 (require 'subr-x)
 
-(declare-function ende-chat-history "ende-chat" (job &optional full))
+(declare-function ende-chat-history "ende-chat" (job &optional full callback register))
 
 (defconst ende-recall--max-page 32)
 (defconst ende-recall--max-read 4096)
@@ -218,23 +218,36 @@ KEY and REVISION are internal; TIME is the optional completion timestamp."
                                collect (ende-recall--transcript-row job entry))))
            (ende-recall-number events (delq nil rows) (format-time-string "%FT%TZ" (ende-job-enqueued-at job) t))))))))
 
-(defun ende-recall--call (name function args)
-  "Execute history tool NAME with FUNCTION and ARGS only in its owner's scope."
-  (let ((job (ende-queue-live-job-by-id ende-tools--execution-owner)))
-    (unless (and job (ende-job-current-p job) (eq (ende-job-request-phase job) 'work)
-                 (eq ende-tools--request-phase 'work) (memq name (plist-get (ende-job-access-policy job) :active-tools)))
-      (error "History tool is not available in this job or phase"))
-    (unless (ende-recall-scope job) (error "No committed context fence in selected history"))
-    (let* ((entries (ende-recall-scope job t))
-           (page (if-let* (((eq (ende-job-type job) 'chat))
-                           (file (plist-get (ende-job-instruction job) :tool-store-file)))
-                     (ende-tool-store-call-with-replay (lambda () (funcall function entries args)) file)
-                   (funcall function entries args)))
-           (entry ende-tools--call-entry) (call (and entry (plist-get (ende-transcript-entry-data entry) :call))))
-      (when (and call (equal (plist-get call :name) (symbol-name name))
-                 (eq entry (ende-transcript-tool-call-entry (ende-job-transcript job) call)))
-        (setf (plist-get (ende-transcript-entry-data entry) :outcome) (ende-recall--outcome name page entries)))
-      page)))
+(defun ende-recall--call (name function args _root callback)
+  "Run history tool NAME with FUNCTION and ARGS in its owner's scope.
+Deliver the page or failure to CALLBACK after any pending chat index build."
+  (let* ((owner ende-tools--execution-owner) (entry ende-tools--call-entry)
+         (job (ende-queue-live-job-by-id owner)))
+    (cl-labels
+        ((check ()
+           (unless (and job (ende-job-current-p job) (eq (ende-job-request-phase job) 'work)
+                        (memq name (plist-get (ende-job-access-policy job) :active-tools)))
+             (error "History tool is not available in this job or phase")))
+         (finish (entries failure)
+           (if failure (funcall callback nil failure)
+             (condition-case result
+                 (let* ((_ (check)) (ende-tools--execution-owner owner)
+                        (file (and (eq (ende-job-type job) 'chat) (plist-get (ende-job-instruction job) :tool-store-file)))
+                        (page (if file (ende-tool-store-call-with-replay (lambda () (funcall function entries args)) file)
+                                (funcall function entries args)))
+                        (call (and entry (plist-get (ende-transcript-entry-data entry) :call))))
+                   (when (and call (equal (plist-get call :name) (symbol-name name))
+                              (eq entry (ende-transcript-tool-call-entry (ende-job-transcript job) call)))
+                     (setf (plist-get (ende-transcript-entry-data entry) :outcome) (ende-recall--outcome name page entries)))
+                   page)
+               ((error quit) (funcall callback nil result))
+               (:success (funcall callback result nil))))))
+      (check)
+      (unless (eq ende-tools--request-phase 'work) (error "History tool is not available in this phase"))
+      (if (eq (ende-job-type job) 'chat)
+          (ende-chat-history job t #'finish ende-tools--register-cancellation-function)
+        (unless (ende-recall-scope job) (error "No committed context fence in selected history"))
+        (finish (ende-recall-scope job t) nil)))))
 
 (defun ende-recall--bound (args key origin)
   "Read KEY in ARGS as UTC, resolving positive offsets from ORIGIN.
@@ -505,7 +518,7 @@ until we know whether the arguments match as well."
                                 (:description . "Default none. Samples add first, middle and last excerpts of text, summary or result.")))
                    ,@ende-recall--filters-schema))
    (:additionalProperties . :json-false))
- (lambda (args _root) (ende-recall--call 'list_history #'ende-recall-list args)) '(:resource-kind none :requires-root nil))
+ (apply-partially #'ende-recall--call 'list_history #'ende-recall-list) '(:resource-kind none :requires-root nil :async t))
 
 (ende-tool-register
  'search_history
@@ -519,7 +532,7 @@ until we know whether the arguments match as well."
                               (:description . "Restrict to one field. Default: message text, summaries, tool arguments and results.")))
                    ,@ende-recall--filters-schema))
    (:required . ["query"]) (:additionalProperties . :json-false))
- (lambda (args _root) (ende-recall--call 'search_history #'ende-recall-search args)) '(:resource-kind none :requires-root nil))
+ (apply-partially #'ende-recall--call 'search_history #'ende-recall-search) '(:resource-kind none :requires-root nil :async t))
 
 (ende-tool-register
  'read_history
@@ -533,7 +546,7 @@ until we know whether the arguments match as well."
                    (:count . ((:type . "integer") (:minimum . 1) (:maximum . ,ende-recall--max-read)
                               (:description . "Maximum characters (default 2048).")))))
    (:required . ["id"]) (:additionalProperties . :json-false))
- (lambda (args _root) (ende-recall--call 'read_history #'ende-recall-read args)) '(:resource-kind none :requires-root nil))
+ (apply-partially #'ende-recall--call 'read_history #'ende-recall-read) '(:resource-kind none :requires-root nil :async t))
 
 (provide 'ende-recall)
 ;;; ende-recall.el ends here
