@@ -297,8 +297,6 @@ assistant role of its enclosing section."
   "Optional metadata visitor in place of serializing selected sections.")
 (defvar ende-chat--history-boundary nil
   "Completed fence whose input, rather than its output, is being selected.")
-(defvar ende-chat--history-original nil
-  "Live (BUFFER . DOCUMENT) owning message text during archive projection.")
 (defvar ende-chat--capability-origin nil
   "Optional cell for the last capability item ID read from selected history.")
 (defvar ende-chat--skills-origin nil
@@ -2450,19 +2448,17 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
           (if ranges (ende-chat--history-window ranges i n) (substring (ende-chat--history-summary doc node) i (+ i n))))))
      (ende-chat--property doc node :time) (cdr info))))
 
-(defun ende-chat--history-live-rows (messages)
-  "Resolve selected MESSAGES once in the live document, not a projection."
-  (let ((doc (cdr ende-chat--history-original)) rows)
-    (with-current-buffer (car ende-chat--history-original)
-      (org-with-wide-buffer
-       (dolist (node (ende-chat--document-headlines doc))
-         (when-let* ((key (or (ende-chat--history-fence-id doc node) (ende-chat--history-message-key doc node)))
-                     (witness (gethash key messages)))
-           (when (eq witness 'used) (error "Ambiguous source for compacted message"))
-           (puthash key 'used messages)
-           (when (eq (ende-chat--effective-visibility doc node) 'normal)
-             (push (if (eq witness t) (ende-chat--history-message-row doc node key)
-                     (ende-chat--summary-row doc node witness)) rows))))))
+(defun ende-chat--history-live-rows (doc messages)
+  "Resolve selected MESSAGES once in live DOC, not a projection."
+  (let (rows)
+    (dolist (node (ende-chat--document-headlines doc))
+      (when-let* ((key (or (ende-chat--history-fence-id doc node) (ende-chat--history-message-key doc node)))
+                  (witness (gethash key messages)))
+        (when (eq witness 'used) (error "Ambiguous source for compacted message"))
+        (puthash key 'used messages)
+        (when (eq (ende-chat--effective-visibility doc node) 'normal)
+          (push (if (eq witness t) (ende-chat--history-message-row doc node key)
+                  (ende-chat--summary-row doc node witness)) rows))))
     rows))
 
 (defun ende-chat--summary-row (doc fence witness)
@@ -2577,62 +2573,87 @@ Fences also keep explicit sources from before the context boundary."
           (mapc #'keep (plist-get sources :executions)))))
     active))
 
-(defun ende-chat--history-at (doc pending task full)
-  "Return selected fence presence or FULL recall records before PENDING for TASK."
-  (let* ((work (and full (make-hash-table :test #'eq)))
-         (events (and full (ende-chat--history-events doc pending work)))
-         (messages (and full (make-hash-table :test #'equal)))
+(defun ende-chat--history-index (doc pending task)
+  "Select recall headers before PENDING for TASK in projected DOC.
+Return only portable data.  Readers must be bound to the live selection."
+  (let* ((work (make-hash-table :test #'eq))
+         (events (ende-chat--history-events doc pending work))
+         (messages (make-hash-table :test #'equal))
          (nodes (ende-chat--history-nodes doc pending task))
-         (active (and full (ende-chat--history-active doc nodes work)))
-         (fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) nodes)) entries)
-    (if (not full) (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) fences)
-      (ende-chat--map-history-nodes
-       doc fences (make-hash-table :test #'equal)
-       (lambda (id owner name file)
-         (when-let* (((not (gethash id active))) (h (ende-tool-store-history-header id file))
-                     ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
-           (push (if (equal name "user_guidance")
-                     (ende-recall-text-row id "guidance" (plist-get h :result_chars)
-                                           (lambda (i n) (ende-tool-store-history-window id "result" i n file)) (plist-get h :time))
-                   (list :key id :kind "tool" :header h :read (lambda (field i n) (ende-tool-store-history-window id field i n file))))
-                 entries)))
-       (lambda (key witness) (unless (gethash key active) (puthash key witness messages))))
-      (ende-recall-number events (nconc entries (ende-chat--history-live-rows messages))
-                          (ende-chat--property doc (ende-chat--root doc pending) :time)))))
+         (active (ende-chat--history-active doc nodes work))
+         (fences (cl-remove-if-not (lambda (h) (ende-chat--context-fence-p doc h)) nodes)) tools)
+    (ende-chat--map-history-nodes
+     doc fences (make-hash-table :test #'equal)
+     (lambda (id owner name file)
+       (when-let* (((not (gethash id active))) (h (ende-tool-store-history-header id file))
+                   ((equal name (plist-get h :tool))) ((equal owner (plist-get h :owner))))
+         (push (cons id h) tools)))
+     (lambda (key witness)
+       (unless (gethash key active)
+         ;; A summary reader needs the text proof and header, not its source list.
+         (unless (eq witness t) (setq witness (copy-hash-table witness)) (remhash "sources" witness))
+         (puthash key witness messages))))
+    (list :events events :tools tools :messages messages :started (ende-chat--property doc (ende-chat--root doc pending) :time))))
 
-(defun ende-chat--cached-history (job key select &optional live-archive)
+(defun ende-chat--history-rows (doc index)
+  "Attach live DOC and store readers to the selected INDEX."
+  (let ((file (ende-tool-store--filename)) rows)
+    (pcase-dolist (`(,id . ,header) (plist-get index :tools))
+      (push (if (equal (plist-get header :tool) "user_guidance")
+                (ende-recall-text-row id "guidance" (plist-get header :result_chars)
+                                      (lambda (i n) (ende-tool-store-history-window id "result" i n file)) (plist-get header :time))
+              (list :key id :kind "tool" :header header :read (lambda (field i n) (ende-tool-store-history-window id field i n file))))
+            rows))
+    (ende-recall-number (plist-get index :events) (nconc rows (ende-chat--history-live-rows doc (plist-get index :messages)))
+                        (plist-get index :started))))
+
+(defun ende-chat--history-stamp ()
+  "Identify the committed Org selection in the current buffer."
+  (list (buffer-chars-modified-tick) ende-chat-context-policy ende-chat-include-reasoning (ende-tool-store--filename)))
+
+(defun ende-chat--cached-history (job key select)
   "Cache SELECT's result for JOB's committed Org selection under KEY.
-SELECT takes a document, pending destination and eligible user task.  With
-LIVE-ARCHIVE, project JOB's own archived Work at its surviving Org anchors."
+SELECT takes a document, pending destination and eligible user task."
   (with-current-buffer (ende-target-buffer (ende-job-target job))
     (org-with-wide-buffer
-     (let* ((inst (ende-job-instruction job)) (request (plist-get inst :request-id))
-            (stamp (list (buffer-chars-modified-tick) ende-chat-context-policy ende-chat-include-reasoning (ende-tool-store--filename)))
+     (let* ((inst (ende-job-instruction job)) (stamp (ende-chat--history-stamp))
             (cached (plist-get inst key)))
        (if (equal stamp (car cached)) (cdr cached)
          (pcase-let* ((`(,doc ,at) (ende-chat--resolve-request-destination job 'snapshot))
-                      (ende-chat--history-original (cons (current-buffer) doc))
-                      (question (plist-get inst :question-id))
-                      (at-task (lambda (d p)
-                                 (let ((task (ende-chat--context-source d p :id question)))
-                                   (when (and (ende-chat--askable-p d task) (eq (ende-chat--effective-role d task) 'user))
-                                     (funcall select d p task)))))
-                      (value (when at
-                               (ende-tool-store-call-with-replay
-                                (lambda ()
-                                  (if (and live-archive (plist-get inst :reply-only) (plist-get inst :archive-count))
-                                      (progn (ende-chat--check-archive-store inst)
-                                             (ende-chat--expanded-projection
-                                              doc nil at at-task (ende-chat--archive-groups request question (plist-get inst :archive-count))))
-                                    (funcall at-task doc at)))))))
+                      (task (and at (ende-chat--context-source doc at :id (plist-get inst :question-id))))
+                      (value (when (and task (ende-chat--askable-p doc task) (eq (ende-chat--effective-role doc task) 'user))
+                               (ende-tool-store-call-with-replay (lambda () (funcall select doc at task))))))
            (setf (plist-get (ende-job-instruction job) key) (cons stamp value))
            value))))))
+
+(defun ende-chat--history-selection (doc at task)
+  "Keep the validated live DOC, AT and TASK only for a selected witnessed fence."
+  (when-let* ((id (cl-some (lambda (h) (ende-chat--selected-fence-id doc h)) (ende-chat--history-nodes doc at task))))
+    (list id doc at task)))
+
+(defun ende-chat--project-history (doc at task count)
+  "Index DOC at AT for TASK, expanding COUNT live archived events if present."
+  (if (not count) (ende-chat--history-index doc at task)
+    (let ((question (ende-chat--property doc task :id)))
+      (ende-chat--expanded-projection
+       doc nil at (lambda (d p) (ende-chat--history-index d p (ende-chat--context-source d p :id question)))
+       (ende-chat--archive-groups (ende-chat--property doc at :request-id) question count)))))
 
 (defun ende-chat-history (job &optional full)
   "Check JOB's committed Org fence selection, or return its FULL recall scope.
 Unmaterialized transcript fences are not authority, including after Org undo."
-  (ende-chat--cached-history job (if full :history-records :history-fenced)
-                             (lambda (doc at task) (ende-chat--history-at doc at task full)) full))
+  (when-let* ((selection (ende-chat--cached-history job :history-fenced #'ende-chat--history-selection)))
+    (if (not full) (car selection)
+      (with-current-buffer (ende-target-buffer (ende-job-target job))
+        (org-with-wide-buffer
+         (let* ((inst (ende-job-instruction job)) (stamp (ende-chat--history-stamp)) (cached (plist-get inst :history-records)))
+           (if (equal stamp (car cached)) (cdr cached)
+             (ende-chat--check-archive-store inst)
+             (let* ((count (and (plist-get inst :reply-only) (plist-get inst :archive-count)))
+                    (index (ende-tool-store-call-with-replay (lambda () (apply #'ende-chat--project-history (append (cdr selection) (list count))))))
+                    (rows (ende-chat--history-rows (cadr selection) index)))
+               (setf (plist-get (ende-job-instruction job) :history-records) (cons stamp rows))
+               rows))))))))
 
 (defun ende-chat--prior-evidence-at (doc pending task)
   "Return earlier frozen observations selected before PENDING for TASK in DOC."
