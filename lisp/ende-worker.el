@@ -50,6 +50,17 @@
 (defvar ende-worker--standby nil
   "The sole starting or ready project worker, never an assigned worker.")
 
+(defvar ende-worker--standby-stats
+  (list :created 0 :consumed 0 :expired 0 :missed 0 :rejected 0 :stale 0))
+
+(defun ende-worker-standby-stats ()
+  "Return a snapshot of this Emacs session's project standby counters.
+:created counts launches, :consumed validated dispatches, and :expired
+idle timeouts.  Eligible requests that found no ready worker count as
+:missed.  Validation failures count as :rejected, of which :stale counts
+explicit freshness mismatches.  Forced cold workers are not misses."
+  (copy-sequence ende-worker--standby-stats))
+
 (defvar ende-dev-database-file)
 (defvar ende-dev-recording-enabled)
 
@@ -303,13 +314,20 @@ The worker waits for each answer on PROCESS before emitting its next frame."
                   (process-send-string process (ende-worker--print decision)))))))
       ((error quit) (ende-worker--finish worker nil (error-message-string caught))))))
 
-(defun ende-worker--accept-frame (worker text expected)
-  "Match TEXT against WORKER's EXPECTED control line, keeping only a prefix.
-Return `complete', `invalid', or nil if more input is needed."
+(defun ende-worker--accept-frame (worker text &rest expected)
+  "Match TEXT against WORKER's EXPECTED control lines, keeping only a prefix.
+Return the matching line, `invalid', or nil if more input is needed."
   (let ((frame (concat (ende-worker--worker-frame worker) text)))
-    (cond ((equal frame expected) (setf (ende-worker--worker-frame worker) nil) 'complete)
-          ((string-prefix-p frame expected) (setf (ende-worker--worker-frame worker) frame) nil)
+    (cond ((member frame expected) (setf (ende-worker--worker-frame worker) nil) frame)
+          ((cl-some (lambda (line) (string-prefix-p frame line)) expected)
+           (setf (ende-worker--worker-frame worker) frame) nil)
           (t 'invalid))))
+
+(defun ende-worker--expire (worker)
+  "Dispose of WORKER if it is still the idle standby."
+  (when (and (eq worker ende-worker--standby) (eq (ende-worker--worker-phase worker) 'ready))
+    (cl-incf (plist-get ende-worker--standby-stats :expired))
+    (ende-worker--finish worker)))
 
 (defun ende-worker--ready-filter (worker process text)
   "Accept only a complete readiness handshake from WORKER's PROCESS in TEXT."
@@ -317,9 +335,9 @@ Return `complete', `invalid', or nil if more input is needed."
     (pcase (ende-worker--worker-phase worker)
       ('starting
        (pcase (ende-worker--accept-frame worker text ":ready\n")
-         ('complete
+         (":ready\n"
           (setf (ende-worker--worker-phase worker) 'ready)
-          (ende-worker--set-timeout worker ende-worker--idle-timeout))
+          (ende-worker--set-timeout worker ende-worker--idle-timeout #'ende-worker--expire))
          ('invalid (ende-worker--finish worker))))
       ('ready (ende-worker--finish worker)))))
 
@@ -365,6 +383,7 @@ Startup failure or expiry never schedules a replacement."
           (let ((sources (ende-worker--source-signature)))
             (ende-worker--set-timeout worker ende-worker--startup-timeout)
             (ende-worker--start worker t)
+            (cl-incf (plist-get ende-worker--standby-stats :created))
             (ende-worker-send (ende-worker--worker-process worker) (ende-worker--print sources t)))
         ((error quit) (ende-worker--finish worker))))))
 
@@ -400,6 +419,7 @@ Startup failure or expiry never schedules a replacement."
 (defun ende-worker--fallback (worker)
   "Replace WORKER's unvalidated process without changing request ownership."
   (when (eq (ende-worker--worker-phase worker) 'validating)
+    (cl-incf (plist-get ende-worker--standby-stats :rejected))
     ;; Deleting the process can invoke its sentinel immediately.
     (setf (ende-worker--worker-phase worker) 'preparing)
     (ende-worker--dispose-process worker)
@@ -414,10 +434,16 @@ Startup failure or expiry never schedules a replacement."
   "Send the request only on an exact freshness reply in TEXT from PROCESS."
   (when (and (eq process (ende-worker--worker-process worker))
              (eq (ende-worker--worker-phase worker) 'validating))
-    (pcase (ende-worker--accept-frame worker text ":fresh\n")
-      ('complete (if (and (process-live-p process) (not (process-get process :ende-write-error)))
-                     (ende-worker--dispatch worker)
-                   (ende-worker--fallback worker)))
+    (pcase (ende-worker--accept-frame worker text ":fresh\n" ":stale\n")
+      (":fresh\n"
+       (if (and (process-live-p process) (not (process-get process :ende-write-error)))
+           (progn
+             (cl-incf (plist-get ende-worker--standby-stats :consumed))
+             (ende-worker--dispatch worker))
+         (ende-worker--fallback worker)))
+      (":stale\n"
+       (cl-incf (plist-get ende-worker--standby-stats :stale))
+       (ende-worker--fallback worker))
       ('invalid (ende-worker--fallback worker)))))
 
 (defun ende-worker--validate (worker)
@@ -479,19 +505,19 @@ A claimed standby validates its code asynchronously before receiving the
 request.  On validation failure, run the request in a cold worker instead."
   (if (not (eq library 'ende-tools))
       (ende-worker-run library function arguments bindings callback register-cancellation filename-decider)
-    (let* ((generation ende-worker--generation)
-           (worker (ende-worker--checkout))
-           (cancel
-            (ende-worker--run
-             library function arguments bindings
-             (lambda (value error)
-               (when (and (not worker) (= generation ende-worker--generation))
-                 (ende-worker-prewarm))
-               (funcall callback value error))
-             register-cancellation worker filename-decider)))
-      (when (and worker (= generation ende-worker--generation))
-        (ende-worker-prewarm))
-      cancel)))
+    (let ((generation ende-worker--generation)
+          (worker (ende-worker--checkout)))
+      (unless worker (cl-incf (plist-get ende-worker--standby-stats :missed)))
+      (prog1
+          (ende-worker--run
+           library function arguments bindings
+           (lambda (value error)
+             (when (and (not worker) (= generation ende-worker--generation))
+               (ende-worker-prewarm))
+             (funcall callback value error))
+           register-cancellation worker filename-decider)
+        (when (and worker (= generation ende-worker--generation))
+          (ende-worker-prewarm))))))
 
 (provide 'ende-worker)
 ;;; ende-worker.el ends here
