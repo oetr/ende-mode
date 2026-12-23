@@ -2473,10 +2473,8 @@ Return canonical target and root-relative/public path details."
            callback)))
     ((error quit) (funcall callback nil (error-message-string caught)))))
 
-(defun ende-tools--commit-change-sets (change-sets)
-  "Commit fully validated CHANGE-SETS with best-effort reverse rollback."
-  (unless change-sets
-    (error "mutation batch must contain at least one operation"))
+(defun ende-tools--with-mutation (change-sets function)
+  "Reserve the roots of CHANGE-SETS for FUNCTION and queue sync on success."
   (let* ((roots
           (delete-dups
            (apply #'append
@@ -2489,43 +2487,44 @@ Return canonical target and root-relative/public path details."
                             (list (ende-change-set-project-root change-set)
                                   (ende-change-set-root change-set)))))
                    change-sets))))
-         (reservation (or ende-tools--mutation-reservation (list nil)))
-         (ende-tools--mutation-retained-recovery nil))
-    (ende-tools--assert-change-set-limits change-sets)
-    (ende-tools--assert-change-set-targets-unique change-sets)
-    (ende-tools--validate-change-sets change-sets)
-    (dolist (change-set change-sets)
-      (ende-tools--validate-elisp-change-set change-set))
+         (reservation (or ende-tools--mutation-reservation (list nil))))
     (ende-tools--reserve-mutation-roots roots reservation)
     (unwind-protect
-        (progn
-          (ende-tools--prepare-change-set-resources change-sets)
-          (ende-tools--validate-change-sets change-sets)
-          (let ((result
-                 (condition-case caught
-                     (progn
-                       (dolist (change-set change-sets)
-                         (ende-tools--commit-change-set change-set))
-                       (mapcar
-                        (lambda (change-set)
-                          (ende-tools--change-set-result-entry
-                           change-set "applied"))
-                        change-sets))
-                   (error
-                    (ende-tools--signal-mutation-commit-failure
-                     change-sets caught))
-                   (quit
-                    (ende-tools--signal-mutation-commit-failure
-                     change-sets caught)))))
-            (when ende-tools--defer-sandbox-sync
-              (setq ende-tools--sandbox-change-sets
-                    (append ende-tools--sandbox-change-sets change-sets)))
-            result))
-      (unwind-protect
-          (ende-tools--cleanup-change-set-resources
-           change-sets ende-tools--mutation-retained-recovery)
-        (unless ende-tools--mutation-reservation
-          (ende-tools--release-mutation-roots reservation))))))
+        (prog1 (funcall function)
+          (when ende-tools--defer-sandbox-sync
+            (setq ende-tools--sandbox-change-sets
+                  (append ende-tools--sandbox-change-sets change-sets))))
+      (unless ende-tools--mutation-reservation
+        (ende-tools--release-mutation-roots reservation)))))
+
+(defun ende-tools--commit-change-sets (change-sets)
+  "Commit fully validated CHANGE-SETS with best-effort reverse rollback."
+  (unless change-sets
+    (error "mutation batch must contain at least one operation"))
+  (ende-tools--assert-change-set-limits change-sets)
+  (ende-tools--assert-change-set-targets-unique change-sets)
+  (ende-tools--validate-change-sets change-sets)
+  (dolist (change-set change-sets)
+    (ende-tools--validate-elisp-change-set change-set))
+  (ende-tools--with-mutation
+   change-sets
+   (lambda ()
+     (let ((ende-tools--mutation-retained-recovery nil))
+       (unwind-protect
+           (progn
+             (ende-tools--prepare-change-set-resources change-sets)
+             (ende-tools--validate-change-sets change-sets)
+             (condition-case caught
+                 (progn
+                   (dolist (change-set change-sets)
+                     (ende-tools--commit-change-set change-set))
+                   (mapcar (lambda (change-set)
+                             (ende-tools--change-set-result-entry change-set "applied"))
+                           change-sets))
+               ((error quit)
+                (ende-tools--signal-mutation-commit-failure change-sets caught))))
+         (ende-tools--cleanup-change-set-resources
+          change-sets ende-tools--mutation-retained-recovery))))))
 
 (defun ende-tools--sequence (value)
   "Return VALUE as a list when it is a JSON array or Lisp sequence."
