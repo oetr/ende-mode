@@ -188,7 +188,7 @@ estimate is advisory and never causes eviction."
 
 (defun ende-memory-instructions (state)
   "Return trailing checkpoint instructions for the current STATE."
-  (concat "Write only three short Org sections (aim for 150 words total):\n"
+  (concat "Write only three short Org sections:\n"
           "* Goal — what the user wants.\n* State — current status and uncertainties.\n"
           "* Progress — completed work and next step.\n"
           "Ende copies the following working memory automatically. Do not reproduce it. "

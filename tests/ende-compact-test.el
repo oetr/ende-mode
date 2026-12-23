@@ -167,7 +167,12 @@
     (should (eq (plist-get sent-profile :request-phase) 'compact))
     (should (equal profile original-profile))
     (should (ende-protocol-json-equal-p (plist-put (copy-sequence sent-profile) :request-phase 'work) original-profile))
-    (should (equal (ende-content-role (car (last request 2))) "user"))
+    (let* ((control (car (last request 2)))
+           (prompt (ende-content-body control)))
+      (should (equal (ende-content-role control) "user"))
+      (should (string-search ende-chat--compact-system prompt))
+      (should (string-search ende-chat-compact-instruction prompt))
+      (should (eq (not (string-search (ende-memory-instructions nil) prompt)) (null policy))))
     (should (equal (car (last request))
                    (ende-content-capabilities
                     (ende-chat-config-capabilities '(:access-policy (:active-tools nil))))))
