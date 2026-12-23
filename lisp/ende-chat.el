@@ -2489,16 +2489,27 @@ Hidden subtrees and excluded control ranges must never supply recalled text."
                      (if (equal digest (car info)) (buffer-substring-no-properties (+ (car range) i) (+ (car range) i n))
                        (substring (ende-chat--history-summary doc fence) i (+ i n)))))))))
 
-(defun ende-chat--map-history-nodes (doc nodes seen visit-tool visit-text &optional covered)
+(defun ende-chat--history-archive-batch (doc at nodes owners &optional seen covered)
+  "Extend OWNERS at AT with archives behind witnessed fences in DOC's NODES.
+Follow the same SEEN and COVERED restrictions as the final projected walk,
+without consuming any of its observations."
+  (let ((batch (cons (ende-chat--parent doc at) owners)))
+    (ende-chat--map-history-nodes doc nodes (if seen (copy-hash-table seen) (make-hash-table :test #'equal))
+                                  nil nil covered batch)
+    (cdr batch)))
+
+(defun ende-chat--map-history-nodes (doc nodes seen visit-tool visit-text &optional covered batch)
   "Visit selected messages, Work and witnessed fences among NODES in DOC.
 VISIT-TOOL takes an execution ID, owner, tool and store; a non-nil return
 accepts that observation.  VISIT-TEXT, if non-nil, takes a message key
 and its witness for a fence, or t otherwise.  SEEN deduplicates events;
-when supplied, COVERED restricts them to a compaction witness's source IDs."
+when supplied, COVERED restricts them to a compaction witness's source IDs.
+With BATCH (PARENT . OWNERS), only collect archives along the sibling fence
+chain under PARENT."
   (let ((file (ende-tool-store--filename)))
     (cl-flet ((fresh (id) (and (not (gethash id seen)) (or (not covered) (gethash id covered)))))
       (dolist (node nodes)
-        (if (ende-chat--work-section-p doc node)
+        (if (and visit-tool (ende-chat--work-section-p doc node))
             (ende-chat--map-complete-calls
              doc (ende-chat--children doc node)
              (lambda (call result)
@@ -2509,15 +2520,16 @@ when supplied, COVERED restricts them to a compaction witness's source IDs."
                    (ende-chat--validate-tool-reference doc node call)
                    (when (funcall visit-tool id (ende-chat--property doc node :request-id) name file)
                      (puthash id t seen))))))
-          (if-let* ((id (ende-chat--selected-fence-id doc node)) ((fresh id)))
-              (ende-chat--map-fence-history doc node seen visit-tool visit-text)
+          (if-let* (((or (not batch) (eq (car batch) (ende-chat--parent doc node))))
+                    (id (ende-chat--selected-fence-id doc node)) ((fresh id)))
+              (ende-chat--map-fence-history doc node seen visit-tool visit-text batch)
             (when-let* ((visit-text) (key (ende-chat--history-message-key doc node)) ((fresh key)))
               (puthash key t seen)
               (funcall visit-text key t))))))))
 
-(defun ende-chat--map-fence-history (doc fence seen visit-tool visit-text)
+(defun ende-chat--map-fence-history (doc fence seen visit-tool visit-text &optional batch)
   "Visit FENCE's still-visible witnessed inputs in DOC, then FENCE itself.
-SEEN, VISIT-TOOL and VISIT-TEXT are as in `ende-chat--map-history-nodes'."
+SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'."
   (let* ((id (ende-chat--history-fence-id doc fence)) (request (ende-chat--property doc fence :request-id))
          (witness (ende-chat--history-witness doc fence))
          (covered (make-hash-table :test #'equal))
@@ -2533,9 +2545,18 @@ SEEN, VISIT-TOOL and VISIT-TEXT are as in `ende-chat--map-history-nodes'."
       (when (and (ende-chat--property doc reply :archive) (ende-chat--eligible-p doc reply)
                  (eq (ende-chat--parent doc reply) (ende-chat--parent doc fence)))
         (cl-pushnew reply owners)))
-    (if owners
-        (ende-chat--expanded-projection doc owners fence (lambda (d f) (ende-chat--map-fence-history d f seen visit-tool visit-text)))
-      (ende-chat--map-history-nodes doc nodes seen visit-tool visit-text covered)
+    (if (and owners (not batch))
+        (ende-chat--expanded-projection
+         doc (ende-chat--history-archive-batch doc fence nodes owners seen covered) fence
+         (lambda (d f) (ende-chat--map-fence-history d f seen visit-tool visit-text)))
+      (when batch
+        ;; Only earlier siblings are guaranteed to stay behind FENCE in the
+        ;; outer selection.  Other branches and later anchors expand in scope.
+        (dolist (owner owners)
+          (when (and (eq (car batch) (ende-chat--parent doc owner))
+                     (< (org-element-begin owner) (org-element-begin fence)))
+            (cl-pushnew owner (cdr batch) :test #'eq))))
+      (ende-chat--map-history-nodes doc nodes seen visit-tool visit-text covered batch)
       (puthash id t seen)
       (when visit-text (funcall visit-text id witness)))))
 
@@ -2621,7 +2642,7 @@ Unmaterialized transcript fences are not authority, including after Org undo."
          (owners (cl-remove-if-not (lambda (node) (ende-chat--property doc node :archive)) nodes)) items)
     (if owners
         (ende-chat--expanded-projection
-         doc owners pending
+         doc (ende-chat--history-archive-batch doc pending nodes owners) pending
          (lambda (d p) (ende-chat--prior-evidence-at d p (ende-chat--context-source d p :id ende-chat--continuation-task))))
       (ende-chat--map-history-nodes
        doc nodes (make-hash-table :test #'equal)
