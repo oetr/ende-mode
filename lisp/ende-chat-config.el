@@ -60,13 +60,18 @@
 
 (defcustom ende-mcp-catalog-file (expand-file-name "ende/mcp-servers.ende" user-emacs-directory)
   "User-owned local data file defining MCP servers, never an Org setting.
-Each form is (mcp-server NAME (stdio PROGRAM ARG...) (cwd PATH)) or
-(mcp-server NAME (http URL)).  Use an absolute local executable and literal
-arguments, or an HTTPS endpoint (HTTP is allowed on loopback).
+Each form is (mcp-server NAME (stdio PROGRAM ARG...) (cwd PATH)),
+(mcp-server NAME (http URL)) or (mcp-server NAME (codex-app CONNECTOR-ID)).
+Use an absolute local executable and literal arguments, or an HTTPS
+endpoint (HTTP is allowed on loopback).
 The optional stdio (cwd PATH) names an existing local directory.  Relative
 paths require an explicit project root; \".\" uses that root.  Absolute paths
 and ~/ paths need no root.  Omit cwd to run in `temporary-file-directory'.
 Do not put credentials in arguments or URLs.
+For codex-app, use a literal connector ID string.  Ende runs the local
+`codex app-server' from the global `exec-path' with the CLI's own login.
+Grant only trusted actions: direct calls skip Codex's model per-action
+approval checks.  Ende declines server requests for approval or input.
 In a chat or role, (tools (mcp NAME \"TOOL\" ...)) grants
 only those tools; use \"*\" for all current and future tools on NAME.
 The same selectors work with clear-tools."
@@ -202,18 +207,28 @@ PARENT identifies the importing form, if any."
       (ende-chat-config--error "job-evidence tool cannot be configured: %s" name))
     name))
 
+(defun ende-chat-config--mcp-local-path-p (path)
+  "Whether PATH is absolute and local without home expansion."
+  (and (stringp path) (file-name-absolute-p path)
+       (not (string-prefix-p "~" path)) (not (file-remote-p path))))
+
 (defun ende-chat-config--mcp-transport (spec)
   "Validate catalog transport SPEC without starting it or echoing its values."
   (pcase spec
     (`(stdio ,program . ,args)
      (unless (and (proper-list-p args) (cl-every #'stringp (cons program args))
-                  (file-name-absolute-p program) (not (file-remote-p program))
-                  (not (string-prefix-p "~" program))
+                  (ende-chat-config--mcp-local-path-p program)
                   (not (cl-some (lambda (arg) (string-match-p "\0" arg)) (cons program args))))
        (error "Invalid MCP stdio transport"))
      spec)
     (`(http ,(and (pred stringp) url))
      (list 'http (ende-curl--validated-url (list :url url))))
+    (`(codex-app ,(and (pred stringp) connector))
+     (when (or (string-empty-p connector) (string-match-p "[[:space:][:cntrl:]]" connector))
+       (error "Invalid Codex app connector ID"))
+     ;; Never search the chat's directory, including via nil or relative entries.
+     (let ((exec-path (seq-filter #'ende-chat-config--mcp-local-path-p (default-value 'exec-path))))
+       (list 'codex-app connector (executable-find "codex") "app-server")))
     (_ (error "Invalid MCP transport"))))
 
 (defun ende-chat-config--mcp-entry (name spec options)
@@ -282,6 +297,8 @@ BINDING identifies TRANSPORT and CWD without copying launch data into a policy."
                       (when cache (setcar cache t) (setcdr cache entries)) entries)))
          (entry (assq server catalog)))
     (unless entry (ende-chat-config--error "unknown MCP server: %s" server))
+    (pcase (cadr entry)
+      (`(codex-app ,_ nil . ,_) (ende-chat-config--error "No local codex executable on global exec-path")))
     (cl-loop for remote in (cddr selector) for name = (ende-chat-config--mcp-alias server remote)
              when (ende-tool--find name) do (ende-chat-config--error "MCP name conflicts with registered tool: %s" name)
              collect (list name server remote (nth 2 entry)))))
