@@ -24,8 +24,8 @@
 
 ;;; Commentary:
 
-;; An asynchronous, cancellable curl transport for the model-facing web_fetch
-;; tool.  Every URL is authorized before DNS, all DNS answers are classified,
+;; An asynchronous, cancellable curl transport for web_fetch and private
+;; downloads.  Every URL is authorized before DNS, all DNS answers are classified,
 ;; and DNS names are pinned with curl --resolve.  Provider credentials and
 ;; transport profiles are intentionally not involved.
 
@@ -102,7 +102,11 @@ benchmarking, multicast, and reserved ranges remain denied.")
   max-response-bytes max-header-bytes max-stderr-bytes redirects
   addresses allow-private connected
   process stderr-process stderr-buffer resolver-buffer
-  hop header-bytes body-bytes failure cancelled settled)
+  hop header-bytes body-bytes failure cancelled settled download)
+
+(cl-defstruct (ende-web-fetch--download (:constructor ende-web-fetch--make-download))
+  "Private input and response contract for a single binary transfer."
+  config size type writer)
 
 (cl-defstruct (ende-web-fetch--hop (:constructor ende-web-fetch--make-hop))
   "One pinned HTTP response and its private buffers."
@@ -266,6 +270,7 @@ Unsupported or malformed forms signal rather than bypassing classification."
             (ende-web-fetch--transfer-callback transfer) nil
             (ende-web-fetch--transfer-authorize transfer) nil
             (ende-web-fetch--transfer-cancel-function transfer) nil
+            (ende-web-fetch--transfer-download transfer) nil
             (ende-web-fetch--transfer-current-url transfer) nil)
       (when (buffer-live-p resolver-buffer)
         (kill-buffer resolver-buffer))
@@ -482,7 +487,7 @@ Unsupported or malformed forms signal rather than bypassing classification."
                      addresses ",")))
 
 (defun ende-web-fetch--command (transfer normalized addresses)
-  (let* ((url (plist-get normalized :url))
+  (let* ((download (ende-web-fetch--transfer-download transfer))
          (host (plist-get normalized :host))
          (port (plist-get normalized :port))
          (remaining (max 0.001 (ende-web-fetch--remaining-time transfer)))
@@ -492,20 +497,21 @@ Unsupported or malformed forms signal rather than bypassing classification."
                     remaining)))
          (dns-host (eq (plist-get normalized :host-kind) 'dns)))
     (append
-     (list "curl" "--disable" "--silent" "--show-error" "--no-buffer"
-           "--verbose" "--globoff" "--path-as-is" "--proto" "=http,https"
+     (list "curl" "--disable" "--silent" "--no-buffer"
+           "--globoff" "--path-as-is" "--proto" (if download "=https" "=http,https")
            "--proxy" "" "--noproxy" "*"
            "--connect-timeout"
            (number-to-string connect-timeout)
            "--max-time" (number-to-string remaining)
            "--include"
-           "--header" "Accept-Encoding: identity"
-           "--header"
-           "Accept: text/html, text/plain, application/json, application/xml, text/xml")
+           "--header" "Accept-Encoding: identity")
+     (unless download
+       '("--show-error" "--verbose" "--header"
+         "Accept: text/html, text/plain, application/json, application/xml, text/xml"))
      (when dns-host
        (list "--resolve"
              (ende-web-fetch--resolve-option host port addresses)))
-     (list "--url" url))))
+     (if download '("--config" "-") (list "--url" (plist-get normalized :url))))))
 
 (defun ende-web-fetch--header-value (headers name)
   "Return the last value for NAME from response HEADERS."
@@ -655,24 +661,38 @@ Unsupported or malformed forms signal rather than bypassing classification."
       (format "web_fetch response transfer failed from %s via [%s] (curl exit %d)%s"
               destination candidates exit detail)))))
 
+(defun ende-web-fetch--media-type (content-type)
+  "Return the lowercase media type of CONTENT-TYPE without parameters."
+  (when content-type
+    (downcase (string-trim (car (split-string content-type ";"))))))
+
 (defun ende-web-fetch--finish-response (transfer hop)
   (let* ((headers (ende-web-fetch--hop-headers hop))
          (raw-content-type (ende-web-fetch--header-value headers "content-type"))
-         (mime (ende-web-fetch--text-content-type headers))
+         (download (ende-web-fetch--transfer-download transfer))
+         (mime (unless download (ende-web-fetch--text-content-type headers)))
+         (body (ende-web-fetch--hop-body-buffer hop))
          (encoding (ende-web-fetch--header-value headers "content-encoding")))
     (when (and encoding (not (string-equal (downcase encoding) "identity")))
       (error "web_fetch does not support Content-Encoding: %s" encoding))
-    (let* ((bytes (with-current-buffer (ende-web-fetch--hop-body-buffer hop)
-                    (buffer-string)))
-           (content (ende-web-fetch--decode-body
-                     bytes (or raw-content-type (car mime)))))
-      (list :requested_url (ende-web-fetch--transfer-requested-url transfer)
-            :final_url
-            (plist-get (ende-web-fetch--transfer-current-url transfer) :url)
-            :status (ende-web-fetch--hop-status hop)
-            :content_type (cdr mime)
-            :download_bytes (ende-web-fetch--transfer-body-bytes transfer)
-            :content content))))
+    (if download
+        (progn
+          (unless (and (= (ende-web-fetch--hop-status hop) 200)
+                       (= (buffer-size body) (ende-web-fetch--download-size download))
+                       (equal (ende-web-fetch--media-type raw-content-type)
+                              (ende-web-fetch--download-type download)))
+            (error "Invalid download response"))
+          (funcall (ende-web-fetch--download-writer download) body))
+      (let* ((bytes (with-current-buffer body (buffer-string)))
+             (content (ende-web-fetch--decode-body
+                       bytes (or raw-content-type (car mime)))))
+        (list :requested_url (ende-web-fetch--transfer-requested-url transfer)
+              :final_url
+              (plist-get (ende-web-fetch--transfer-current-url transfer) :url)
+              :status (ende-web-fetch--hop-status hop)
+              :content_type (cdr mime)
+              :download_bytes (ende-web-fetch--transfer-body-bytes transfer)
+              :content content)))))
 
 (defun ende-web-fetch--start-curl (transfer normalized addresses)
   (let* ((body (generate-new-buffer " *ende-web-fetch-body*"))
@@ -703,7 +723,10 @@ Unsupported or malformed forms signal rather than bypassing classification."
                  :sentinel (ende-worker-main-callback
                             (apply-partially #'ende-web-fetch--curl-sentinel
                                              transfer hop))))
-          (setf (ende-web-fetch--transfer-process transfer) process))
+          (setf (ende-web-fetch--transfer-process transfer) process)
+          (when-let* ((download (ende-web-fetch--transfer-download transfer)))
+            (ende-worker-send process (ende-web-fetch--download-config download) t)
+            (setf (ende-web-fetch--download-config download) nil)))
       ((error quit)
        (let ((message (error-message-string caught)))
          (ende-web-fetch--release-process transfer)
@@ -836,7 +859,7 @@ Unsupported or malformed forms signal rather than bypassing classification."
                         (error-message-string caught)))
                :failed))))
       (cond
-       ((eq permission :failed) nil)
+       ((or (eq permission :failed) (ende-web-fetch--transfer-settled transfer)) nil)
        ((not permission)
         (ende-web-fetch--settle
          transfer 'failure nil
@@ -848,9 +871,7 @@ Unsupported or malformed forms signal rather than bypassing classification."
 (defun ende-web-fetch--text-content-type (headers)
   "Return normalized textual MIME type in HEADERS or signal."
   (let* ((content-type (ende-web-fetch--header-value headers "content-type"))
-         (media-type (and content-type
-                          (downcase (string-trim
-                                     (car (split-string content-type ";")))))))
+         (media-type (ende-web-fetch--media-type content-type)))
     (unless (and media-type
                  (or (string-prefix-p "text/" media-type)
                      (member media-type '("application/json" "application/xml"
@@ -884,14 +905,37 @@ Unsupported or malformed forms signal rather than bypassing classification."
          location
        (url-expand-file-name location (plist-get current :url))))))
 
-(defun ende-web-fetch (url authorize callback &optional register-cancellation)
-  "Download URL under AUTHORIZE and give CALLBACK the complete bounded body.
-REGISTER-CANCELLATION installs and clears the active transport cancellation."
-  (unless (and (functionp authorize) (functionp callback))
-    (error "web_fetch requires authorization and completion functions"))
+(defun ende-web-fetch--prepare-download (url download)
+  "Validate DOWNLOAD, storing URL in its stdin config.  Return only the origin."
+  (let* ((size (ende-web-fetch--download-size download))
+         (type (ende-web-fetch--media-type (ende-web-fetch--download-type download)))
+         (parts (ende-url--split url))
+         (host (ende-url--authority (plist-get parts :authority)))
+         (query (plist-get parts :query))
+         (case-fold-search nil))
+    (unless (and (integerp size) (> size 0) type (not (string-empty-p type))
+                 (functionp (ende-web-fetch--download-writer download)))
+      (error "Invalid download parameters"))
+    ;; Unlike text fetches, do not canonicalize signed escapes or dot segments.
+    ;; `ende-url--split' rejects backslashes and controls; also reject raw
+    ;; quotes and non-URI bytes so this is exactly one quoted config value.
+    (unless (and (string= (plist-get parts :scheme) "https")
+                 (eq (plist-get host :host-kind) 'dns)
+                 (= (or (plist-get host :explicit-port) 443) 443)
+                 (not (string-match-p "[^!-~]\\|\"" url)))
+      (error "Invalid download URL"))
+    (setf (ende-web-fetch--download-type download) type
+          (ende-web-fetch--download-config download)
+          (concat "url = \"https://" (plist-get host :host) (plist-get parts :path)
+                  (when query (concat "?" query)) "\"\n"))
+    (append (list :scheme "https" :port 443) host)))
+
+(defun ende-web-fetch--start (url authorize callback register-cancellation &optional download)
+  "Start an authorized fetch, with private binary handling for DOWNLOAD."
   (let (transfer)
     (condition-case caught
-        (let* ((initial (ende-url-normalize url))
+        (let* ((initial (if download (ende-web-fetch--prepare-download url download)
+                          (ende-url-normalize url)))
                (connect-timeout ende-web-fetch-connect-timeout)
                (call-timeout ende-web-fetch-call-timeout))
           (unless (and (numberp connect-timeout) (> connect-timeout 0)
@@ -908,11 +952,13 @@ REGISTER-CANCELLATION installs and clears the active transport cancellation."
                    :register-cancellation register-cancellation
                    :requested-url (plist-get initial :url)
                    :current-url initial
-                   :max-redirects ende-web-fetch-max-redirects
+                   :download download
+                   :max-redirects (if download 0 ende-web-fetch-max-redirects)
                    :connect-timeout connect-timeout
-                   :max-response-bytes ende-web-fetch-max-response-bytes
+                   :max-response-bytes (if download (ende-web-fetch--download-size download)
+                                         ende-web-fetch-max-response-bytes)
                    :max-header-bytes ende-web-fetch-max-response-header-bytes
-                   :max-stderr-bytes 8192
+                   :max-stderr-bytes (if download 0 8192)
                    :redirects 0 :header-bytes 0 :body-bytes 0))
             (setf (ende-web-fetch--transfer-cancel-function transfer)
                   (lambda ()
@@ -936,6 +982,31 @@ REGISTER-CANCELLATION installs and clears the active transport cancellation."
              (funcall callback nil (error-message-string caught))
            ((error quit) nil)))
        transfer))))
+
+(defun ende-web-fetch (url authorize callback &optional register-cancellation)
+  "Download URL under AUTHORIZE and give CALLBACK the complete bounded body.
+REGISTER-CANCELLATION installs and clears the active transport cancellation."
+  (unless (and (functionp authorize) (functionp callback))
+    (error "web_fetch requires authorization and completion functions"))
+  (ende-web-fetch--start url authorize callback register-cancellation))
+
+(defun ende-web-fetch-download (url authorize size type writer callback
+                                    &optional register-cancellation)
+  "Fetch signed HTTPS URL from a public address without redirects.
+AUTHORIZE must accept the parsed origin plist before DNS.  Require exactly
+SIZE bytes of MIME TYPE, then call WRITER synchronously with a temporary
+unibyte buffer.  CALLBACK receives the writer's return value and nil, or
+nil and a generic error.  REGISTER-CANCELLATION installs and clears the
+transport cancellation function.  Return nil, not private transfer state."
+  (ende-web-fetch--start
+   url (lambda (origin)
+         (when (funcall authorize origin)
+           '(:allow-private-addresses nil)))
+   (lambda (result failure)
+     (funcall callback result (and failure "Resource download failed")))
+   register-cancellation
+   (ende-web-fetch--make-download :size size :type type :writer writer))
+  nil)
 
 (provide 'ende-web-fetch)
 
