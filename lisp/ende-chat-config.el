@@ -227,7 +227,8 @@ PARENT identifies the importing form, if any."
      (when (or (string-empty-p connector) (string-match-p "[[:space:][:cntrl:]]" connector))
        (error "Invalid Codex app connector ID"))
      ;; Never search the chat's directory, including via nil or relative entries.
-     (let ((exec-path (seq-filter #'ende-chat-config--mcp-local-path-p (default-value 'exec-path))))
+     (let ((exec-path (seq-filter #'ende-chat-config--mcp-local-path-p (default-value 'exec-path)))
+           (exec-suffixes (default-value 'exec-suffixes)))
        (list 'codex-app connector (executable-find "codex") "app-server")))
     (_ (error "Invalid MCP transport"))))
 

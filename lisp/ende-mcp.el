@@ -31,7 +31,11 @@
 (cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
   name transport cwd grants version ready tools (catalog-generation 0) closed
   (sequence 0) pending timer callback (received 0)
-  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests)
+  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread)
+
+(defun ende-mcp--codex-app-p (client)
+  "Whether CLIENT uses the Codex app-server protocol instead of direct MCP."
+  (eq (car (ende-mcp-client-transport client)) 'codex-app))
 
 (defun ende-mcp--resolve-cwd (cwd root)
   "Resolve an optional stdio CWD against job ROOT without disclosing paths."
@@ -87,7 +91,8 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
     (setf (ende-mcp-client-process client) nil (ende-mcp-client-stderr client) nil
           (ende-mcp-client-timer client) nil (ende-mcp-client-input client) nil
           (ende-mcp-client-stdio-buffered client) 0
-          (ende-mcp-client-version client) nil (ende-mcp-client-tools client) nil
+          (ende-mcp-client-version client) nil (ende-mcp-client-codex-thread client) nil
+          (ende-mcp-client-tools client) nil
           (ende-mcp-client-ready client) nil)
     (when (and process (process-live-p process)) (ende-ignore-errors #'process-send-eof process))
     (ende-transport-cleanup-resources nil nil (list process stderr)))
@@ -101,22 +106,27 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
 
 (defun ende-mcp--peer-method (client method id)
   "Handle METHOD from CLIENT's peer without settling our pending request.
-A non-nil ID requires a response; only ping is supported."
+A non-nil ID requires a response.  Never grant approvals or provide input."
   (cond
    (id
     (unless (or (integerp id) (stringp id)) (error "Invalid MCP request ID"))
-    (ende-mcp--write client
-                     (if (equal method "ping")
-                         (list :jsonrpc "2.0" :id id :result (make-hash-table))
-                       (list :jsonrpc "2.0" :id id :error '(:code -32601 :message "Method not found")))
-                     #'ignore))
-   ((equal method "notifications/tools/list_changed")
+    (ende-mcp--write
+     client (cond
+             ((and (ende-mcp--codex-app-p client) (equal method "mcpServer/elicitation/request"))
+              (list :id id :result '(:action "decline" :content :null)))
+             ((and (not (ende-mcp--codex-app-p client)) (equal method "ping"))
+              (list :id id :result (make-hash-table)))
+             (t (list :id id :error '(:code -32601 :message "Method not found"))))
+     #'ignore))
+   ((and (not (ende-mcp--codex-app-p client)) (equal method "notifications/tools/list_changed"))
     (cl-incf (ende-mcp-client-catalog-generation client))
     (setf (ende-mcp-client-ready client) nil (ende-mcp-client-tools client) nil))))
 
 (defun ende-mcp--receive (client message)
   "Process one decoded JSON-RPC MESSAGE from CLIENT's transport."
-  (unless (equal (ende-protocol-json-get "jsonrpc" message) "2.0") (error "Invalid MCP message"))
+  (unless (and (hash-table-p message)
+               (equal (gethash "jsonrpc" message :absent) (if (ende-mcp--codex-app-p client) :absent "2.0")))
+    (error "Invalid MCP message"))
   (let ((method (gethash "method" message)) (id (gethash "id" message)))
     (cond
      ((stringp method) (ende-mcp--peer-method client method id))
@@ -180,18 +190,21 @@ queued.  Transfer only complete lines to the current exchange's byte count."
 
 (defun ende-mcp--stdio-open (client)
   "Start CLIENT's local server directly, without a shell or chat environment."
-  (let ((default-directory (or (ende-mcp-client-cwd client) (ende-curl-local-directory)))
-        (process-environment
-         (cl-remove-if-not (lambda (entry) (member (substring entry 0 (string-search "=" entry))
-                                                  '("HOME" "PATH" "USER" "LOGNAME" "LANG" "TMPDIR" "TMP" "TEMP"
-                                                    "APPDATA" "LOCALAPPDATA" "SystemRoot" "SYSTEMROOT" "USERPROFILE")))
-                           (default-value 'process-environment))))
+  (let* ((transport (ende-mcp-client-transport client))
+         (codex (ende-mcp--codex-app-p client))
+         (temporary-file-directory (if codex (default-value 'temporary-file-directory) temporary-file-directory))
+         (default-directory (or (ende-mcp-client-cwd client) (ende-curl-local-directory)))
+         (process-environment
+          (cl-remove-if-not (lambda (entry) (member (substring entry 0 (string-search "=" entry))
+                                                   '("HOME" "PATH" "USER" "LOGNAME" "LANG" "TMPDIR" "TMP" "TEMP"
+                                                     "APPDATA" "LOCALAPPDATA" "SystemRoot" "SYSTEMROOT" "USERPROFILE")))
+                            (default-value 'process-environment))))
     (setf (ende-mcp-client-input client) (ende-stream-text-create)
           (ende-mcp-client-stderr client)
           (make-pipe-process :name "ende-mcp-stderr" :buffer nil :filter #'ignore :sentinel #'ignore :noquery t)
           (ende-mcp-client-process client)
           (make-process :name "ende-mcp" :buffer nil :connection-type 'pipe :coding 'utf-8-unix :noquery t
-                        :command (cdr (ende-mcp-client-transport client)) :stderr (ende-mcp-client-stderr client)
+                        :command (if codex (cddr transport) (cdr transport)) :stderr (ende-mcp-client-stderr client)
                         :filter (ende-worker-main-callback (apply-partially #'ende-mcp--stdio-input client))
                         :sentinel (ende-worker-main-callback (apply-partially #'ende-mcp--stdio-sentinel client))))))
 
@@ -226,10 +239,10 @@ queued.  Transfer only complete lines to the current exchange's byte count."
 
 (defun ende-mcp--write (client object ack)
   "Send JSON-RPC OBJECT to CLIENT.  Call ACK when a one-way write is accepted."
-  (let ((json (json-serialize object)))
+  (let ((json (json-serialize (if (ende-mcp--codex-app-p client) object (append '(:jsonrpc "2.0") object)))))
     (when (> (string-bytes json) ende-mcp-max-message-bytes) (error "MCP request too large"))
     (pcase (car (ende-mcp-client-transport client))
-      ('stdio
+      ((or 'stdio 'codex-app)
        (unless (ende-mcp-client-process client) (ende-mcp--stdio-open client))
        (ende-worker-send (ende-mcp-client-process client) (concat json "\n"))
        (when ack (funcall ack)))
@@ -252,7 +265,7 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
               (error "Invalid MCP limits"))
             (setf (ende-mcp-client-timer client)
                   (run-at-time ende-mcp-request-timeout nil #'ende-mcp--disconnect client "MCP request timed out"))
-            (ende-mcp--write client (append (list :jsonrpc "2.0" :method method) (when id (list :id id))
+            (ende-mcp--write client (append (list :method method) (when id (list :id id))
                                             (when params (list :params params)))
                              (when notify (lambda () (ende-mcp--settle client nil nil)))))
         ((error quit) (ende-mcp--disconnect client "Could not send MCP request")))))))
@@ -278,20 +291,26 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
   "Call REMOTE under GRANT on CLIENT with ARGUMENTS and handler CALLBACK."
   (unless (and (ende-mcp-client-ready client) (member grant (plist-get ende-tools--access-config :mcp-tools)))
     (error "MCP tool is not available in this policy"))
-  (let ((register ende-tools--register-cancellation-function))
+  (let ((register ende-tools--register-cancellation-function)
+        (thread (ende-mcp-client-codex-thread client)))
     (when register (funcall register (lambda () (ende-mcp-close client))))
     (cl-labels ((finish (result failure)
                   (when register (funcall register nil))
                   (if failure (funcall callback nil failure) (ende-mcp--call-result result callback))))
       (ende-mcp--exchange
-       client "tools/call" (list :name remote :arguments arguments)
+       client (if thread "mcpServer/tool/call" "tools/call")
+       (if thread (list :threadId thread :server "codex_apps" :tool remote :arguments arguments)
+         (list :name remote :arguments arguments))
        (lambda (result failure)
-         (if (not (eq failure :expired)) (finish result failure)
+         (cond
+          ((and thread (eq (ende-protocol-json-get "isError" result) t)) (finish nil "Codex app tool failed"))
+          ((eq failure :expired)
            ;; Reestablish the session, never replay a possibly side-effecting call.
            (ende-mcp--initialize client
                                  (lambda (error)
                                    (finish nil (if error "MCP session expired; reconnect failed; tool was not retried"
-                                                 "MCP session expired; reconnected; tool was not retried"))))))))))
+                                                 "MCP session expired; reconnected; tool was not retried")))))
+          (t (finish result failure))))))))
 
 (defvar ende-mcp--schema-orders nil
   "Object key orders for up to 16 distinct, byte-bounded discoveries.
@@ -385,9 +404,28 @@ Use the exchange slots so close cancels the timer and failure settles once."
     (setf (ende-mcp-client-timer client) timer
           (ende-mcp-client-callback client) callback)))
 
+(defun ende-mcp--codex-tools (client result)
+  "Extract CLIENT's connector tools from one Codex status RESULT, or nil on error.
+The server-side filter is not authorization.  A call addresses only the
+server and tool name, not the connector."
+  (let ((servers (gethash "data" result))
+        (connector (cadr (ende-mcp-client-transport client))) selected)
+    (when (vectorp servers)
+      (cl-loop for server across servers
+               when (equal (ende-protocol-json-get "name" server) "codex_apps") do
+               (let ((tools (gethash "tools" server)))
+                 (when (or (gethash "toolsError" server) (not (hash-table-p tools))) (cl-return nil))
+                 (maphash (lambda (name spec)
+                            (when (and (equal name (ende-protocol-json-get "name" spec))
+                                       (equal connector (ende-protocol-json-get "connector_id" (gethash "_meta" spec))))
+                              (push spec selected)))
+                          tools))
+               finally return (vconcat selected)))))
+
 (defun ende-mcp--discover (client callback)
   "Read CLIENT's paginated tool list and publish only selected schemas, atomically."
   (let* ((grants (ende-mcp-client-grants client))
+         (thread (ende-mcp-client-codex-thread client))
          (wildcard (and (equal (caddr (car grants)) "*") (car grants)))
          (index (ende-mcp--grant-index grants wildcard))
          (staged (make-hash-table :test #'eq))
@@ -396,7 +434,13 @@ Use the exchange slots so close cancels the timer and failure settles once."
     (cl-labels
         ((page (cursor)
            (cl-incf pages)
-           (ende-mcp--exchange client "tools/list" (when cursor (list :cursor cursor)) #'receive))
+           (let ((params (when cursor (list :cursor cursor))))
+             (if thread
+                 (ende-mcp--exchange
+                  client "mcpServerStatus/list"
+                  (append (list :threadId thread :serverName "codex_apps" :detail "toolsAndAuthOnly"
+                                :connectorId (cadr (ende-mcp-client-transport client))) params) #'receive)
+               (ende-mcp--exchange client "tools/list" params #'receive))))
          (receive (result failure)
            (cond
             (failure (funcall callback failure))
@@ -404,7 +448,9 @@ Use the exchange slots so close cancels the timer and failure settles once."
              (funcall callback "Invalid or oversized MCP tool list"))
             (t
              (unless cursors (setq generation (ende-mcp-client-catalog-generation client)))
-             (stage (gethash "tools" result) 0 (gethash "nextCursor" result)))))
+             (let ((specs (if thread (ende-mcp--codex-tools client result) (gethash "tools" result))))
+               (if (and thread (not specs)) (funcall callback "Could not list Codex app tools")
+                 (stage specs 0 (gethash "nextCursor" result)))))))
          (stage (specs start next)
            (if (/= generation (ende-mcp-client-catalog-generation client))
                ;; A notification between batches or pages invalidates the whole
@@ -458,15 +504,40 @@ Use the exchange slots so close cancels the timer and failure settles once."
                                (lambda (_result error)
                                  (if error (funcall callback error) (ende-mcp--discover client callback))) t)))))))
 
+(defun ende-mcp--codex-initialize (client callback)
+  "Start one ephemeral Codex thread on CLIENT for discovery and direct calls.
+Report readiness or failure to CALLBACK without starting a model turn."
+  (cl-labels
+      ((finish (failure)
+         ;; A busy rejection must not tear down the exchange already in progress.
+         (when (and failure (not (ende-mcp-client-callback client))) (ende-mcp--disconnect client))
+         (funcall callback failure))
+       (started (result failure)
+         (let ((id (ende-protocol-json-get "id" (ende-protocol-json-get "thread" result))))
+           (if (not (and (stringp id) (not (string-empty-p id))))
+               (finish (or failure "Missing Codex thread ID"))
+             (setf (ende-mcp-client-codex-thread client) id)
+             (ende-mcp--discover client #'finish))))
+       (start (_result failure)
+         (if failure (finish failure)
+           (ende-mcp--exchange client "thread/start" '(:ephemeral t) #'started)))
+       (initialized (_result failure)
+         (if failure (finish failure)
+           (ende-mcp--exchange client "initialized" nil #'start t))))
+    (ende-mcp--exchange client "initialize" (list :clientInfo (list :name ende-client-name :version ende-client-version))
+                        #'initialized)))
+
 (defun ende-mcp-prepare (clients callback)
   "Discover authorized tools on CLIENTS.  Call CALLBACK with nil or a failure."
   (let ((remaining (cl-remove-if #'ende-mcp-client-ready clients)))
     (cl-labels ((next (failure)
                   (if (or failure (null remaining)) (funcall callback failure)
                     (let ((client (pop remaining)))
-                      (funcall (if (ende-mcp-client-version client) #'ende-mcp--discover #'ende-mcp--initialize)
-                               client (lambda (error)
-                                        (if (eq error :expired) (ende-mcp--initialize client #'next) (next error))))))))
+                      (if (ende-mcp--codex-app-p client)
+                          (ende-mcp--codex-initialize client #'next)
+                        (funcall (if (ende-mcp-client-version client) #'ende-mcp--discover #'ende-mcp--initialize)
+                                 client (lambda (error)
+                                          (if (eq error :expired) (ende-mcp--initialize client #'next) (next error)))))))))
       (next nil))))
 
 (defun ende-mcp-tools (clients policy)

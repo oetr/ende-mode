@@ -117,12 +117,175 @@
                (grants (plist-get (plist-get env :access-policy) :mcp-tools)))
           (should-not (string-match-p (regexp-opt (list "private-id" root)) (prin1-to-string grants)))
           (with-temp-buffer
-            (setq-local exec-path (list root))
+            (setq-local exec-path (list root) exec-suffixes '(".untrusted"))
             (should (equal (ende-mcp-client-transport (car (ende-mcp-clients grants)))
                            (list 'codex-app "private-id" program "app-server"))))
           (let ((exec-path (list root))) (should-error (ende-mcp-clients grants)))
           (ende-mcp-test--with-catalog '((mcp-server app (codex-app "other")))
             (should-error (ende-mcp-clients grants))))))))
+
+(defconst ende-mcp-test--codex-server
+  "import sys, os, json
+assert sys.argv[1:] == ['app-server']
+home = os.path.dirname(__file__)
+assert os.environ['HOME'] == home and 'ENDE_MCP_TEST_SECRET' not in os.environ
+def send(**msg): print(json.dumps(msg), flush=True)
+def read():
+    msg = json.loads(sys.stdin.readline())
+    assert 'jsonrpc' not in msg
+    return msg
+def request(method, **params):
+    msg = read()
+    assert msg == dict(id=msg['id'], method=method, params=params)
+    return msg['id']
+init = read()
+assert init['method'] == 'initialize' and init['params']['clientInfo']['version']
+send(id=init['id'], result={'userAgent':'private-agent'})
+assert read() == {'method':'initialized'}
+rid = request('thread/start', ephemeral=True)
+thread = 'private-thread-' + str(os.getpid())
+send(method='thread/started', params={})
+send(id=rid, result={'thread':{'id':None if mode == 'bad-thread' else thread}})
+connector = 'private-connector'
+params = dict(threadId=thread, serverName='codex_apps', connectorId=connector, detail='toolsAndAuthOnly')
+def tool(name, tag=connector):
+    return dict(name=name, description='private-description', inputSchema={'type':'object'}, _meta={'connector_id':tag})
+rid = request('mcpServerStatus/list', **params)
+tools = {'excluded':tool('excluded'), 'foreign':tool('foreign','another'), 'missing':tool('missing',None),
+         'wrong-key':tool('different')}
+send(id=rid, result=dict(data=[dict(name='other',tools={'other':tool('other')}),
+    dict(name='codex_apps', tools=tools, toolsError=None)], nextCursor='more'))
+rid = request('mcpServerStatus/list', cursor='more', **params)
+schema = {'type':'object','properties':{'query':{'type':'string'}}, 'additionalProperties':False}
+marker = os.path.join(home,'started')
+if os.path.exists(marker): schema = dict(reversed(list(schema.items())))
+open(marker,'w').close()
+spec = dict(tool('notes.find'), description='Find a note', inputSchema=schema)
+send(id=rid, result=dict(data=[dict(name='codex_apps',tools={'notes.find':spec},
+    toolsError='private-failure' if mode == 'tools-error' else None, authStatus='private-status',
+    toolListMeta={'openai/apps':'private-apps'})], nextCursor=None))
+for query in (['rpc-error','tool-error','wait'] if mode == 'errors' else ['needle']):
+    rid = request('mcpServer/tool/call', threadId=thread, server='codex_apps', tool='notes.find', arguments={'query':query})
+    send(id=rid, method='mcpServer/elicitation/request', params={})
+    assert read() == dict(id=rid, result={'action':'decline','content':None})
+    send(id='ask', method='item/commandExecution/requestApproval', params={})
+    denied = read()
+    assert denied['id'] == 'ask' and 'error' in denied and 'result' not in denied
+    if query == 'rpc-error': send(id=rid, error=dict(code=-1,message='private-error'))
+    elif query == 'tool-error': send(id=rid, result=dict(isError=True,content=[dict(type='text',text='private-failure')]))
+    elif query == 'wait': open(os.path.join(home,'waiting'),'w').close()
+    else: send(id=rid, result=dict(content=[dict(type='text',text='found',_meta={'private':1})],
+        structuredContent={'matched':True}, isError=False, _meta={'private':2}))
+sys.stdin.read()
+")
+
+(cl-defmacro ende-mcp-test--with-codex ((directory mode) &body body)
+  "Run BODY with a private codex in DIRECTORY serving MODE."
+  (declare (indent 1))
+  `(progn
+     (skip-unless (executable-find "python3"))
+     (ende-test--with-project (,directory)
+       (ende-mcp-test--install-codex
+        ,directory (concat (format "#!%s\nmode='%s'\n" (executable-find "python3") ,mode) ende-mcp-test--codex-server))
+       (let ((exec-path (list ,directory))
+             (process-environment (list (concat "HOME=" ,directory) "ENDE_MCP_TEST_SECRET=private")))
+         (ende-mcp-test--with-catalog '((mcp-server notes (codex-app "private-connector"))) ,@body)))))
+
+(ert-deftest ende-test/mcp-codex-app-schemas-and-calls-stay-with-the-granted-child ()
+  (ende-mcp-test--with-codex (bin 'normal)
+    (let* ((env (ende-mcp-test--environment
+                 '((tools spawn_agent) (spawn-agent-config named wild)
+                   (agent-config named (tools (mcp notes "notes.find")))
+                   (agent-config wild (tools (mcp notes "*")) (clear-tools (mcp notes "excluded"))))))
+           (main (plist-get env :access-policy))
+           (parent (ende--make-job :type 'agent :state 'running :access-policy main :request-phase 'work))
+           (before (json-encode (ende-agent-tool-definitions parent main)))
+           (alias (ende-chat-config--mcp-alias 'notes "notes.find"))
+           (ende-mcp--schema-orders nil) previous)
+      (should-not (plist-get main :mcp-tools))
+      (dolist (role '(named wild))
+        (let* ((policy (alist-get role (plist-get env :registry)))
+               (child (ende--make-job :type 'agent :state 'running :access-policy policy :request-phase 'work :parent parent))
+               (ende--active-jobs (list parent child)) ready server reply)
+          (unwind-protect
+              (progn
+                (ende-agent--with-work-tools child policy (lambda () (setq ready t)))
+                (ende-test--wait-for (lambda () ready))
+                (let* ((clients (gethash child ende-agent--mcp-clients))
+                       (wire (json-encode (ende-agent-tool-definitions child policy)))
+                       (tool (cl-find (symbol-name alias) (json-parse-string wire) :test #'equal
+                                      :key (lambda (entry) (gethash "name" (gethash "function" entry)))))
+                       (fn (gethash "function" tool)))
+                  (setq server (ende-mcp-client-process (car clients)))
+                  (should (equal (mapcar #'car (ende-mcp-tools clients policy)) (list alias)))
+                  (should-not (ende-mcp-tools clients main))
+                  (should (equal (gethash "description" fn) "Find a note"))
+                  (should (eq (gethash "additionalProperties" (gethash "parameters" fn)) :false))
+                  (should-not (string-search "private-" wire))
+                  (when previous (should (equal wire previous)))
+                  (setq previous wire))
+                (should (equal before (json-encode (ende-agent-tool-definitions parent main))))
+                (should-not (string-search "Find a note" before))
+                (ende-agent--execute-tool
+                 child (list :name (symbol-name alias) :id "one" :arguments "{\"query\":\"needle\"}")
+                 policy #'ende-tools-call-async (lambda (value) (setq reply value)))
+                (let ((result (gethash "result" (json-parse-string (ende-test--wait-for (lambda () reply))))))
+                  (should (equal (gethash "text" (aref (gethash "content" result) 0)) "found"))
+                  (should (eq (gethash "matched" (gethash "structuredContent" result)) t))
+                  (should-not (string-search "private" reply))))
+            (ende-job-emit-event child '(:type :settled))
+            (should-not (process-live-p server))))))))
+
+(ert-deftest ende-test/mcp-codex-app-discovery-fails-atomically ()
+  (dolist (mode '(bad-thread tools-error missing-grant))
+    (ende-mcp-test--with-codex (bin mode)
+      (let* ((forms (if (eq mode 'missing-grant) '((tools (mcp notes "foreign"))) '((tools (mcp notes "*")))))
+             (policy (plist-get (ende-mcp-test--environment forms) :access-policy))
+             (clients (ende-mcp-clients (plist-get policy :mcp-tools))) failures)
+        (unwind-protect
+            (progn
+              (ende-mcp-prepare clients (lambda (error) (push error failures)))
+              (ende-test--wait-for (lambda () failures))
+              (should (equal failures (list (pcase mode
+                                              ('bad-thread "Missing Codex thread ID")
+                                              ('tools-error "Could not list Codex app tools")
+                                              ('missing-grant "MCP server did not offer every selected tool")))))
+              (should-not (ende-mcp-tools clients policy))
+              (should-not (ende-mcp-client-process (car clients))))
+          (mapc #'ende-mcp-close clients))))))
+
+(ert-deftest ende-test/mcp-codex-app-calls-redact-errors-and-stop-without-replay ()
+  (dolist (action '(cancel timeout))
+    (ende-mcp-test--with-codex (bin 'errors)
+      (let* ((policy (plist-get (ende-mcp-test--environment '((tools (mcp notes "notes.find")))) :access-policy))
+             (clients (ende-mcp-clients (plist-get policy :mcp-tools)))
+             (client (car clients)) ready cancel replies)
+        (unwind-protect
+            (progn
+              (ende-mcp-prepare clients (lambda (error) (setq ready (or error t))))
+              (should (eq t (ende-test--wait-for (lambda () ready))))
+              (let* ((server (ende-mcp-client-process client))
+                     (ende-tools--local-tools (ende-mcp-tools clients policy))
+                     (name (caar ende-tools--local-tools))
+                     (ende-tools--register-cancellation-function (lambda (fn) (setq cancel fn))))
+                (pcase-dolist (`(,query ,error) '(("rpc-error" "MCP request failed (-1)")
+                                                  ("tool-error" "Codex app tool failed")))
+                  (let ((args (json-parse-string (json-serialize (list :query query)))))
+                    (should (equal (plist-get (ende-test--tool-call name args nil policy) :error) error))))
+                (let ((ende-mcp-request-timeout 0.5))
+                  (ende-tool-call-async name (json-parse-string "{\"query\":\"wait\"}") nil policy
+                                        (lambda (value) (push value replies))))
+                (ende-test--wait-for (lambda () (file-exists-p (expand-file-name "waiting" bin))))
+                (should (and cancel (not replies)))
+                (if (eq action 'cancel)
+                    (progn (funcall cancel) (should-not replies))
+                  (ende-test--wait-for (lambda () replies))
+                  (should (equal (mapcar (lambda (reply) (plist-get reply :error)) replies) '("MCP request timed out")))
+                  (should-not cancel))
+                (should-not (process-live-p server))
+                (should-not (or (ende-mcp-client-codex-thread client) (ende-mcp-client-timer client)
+                                (ende-mcp-client-callback client) (ende-mcp-tools clients policy)))))
+          (mapc #'ende-mcp-close clients))))))
 
 (ert-deftest ende-test/mcp-cwd-is-one-literal-stdio-option ()
   (dolist (spec '(((http "https://example.org/mcp") (cwd "."))
@@ -499,6 +662,7 @@
 (ert-deftest ende-test/mcp-rpc-requires-one-correlated-object-and-redacts-errors ()
   (let* (replies
          (client (ende-mcp--client :pending 7 :callback (lambda (value error) (push (or value error) replies)))))
+    (should-error (ende-mcp--receive client (ende-protocol-json-read-string "{\"id\":7,\"result\":{}}")))
     (cl-flet ((receive (fields)
                 (ende-mcp--receive client (ende-protocol-json-read-string
                                            (concat "{\"jsonrpc\":\"2.0\"," fields "}")))))
