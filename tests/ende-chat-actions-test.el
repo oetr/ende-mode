@@ -784,7 +784,8 @@
 
 (ert-deftest ende-test/chat-recursively-delegates-with-chat-owned-results ()
   (ende-test--reset)
-  (let* ((spawn-call (lambda (id task)
+  (let* ((private "Check the worker-only invariant.")
+         (spawn-call (lambda (id task)
                        (list :id id :name "spawn_agent"
                              :arguments (json-encode `((title . ,id) (task . ,task))))))
          (ende-llm-function
@@ -800,9 +801,10 @@
          root child grandchild)
     (ende-test--with-buffer
      (concat (ende-test--chat-config-block
-              '((tools about_thinking spawn_agent)
+              `((tools about_thinking spawn_agent)
                 (agent-config worker
                               (purpose "Inspect delegated changes.")
+                              (system-prompt ,private)
                               (tools about_thinking spawn_agent)
                               (spawn-agent-config checker))
                 (agent-config checker (purpose "Check evidence."))
@@ -823,7 +825,6 @@
             (snapshot (ende-content-body
                        (cl-find-if #'ende-content-capabilities-p
                                    (plist-get (car ende-test--calls) :messages)))))
-       (should (equal (car messages) (cons "system" ende-agent--system-prompt)))
        (dolist (text '("worker" "Inspect delegated changes." "child task"))
          (should (string-search text handoff)))
        (should (string-search "Inspect delegated changes." snapshot))
@@ -840,6 +841,7 @@
                           :description "grandchild request dispatched")
      (let* ((messages (plist-get (nth 2 ende-test--calls) :messages))
             (handoff (ende-content-body (cl-find "user" messages :key #'ende-content-role :test #'equal))))
+       (should (equal (car messages) (cons "system" ende-agent--system-prompt)))
        (dolist (text '("checker" "Check evidence." "grandchild task"))
          (should (string-search text handoff))))
      (ende-test--complete-call (nth 2 ende-test--calls))
@@ -850,6 +852,13 @@
      (should (equal (ende-job-result child) "Child final only."))
      (ende-test--wait-for (lambda () (= (length ende-test--calls) 5))
                           :description "root continuation dispatched")
+     (cl-loop for call in ende-test--calls
+              for role in '(root worker checker worker root)
+              for messages = (plist-get call :messages)
+              do (when (eq role 'worker)
+                   (should (equal (car messages) (cons "system" (concat ende-agent--system-prompt "\n\n" private))))
+                   (setq messages (cdr messages)))
+                 (should-not (string-search private (ende-test--chat-context-text messages))))
      (ende-test--complete-call (nth 4 ende-test--calls))
      (should (equal (plist-get (ende-job-result root) :content)
                     "Root final answer."))
@@ -1187,6 +1196,7 @@
                    (resource docs :type url (include "https://example.test/**"))
                    (set-tool-resources web_fetch :resources docs)
                    (restrict-host-commands "git") (spawn-agent-config helper)
+                   (system-prompt "ROLE-CANARY")
                    (models ("draft-model" :purpose "Simple tasks")
                            ("audit-model" :provider openai-codex :purpose "Complex tasks" :reasoning-effort "max")))
                   (agent-config helper) (agent-config catalog)))
@@ -1215,6 +1225,7 @@
                     (data (cdr (read snapshot)))
                     (self (alist-get 'self data)))
                (should-not (string-search "CANARY" snapshot))
+               (should (string-search "ROLE-CANARY" (cdr (assoc "system" messages))))
                (should (equal (mapcar #'car (alist-get 'agents data)) '(helper)))
                (should-not (assq 'models self))
                (should (string-search "Role: worker" (ende-test--user-message messages)))

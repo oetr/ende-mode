@@ -940,12 +940,13 @@ Only ADDITIVE assignments may target previously assigned tools."
                 (ende-chat-config--capability-set
                  (mapcar (lambda (name) (ende-chat-config--name name "agent config"))
                          (cdr form)))))
-    ('purpose
-     (unless role (ende-chat-config--error "purpose belongs inside agent-config"))
+    ((or 'purpose 'system-prompt)
+     (unless role (ende-chat-config--error "%s belongs inside agent-config" (car form)))
      (unless (and (= (length form) 2) (stringp (cadr form))
                   (not (string-blank-p (cadr form))))
-       (ende-chat-config--error "purpose expects one nonblank string"))
-     (plist-put configuration :purpose (cadr form)))
+       (ende-chat-config--error "%s expects one nonblank string" (car form)))
+     (plist-put configuration (if (eq (car form) 'purpose) :purpose :system-prompt)
+                (cadr form)))
     ('provider
      (unless (= (length form) 2)
        (ende-chat-config--error "provider expects a configured provider name"))
@@ -1020,7 +1021,7 @@ Only ADDITIVE assignments may target previously assigned tools."
                 ((or 'group 'resource 'agent-config)
                  (cons operation (cadr form)))
                 ((or 'root 'skills 'podman-image 'spawn-agent-config 'purpose
-                     'restrict-host-commands 'models)
+                     'system-prompt 'restrict-host-commands 'models)
                  operation))))
     (when (and role (memq operation '(purpose provider model models)))
       (let ((fixed (not (eq operation 'models))))
@@ -1173,8 +1174,9 @@ Copy only group and resource definitions from VISIBLE."
     (setq configuration (ende-chat-config--apply-forms body configuration name))
     (condition-case failure
         (let ((policy (ende-chat-config--finalize-policy configuration)))
-          (when-let* ((choices (plist-get configuration :models)))
-            (setf (plist-get policy :models) choices))
+          (dolist (key '(:models :system-prompt))
+            (when-let* ((value (plist-get configuration key)))
+              (setf (plist-get policy key) value)))
           (ende-chat-config--validate-spawn-roles policy registry-names))
       (error
        (error "%s (in agent-config %s)" (error-message-string failure) name)))))

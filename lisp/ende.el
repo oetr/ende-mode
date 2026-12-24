@@ -147,6 +147,7 @@
     ("agent-config" top-level "agent-config ROLE FORM... — Define a named role with its own tool policy. Visible roles are not implicit spawn grants.")
     ("spawn-agent-config" top-level "spawn-agent-config ROLE... — Replace this caller's role allowlist. Requires an active spawn_agent to delegate; the list does not schedule work.")
     ("purpose" rule "purpose STRING — Describe this role to the caller and to the child receiving its task.")
+    ("system-prompt" rule "system-prompt STRING — Inside agent-config, append private instructions to this role's built-in system prompt without sending them to the caller.")
     ("provider" top-level "provider NAME — Select a configured provider profile.")
     ("model" top-level "model STRING — Select a model. Inside agent-config, an optional :reasoning-effort STRING overrides the resolved child profile.")
     ("models" rule

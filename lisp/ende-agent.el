@@ -410,7 +410,7 @@ parent rather than inventing assumptions.\n\n"
           "\n\nReturn unresolved implementation choices to the parent agent for user
 clarification; do not proceed with the disputed change.\n\n"
           ende-agent--delegation-guidance)
-  "Fixed system prompt for internal agents.")
+  "Base system prompt for internal agents.")
 
 (defun ende-agent--owned-buffer-killed (job buffer)
   "Invalidate JOB's execution target if owned BUFFER dies unexpectedly."
@@ -451,6 +451,9 @@ clarification; do not proceed with the disputed change.\n\n"
          (environment (ende-agent--capability-environment job))
          (configuration (ende-job-access-policy job))
          (purpose (plist-get configuration :purpose))
+         (system (if-let* ((prompt (plist-get configuration :system-prompt)))
+                     (concat ende-agent--system-prompt "\n\n" prompt)
+                   ende-agent--system-prompt))
          (snapshot (ende-chat-config-capabilities environment t))
          (items (plist-get instruction :assigned-evidence))
          (startup (plist-get instruction :startup-calls))
@@ -462,7 +465,7 @@ clarification; do not proceed with the disputed change.\n\n"
          ;; transcript and subsequent compactions retain the same task object.
          (defer (and items startup))
          (task-message (cons "user" (if defer task (funcall handoff nil))))
-         (messages (list (cons "system" ende-agent--system-prompt)
+         (messages (list (cons "system" system)
                          task-message
                          (ende-content-capabilities snapshot))))
     (ende-transcript-append (ende-job-ensure-transcript job)

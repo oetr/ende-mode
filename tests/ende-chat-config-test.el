@@ -273,13 +273,14 @@
 
 
 
-(ert-deftest ende-test/agent-config-purpose-is-one-local-description ()
-  (dolist (form '((purpose "Outside")
-                  (agent-config worker (purpose " \n"))
-                  (agent-config worker (purpose other))
-                  (agent-config worker (purpose "One" "Two"))
-                  (agent-config worker (purpose "One") (purpose "Two"))))
-    (should-error (ende-test--agent-environment form))))
+(ert-deftest ende-test/agent-config-purpose-and-system-prompt-require-one-local-string ()
+  (dolist (name '(purpose system-prompt))
+    (dolist (form `((,name "Outside")
+                    (agent-config worker (,name " \n"))
+                    (agent-config worker (,name other))
+                    (agent-config worker (,name "One" "Two"))
+                    (agent-config worker (,name "One") (,name "Two"))))
+      (should-error (ende-test--agent-environment form)))))
 
 (ert-deftest ende-test/agent-config-model-choices-have-one-policy-and-safe-descriptions ()
   (let* ((ende-providers '(local remote))
