@@ -95,7 +95,9 @@ Forward `ende-worker-main-callback' events even during blocked writes.
 FUNCTION must isolate editor timers around I/O and handle its own errors."
   (let* ((events (list nil))
          (writer (make-thread (lambda ()
-                                (let ((ende-worker--writer-events events))
+                                ;; A blocked send can consume the editor's shared quit flag.
+                                (let ((inhibit-quit t)
+                                      (ende-worker--writer-events events))
                                   (funcall function)))
                               name)))
     (when (fboundp 'thread-set-buffer-disposition)

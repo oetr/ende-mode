@@ -61,6 +61,31 @@
         (when cancel (funcall cancel))
         (cancel-timer timer)))))
 
+(ert-deftest ende-worker/writer-leaves-pending-input-for-the-editor ()
+  :tags '(integration)
+  (let ((send (symbol-function 'process-send-string)) (main (current-thread))
+        writing cancel reply interrupted)
+    (unwind-protect
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (process text)
+                     (unless (eq main (current-thread))
+                       (setq writing t)
+                       (ende-test--wait-for (lambda () quit-flag) :timeout 3))
+                     (funcall send process text))))
+          (setq cancel (ende-worker-run 'cl-lib 'identity '("sent") nil
+                                        (lambda (value error) (setq reply (list value error)))))
+          (ende-test--wait-for (lambda () writing) :description "worker pipe write")
+          ;; Simulate input while the editor defers its interrupt until the reply.
+          (setq interrupted
+                (while-no-input
+                  (let ((inhibit-quit t))
+                    (setq quit-flag throw-on-input)
+                    (ende-test--wait-for (lambda () reply)))
+                  nil))
+          (should (equal reply '("sent" nil)))
+          (should interrupted))
+      (when cancel (funcall cancel)))))
+
 (ert-deftest ende-worker/nested-sentinel-delivers-timers-on-main-while-writing ()
   :tags '(integration)
   ;; Force the ordering that normally depends on two subprocesses racing:
