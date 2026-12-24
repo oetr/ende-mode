@@ -10,9 +10,12 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'url-util)
 (require 'ende-chat-config)
+(require 'ende-file)
 (require 'ende-stream)
 (require 'ende-mcp-http)
+(require 'ende-web-fetch)
 (require 'ende-worker)
 
 (defcustom ende-mcp-request-timeout 30
@@ -25,13 +28,17 @@
 
 (defconst ende-mcp--versions '("2025-11-25" "2025-06-18" "2025-03-26"))
 (defconst ende-mcp--max-pages 32)
+(defconst ende-mcp--max-downloads 8)
+(defconst ende-mcp--max-download-bytes (* 128 1024 1024)
+  "Maximum aggregate resource bytes in one tool result.")
 (defconst ende-mcp--discovery-batch 256
   "Maximum tool schemas staged in one editor turn.")
 
 (cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
   name transport cwd grants version ready tools (catalog-generation 0) closed
   (sequence 0) pending timer callback (received 0)
-  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread downloads)
+  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread
+  downloads download-cancel)
 
 (defun ende-mcp--codex-app-p (client)
   "Whether CLIENT uses the Codex app-server protocol instead of direct MCP."
@@ -50,6 +57,12 @@
         (ende-tools-resolve-host-cwd cwd root)
       (error (error "MCP cwd must be an existing local directory")))))
 
+(defun ende-mcp--download-directory-p (directory)
+  "Whether DIRECTORY is missing or a directory, without any symlink hops."
+  (let ((target (directory-file-name directory)))
+    (and (equal target (file-truename target))
+         (or (not (file-exists-p target)) (file-directory-p target)))))
+
 (defun ende-mcp--resolve-downloads (downloads root)
   "Freeze DOWNLOADS under explicit job ROOT without creating directories."
   (when downloads
@@ -62,11 +75,9 @@
                  ;; Do not dispatch to a file handler while inspecting symlinks.
                  (let* ((file-name-handler-alist nil)
                         (base (when relative (ende-project-normalize-root root)))
-                        (dir (file-name-as-directory (expand-file-name path (or base "/"))))
-                        (target (directory-file-name dir)))
+                        (dir (file-name-as-directory (expand-file-name path (or base "/")))))
                    (and (or (not base) (string-prefix-p base dir))
-                        (equal target (file-truename target))
-                        (or (not (file-exists-p target)) (file-directory-p target))
+                        (ende-mcp--download-directory-p dir)
                         dir))
                (error nil))))
         (unless (ende-mcp--local-root-p directory) (error "Invalid MCP download directory"))
@@ -138,8 +149,12 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
     (setf (ende-mcp-client-callback client) nil (ende-mcp-client-pending client) nil)))
 
 (defun ende-mcp-close (client)
-  "Cancel any exchange and close CLIENT permanently."
+  "Cancel any exchange or download and close CLIENT permanently."
   (setf (ende-mcp-client-closed client) t)
+  ;; A completed RPC's downloads can outlive its stdio process.
+  (when-let* ((cancel (ende-mcp-client-download-cancel client)))
+    (setf (ende-mcp-client-download-cancel client) nil)
+    (funcall cancel))
   (ende-mcp--disconnect client))
 
 (defun ende-mcp--peer-method (client method id)
@@ -292,7 +307,8 @@ queued.  Transfer only complete lines to the current exchange's byte count."
 For NOTIFY, omit the request ID and wait only for transport acceptance."
   (cond
    ((ende-mcp-client-closed client) (funcall callback nil "MCP session closed"))
-   ((ende-mcp-client-callback client) (funcall callback nil "MCP session busy"))
+   ((or (ende-mcp-client-callback client) (ende-mcp-client-download-cancel client))
+    (funcall callback nil "MCP session busy"))
    (t
     (let ((id (unless notify (cl-incf (ende-mcp-client-sequence client)))))
       (setf (ende-mcp-client-callback client) callback (ende-mcp-client-pending client) id
@@ -308,22 +324,115 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                              (when notify (lambda () (ende-mcp--settle client nil nil)))))
         ((error quit) (ende-mcp--disconnect client "Could not send MCP request")))))))
 
-(defun ende-mcp--call-result (result callback)
-  "Deliver the model-facing portion of MCP tool RESULT to handler CALLBACK."
-  (let ((content (gethash "content" result)))
+(defun ende-mcp--check-download-target (client path)
+  "Require a live CLIENT and an unused PATH in its frozen directory."
+  (let ((file-name-handler-alist nil)
+        (directory (plist-get (ende-mcp-client-downloads client) :directory)))
+    (unless (and (not (ende-mcp-client-closed client))
+                 (equal directory (file-name-directory path))
+                 (ende-mcp--download-directory-p directory)
+                 (not (file-attributes path 'integer)))
+      (error "Unavailable MCP download target"))))
+
+(defun ende-mcp--publish-download (client path buffer)
+  "Publish CLIENT's verified binary BUFFER at new PATH."
+  (let ((file-name-handler-alist nil))
+    (ende-mcp--check-download-target client path)
+    (make-directory (file-name-directory path) t)
+    (ende-mcp--check-download-target client path)
+    (ende-file-publish-new
+     path (lambda (stage)
+            (ende-file--set-modes stage #o600)
+            (with-current-buffer buffer
+              (let ((coding-system-for-write 'no-conversion) (buffer-file-format nil) (create-lockfiles nil)
+                    (write-region-annotate-functions nil) (write-region-post-annotation-function nil))
+                (write-region nil nil stage nil 'silent)))
+            (ende-mcp--check-download-target client path)
+            path))))
+
+(defun ende-mcp--download-next (client queue result callback)
+  "Download QUEUE serially for CLIENT before delivering RESULT to CALLBACK."
+  (if (null queue) (funcall callback result nil)
+    (pcase-let ((`((,path ,url ,size ,type) . ,rest) queue)
+                (active t))
+      (ende-web-fetch-download
+       url (apply-partially #'ende-mcp--download-host-allowed-p (ende-mcp-client-downloads client))
+       size type (lambda (body) (when active (ende-mcp--publish-download client path body)))
+       (lambda (saved failure)
+         (when active
+           (setq active nil)
+           (if (or failure (not (equal saved path)) (ende-mcp-client-closed client))
+               (funcall callback nil "MCP resource download failed")
+             (ende-mcp--download-next client rest result callback))))
+       (lambda (cancel) (when active (setf (ende-mcp-client-download-cancel client) cancel)))))))
+
+(defun ende-mcp--download-plan (client content)
+  "Plan CLIENT's downloads, replacing selected CONTENT links with local ones.
+Check names, types and budgets for the whole batch before the first fetch."
+  (let* ((downloads (ende-mcp-client-downloads client))
+         (key (plist-get downloads :metadata-key))
+         (case-fold-search nil) (total 0) queue)
+    (cl-loop for block across content for meta = (gethash "_meta" block)
+             when (and (equal (gethash "type" block) "resource_link") (ende-protocol-json-has-key-p key meta)) do
+             (let ((url (gethash key meta)) (name (gethash "name" block)) (size (gethash "size" block))
+                   (type (ende-chat-config--mcp-download-type (gethash "mimeType" block))))
+               (unless (and (length< queue ende-mcp--max-downloads)
+                            (integerp size) (> size 0) (<= (cl-incf total size) ende-mcp--max-download-bytes)
+                            (seq-contains-p (plist-get downloads :allowed-types) type)
+                            (stringp url) (not (string-empty-p url))
+                            (stringp name) (<= (length name) 255)
+                            (string-match-p "\\`[A-Za-z0-9][A-Za-z0-9_.-]*\\'" name)
+                            (not (string-suffix-p "." name)))
+                 (error "Invalid MCP download"))
+               (let ((path (concat (plist-get downloads :directory) name)))
+                 (when (assoc path queue) (error "Duplicate MCP download"))
+                 (ende-mcp--check-download-target client path)
+                 (push (list path url size type) queue)
+                 (clrhash block)
+                 (puthash "type" "resource_link" block)
+                 (puthash "name" name block)
+                 (puthash "mimeType" type block)
+                 (puthash "size" size block)
+                 (puthash "path" path block)
+                 (puthash "uri" (concat "file://" (url-hexify-string path (cons ?/ url-unreserved-chars))) block))))
+    (nreverse queue)))
+
+(defun ende-mcp--public-result (content structured queue)
+  "Return public CONTENT and STRUCTURED data without echoes of QUEUE's URLs."
+  (cl-labels ((private (text) (cl-some (lambda (entry) (string-search (cadr entry) text)) queue))
+              (clean (value)
+                (cond
+                 ((hash-table-p value)
+                  (maphash (lambda (key data)
+                             (if (or (equal key "_meta") (private key)) (remhash key value)
+                               (puthash key (clean data) value))) value)
+                  value)
+                 ((vectorp value) (dotimes (i (length value)) (aset value i (clean (aref value i)))) value)
+                 ((and (stringp value) (private value)) "[redacted]")
+                 (t value))))
+    (append (list :content (ende-protocol-json-for-request (clean content)))
+            (when structured (list :structuredContent (ende-protocol-json-for-request (clean structured)))))))
+
+(defun ende-mcp--call-result (client result callback)
+  "Deliver the model-facing portion of CLIENT's MCP tool RESULT to CALLBACK."
+  (let ((content (gethash "content" result)) (failed (gethash "isError" result)))
     (cond
-     ((not (and (vectorp content) (cl-every #'hash-table-p content))) (funcall callback nil "Invalid MCP tool result"))
-     ((eq (gethash "isError" result) t)
+     ((not (and (vectorp content) (cl-every #'hash-table-p content) (memq failed '(nil :false t))))
+      (funcall callback nil "Invalid MCP tool result"))
+     ((and (eq failed t) (ende-mcp-client-downloads client)) (funcall callback nil "MCP tool failed"))
+     ((eq failed t)
       (funcall callback nil (concat "MCP tool error: "
                                     (mapconcat #'identity (cl-loop for block across content for text = (gethash "text" block)
                                                                    when (stringp text) collect text) "\n"))))
      (t
-      ;; Result, content block and embedded-resource metadata are for the client.
-      (cl-loop for block across content do (remhash "_meta" block)
-               when (hash-table-p (gethash "resource" block)) do (remhash "_meta" (gethash "resource" block)))
-      (funcall callback (append (list :content (ende-protocol-json-for-request content))
-                                (when-let* ((structured (gethash "structuredContent" result)))
-                                  (list :structuredContent (ende-protocol-json-for-request structured)))) nil)))))
+      (let* (queue
+             (public (condition-case nil
+                         (progn (when (ende-mcp-client-downloads client)
+                                  (setq queue (ende-mcp--download-plan client content)))
+                                (ende-mcp--public-result content (gethash "structuredContent" result) queue))
+                       ((error quit) nil))))
+        (if public (ende-mcp--download-next client queue public callback)
+          (funcall callback nil "Invalid MCP tool result")))))))
 
 (defun ende-mcp--call (client grant remote arguments callback)
   "Call REMOTE under GRANT on CLIENT with ARGUMENTS and handler CALLBACK."
@@ -332,9 +441,9 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
   (let ((register ende-tools--register-cancellation-function)
         (thread (ende-mcp-client-codex-thread client)))
     (when register (funcall register (lambda () (ende-mcp-close client))))
-    (cl-labels ((finish (result failure)
+    (cl-labels ((finish (value failure)
                   (when register (funcall register nil))
-                  (if failure (funcall callback nil failure) (ende-mcp--call-result result callback))))
+                  (unless (ende-mcp-client-closed client) (funcall callback value failure))))
       (ende-mcp--exchange
        client (if thread "mcpServer/tool/call" "tools/call")
        (if thread (list :threadId thread :server "codex_apps" :tool remote :arguments arguments)
@@ -348,7 +457,8 @@ For NOTIFY, omit the request ID and wait only for transport acceptance."
                                  (lambda (error)
                                    (finish nil (if error "MCP session expired; reconnect failed; tool was not retried"
                                                  "MCP session expired; reconnected; tool was not retried")))))
-          (t (finish result failure))))))))
+          (failure (finish nil failure))
+          (t (ende-mcp--call-result client result #'finish))))))))
 
 (defvar ende-mcp--schema-orders nil
   "Object key orders for up to 16 distinct, byte-bounded discoveries.
