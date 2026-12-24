@@ -72,6 +72,13 @@ For codex-app, use a literal connector ID string.  Ende runs the local
 `codex app-server' from the global `exec-path' with the CLI's own login.
 Grant only trusted actions: direct calls skip Codex's model per-action
 approval checks.  Ende declines server requests for approval or input.
+Any server may opt into resource downloads with one additional option:
+  (download-resources (metadata-key KEY) (directory PATH)
+                      (allowed-hosts HOST...) (allowed-types MIME...))
+Use literal strings for all values.  Use a local absolute directory or a
+path under the explicit project root, without .. components.  List exact
+MIME types without parameters and DNS names.  A trailing * after a prefix
+in the first DNS label (e.g. cdn*.example.org) matches within that label.
 In a chat or role, (tools (mcp NAME \"TOOL\" ...)) grants
 only those tools; use \"*\" for all current and future tools on NAME.
 The same selectors work with clear-tools."
@@ -232,21 +239,74 @@ PARENT identifies the importing form, if any."
        (list 'codex-app connector (executable-find "codex") "app-server")))
     (_ (error "Invalid MCP transport"))))
 
+(defun ende-chat-config--mcp-download-host (value)
+  "Normalize a DNS name or first-label prefix pattern VALUE."
+  ;; Substitute one DNS character so ordinary host validation still checks
+  ;; label lengths, all other characters and the fixed suffix.
+  (let* ((star (string-search "*" value))
+         (probe (if star (concat (substring value 0 star) "x" (substring value (1+ star))) value))
+         (parsed (ende-url--host probe))
+         (host (plist-get parsed :host)))
+    (unless (and (eq (plist-get parsed :host-kind) 'dns)
+                 (or (not star) (and (> star 0) (equal (string-search "." host) (1+ star)))))
+      (error "Invalid MCP download host"))
+    (when star (aset host star ?*))
+    host))
+
+(defun ende-chat-config--mcp-download-type (value)
+  "Normalize a literal MIME type VALUE without parameters or wildcards."
+  (let ((case-fold-search nil)
+        (name "[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]\\{0,126\\}"))
+    (unless (string-match-p (concat "\\`" name "/" name "\\'") value)
+      (error "Invalid MCP download MIME type"))
+    (downcase value)))
+
+(defun ende-chat-config--mcp-allowlist (values normalize)
+  "Apply NORMALIZE to VALUES and return a canonical JSON array."
+  (let ((items (delete-dups (mapcar normalize values))))
+    (unless (= (length items) (length values)) (error "Duplicate MCP download rule"))
+    (vconcat (sort items #'string<))))
+
+(defun ende-chat-config--mcp-downloads (options)
+  "Validate literal download OPTIONS and return the private binding data."
+  (let (key directory hosts types)
+    (dolist (option options)
+      (unless (and (proper-list-p option) (cdr option)) (error "Invalid MCP download option"))
+      (dolist (value (cdr option))
+        (unless (and (stringp value) (not (string-blank-p value)) (not (string-match-p "[[:cntrl:]]" value)))
+          (error "Invalid MCP download value")))
+      (pcase option
+        ((and `(metadata-key ,value) (guard (not key))) (setq key value))
+        ((and `(directory ,path) (guard (not directory)))
+         (when (member ".." (split-string path "[/\\\\]" t)) (error "Invalid MCP download directory"))
+         (setq directory (ende-tools-validate-host-cwd path)))
+        ((and `(allowed-hosts . ,values) (guard (not hosts)))
+         (setq hosts (ende-chat-config--mcp-allowlist values #'ende-chat-config--mcp-download-host)))
+        ((and `(allowed-types . ,values) (guard (not types)))
+         (setq types (ende-chat-config--mcp-allowlist values #'ende-chat-config--mcp-download-type)))
+        (_ (error "Invalid MCP download option"))))
+    (unless (and key directory hosts types) (error "Incomplete MCP download options"))
+    (list :metadata-key key :directory directory :allowed-hosts hosts :allowed-types types)))
+
 (defun ende-chat-config--mcp-entry (name spec options)
   "Bind NAME to transport SPEC and literal OPTIONS without resolving paths."
-  (let* ((transport (ende-chat-config--mcp-transport spec))
-         (cwd (pcase options
-                ('nil nil)
-                ((and `((cwd ,path)) (guard (eq (car transport) 'stdio)))
-                 (ende-tools-validate-host-cwd path))
-                (_ (error "Invalid MCP server options"))))
-         (launch (vconcat (list (symbol-name (car transport))) (cdr transport)))
-         (binding (secure-hash 'sha256 (json-serialize (if cwd (vector launch cwd) launch)))))
-    (list name transport binding cwd)))
+  (let ((transport (ende-chat-config--mcp-transport spec)) cwd downloads)
+    (dolist (option options)
+      (pcase option
+        ((and `(cwd ,path) (guard (and (not cwd) (eq (car transport) 'stdio))))
+         (setq cwd (ende-tools-validate-host-cwd path)))
+        ((and `(download-resources . ,rules) (guard (not downloads)))
+         (setq downloads (ende-chat-config--mcp-downloads rules)))
+        (_ (error "Invalid MCP server options"))))
+    (let* ((launch (vconcat (list (symbol-name (car transport))) (cdr transport)))
+           (binding (cond (downloads (vector launch (or cwd :null) downloads))
+                          (cwd (vector launch cwd))
+                          (t launch))))
+      (list name transport (secure-hash 'sha256 (json-serialize binding)) cwd downloads))))
 
 (defun ende-chat-config-mcp-catalog ()
-  "Read trusted server definitions as (NAME TRANSPORT BINDING CWD) entries.
-BINDING identifies TRANSPORT and CWD without copying launch data into a policy."
+  "Read trusted definitions as (NAME TRANSPORT BINDING CWD DOWNLOADS) entries.
+BINDING identifies the transport and options without copying them into grants."
   (let ((file (default-value 'ende-mcp-catalog-file)))
     (unless (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file)))
       (error "The MCP catalog must be an absolute local file"))

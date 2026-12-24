@@ -31,21 +31,58 @@
 (cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
   name transport cwd grants version ready tools (catalog-generation 0) closed
   (sequence 0) pending timer callback (received 0)
-  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread)
+  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread downloads)
 
 (defun ende-mcp--codex-app-p (client)
   "Whether CLIENT uses the Codex app-server protocol instead of direct MCP."
   (eq (car (ende-mcp-client-transport client)) 'codex-app))
 
+(defun ende-mcp--local-root-p (root)
+  "Whether ROOT is an explicit absolute local path."
+  (and (stringp root) (file-name-absolute-p root) (not (file-remote-p root))))
+
 (defun ende-mcp--resolve-cwd (cwd root)
   "Resolve an optional stdio CWD against job ROOT without disclosing paths."
   (when cwd
-    (unless (or (file-name-absolute-p cwd)
-                (and root (file-name-absolute-p root) (not (file-remote-p root))))
+    (unless (or (file-name-absolute-p cwd) (ende-mcp--local-root-p root))
       (error "Relative MCP cwd requires an explicit local project root"))
     (condition-case nil
         (ende-tools-resolve-host-cwd cwd root)
       (error (error "MCP cwd must be an existing local directory")))))
+
+(defun ende-mcp--resolve-downloads (downloads root)
+  "Freeze DOWNLOADS under explicit job ROOT without creating directories."
+  (when downloads
+    (let* ((path (plist-get downloads :directory))
+           (relative (not (file-name-absolute-p path))))
+      (when (and relative (not (ende-mcp--local-root-p root)))
+        (error "Relative MCP download directory requires an explicit local project root"))
+      (let ((directory
+             (condition-case nil
+                 ;; Do not dispatch to a file handler while inspecting symlinks.
+                 (let* ((file-name-handler-alist nil)
+                        (base (when relative (ende-project-normalize-root root)))
+                        (dir (file-name-as-directory (expand-file-name path (or base "/"))))
+                        (target (directory-file-name dir)))
+                   (and (or (not base) (string-prefix-p base dir))
+                        (equal target (file-truename target))
+                        (or (not (file-exists-p target)) (file-directory-p target))
+                        dir))
+               (error nil))))
+        (unless (ende-mcp--local-root-p directory) (error "Invalid MCP download directory"))
+        (plist-put downloads :directory directory)))))
+
+(defun ende-mcp--download-host-allowed-p (downloads origin)
+  "Whether DOWNLOADS permits the normalized DNS host in ORIGIN."
+  (let ((host (plist-get origin :host)))
+    (and (eq (plist-get origin :host-kind) 'dns)
+         (cl-some (lambda (pattern)
+                    (if-let* ((star (string-search "*" pattern)))
+                        (and (string-prefix-p (substring pattern 0 star) host)
+                             (when-let* ((dot (string-search "." host)))
+                               (equal (substring pattern (1+ star)) (substring host dot))))
+                      (equal pattern host)))
+                  (plist-get downloads :allowed-hosts)))))
 
 (defun ende-mcp-clients (grants &optional root)
   "Create unstarted clients for frozen GRANTS under explicit project ROOT."
@@ -58,7 +95,8 @@
         (let ((client (or (alist-get server clients)
                           (setf (alist-get server clients)
                                 (ende-mcp--client :name server :transport (cadr entry)
-                                                  :cwd (ende-mcp--resolve-cwd (nth 3 entry) root))))))
+                                                  :cwd (ende-mcp--resolve-cwd (nth 3 entry) root)
+                                                  :downloads (ende-mcp--resolve-downloads (nth 4 entry) root))))))
           (push grant (ende-mcp-client-grants client)))))
     (mapcar #'cdr (cl-sort clients #'string< :key #'car))))
 
