@@ -397,21 +397,27 @@ Check names, types and budgets for the whole batch before the first fetch."
                  (puthash "uri" (concat "file://" (url-hexify-string path (cons ?/ url-unreserved-chars))) block))))
     (nreverse queue)))
 
-(defun ende-mcp--public-result (content structured queue)
-  "Return public CONTENT and STRUCTURED data without echoes of QUEUE's URLs."
-  (cl-labels ((private (text) (cl-some (lambda (entry) (string-search (cadr entry) text)) queue))
-              (clean (value)
-                (cond
-                 ((hash-table-p value)
-                  (maphash (lambda (key data)
-                             (if (or (equal key "_meta") (private key)) (remhash key value)
-                               (puthash key (clean data) value))) value)
-                  value)
-                 ((vectorp value) (dotimes (i (length value)) (aset value i (clean (aref value i)))) value)
-                 ((and (stringp value) (private value)) "[redacted]")
-                 (t value))))
-    (append (list :content (ende-protocol-json-for-request (clean content)))
-            (when structured (list :structuredContent (ende-protocol-json-for-request (clean structured)))))))
+(defun ende-mcp--public-result (client content structured queue)
+  "Return CLIENT's public CONTENT and STRUCTURED data without QUEUE's URLs."
+  (if (not (ende-mcp-client-downloads client))
+      ;; Outside protocol metadata slots, _meta can be application data.
+      (cl-loop for block across content do (remhash "_meta" block)
+               when (hash-table-p (gethash "resource" block)) do (remhash "_meta" (gethash "resource" block)))
+    (cl-labels ((private (text) (cl-some (lambda (entry) (string-search (cadr entry) text)) queue))
+                (clean (value)
+                  (cond
+                   ((hash-table-p value)
+                    (maphash (lambda (key data)
+                               (if (or (equal key "_meta") (private key)) (remhash key value)
+                                 (puthash key (clean data) value))) value)
+                    value)
+                   ((vectorp value) (dotimes (i (length value)) (aset value i (clean (aref value i)))) value)
+                   ((and (stringp value) (private value)) "[redacted]")
+                   (t value))))
+      (clean content)
+      (setq structured (clean structured))))
+  (append (list :content (ende-protocol-json-for-request content))
+          (when structured (list :structuredContent (ende-protocol-json-for-request structured)))))
 
 (defun ende-mcp--call-result (client result callback)
   "Deliver the model-facing portion of CLIENT's MCP tool RESULT to CALLBACK."
@@ -429,7 +435,7 @@ Check names, types and budgets for the whole batch before the first fetch."
              (public (condition-case nil
                          (progn (when (ende-mcp-client-downloads client)
                                   (setq queue (ende-mcp--download-plan client content)))
-                                (ende-mcp--public-result content (gethash "structuredContent" result) queue))
+                                (ende-mcp--public-result client content (gethash "structuredContent" result) queue))
                        ((error quit) nil))))
         (if public (ende-mcp--download-next client queue public callback)
           (funcall callback nil "Invalid MCP tool result")))))))

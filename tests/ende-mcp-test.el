@@ -633,6 +633,16 @@ sys.stdin.read()
               (should (eq (gethash "ok" (gethash "structuredContent" result)) :false))))
         (ende-mcp-close client)))))
 
+(ert-deftest ende-test/mcp-downloads-off-preserve-application-fields ()
+  (let ((result (ende-protocol-json-read-string
+                 (json-serialize
+                  '(:content [(:type "resource" :_meta (:token "private")
+                                     :resource (:uri "example:item" :text "ok" :_meta (:token "private")))]
+                             :structuredContent (:document (:_meta (:revision 3))))))) reply)
+    (ende-mcp--call-result (ende-mcp--client) result (lambda (value _failure) (setq reply value)))
+    (should-not (string-search "private" (json-encode reply)))
+    (should (= 3 (gethash "revision" (gethash "_meta" (gethash "document" (plist-get reply :structuredContent))))))))
+
 (ert-deftest ende-test/mcp-downloads-require-opt-in-and-reject-invalid-batches-before-dns ()
   (ende-test--with-project (root)
     (let* ((client (ende-mcp-test--download-client root))
