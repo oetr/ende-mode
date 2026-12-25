@@ -294,7 +294,12 @@ Cancel the previous timeout even if SECONDS is nil."
                       (t (format "Worker exited with status %d" (process-exit-status process)))))))
     (error (list :error (error-message-string caught)))))
 
-(defun ende-worker--sentinel (worker process)
+(defun ende-worker--process-callback (worker handler)
+  "Bind WORKER to process HANDLER and defer calls from writer threads."
+  (ende-worker-main-callback (apply-partially handler worker)))
+
+;; An assigned worker can retain a two-argument caller across `ende-reload'.
+(defun ende-worker--sentinel (worker process &optional _event)
   "Handle PROCESS exit unless WORKER has already replaced it."
   (when (and (eq process (ende-worker--worker-process worker))
              (memq (process-status process) '(exit signal)))
@@ -371,9 +376,8 @@ Return the matching line, `invalid', or nil if more input is needed."
                                        "(ende-worker--main 'ende-tools)"
                                      "(ende-worker--main)"))
            :filter (when preload
-                     (ende-worker-main-callback (apply-partially #'ende-worker--ready-filter worker)))
-           :sentinel (ende-worker-main-callback
-                      (lambda (process _event) (ende-worker--sentinel worker process)))))))
+                     (ende-worker--process-callback worker #'ende-worker--ready-filter))
+           :sentinel (ende-worker--process-callback worker #'ende-worker--sentinel)))))
 
 (defun ende-worker-shutdown ()
   "Invalidate prewarming and dispose of the sole unassigned project worker.
@@ -420,10 +424,8 @@ Startup failure or expiry never schedules a replacement."
     (condition-case nil
         (if (not (process-live-p process))
             (ende-worker--finish worker nil "Worker exited before dispatch")
-          (set-process-filter process
-                              (when decider
-                                (ende-worker-main-callback
-                                 (apply-partially #'ende-worker--filename-filter worker))))
+          (set-process-filter
+           process (when decider (ende-worker--process-callback worker #'ende-worker--filename-filter)))
           (ende-worker-send process request (not decider)))
       ((error quit) (ende-worker--finish worker nil "Could not write to worker pipe")))))
 
@@ -465,8 +467,7 @@ Startup failure or expiry never schedules a replacement."
         (if (not (process-live-p process))
             (ende-worker--fallback worker)
           (ende-worker--set-timeout worker ende-worker--validation-timeout #'ende-worker--fallback)
-          (set-process-filter process (ende-worker-main-callback
-                                       (apply-partially #'ende-worker--validation-filter worker)))
+          (set-process-filter process (ende-worker--process-callback worker #'ende-worker--validation-filter))
           (ende-worker-send process ":validate\n"))
       (error (ende-worker--fallback worker)))))
 
