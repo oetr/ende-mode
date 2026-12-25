@@ -1099,7 +1099,7 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
   (process-send-eof connection))
 
 (defun ende-mcp-test--http-message (raw)
-  "Decode the JSON body of a complete HTTP request RAW, or return nil for an empty body."
+  "Decode the JSON body of HTTP request RAW, or return nil if empty."
   (let ((body (substring raw (+ 4 (string-search "\r\n\r\n" raw)))))
     (unless (string-empty-p body) (json-parse-string body))))
 
