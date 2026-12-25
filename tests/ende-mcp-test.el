@@ -1098,12 +1098,16 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
                                           status headers (string-bytes body) body))
   (process-send-eof connection))
 
+(defun ende-mcp-test--http-message (raw)
+  "Decode the JSON body of a complete HTTP request RAW, or return nil for an empty body."
+  (let ((body (substring raw (+ 4 (string-search "\r\n\r\n" raw)))))
+    (unless (string-empty-p body) (json-parse-string body))))
+
 (defun ende-mcp-test--http-route ()
   "Return a stateful MCP endpoint with a streamed reply and a session expiry."
   (let ((sessions 0) (calls 0) stream stream-id)
     (lambda (connection raw)
-      (let* ((body (substring raw (+ 4 (string-search "\r\n\r\n" raw))))
-             (message (unless (string-empty-p body) (json-parse-string body)))
+      (let* ((message (ende-mcp-test--http-message raw))
              (method (ende-protocol-json-get "method" message)) (id (ende-protocol-json-get "id" message)))
         (cl-flet ((reply (result &optional headers)
                     (ende-mcp-test--http-reply connection "200 OK" (concat "Content-Type: application/json\r\n" headers)
@@ -1145,8 +1149,8 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
   "Check the complete HTTP exchange subsequently captured by SERVER."
   (let ((generation 0) (case-fold-search t) methods)
     (dolist (entry (funcall (plist-get server :requests)))
-      (let* ((raw (cdr entry)) (body (substring raw (+ 4 (string-search "\r\n\r\n" raw))))
-             (message (unless (string-empty-p body) (json-parse-string body)))
+      (let* ((raw (cdr entry))
+             (message (ende-mcp-test--http-message raw))
              (method (or (ende-protocol-json-get "method" message) (if message "pong" "delete"))))
         (push method methods)
         (if (equal method "delete") (should (string-prefix-p "DELETE /mcp " raw))
