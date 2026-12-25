@@ -227,9 +227,14 @@ LOUDLY is passed to the buffer's original fontifier."
 
 (defun ende-work-buffer--insert (section text)
   "Insert new TEXT with SECTION's inspection properties."
-  (insert (propertize text 'ende-work-buffer-section section
-                      'ende-work-buffer-entry (ende-work-buffer--section-entry section)
-                      'rear-nonsticky '(ende-work-buffer-section ende-work-buffer-entry))))
+  (let ((start (point)))
+    (insert text)
+    ;; Annotate in place, without copying or mutating a cached body.
+    (with-silent-modifications
+      (add-text-properties
+       start (point) (list 'ende-work-buffer-section section
+                           'ende-work-buffer-entry (ende-work-buffer--section-entry section)
+                           'rear-nonsticky '(ende-work-buffer-section ende-work-buffer-entry))))))
 
 (defun ende-work-buffer--escape-example (text)
   "Escape complete Org example TEXT, hiding only the generated commas."
@@ -326,8 +331,10 @@ LOUDLY is passed to the buffer's original fontifier."
         (when hide-drawer
           (save-excursion
             (goto-char start)
-            (forward-line)
-            (org-fold-hide-drawer-toggle t t)))))))
+            ;; The generated drawer ends at :END: before the two newlines.
+            (org-fold-region (line-end-position 2)
+                             (- (ende-work-buffer--section-body-start section) 2)
+                             t 'drawer)))))))
 
 (defun ende-work-buffer--record-response (entry)
   "Index ENTRY's attribution and displayed metadata."
