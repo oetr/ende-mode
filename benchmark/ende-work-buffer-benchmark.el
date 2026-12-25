@@ -22,22 +22,19 @@
                               :instruction '(:task "Inspect the results." :request-id "work")))
          (transcript (ende-job-ensure-transcript job))
          (metadata '(:metadata (:model "fixture" :input-tokens 1024 :output-tokens 128)))
-         (time "2026-01-01T00:00:00Z")
          (result (and rounds (ende-org--json-display-text
                               (list :ok t :result (list :exit_code 0 :process_ok t :stdout payload))))))
-    (dotimes (index (or rounds 1))
-      (ende-transcript-begin-response transcript)
-      (if (not rounds)
-          (ende-transcript-accept transcript (list :content payload) nil metadata t)
-        (let* ((id (format "suite-%d" index))
-               (call (list :id id :execution-id id :name "run_host_command"
-                           :arguments (ende-org--json-display-text
-                                       (list :command (list :program "check" :args (vector id)) :cwd ".")))))
-          (ende-transcript-accept transcript (list :content (concat "Checking " id)) (list call) metadata)
-          (ende-transcript-tool-result transcript call result time))))
-    (dolist (entry (ende-transcript-entries transcript))
-      (when (eq (ende-transcript-entry-kind entry) 'text)
-        (setf (plist-get (ende-transcript-entry-data entry) :completed-at) time)))
+    (cl-letf (((symbol-function 'ende-transcript-utc-now) (lambda () "2026-01-01T00:00:00Z")))
+      (dotimes (index (or rounds 1))
+        (ende-transcript-begin-response transcript)
+        (if (not rounds)
+            (ende-transcript-accept transcript (list :content payload) nil metadata t)
+          (let* ((id (format "suite-%d" index))
+                 (call (list :id id :execution-id id :name "run_host_command"
+                             :arguments (ende-org--json-display-text
+                                         (list :command (list :program "check" :args (vector id)) :cwd ".")))))
+            (ende-transcript-accept transcript (list :content (concat "Checking " id)) (list call) metadata)
+            (ende-transcript-tool-result transcript call result)))))
     (ende-transcript-finish transcript 'completed)
     job))
 
