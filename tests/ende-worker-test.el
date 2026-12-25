@@ -617,8 +617,6 @@
             ;; Outside the local source glob, only loaded dependencies catch these changes.
             (make-directory (file-name-directory linked-dependency))
             (make-symbolic-link dependency linked-dependency)
-            (make-symbolic-link (byte-compile-dest-file dependency)
-                                (byte-compile-dest-file linked-dependency))
             (with-temp-file (expand-file-name "ende-tools.el" directory)
               (insert (format "(require 'ende-worker-test-dependency %S)\n(provide 'ende-tools)\n"
                               (file-name-sans-extension linked-dependency))))
@@ -626,7 +624,13 @@
               (insert ";;; -*- lexical-binding: t; -*-\n"
                       "(defconst ende-worker-test-version 'old)\n"
                       "(provide 'ende-worker-test-dependency)\n"))
-            (byte-compile-file dependency)
+            ;; A previously absent alternative must be tracked too.
+            (let* ((worker (ende-worker-test--ready))
+                   (pid (process-id (ende-worker--worker-process worker))))
+              (byte-compile-file dependency)
+              (make-symbolic-link (byte-compile-dest-file dependency)
+                                  (byte-compile-dest-file linked-dependency))
+              (should-not (= pid (ende-worker-test--call #'ende-worker-run-prewarmed '(emacs-pid)))))
             (let* ((worker (ende-worker-test--ready))
                    (process (ende-worker--worker-process worker)))
               (with-temp-file dependency

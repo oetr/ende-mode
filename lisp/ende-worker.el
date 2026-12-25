@@ -181,11 +181,6 @@ With DIRECTORY, FILE is a literal basename in that directory."
           (file-attribute-inode-number resolved)
           (file-attribute-device-number resolved))))
 
-(defun ende-worker--file-signature (files)
-  "Snapshot FILES, including missing dependency alternatives."
-  (mapcar (lambda (file) (ende-worker--signature-entry file (file-attributes file 'integer)))
-          files))
-
 (defun ende-worker--source-signature ()
   "Snapshot local sources, bytecode, and directory membership."
   (let* ((directory (file-name-as-directory ende-worker--directory))
@@ -194,13 +189,22 @@ With DIRECTORY, FILE is a literal basename in that directory."
           (cl-loop for (file . attributes) in files
                    collect (ende-worker--signature-entry file attributes directory)))))
 
+(defun ende-worker--dependency-entry (file)
+  "Snapshot an absolute dependency FILE, keeping absent alternatives by name."
+  ;; Even for absolute names, Emacs checks `default-directory' for file
+  ;; name handlers.  Keep that check cheap without disabling handlers.
+  (let* ((default-directory "/")
+         (attributes (file-attributes file 'integer)))
+    (if attributes (ende-worker--signature-entry file attributes) (list file))))
+
 (defun ende-worker--dependency-signature ()
   "Snapshot loaded libraries and their source/bytecode alternatives."
-  (ende-worker--file-signature
+  (mapcar
+   #'ende-worker--dependency-entry
    (delete-dups
     (cl-loop for (file . _) in load-history
              when (and (stringp file) (file-name-absolute-p file))
-             append
+             nconc
              (if (string-match "\\.el\\(?:c\\|\\.gz\\)?\\'" file)
                  (let ((base (substring file 0 (match-beginning 0))))
                    (mapcar (lambda (suffix) (concat base suffix))
@@ -216,7 +220,8 @@ With DIRECTORY, FILE is a literal basename in that directory."
       (princ ":ready\n")
       (and (equal (read-string "") ":validate")
            (equal sources (ende-worker--source-signature))
-           (equal dependencies (ende-worker--file-signature (mapcar #'car dependencies)))))))
+           (cl-loop for entry in dependencies
+                    always (equal entry (ende-worker--dependency-entry (car entry))))))))
 
 (defun ende-worker--main (&optional preload)
   "Execute one request from standard input after optionally loading PRELOAD."
