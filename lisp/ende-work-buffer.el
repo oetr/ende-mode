@@ -53,7 +53,6 @@
 (defvar ende-work-buffer--presentations (make-hash-table :test #'eq :weakness 'key)
   "Disposable presentations retained while their transcripts are reachable.")
 (defvar-local ende-work-buffer--render-cache nil)
-(defvar-local ende-work-buffer--restoring nil)
 (defvar-local ende-work-buffer--fontifier nil)
 (defvar-local ende-work-buffer--stream-buffer nil)
 (defvar-local ende-work-buffer--stream-owner nil)
@@ -67,9 +66,17 @@
 (defvar-local ende-work-buffer--dependents nil)
 (defvar-local ende-work-buffer--task nil)
 (defconst ende-work-buffer--refresh-delay 0.1)
+(defconst ende-work-buffer--batch-size 32
+  "Maximum history entries to paint in one refresh.")
+(defconst ende-work-buffer--batch-seconds 0.006
+  "Soft time budget for painting history between editor turns.")
 (defvar-local ende-work-buffer--refresh-timer nil)
 (defvar-local ende-work-buffer--pending nil)
 (defvar-local ende-work-buffer--pending-order nil)
+(defvar-local ende-work-buffer--backlog nil
+  "History entries awaiting display in first-observation order.")
+(defvar-local ende-work-buffer--changes nil
+  "Coalesced change for each entry in the history backlog.")
 (defvar-local ende-work-buffer--rendering nil)
 
 (define-minor-mode ende-work-buffer-mode
@@ -135,11 +142,11 @@ LOUDLY is passed to the buffer's original fontifier."
          (cached (gethash id ende-work-buffer--render-cache)))
     (if (and (eq change 'metadata) (equal signature (car cached)))
         (nth 2 cached)
-      (let ((raw (unless (and ende-work-buffer--restoring (not cached))
+      (let ((raw (unless (and (eq change 'restore) (not cached))
                    (ende-work-buffer--raw-payload entry))))
         (cond
          ((and (equal signature (car cached)) (equal raw (nth 1 cached))) (nth 2 cached))
-         (ende-work-buffer--restoring
+         ((eq change 'restore)
           (list :summary "preparing view" :body "" :folded (not (eq kind 'text)) :pending t))
          (t
           (let ((presentation
@@ -337,7 +344,16 @@ LOUDLY is passed to the buffer's original fontifier."
                              t 'drawer)))))))
 
 (defun ende-work-buffer--record-response (entry)
-  "Index ENTRY's attribution and displayed metadata."
+  "Index ENTRY's attribution, deferring formatting to its first heading."
+  (let ((data (ende-transcript-entry-data entry))
+        (id (ende-transcript-entry-id entry)))
+    (puthash id entry ende-work-buffer--responses)
+    (unless (or (plist-get data :synthetic) (eq (plist-get data :request-phase) 'compact))
+      (puthash (ende-transcript-entry-round entry) entry ende-work-buffer--rounds))
+    (remhash id ende-work-buffer--metadata)))
+
+(defun ende-work-buffer--response-properties (entry)
+  "Format and cache the properties shared by response ENTRY's headings."
   (let* ((data (ende-transcript-entry-data entry))
          (profile (ende-job-profile ende-work-buffer--job))
          (metadata
@@ -347,15 +363,12 @@ LOUDLY is passed to the buffer's original fontifier."
                 profile (or (plist-get data :response-metadata)
                             (list :model (plist-get profile :model)))
                 (or (plist-get data :result) (plist-get data :partial-result))
-                (plist-get data :usage)))))
-         (id (ende-transcript-entry-id entry)))
-    (puthash id entry ende-work-buffer--responses)
-    (unless (or (plist-get data :synthetic) (eq (plist-get data :request-phase) 'compact))
-      (puthash (ende-transcript-entry-round entry) entry ende-work-buffer--rounds))
+                (plist-get data :usage))))))
     (when (plist-get data :synthetic)
       (dolist (field '(:input-tokens :output-tokens :cached-tokens))
         (setq metadata (plist-put metadata field nil))))
-    (puthash id (ende-org--metadata-properties metadata) ende-work-buffer--metadata)))
+    (puthash (ende-transcript-entry-id entry) (ende-org--metadata-properties metadata)
+             ende-work-buffer--metadata)))
 
 (defun ende-work-buffer--response-for (entry)
   "Return the originating response for ENTRY."
@@ -379,7 +392,8 @@ LOUDLY is passed to the buffer's original fontifier."
          (kind (ende-transcript-entry-kind entry))
          (call (plist-get (ende-transcript-entry-data entry) :call)))
     (concat
-     (and response (gethash (ende-transcript-entry-id response) ende-work-buffer--metadata))
+     (and response (or (gethash (ende-transcript-entry-id response) ende-work-buffer--metadata)
+                       (ende-work-buffer--response-properties response)))
      (ende-org--property "ENDE_CHAT_REQUEST_ID"
                          (plist-get (ende-job-instruction ende-work-buffer--job) :request-id))
      (when (memq kind '(capabilities skills))
@@ -532,7 +546,8 @@ LOUDLY is passed to the buffer's original fontifier."
 
 (defun ende-work-buffer--merge-change (old new)
   "Merge pending OLD and NEW change kinds."
-  (cond ((or (eq old 'replace) (eq new 'replace)) 'replace)
+  (cond ((or (eq old 'restore) (eq new 'restore)) 'restore)
+        ((or (eq old 'replace) (eq new 'replace)) 'replace)
         ((or (eq old 'append) (eq new 'append)) 'append)
         (t 'metadata)))
 
@@ -552,7 +567,7 @@ LOUDLY is passed to the buffer's original fontifier."
 
 (defun ende-work-buffer--pending-p ()
   "Return whether this viewer has runnable presentation work."
-  (or ende-work-buffer--pending-order
+  (or ende-work-buffer--backlog ende-work-buffer--pending-order
       (not (eq ende-work-buffer--task (ende-work-buffer--display-task)))))
 
 (defun ende-work-buffer--viewer-p ()
@@ -574,40 +589,57 @@ LOUDLY is passed to the buffer's original fontifier."
              (ende-work-buffer--visible-p)
              (not ende-work-buffer--rendering)
              (not ende-work-buffer--refresh-timer))
-    (setq ende-work-buffer--refresh-timer
-          (run-at-time ende-work-buffer--refresh-delay nil
-                       #'ende-work-buffer--refresh (current-buffer)))))
+    ;; Coalesce live deltas, not finished jobs or history continuations.
+    (let ((delay (if (or ende-work-buffer--backlog (ende-job-terminal-p ende-work-buffer--job)
+                         (> (hash-table-count ende-work-buffer--pending) ende-work-buffer--batch-size))
+                     0.001 ende-work-buffer--refresh-delay)))
+      (setq ende-work-buffer--refresh-timer
+            (run-at-time delay nil #'ende-work-buffer--refresh (current-buffer))))))
 
-(defun ende-work-buffer--render-pending ()
-  "Consume a snapshot, leaving notifications during rendering pending."
-  (let ((pending ende-work-buffer--pending)
-        (order (nreverse ende-work-buffer--pending-order))
-        (task (ende-work-buffer--display-task))
-        responses dependents)
+(defun ende-work-buffer--stage-changes ()
+  "Index notifications and update the live pane ahead of history painting."
+  (let ((order (nreverse ende-work-buffer--pending-order))
+        (pending ende-work-buffer--pending)
+        dependents new)
     (setq ende-work-buffer--pending (make-hash-table :test #'eq)
           ende-work-buffer--pending-order nil)
-    ;; Index response metadata before any dependent headings are constructed.
+    ;; A summary can precede its response, even across a slice boundary.
     (dolist (entry order)
       (when (eq (ende-transcript-entry-kind entry) 'response)
         (ende-work-buffer--record-response entry)
-        (push entry responses)))
+        (when-let* ((entries (gethash entry ende-work-buffer--dependents)))
+          (maphash (lambda (item _)
+                     (unless (gethash item pending) (push item dependents)))
+                   entries))))
+    (setq order (nconc order dependents))
+    (ende-work-buffer--stream-refresh order pending)
+    (dolist (entry order)
+      (let ((old (gethash entry ende-work-buffer--changes)))
+        (unless old (push entry new))
+        (puthash entry (ende-work-buffer--merge-change old (gethash entry pending))
+                 ende-work-buffer--changes)))
+    (when new
+      (setq ende-work-buffer--backlog (nconc ende-work-buffer--backlog (nreverse new))))))
+
+(defun ende-work-buffer--render-pending ()
+  "Paint one history slice, leaving notifications during rendering pending."
+  (let ((task (ende-work-buffer--display-task))
+        (deadline (+ (float-time) ende-work-buffer--batch-seconds))
+        (count 0))
+    (when ende-work-buffer--pending-order
+      (ende-work-buffer--stage-changes))
     (ende-work-buffer--update
      (lambda ()
        (unless (and (gethash 'task ende-work-buffer--sections) (eq ende-work-buffer--task task))
          (setq ende-work-buffer--task task)
          (ende-work-buffer--replace-example
           (ende-work-buffer--ensure-section 'task nil) task))
-       (dolist (entry order)
-         (ende-work-buffer--entry entry (gethash entry pending)))
-       (dolist (response responses)
-         (when-let* ((entries (gethash response ende-work-buffer--dependents)))
-           (maphash (lambda (entry _)
-                      (unless (or (eq entry response) (gethash entry pending))
-                        (push entry dependents)
-                        (ende-work-buffer--entry entry 'metadata)))
-                    entries)))))
-    (ende-work-buffer--stream-refresh (append order dependents) pending)
-    (setq ende-work-buffer--restoring nil)))
+       (while (and ende-work-buffer--backlog (< count ende-work-buffer--batch-size)
+                   (or (zerop count) (and (< (float-time) deadline) (not (input-pending-p)))))
+         (let ((entry (pop ende-work-buffer--backlog)))
+           (ende-work-buffer--entry entry (gethash entry ende-work-buffer--changes))
+           (remhash entry ende-work-buffer--changes)
+           (cl-incf count)))))))
 
 (defun ende-work-buffer--refresh (buffer)
   "Refresh BUFFER if it is still a displayed viewer; dispose on failure."
@@ -675,6 +707,7 @@ LOUDLY is passed to the buffer's original fontifier."
   (setq ende-work-buffer-mode nil ende-work-buffer--refresh-timer nil
         ende-work-buffer--rendering nil
         ende-work-buffer--pending nil ende-work-buffer--pending-order nil
+        ende-work-buffer--backlog nil ende-work-buffer--changes nil
         ende-work-buffer--job nil ende-work-buffer--transcript nil
         ende-work-buffer--sections nil ende-work-buffer--responses nil
         ende-work-buffer--rounds nil ende-work-buffer--metadata nil
@@ -718,8 +751,8 @@ it, execute work, prepare artifacts, or allocate transcript or execution IDs."
                     ende-work-buffer--metadata (make-hash-table :test #'eql)
                     ende-work-buffer--dependents (make-hash-table :test #'eq)
                     ende-work-buffer--pending (make-hash-table :test #'eq)
-                    ende-work-buffer--task 'unrendered
-                    ende-work-buffer--restoring (> (hash-table-count ende-work-buffer--render-cache) 0))
+                    ende-work-buffer--changes (make-hash-table :test #'eq)
+                    ende-work-buffer--task 'unrendered)
               (when-let* ((root (plist-get (ende-job-access-policy job) :root)))
                 (setq-local default-directory (file-name-as-directory root)))
               (buffer-disable-undo)
@@ -731,8 +764,12 @@ it, execute work, prepare artifacts, or allocate transcript or execution IDs."
               (let ((inhibit-read-only t))
                 (insert "#+COLUMNS: " ende-org-columns-format "\n\n")
                 (set-buffer-modified-p nil))
-              (dolist (entry (ende-transcript-entries transcript))
-                (ende-work-buffer--queue-change entry 'replace))
+              ;; Only the initial entries restore cached views.  Misses and live
+              ;; changes can then queue normal replacements between slices.
+              (let ((change (if (zerop (hash-table-count ende-work-buffer--render-cache))
+                                'replace 'restore)))
+                (dolist (entry (ende-transcript-entries transcript))
+                  (ende-work-buffer--queue-change entry change)))
               (setf (ende-job-work-buffer job) buffer)
               (puthash transcript buffer ende-work-buffer--viewers)
               (setq ready t)

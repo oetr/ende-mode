@@ -204,6 +204,82 @@
                     (should (eq (ende-job-state job) 'running))))))
           (dolist (item buffers) (when (buffer-live-p item) (kill-buffer item))))))))
 
+(ert-deftest ende-test/work-history-yields-without-stalling-the-live-pane ()
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((ende-work-buffer--batch-size 1)
+           (job (ende--make-job :id 806 :state 'running :instruction '(:task "Watch")))
+           (transcript (ende-job-ensure-transcript job))
+           (window (selected-window)) (hidden (window-buffer window)) viewer)
+      (unwind-protect
+          (progn
+            (ende-transcript-begin-response transcript)
+            ;; The first heading depends on a response in a later slice.
+            (ende-transcript-event transcript '(:type :reasoning-summary :item "plan" :text "Plan"))
+            (ende-transcript-event transcript '(:type :metadata :metadata (:source :response :model "first")))
+            (ende-transcript-event transcript '(:type :delta :channel :content :text "Draft"))
+            (setq viewer (ende-work-buffer-open job))
+            (set-window-buffer window viewer)
+            (with-current-buffer viewer
+              (ende-test-work--refresh viewer)
+              (should (= (length (org-map-entries #'point)) 1))
+              (should (string-search ":ENDE_MODEL: first" (buffer-string)))
+              (should (memq ende-work-buffer--refresh-timer timer-list))
+              (set-window-buffer window hidden)
+              (let ((before (buffer-string)))
+                (ende-test-work--refresh viewer t)
+                (should-not ende-work-buffer--refresh-timer)
+                (should (equal before (buffer-string))))
+              (set-window-buffer window viewer)
+              (run-hook-with-args 'window-buffer-change-functions window)
+              (should (timerp ende-work-buffer--refresh-timer))
+              (ende-work-buffer-toggle-stream)
+              (ende-transcript-event transcript '(:type :delta :channel :content :text " grows"))
+              (ende-test-work--refresh viewer)
+              (should (ende-work-buffer--pending-p))
+              (should (string-search "Draft grows" (with-current-buffer ende-work-buffer--stream-buffer
+                                                     (buffer-string))))
+              (ende-transcript-accept transcript '(:content "Final") nil '(:metadata (:model "last")) t)
+              (ende-transcript-finish transcript 'completed)
+              (cl-loop repeat 8 while (ende-work-buffer--pending-p) do (ende-test-work--refresh viewer))
+              (should-not (ende-work-buffer--pending-p))
+              (should-not ende-work-buffer--refresh-timer)
+              (should (string-search "Final" (buffer-string)))
+              (should-not (string-search "Draft" (buffer-string)))
+              (should (equal (org-map-entries
+                              (lambda ()
+                                (should (equal (org-entry-get nil "ENDE_MODEL") "last"))
+                                (get-text-property (point) 'ende-work-buffer-entry)))
+                             (ende-transcript-entries transcript)))))
+        (when (buffer-live-p viewer) (kill-buffer viewer))))))
+
+(ert-deftest ende-test/work-reopen-after-partial-history ()
+  (save-window-excursion
+    (let* ((ende-work-buffer--batch-size 1)
+           (job (ende--make-job :id 807 :state 'completed))
+           (transcript (ende-job-ensure-transcript job)) viewer)
+      (unwind-protect
+          (progn
+            (dolist (text '("First" "Second" "Third"))
+              (ende-transcript-append transcript 'text text nil 'complete))
+            (setq viewer (ende-work-buffer-open job))
+            (set-window-buffer (selected-window) viewer)
+            (ende-test-work--refresh viewer)
+            (let ((timer (buffer-local-value 'ende-work-buffer--refresh-timer viewer)))
+              (should (memq timer timer-list))
+              (kill-buffer viewer)
+              (should-not (memq timer timer-list)))
+            (setq viewer (ende-work-buffer-open job))
+            (set-window-buffer (selected-window) viewer)
+            (with-current-buffer viewer
+              (cl-loop repeat 6 while (ende-work-buffer--pending-p) do (ende-test-work--refresh viewer))
+              (should-not (ende-work-buffer--pending-p))
+              (should (equal (org-map-entries
+                              (lambda () (ende-test-work--payload
+                                          (get-text-property (point) 'ende-work-buffer-section))))
+                             '("First" "Second" "Third")))))
+        (when (buffer-live-p viewer) (kill-buffer viewer))))))
+
 (ert-deftest ende-test/work-live-updates-preserve-folds ()
   (save-window-excursion
     (let* ((job (ende--make-job :id 804 :instruction '(:task "Observe folds" :request-id "r")))
