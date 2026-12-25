@@ -45,7 +45,7 @@
 (cl-defstruct (ende-work-buffer--section
                (:constructor ende-work-buffer--make-section))
   entry response start body-start body-end heading
-  payload-start payload-end rendered-length prefix-state prefix-marker
+  payload-start payload-end rendered-length
   (revision 0) presentation materialized stale)
 
 (defvar ende-work-buffer--viewers (make-hash-table :test #'eq)
@@ -231,45 +231,12 @@ LOUDLY is passed to the buffer's original fontifier."
                       'ende-work-buffer-entry (ende-work-buffer--section-entry section)
                       'rear-nonsticky '(ende-work-buffer-section ende-work-buffer-entry))))
 
-(defun ende-work-buffer--append-example (section suffix)
-  "Append raw SUFFIX to SECTION, inspecting only its new characters.
-The prefix marker stays after indentation and before any leading commas,
-so a directive completed by a later chunk can still be escaped in place."
-  (let ((end (ende-work-buffer--section-payload-end section))
-        (prefix (ende-work-buffer--section-prefix-marker section))
-        (state (ende-work-buffer--section-prefix-state section)))
-    (goto-char end)
-    ;; The payload end excludes the optional separating newline.
-    (when (eq (char-after) ?\n) (delete-char 1))
-    (let ((begin (point)))
-      (ende-work-buffer--insert section suffix)
-      (goto-char begin)
-      (seq-doseq (character suffix)
-        (forward-char)
-        (cond
-         ((eq character ?\n)
-          (setq state 'indent)
-          (set-marker prefix (point)))
-         ((and (eq state 'indent) (memq character '(?\s ?\t)))
-          (set-marker prefix (point)))
-         ((and (memq state '(indent commas)) (eq character ?,))
-          (setq state 'commas))
-         ((or (and (memq state '(indent commas)) (eq character ?*))
-              (and (eq state 'hash) (eq character ?+)))
-          (save-excursion
-            (goto-char prefix)
-            (ende-work-buffer--insert section (ende-work-buffer--hidden ",")))
-          (setq state 'text))
-         ((and (memq state '(indent commas)) (eq character ?#))
-          (setq state 'hash))
-         (t (setq state 'text)))))
-    (goto-char end)
-    (unless (eq (char-before) ?\n)
-      (let ((position (point)))
-        (ende-work-buffer--insert section "\n")
-        (set-marker end position)))
-    (setf (ende-work-buffer--section-prefix-state section) state)
-    (cl-incf (ende-work-buffer--section-rendered-length section) (length suffix))))
+(defun ende-work-buffer--escape-example (text)
+  "Escape complete Org example TEXT, hiding only the generated commas."
+  ;; Replace the empty group after indentation, before any literal commas.
+  (replace-regexp-in-string
+   (rx line-start (* (any " \t")) (group) (* ",") (or "*" "#+"))
+   (ende-work-buffer--hidden ",") text t t 1))
 
 (defun ende-work-buffer--replace-example (section text)
   "Initially render or replace SECTION's example with raw TEXT."
@@ -280,16 +247,14 @@ so a directive completed by a later chunk can still be escaped in place."
     (goto-char begin)
     (ende-work-buffer--insert section (ende-work-buffer--hidden "#+begin_example\n"))
     (set-marker (ende-work-buffer--section-payload-start section) (point))
-    (set-marker (ende-work-buffer--section-prefix-marker section) (point))
-    (let ((payload (point)))
+    (ende-work-buffer--insert section (ende-work-buffer--escape-example (or text "")))
+    (let ((end (point)))
+      (unless (eq (char-before) ?\n) (ende-work-buffer--insert section "\n"))
       (ende-work-buffer--insert section (concat (ende-work-buffer--hidden "#+end_example\n") "\n"))
-      (set-marker (ende-work-buffer--section-payload-end section) payload))
+      (set-marker (ende-work-buffer--section-payload-end section) end))
     (set-marker (ende-work-buffer--section-body-start section) begin)
     (set-marker (ende-work-buffer--section-body-end section) (point))
-    (setf (ende-work-buffer--section-prefix-state section) 'indent
-          (ende-work-buffer--section-rendered-length section) 0)
     (cl-incf (ende-work-buffer--section-revision section))
-    (ende-work-buffer--append-example section (or text ""))
     (set-marker (ende-work-buffer--section-start section) start)
     (when folded
       (save-excursion
@@ -313,8 +278,7 @@ so a directive completed by a later chunk can still be escaped in place."
                  (ende-work-buffer--make-section
                   :entry entry :start (copy-marker start t)
                   :body-start (copy-marker start) :body-end (copy-marker start)
-                  :payload-start (make-marker) :payload-end (copy-marker nil t)
-                  :prefix-marker (make-marker))
+                  :payload-start (make-marker) :payload-end (copy-marker nil t))
                  ende-work-buffer--sections))))
 
 (defun ende-work-buffer--update-heading (section entry)
@@ -681,8 +645,7 @@ so a directive completed by a later chunk can still be escaped in place."
                        (ende-work-buffer--section-body-start section)
                        (ende-work-buffer--section-body-end section)
                        (ende-work-buffer--section-payload-start section)
-                       (ende-work-buffer--section-payload-end section)
-                       (ende-work-buffer--section-prefix-marker section)))
+                       (ende-work-buffer--section-payload-end section)))
     (set-marker marker nil)))
 
 (defun ende-work-buffer--detach ()

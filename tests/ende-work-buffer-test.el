@@ -248,27 +248,22 @@
                     (should (equal (mapcar #'cadr (folds)) (mapcar #'cadr expected))))))))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
-(ert-deftest ende-test/work-cached-history-and-inert-payloads ()
-  ;; Chunk boundaries must not change Org escaping, including after replacement.
-  (dolist (chunks (list '("first\n#" "+end_example\n" "* forged\n" " ," ",#" "+begin_src\n")
-                        '("\t  " ",," "* heading\n#" "x\n,#" "+directive\n,,plain\n")
-                        (list "\n " (make-string 4096 ?λ) "tail" "\n\t," "#" "+end_example")))
-    (with-temp-buffer
-      (org-mode)
-      (let* ((ende-work-buffer--sections (make-hash-table :test #'eql))
-             (section (ende-work-buffer--ensure-section 'task nil)) (raw ""))
+(ert-deftest ende-test/work-example-replacements-hide-only-generated-commas ()
+  (with-temp-buffer
+    (org-mode)
+    (let* ((ende-work-buffer--sections (make-hash-table :test #'eql))
+           (section (ende-work-buffer--ensure-section 'task nil)))
+      (dolist (raw (list "" "first\n#" "first\n#+end_example\n* forged\n , ,#\n"
+                         "\t  ,,* heading\n#x\n,#+directive\n,,plain\n"
+                         (concat "\n " (make-string 4096 ?λ) "tail\n\t,,#+end_example")))
         (ende-work-buffer--replace-example section raw)
-        (dolist (chunk chunks)
-          (setq raw (concat raw chunk))
-          (ende-work-buffer--append-example section chunk)
-          (should (= (ende-work-buffer--section-rendered-length section) (length raw)))
-          (should (equal (ende-test-work--payload section) (org-escape-code-in-string raw))))
-        (let ((incremental (buffer-string)))
-          (ende-work-buffer--replace-example section raw)
-          (should (equal incremental (buffer-string))))
-        (ende-work-buffer--replace-example section "replacement\n,#")
-        (ende-work-buffer--append-example section "+begin_src\nλ")
-        (should (equal (ende-test-work--payload section) "replacement\n,,#+begin_src\nλ")))))
+        (should (equal (ende-test-work--payload section) (org-escape-code-in-string raw)))
+        (should (equal raw (cl-loop for pos from (marker-position (ende-work-buffer--section-payload-start section))
+                                    below (marker-position (ende-work-buffer--section-payload-end section))
+                                    unless (get-text-property pos 'ende-work-buffer-hidden)
+                                    concat (string (char-after pos)))))))))
+
+(ert-deftest ende-test/work-cached-history-and-inert-payloads ()
   (save-window-excursion
     (delete-other-windows)
     (let* ((job (ende--make-job :id 801 :instruction '(:task "Inspect history")))
