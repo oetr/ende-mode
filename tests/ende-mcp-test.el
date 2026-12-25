@@ -920,41 +920,44 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
       (should-error (receive "\"id\":7,\"result\":{}"))
       (should (equal replies '("MCP request failed (-1)"))))))
 
+(cl-defmacro ende-mcp-test--with-pipe-client ((client process) &body body)
+  "Run BODY with a fresh stdio CLIENT and pipe PROCESS, closing both on exit."
+  (declare (indent 1) (debug ((symbolp symbolp) body)))
+  `(let* ((,process (make-pipe-process :name "mcp-test" :noquery t))
+          (,client (ende-mcp--client :process ,process :input (ende-stream-text-create))))
+     (unwind-protect (progn ,@body)
+       (ende-mcp-close ,client))))
+
 (ert-deftest ende-test/mcp-stdio-split-and-coalesced-frames ()
-  (let* ((process (make-pipe-process :name "mcp-test" :noquery t))
-         (client (ende-mcp--client :process process :input (ende-stream-text-create) :ready t :pending 1))
-         (wire (concat "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\r\n"
+  (let* ((wire (concat "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\r\n"
                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"café😀\"}}\n"))
          (ende-mcp-max-message-bytes (string-bytes wire)) replies)
-    (unwind-protect
-        (dolist (width (list 1 11 (length wire)))
-          (setq replies nil)
-          (setf (ende-mcp-client-ready client) t (ende-mcp-client-received client) 0
-                (ende-mcp-client-pending client) 1
-                (ende-mcp-client-callback client) (lambda (value error) (push (or error (gethash "text" value)) replies)))
-          (dolist (chunk (seq-partition wire width)) (ende-mcp--stdio-input client process chunk))
-          (should-not replies)
-          (ende-test--wait-for (lambda () replies))
-          (should (equal replies '("café😀")))
-          (should-not (ende-mcp-client-ready client))
-          (should (= (ende-mcp-client-received client) (string-bytes wire)))
-          (should (eq (ende-mcp-client-process client) process)))
-      (ende-mcp-close client))))
+    (ende-mcp-test--with-pipe-client (client process)
+      (dolist (width (list 1 11 (length wire)))
+        (setq replies nil)
+        (setf (ende-mcp-client-ready client) t (ende-mcp-client-received client) 0
+              (ende-mcp-client-pending client) 1
+              (ende-mcp-client-callback client) (lambda (value error) (push (or error (gethash "text" value)) replies)))
+        (dolist (chunk (seq-partition wire width)) (ende-mcp--stdio-input client process chunk))
+        (should-not replies)
+        (ende-test--wait-for (lambda () replies))
+        (should (equal replies '("café😀")))
+        (should-not (ende-mcp-client-ready client))
+        (should (= (ende-mcp-client-received client) (string-bytes wire)))
+        (should (eq (ende-mcp-client-process client) process))))))
 
 (ert-deftest ende-test/mcp-stdio-drains-last-reply-before-disconnect ()
-  (let* ((process (make-pipe-process :name "mcp-test" :noquery t)) replies
-         (client (ende-mcp--client :process process :input (ende-stream-text-create) :pending 1
-                                   :callback (lambda (value error) (push (or error (gethash "text" value)) replies)))))
-    (unwind-protect
-        (progn
-          (ende-mcp--stdio-input client process "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"final\"}}\n")
-          (delete-process process)
-          (ende-mcp--stdio-sentinel client process "finished")
-          (should-not replies)
-          (ende-test--wait-for (lambda () (not (ende-mcp-client-process client))))
-          (should (equal replies '("final")))
-          (should-not (ende-mcp-client-stdio-stream client)))
-      (ende-mcp-close client))))
+  (let (replies)
+    (ende-mcp-test--with-pipe-client (client process)
+      (setf (ende-mcp-client-pending client) 1
+            (ende-mcp-client-callback client) (lambda (value error) (push (or error (gethash "text" value)) replies)))
+      (ende-mcp--stdio-input client process "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"final\"}}\n")
+      (delete-process process)
+      (ende-mcp--stdio-sentinel client process "finished")
+      (should-not replies)
+      (ende-test--wait-for (lambda () (not (ende-mcp-client-process client))))
+      (should (equal replies '("final")))
+      (should-not (ende-mcp-client-stdio-stream client)))))
 
 (ert-deftest ende-test/mcp-stdio-byte-limit-survives-a-reentrant-exchange ()
   (let* ((first "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
@@ -962,39 +965,33 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
          (suffix (concat (make-string 80 ?b) "\"}}\n"))
          (size (+ (string-bytes prefix) (string-bytes suffix))))
     (dolist (limit (list 128 size))
-      (let* ((ende-mcp-max-message-bytes limit) replies
-             (process (make-pipe-process :name "mcp-test" :noquery t))
-             (client (ende-mcp--client :transport '(stdio "unused") :process process :input (ende-stream-text-create))))
-        (unwind-protect
-            (cl-letf (((symbol-function 'ende-worker-send) #'ignore))
-              (ende-mcp--exchange client "tools/list" nil
-                                  (lambda (_result _error)
-                                    (ende-mcp--exchange client "tools/list" nil
-                                                        (lambda (_ error) (push (or error :ok) replies)))))
-              (ende-mcp--stdio-input client process first)
-              (ende-mcp--stdio-input client process prefix)
-              (ende-test--wait-for (lambda () (eql (ende-mcp-client-pending client) 2)))
-              (should (= (ende-mcp-client-stdio-buffered client) (string-bytes prefix)))
-              (ende-mcp--stdio-input client process suffix)
-              (ende-test--wait-for (lambda () replies))
-              (should (equal replies (if (= size limit) '(:ok) '("Invalid or oversized MCP stdio response"))))
-              (should (zerop (ende-mcp-client-stdio-buffered client))))
-          (ende-mcp-close client))))))
+      (let ((ende-mcp-max-message-bytes limit) replies)
+        (ende-mcp-test--with-pipe-client (client process)
+          (setf (ende-mcp-client-transport client) '(stdio "unused"))
+          (cl-letf (((symbol-function 'ende-worker-send) #'ignore))
+            (ende-mcp--exchange client "tools/list" nil
+                                (lambda (_result _error)
+                                  (ende-mcp--exchange client "tools/list" nil
+                                                      (lambda (_ error) (push (or error :ok) replies)))))
+            (ende-mcp--stdio-input client process first)
+            (ende-mcp--stdio-input client process prefix)
+            (ende-test--wait-for (lambda () (eql (ende-mcp-client-pending client) 2)))
+            (should (= (ende-mcp-client-stdio-buffered client) (string-bytes prefix)))
+            (ende-mcp--stdio-input client process suffix)
+            (ende-test--wait-for (lambda () replies))
+            (should (equal replies (if (= size limit) '(:ok) '("Invalid or oversized MCP stdio response"))))
+            (should (zerop (ende-mcp-client-stdio-buffered client)))))))))
 
 (ert-deftest ende-test/mcp-stdio-size-failure-settles-once ()
-  (let* ((process (make-pipe-process :name "mcp-test" :noquery t))
-         (client (ende-mcp--client :process process :input (ende-stream-text-create)))
-         (ende-mcp-max-message-bytes 4) failures)
-    (unwind-protect
-        (progn
-          (setf (ende-mcp-client-callback client) (lambda (_result error) (push error failures)))
-          (ende-mcp--stdio-input client process "😀")
-          (should-not failures)
-          (ende-mcp--stdio-input client process "a")
-          (ende-mcp--stdio-input client process "late\n")
-          (should (equal failures '("Invalid or oversized MCP stdio response")))
-          (should-not (process-live-p process)))
-      (ende-mcp-close client))))
+  (let ((ende-mcp-max-message-bytes 4) failures)
+    (ende-mcp-test--with-pipe-client (client process)
+      (setf (ende-mcp-client-callback client) (lambda (_result error) (push error failures)))
+      (ende-mcp--stdio-input client process "😀")
+      (should-not failures)
+      (ende-mcp--stdio-input client process "a")
+      (ende-mcp--stdio-input client process "late\n")
+      (should (equal failures '("Invalid or oversized MCP stdio response")))
+      (should-not (process-live-p process)))))
 
 (defun ende-mcp-test--http-decode (type chunks &optional limit)
   "Feed CHUNKS with media TYPE and byte LIMIT through a successful curl exit."
