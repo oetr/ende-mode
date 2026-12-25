@@ -343,15 +343,20 @@
       (should (ende-codex-session-test--has-text suffix "assistant" "Final reply."))
       (should (ende-codex-session-test--has-text suffix "user" "Continue.")))))
 
+(defconst ende-codex-session-test--completion-chunks
+  '("data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n")
+  "SSE chunks for a completed response with no output.")
+
 (ert-deftest ende-codex-session-explicit-key-preserves-header ()
   (let* ((profile (append (ende-codex-auth-test--profile 'personal)
                           '(:codex-session-id "stable-test-session"
                             :parameters (:prompt_cache_key "explicit-cache-key"))))
-         (stream "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n")
          (messages '(("user" . "hello")))
          (original (ende-codex--request-body messages profile)))
     (dotimes (_round 3)
-      (let ((result (ende-test--run-stream-request 'codex (list stream) :profile profile :messages messages)))
+      (let ((result (ende-test--run-stream-request
+                     'codex ende-codex-session-test--completion-chunks
+                     :profile profile :messages messages)))
         (should-not (plist-get result :error))
         (should (string-match-p "session-id: stable-test-session" (plist-get result :config-text)))
         (should (equal (ende-protocol-json-get
@@ -371,10 +376,10 @@
 (ert-deftest ende-codex-session-automatic-serialized-affinity ()
   (let* ((profile (ende-codex--ensure-session-id
                    (ende-codex-auth-test--profile 'personal)))
-         (id (plist-get profile :codex-session-id))
-         (stream "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"))
+         (id (plist-get profile :codex-session-id)))
     (dotimes (_round 3)
-      (let* ((result (ende-test--run-stream-request 'codex (list stream) :profile profile))
+      (let* ((result (ende-test--run-stream-request
+                      'codex ende-codex-session-test--completion-chunks :profile profile))
              (wire (plist-get result :request-body))
              (body (ende-protocol-json-read-string wire)))
         (should-not (plist-get result :error))
@@ -388,7 +393,8 @@
                           ("prompt_cache_key" "string")
                           (:prompt_cache_key nil)))
       (let* ((copy (plist-put (copy-tree profile) :parameters parameters))
-             (result (ende-test--run-stream-request 'codex (list stream) :profile copy))
+             (result (ende-test--run-stream-request
+                      'codex ende-codex-session-test--completion-chunks :profile copy))
              (wire (plist-get result :request-body)))
         (should-not (plist-get result :error))
         (should (equal (ende-protocol-json-get "prompt_cache_key"
@@ -398,7 +404,8 @@
         (should (string-match-p (concat "session-id: " id) (plist-get result :config-text)))))
     (let* ((other (ende-codex--ensure-session-id
                    (plist-put (copy-tree profile) :account 'work)))
-           (result (ende-test--run-stream-request 'codex (list stream) :profile other)))
+           (result (ende-test--run-stream-request
+                    'codex ende-codex-session-test--completion-chunks :profile other)))
       (should-not (equal id (plist-get other :codex-session-id)))
       (should (equal (ende-protocol-json-get "prompt_cache_key"
                                             (ende-protocol-json-read-string
@@ -407,8 +414,8 @@
 
 (ert-deftest ende-codex-session-direct-and-public-provider-isolation ()
   (let* ((profile (ende-codex-auth-test--profile 'personal))
-         (stream "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n")
-         (result (ende-test--run-stream-request 'codex (list stream) :profile profile))
+         (result (ende-test--run-stream-request
+                  'codex ende-codex-session-test--completion-chunks :profile profile))
          (body (ende-protocol-json-read-string
                 (plist-get result :request-body)))
          (key (gethash "prompt_cache_key" body)))
@@ -423,7 +430,8 @@
                                   (_ 'openai-chat-completions))
                            :auth-method 'none :url "https://example.test/v1/responses"
                            :output-tokens 100))
-             (request (ende-test--run-stream-request transport (list stream) :profile public)))
+             (request (ende-test--run-stream-request
+                       transport ende-codex-session-test--completion-chunks :profile public)))
         (should-not (string-match-p "session-id:" (or (plist-get request :config-text) "")))
         (should-not (string-match-p "prompt_cache_key" (or (plist-get request :request-body) "")))))))
 
@@ -451,8 +459,7 @@
            (inherited (ende-agent-profile-for-policy family nil))
            (child (ende--job-from-request (list 'insert :target target :profile inherited)))
            (id (plist-get (ende-job-profile parent) :codex-session-id))
-           (child-id (plist-get (ende-job-profile child) :codex-session-id))
-           (stream "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"))
+           (child-id (plist-get (ende-job-profile child) :codex-session-id)))
       (unwind-protect
           (progn
             (should-not (equal id child-id))
@@ -466,7 +473,9 @@
               (dolist (job (list parent child))
                 (let ((profile (ende-job-profile job)) (messages '(("user" . "hello"))))
                   (dotimes (round 3)
-                    (let* ((result (ende-test--run-stream-request 'codex (list stream) :profile profile :messages messages))
+                    (let* ((result (ende-test--run-stream-request
+                                    'codex ende-codex-session-test--completion-chunks
+                                    :profile profile :messages messages))
                            (key (plist-get profile :codex-session-id)))
                       (should-not (plist-get result :error))
                       (should (equal (ende-protocol-json-get
@@ -487,11 +496,11 @@
 
 (ert-deftest ende-codex-session-request-invariants-and-merged-override ()
   (let* ((profile (ende-codex--ensure-session-id (ende-codex-auth-test--profile 'personal)))
-         (stream "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n")
          (parameters (ende-provider-config-merge-parameters
                       '(:prompt_cache_key "old") '("prompt_cache_key" "override" :include ["message.output_text.logprobs"])))
          (request (plist-put (copy-tree profile) :parameters parameters))
-         (result (ende-test--run-stream-request 'codex (list stream) :profile request))
+         (result (ende-test--run-stream-request
+                  'codex ende-codex-session-test--completion-chunks :profile request))
          (wire (plist-get result :request-body))
          (body (ende-protocol-json-read-string wire)))
     (should-not (plist-get result :error))
