@@ -612,7 +612,18 @@
            (dependency (make-temp-file "ende-worker-dependency-" nil ".el"))
            (linked-dependency (expand-file-name "lib/dependency.el" directory)))
       (unwind-protect
-          (progn
+          (cl-flet ((write-version (version)
+                      (with-temp-file dependency
+                        (insert ";;; -*- lexical-binding: t; -*-\n"
+                                (format "(defconst ende-worker-test-version '%S)\n" version)
+                                "(provide 'ende-worker-test-dependency)\n")))
+                    (assert-replacement (process expected-version)
+                      (let ((value (ende-worker-test--call
+                                    #'ende-worker-run-prewarmed
+                                    '(list (emacs-pid) ende-worker-test-version))))
+                        (should-not (= (car value) (process-id process)))
+                        (should (eq (cadr value) expected-version)))
+                      (should-not (process-live-p process))))
             (copy-file source (expand-file-name "ende-worker.el" directory))
             ;; Outside the local source glob, only loaded dependencies catch these changes.
             (make-directory (file-name-directory linked-dependency))
@@ -620,10 +631,7 @@
             (with-temp-file (expand-file-name "ende-tools.el" directory)
               (insert (format "(require 'ende-worker-test-dependency %S)\n(provide 'ende-tools)\n"
                               (file-name-sans-extension linked-dependency))))
-            (with-temp-file dependency
-              (insert ";;; -*- lexical-binding: t; -*-\n"
-                      "(defconst ende-worker-test-version 'old)\n"
-                      "(provide 'ende-worker-test-dependency)\n"))
+            (write-version 'old)
             ;; A previously absent alternative must be tracked too.
             (let* ((worker (ende-worker-test--ready))
                    (pid (process-id (ende-worker--worker-process worker))))
@@ -633,35 +641,16 @@
               (should-not (= pid (ende-worker-test--call #'ende-worker-run-prewarmed '(emacs-pid)))))
             (let* ((worker (ende-worker-test--ready))
                    (process (ende-worker--worker-process worker)))
-              (with-temp-file dependency
-                (insert ";;; -*- lexical-binding: t; -*-\n"
-                        "(defconst ende-worker-test-version 'source)\n"
-                        "(provide 'ende-worker-test-dependency)\n"))
+              (write-version 'source)
               (set-file-times dependency (time-add (current-time) 10))
-              (let ((value (ende-worker-test--call
-                            #'ende-worker-run-prewarmed
-                            '(list (emacs-pid) ende-worker-test-version))))
-                (should-not (= (car value) (process-id process)))
-                (should (eq (cadr value) 'source)))
-              (should-not (process-live-p process)))
+              (assert-replacement process 'source))
             (let* ((worker (ende-worker-test--ready))
                    (process (ende-worker--worker-process worker)))
-              (with-temp-file dependency
-                (insert ";;; -*- lexical-binding: t; -*-\n"
-                        "(defconst ende-worker-test-version 'bytecode)\n"
-                        "(provide 'ende-worker-test-dependency)\n"))
+              (write-version 'bytecode)
               (byte-compile-file dependency)
-              (with-temp-file dependency
-                (insert ";;; -*- lexical-binding: t; -*-\n"
-                        "(defconst ende-worker-test-version 'source)\n"
-                        "(provide 'ende-worker-test-dependency)\n"))
+              (write-version 'source)
               (set-file-times dependency (time-subtract (current-time) 10))
-              (let ((value (ende-worker-test--call
-                            #'ende-worker-run-prewarmed
-                            '(list (emacs-pid) ende-worker-test-version))))
-                (should-not (= (car value) (process-id process)))
-                (should (eq (cadr value) 'bytecode)))
-              (should-not (process-live-p process))))
+              (assert-replacement process 'bytecode)))
         (ende-worker-shutdown)
         (delete-file dependency)
         (delete-file (byte-compile-dest-file dependency))
