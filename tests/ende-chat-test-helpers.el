@@ -159,10 +159,14 @@ for line in sys.stdin:
       (error "No Org headline matching %s" heading))
     (org-back-to-heading t)))
 
+(defun ende-test--chat-ordinary-message-p (message)
+  "Return non-nil when MESSAGE is a (ROLE . CONTENT) pair with a string role."
+  (and (consp message) (stringp (car message))))
+
 (defun ende-test--chat-context-text (messages)
   "Return all serialized chat message text in MESSAGES."
   (mapconcat (lambda (message)
-               (if (and (consp message) (stringp (car message)))
+               (if (ende-test--chat-ordinary-message-p message)
                    (cdr message)
                  (prin1-to-string message)))
              messages "\n"))
@@ -177,7 +181,7 @@ for line in sys.stdin:
 
 (defun ende-test--chat-message-role (message)
   "Return the role of an ordinary or protocol-shaped chat MESSAGE."
-  (if (and (consp message) (stringp (car message)))
+  (if (ende-test--chat-ordinary-message-p message)
       (car message)
     (plist-get message :role)))
 
@@ -185,7 +189,7 @@ for line in sys.stdin:
   "Return protocol-shaped messages from serialized MESSAGES."
   (cl-remove-if-not
    (lambda (message)
-     (and (not (and (consp message) (stringp (car message))))
+     (and (not (ende-test--chat-ordinary-message-p message))
           (plist-member message :role)))
    messages))
 
