@@ -581,54 +581,63 @@ sys.stdin.read()
       (setf (ende-web-fetch--transfer-hop transfer) hop)
       (ende-web-fetch--handle-hop transfer hop))))
 
+(cl-defmacro ende-mcp-test--with-paused-downloads ((client cancel pending replies) &body body)
+  "Start a read on CLIENT and run BODY with downloads paused at DNS.
+Bind CANCEL to the active cancellation function, PENDING to the list of
+paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
+  (declare (indent 1) (debug ((symbolp symbolp symbolp symbolp) body)))
+  (let ((policy (gensym "policy")))
+    `(let* ((,policy (list :mcp-tools (ende-mcp-client-grants ,client)))
+            (ende-tools--local-tools (ende-mcp-tools (list ,client) ,policy))
+            ,cancel ,pending ,replies
+            (ende-tools--register-cancellation-function (lambda (fn) (setq ,cancel fn))))
+       (unwind-protect
+           (cl-letf (((symbol-function 'ende-mcp--write) #'ignore)
+                     ((symbol-function 'ende-web-fetch--resolve-host)
+                      (lambda (transfer _host _callback) (push transfer ,pending))))
+             (ende-tools-call-async '(:name "mcp__docs__read" :id "x" :arguments "{}") ,policy
+                                    (lambda (reply) (push reply ,replies)))
+             ,@body)
+         (ende-mcp-close ,client)))))
+
 (ert-deftest ende-test/mcp-downloads-publish-private-bytes-after-final-rpc ()
   (ende-test--with-project (root)
     (let* ((client (ende-mcp-test--download-client root))
-           (policy (list :mcp-tools (ende-mcp-client-grants client)))
-           (ende-tools--local-tools (ende-mcp-tools (list client) policy))
            (dir (expand-file-name "saved files" (file-truename root)))
            (bytes (unibyte-string 0 128 255))
            (url "https://cdn.invalid/file?secret=one")
            (link `(:type "resource_link" :uri "opaque:secret" :mimeType "Audio/WAV" :size 3
-                         :description "secret" :_meta (:fixture/url ,url)))
-           cancel pending replies
-           (ende-tools--register-cancellation-function (lambda (fn) (setq cancel fn))))
-      (unwind-protect
-          (cl-letf (((symbol-function 'ende-mcp--write) #'ignore)
-                    ((symbol-function 'ende-web-fetch--resolve-host)
-                     (lambda (transfer _host _callback) (push transfer pending))))
-            (ende-tools-call-async '(:name "mcp__docs__read" :id "x" :arguments "{}") policy
-                                   (lambda (reply) (push reply replies)))
-            (ende-mcp--receive
-             client (ende-protocol-json-read-string
-                     (json-serialize
-                      `(:jsonrpc "2.0" :id 1 :result
-                                 (:content [(:name "test-1.25s.wav" ,@link) (:type "text" :text "ready")
-                                            (:name "other.wav" ,@link) (:type "text" :text ,(concat "echo " url))]
-                                           :structuredContent (:ok :false :echo [,url] :_meta (:token "secret")))))))
-            (ende-mcp--disconnect client "MCP stdio server disconnected")
-            (should-not (file-exists-p dir))
-            (dolist (name '("test-1.25s.wav" "other.wav"))
-              (should (and cancel (not replies) (= 1 (length pending))))
-              (let ((write-region-annotate-functions '(error)) (write-region-post-annotation-function #'error)
-                    (file-name-handler-alist '(("saved files" . error))))
-                (ende-mcp-test--finish-download (pop pending) bytes))
-              (let ((path (expand-file-name name dir)))
-                (should (= (file-modes path) #o600))
-                (with-temp-buffer
-                  (set-buffer-multibyte nil)
-                  (insert-file-contents-literally path)
-                  (should (equal (buffer-string) bytes)))))
-            (should (and (= 1 (length replies)) (not pending) (not cancel)))
-            (should-not (string-match-p "secret\\|fixture/url\\|_meta" (car replies)))
-            (let* ((result (gethash "result" (json-parse-string (car replies))))
-                   (blocks (gethash "content" result)))
-              (should (equal (gethash "path" (aref blocks 0)) (expand-file-name "test-1.25s.wav" dir)))
-              (should (string-suffix-p "/saved%20files/test-1.25s.wav" (gethash "uri" (aref blocks 0))))
-              (should (equal (gethash "text" (aref blocks 1)) "ready"))
-              (should (equal (gethash "path" (aref blocks 2)) (expand-file-name "other.wav" dir)))
-              (should (eq (gethash "ok" (gethash "structuredContent" result)) :false))))
-        (ende-mcp-close client)))))
+                         :description "secret" :_meta (:fixture/url ,url))))
+      (ende-mcp-test--with-paused-downloads (client cancel pending replies)
+        (ende-mcp--receive
+         client (ende-protocol-json-read-string
+                 (json-serialize
+                  `(:jsonrpc "2.0" :id 1 :result
+                             (:content [(:name "test-1.25s.wav" ,@link) (:type "text" :text "ready")
+                                        (:name "other.wav" ,@link) (:type "text" :text ,(concat "echo " url))]
+                                       :structuredContent (:ok :false :echo [,url] :_meta (:token "secret")))))))
+        (ende-mcp--disconnect client "MCP stdio server disconnected")
+        (should-not (file-exists-p dir))
+        (dolist (name '("test-1.25s.wav" "other.wav"))
+          (should (and cancel (not replies) (= 1 (length pending))))
+          (let ((write-region-annotate-functions '(error)) (write-region-post-annotation-function #'error)
+                (file-name-handler-alist '(("saved files" . error))))
+            (ende-mcp-test--finish-download (pop pending) bytes))
+          (let ((path (expand-file-name name dir)))
+            (should (= (file-modes path) #o600))
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally path)
+              (should (equal (buffer-string) bytes)))))
+        (should (and (= 1 (length replies)) (not pending) (not cancel)))
+        (should-not (string-match-p "secret\\|fixture/url\\|_meta" (car replies)))
+        (let* ((result (gethash "result" (json-parse-string (car replies))))
+               (blocks (gethash "content" result)))
+          (should (equal (gethash "path" (aref blocks 0)) (expand-file-name "test-1.25s.wav" dir)))
+          (should (string-suffix-p "/saved%20files/test-1.25s.wav" (gethash "uri" (aref blocks 0))))
+          (should (equal (gethash "text" (aref blocks 1)) "ready"))
+          (should (equal (gethash "path" (aref blocks 2)) (expand-file-name "other.wav" dir)))
+          (should (eq (gethash "ok" (gethash "structuredContent" result)) :false)))))))
 
 (ert-deftest ende-test/mcp-downloads-off-preserve-application-fields ()
   (let ((result (ende-protocol-json-read-string
@@ -681,48 +690,40 @@ sys.stdin.read()
   (dolist (action '(cancel close symlink collision))
     (ende-test--with-project (root)
       (let* ((client (ende-mcp-test--download-client root))
-             (policy (list :mcp-tools (ende-mcp-client-grants client)))
-             (ende-tools--local-tools (ende-mcp-tools (list client) policy))
-             (dir (expand-file-name "saved files" root)) (path (expand-file-name "a.wav" dir))
-             cancel pending replies
-             (ende-tools--register-cancellation-function (lambda (fn) (setq cancel fn))))
-        (unwind-protect
-            (cl-letf (((symbol-function 'ende-mcp--write) #'ignore)
-                      ((symbol-function 'ende-web-fetch--resolve-host)
-                       (lambda (transfer _host _callback) (setq pending transfer))))
-              (setf (ende-mcp-client-transport client) '(codex-app "connector")
-                    (ende-mcp-client-codex-thread client) "thread")
-              (ende-tools-call-async '(:name "mcp__docs__read" :id "x" :arguments "{}") policy
-                                     (lambda (reply) (push reply replies)))
-              (ende-mcp--receive client (ende-protocol-json-read-string
-                                         (json-serialize
-                                          '(:id 1 :result (:content [(:type "resource_link" :uri "opaque:x" :name "a.wav"
-                                                                            :size 3 :mimeType "audio/wav"
-                                                                            :_meta (:fixture/url "https://cdn.invalid/secret"))])))))
-              (should (and cancel pending (not replies)))
-              (if (memq action '(cancel close))
-                  (let ((writer (ende-web-fetch--download-writer (ende-web-fetch--transfer-download pending))))
-                    (if (eq action 'cancel) (funcall cancel) (ende-mcp-close client))
-                    (should (eq (ende-web-fetch--transfer-settled pending) 'cancelled))
-                    (funcall writer (current-buffer))
-                    (should-not (or replies (file-exists-p dir))))
-                (if (eq action 'symlink)
-                    (progn
-                      (make-symbolic-link root dir)
-                      (ende-mcp-test--finish-download pending "new")
-                      (should-not (file-exists-p path)))
-                  (let ((link (symbol-function 'add-name-to-file)))
-                    (cl-letf (((symbol-function 'add-name-to-file)
-                               (lambda (stage target)
-                                 (write-region "old" nil target nil 'silent nil 'excl)
-                                 (funcall link stage target))))
-                      (ende-mcp-test--finish-download pending "new")))
-                  (should (equal (directory-files dir nil directory-files-no-dot-files-regexp) '("a.wav")))
-                  (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "old")))
-                (should (= (length replies) 1))
-                (should (equal (gethash "error" (json-parse-string (car replies))) "MCP resource download failed")))
-              (should-not (or cancel (ende-mcp-client-download-cancel client))))
-          (ende-mcp-close client))))))
+             (dir (expand-file-name "saved files" root))
+             (path (expand-file-name "a.wav" dir)))
+        (setf (ende-mcp-client-transport client) '(codex-app "connector")
+              (ende-mcp-client-codex-thread client) "thread")
+        (ende-mcp-test--with-paused-downloads (client cancel pending replies)
+          (ende-mcp--receive client (ende-protocol-json-read-string
+                                     (json-serialize
+                                      '(:id 1 :result (:content [(:type "resource_link" :uri "opaque:x" :name "a.wav"
+                                                                        :size 3 :mimeType "audio/wav"
+                                                                        :_meta (:fixture/url "https://cdn.invalid/secret"))])))))
+          (should (and cancel (= 1 (length pending)) (not replies)))
+          (let ((transfer (pop pending)))
+            (if (memq action '(cancel close))
+                (let ((writer (ende-web-fetch--download-writer (ende-web-fetch--transfer-download transfer))))
+                  (if (eq action 'cancel) (funcall cancel) (ende-mcp-close client))
+                  (should (eq (ende-web-fetch--transfer-settled transfer) 'cancelled))
+                  (funcall writer (current-buffer))
+                  (should-not (or replies (file-exists-p dir))))
+              (if (eq action 'symlink)
+                  (progn
+                    (make-symbolic-link root dir)
+                    (ende-mcp-test--finish-download transfer "new")
+                    (should-not (file-exists-p path)))
+                (let ((link (symbol-function 'add-name-to-file)))
+                  (cl-letf (((symbol-function 'add-name-to-file)
+                             (lambda (stage target)
+                               (write-region "old" nil target nil 'silent nil 'excl)
+                               (funcall link stage target))))
+                    (ende-mcp-test--finish-download transfer "new")))
+                (should (equal (directory-files dir nil directory-files-no-dot-files-regexp) '("a.wav")))
+                (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "old")))
+              (should (= (length replies) 1))
+              (should (equal (gethash "error" (json-parse-string (car replies))) "MCP resource download failed"))))
+          (should-not (or cancel (ende-mcp-client-download-cancel client))))))))
 
 (ert-deftest ende-test/mcp-discovery-stages-all-pages-or-none ()
   (let ((client (ende-mcp--client :grants '((mcp__docs__a docs "a" "binding")
