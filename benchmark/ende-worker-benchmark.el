@@ -103,10 +103,12 @@
           (princ (format "Emacs %s worker=%s samples=%d GC=16MiB heartbeat=1ms echo=%dB\n"
                          emacs-version (symbol-file 'ende-worker-run) ende-worker-benchmark-samples
                          (string-bytes payload)))
-          (princ (format "directory_chars=%d sources=%d dependency_paths=%d (+3 for fixture)\n"
-                         (length ende-worker--directory)
-                         (length (directory-files ende-worker--directory nil "\\.elc?\\'"))
-                         (length (ende-worker--dependency-signature))))
+          (let ((sources (length (cdr (ende-worker--source-signature))))
+                (paths (length (ende-worker--dependency-signature)))
+                (with-fixture (let ((load-history (cons (list file) load-history)))
+                                (length (ende-worker--dependency-signature)))))
+            (princ (format "directory_chars=%d sources=%d dependency_paths=%d (+%d for fixture)\n"
+                           (length ende-worker--directory) sources paths (- with-fixture paths))))
           (ende-worker-benchmark--measure 'snapshot #'ende-worker-benchmark--snapshot)
           (ende-worker-benchmark--measure 'fresh (lambda () (ende-worker-benchmark--validate file nil)))
           (ende-worker-benchmark--measure 'stale-first (lambda () (ende-worker-benchmark--validate file t)))
