@@ -1001,20 +1001,24 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
       (should (equal failures '("Invalid or oversized MCP stdio response")))
       (should-not (process-live-p process)))))
 
+(defun ende-mcp-test--http-feed-and-exit (request type chunks)
+  "Feed CHUNKS of TYPE to REQUEST and signal curl success without draining."
+  (cl-letf (((symbol-function 'ende-curl--final-response-headers) (lambda (&rest _) (list 200 type)))
+            ((symbol-function 'process-status) (lambda (_) 'exit))
+            ((symbol-function 'process-exit-status) (lambda (_) 0)))
+    (dolist (chunk chunks) (ende-mcp-http--input request nil chunk))
+    (ende-mcp-http--sentinel request nil "finished")))
+
 (defun ende-mcp-test--http-decode (type chunks &optional limit)
-  "Feed CHUNKS with media TYPE and byte LIMIT through a successful curl exit."
+  "Return decoded events for CHUNKS of media TYPE under byte LIMIT."
   (let* ((kill-emacs-hook nil) events
          (request (ende-mcp-http--create
                    :lifecycle (ende-transport-session-create nil nil) :id 3 :limit (or limit 4096)
                    :on-message (lambda (message) (push (gethash "method" message) events))
                    :on-end (lambda (_request message failure)
                              (push (or failure (gethash "text" (gethash "result" message))) events)))))
-    (cl-letf (((symbol-function 'ende-curl--final-response-headers) (lambda (&rest _) (list 200 type)))
-              ((symbol-function 'process-status) (lambda (_) 'exit))
-              ((symbol-function 'process-exit-status) (lambda (_) 0)))
-      (dolist (chunk chunks) (ende-mcp-http--input request nil chunk))
-      (ende-mcp-http--sentinel request nil "finished")
-      (ende-mcp-http--input request nil "late"))
+    (ende-mcp-test--http-feed-and-exit request type chunks)
+    (ende-mcp-http--input request nil "late")
     (ende-test--wait-for (lambda () (ende-transport-session-terminal (ende-mcp-http-lifecycle request))))
     (nreverse events)))
 
@@ -1041,11 +1045,8 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
                                          :on-message (lambda (_) (cl-incf count))
                                          :on-end (lambda (&rest _) (setq ended t))))
          (event "data: {\"jsonrpc\":\"2.0\",\"method\":\"notice\"}\n\n"))
-    (cl-letf (((symbol-function 'ende-curl--final-response-headers) (lambda (&rest _) '(200 "text/event-stream")))
-              ((symbol-function 'process-status) (lambda (_) 'exit))
-              ((symbol-function 'process-exit-status) (lambda (_) 0)))
-      (ende-mcp-http--input request nil (apply #'concat (make-list 1024 event)))
-      (ende-mcp-http--sentinel request nil "finished"))
+    (ende-mcp-test--http-feed-and-exit request "text/event-stream"
+                                       (list (apply #'concat (make-list 1024 event))))
     (should (zerop count))
     (should-not ended)
     (let* ((stream (ende-mcp-http-stream request)) (timer (ende-stream-session-drain-timer stream)))
