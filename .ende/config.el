@@ -2,7 +2,7 @@
 (skills t)
 
 (group read-only project_info file_info list_project_files read_file search_project view_image)
-(group write-only edit_file create_file apply_patch)
+(group write-only edit_file create_file delete_file apply_patch)
 (group memory list_history search_history read_history updated_memory)
 
 (resource project 
