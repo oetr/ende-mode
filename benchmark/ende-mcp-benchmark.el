@@ -53,7 +53,7 @@ With WILDCARD exclude every fourth name.  Time ROUNDS full discoveries."
          (expected (cl-loop for grant in grants unless (member (caddr grant) excluded) collect (car grant)))
          (selection (if wildcard (list (list (ende-chat-config--mcp-alias 'docs "*") 'docs "*" "binding" excluded))
                       grants))
-         (client (ende-mcp--client :name 'docs :grants selection))
+         (client (ende-mcp--client :grants selection))
          (clients (list client)) (policy (list :mcp-tools (copy-tree selection)))
          (pages (vconcat
                  (cl-loop for group in (seq-partition (reverse names) 128) for i from 1

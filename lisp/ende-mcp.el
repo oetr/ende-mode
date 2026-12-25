@@ -35,7 +35,7 @@
   "Maximum tool schemas staged in one editor turn.")
 
 (cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
-  name transport cwd grants version ready tools (catalog-generation 0) closed
+  transport cwd grants version ready tools (catalog-generation 0) closed
   (sequence 0) pending timer callback (received 0)
   process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread
   downloads download-cancel)
@@ -98,17 +98,17 @@
 (defun ende-mcp-clients (grants &optional root)
   "Create unstarted clients for frozen GRANTS under explicit project ROOT."
   (let ((catalog (ende-chat-config-mcp-catalog)) clients)
-    (dolist (grant grants)
-      (pcase-let* ((`(,_ ,server ,_ ,binding . ,_) grant)
-                   (entry (assq server catalog)))
-        (unless (and entry (equal binding (nth 2 entry)))
-          (error "MCP catalog binding for %s changed; resolve policy again" server))
-        (let ((client (or (alist-get server clients)
-                          (setf (alist-get server clients)
-                                (ende-mcp--client :name server :transport (cadr entry)
-                                                  :cwd (ende-mcp--resolve-cwd (nth 3 entry) root)
-                                                  :downloads (ende-mcp--resolve-downloads (nth 4 entry) root))))))
-          (push grant (ende-mcp-client-grants client)))))
+    (pcase-dolist ((and grant `(,_ ,server ,_ ,binding . ,_)) grants)
+      (pcase (assq server catalog)
+        (`(,_ ,transport ,(pred (equal binding)) ,cwd ,downloads)
+         (let ((client
+                (or (alist-get server clients)
+                    (setf (alist-get server clients)
+                          (ende-mcp--client :transport transport
+                                            :cwd (ende-mcp--resolve-cwd cwd root)
+                                            :downloads (ende-mcp--resolve-downloads downloads root))))))
+           (push grant (ende-mcp-client-grants client))))
+        (_ (error "MCP catalog binding for %s changed; resolve policy again" server))))
     (mapcar #'cdr (cl-sort clients #'string< :key #'car))))
 
 (defun ende-mcp--settle (client value failure)
