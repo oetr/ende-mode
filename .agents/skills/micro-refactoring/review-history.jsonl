@@ -20,3 +20,4 @@
 {"path":"lisp/ende-recorder.el","digest":"87a3e27254f89660af46057d16f47e5445ad0a92daacb27e30d22c3c522d9b09","outcome":"findings"}
 {"path":"lisp/ende-evidence.el","digest":"df502ee8b631167f64053f172af81b7badecfce7904a73efdf3b28b2b83077a9","outcome":"findings"}
 {"path":"lisp/ende-evidence.el","digest":"39f694e7ea8f1537364b30df0f3388d80c2fcb3c3f982e6d7a12554280abd481","outcome":"findings"}
+{"path":"tests/ende-mcp-test.el","digest":"959184ac2a5d04733f0eefef6fbe5336d3eaa310777a96ea51cf4cb8435500c8","outcome":"findings"}
