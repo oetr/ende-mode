@@ -46,7 +46,7 @@
                (:constructor ende-work-buffer--make-section))
   entry response start body-start body-end heading
   payload-start payload-end rendered-length
-  (revision 0) presentation materialized stale)
+  (revision 0) presentation stale)
 
 (defvar ende-work-buffer--viewers (make-hash-table :test #'eq)
   "Transcripts with live, disposable viewers.")
@@ -474,6 +474,7 @@ LOUDLY is passed to the buffer's original fontifier."
   (let* ((id (ende-transcript-entry-id entry))
          (new (not (gethash id ende-work-buffer--sections)))
          (kind (ende-transcript-entry-kind entry))
+         (deferred (memq kind '(capabilities skills opaque)))
          (streaming (ende-work-buffer--streaming-p entry)))
     (unless (and (eq kind 'response) (plist-get (ende-transcript-entry-data entry) :synthetic))
       (let* ((section (ende-work-buffer--ensure-section id entry))
@@ -491,20 +492,17 @@ LOUDLY is passed to the buffer's original fontifier."
         (cond
          (presentation
           (when (or new (not (equal presentation previous)))
-            (ende-work-buffer--replace-example section (plist-get presentation :body))
-            (setf (ende-work-buffer--section-materialized section) t)))
-         ((ende-work-buffer--detail-p section)
+            (ende-work-buffer--replace-example section (plist-get presentation :body))))
+         (deferred
           (when new (ende-work-buffer--replace-example section "Expand to read payload."))
           (unless (and (not new) (eq change 'metadata))
-            (setf (ende-work-buffer--section-stale section)
-                  (ende-work-buffer--merge-change
-                   (ende-work-buffer--section-stale section) (if new 'replace change)))
-            (unless (or new (ende-work-buffer--folded-p section))
+            (if (or new (ende-work-buffer--folded-p section))
+                (setf (ende-work-buffer--section-stale section) t)
               (ende-work-buffer--render-body section entry))))
          ((not (or (eq kind 'response) (and (not new) (eq change 'metadata))))
           (ende-work-buffer--render-body section entry)))
-        (when (and new (or (plist-get presentation :folded)
-                          (memq kind '(capabilities skills opaque thinking summary progress))))
+        (when (and new (or deferred (plist-get presentation :folded)
+                           (memq kind '(thinking summary progress))))
           (save-excursion
             (goto-char (ende-work-buffer--section-start section))
             (org-fold-hide-subtree)))))))
@@ -516,21 +514,13 @@ LOUDLY is passed to the buffer's original fontifier."
      section (if (eq (ende-transcript-entry-kind entry) 'opaque)
                  (ende-render-readable raw)
                (ende-work-buffer--payload-text raw))))
-  (setf (ende-work-buffer--section-materialized section) t
-        (ende-work-buffer--section-stale section) nil))
-
-(defun ende-work-buffer--detail-p (section)
-  "Return whether SECTION owns an expensive, deferrable payload."
-  (when-let* ((entry (ende-work-buffer--section-entry section)))
-    (memq (ende-transcript-entry-kind entry) '(capabilities skills opaque))))
+  (setf (ende-work-buffer--section-stale section) nil))
 
 (defun ende-work-buffer--queue-exposed (section)
   "Queue SECTION's deferred body only if it is exposed and stale."
-  (when (and section (ende-work-buffer--detail-p section)
-             (not (ende-work-buffer--folded-p section))
-             (ende-work-buffer--section-stale section))
-    (ende-work-buffer--queue-change (ende-work-buffer--section-entry section)
-                                   (ende-work-buffer--section-stale section))))
+  (when (and section (ende-work-buffer--section-stale section)
+             (not (ende-work-buffer--folded-p section)))
+    (ende-work-buffer--queue-change (ende-work-buffer--section-entry section) 'replace)))
 
 (defun ende-work-buffer--visibility-changed (state)
   "Enqueue details exposed by ordinary Org cycling to STATE."

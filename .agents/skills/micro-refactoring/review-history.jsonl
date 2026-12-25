@@ -24,3 +24,13 @@
 {"path":"lisp/ende-worker.el","digest":"2a92cc240a20547ca5a9055e52ece6f2665916cd422d2c89b1467afdc0ab8eea","outcome":"findings"}
 {"path":"lisp/ende-work-buffer.el","digest":"9960e29a87cebe669242bd2d1f1b1feb057b3011928a1aa7f686fd2e35b78a89","outcome":"findings"}
 {"path":"tests/ende-mcp-test.el","digest":"2fe4e88c15073e73f0aab80586c713ec34a08a4fdb121a07a5d16ec01fe68082","outcome":"findings"}
+{"path":"tests/ende-mcp-test.el","digest":"9d50eb35b5392f5f4364b2544594ab44de0c9b71c22669882a2f7ab91230aa6d","outcome":"findings"}
+{"path":"lisp/ende-work-buffer.el","digest":"f1657068f11306365a410e6357c2630686f87bf3b87599ef90aac3dc3ca868bd","outcome":"findings"}
+{"path":"lisp/ende-worker.el","digest":"fb9cd6084b8543e251beac72ce2920234ebc89acc81d3a92fd42822593c6092f","outcome":"findings"}
+{"path":"tests/ende-chat-test-helpers.el","digest":"b9c967547208f5b2f25e5f0f9af9b051d8c521674dc4ffe5640b357722cb3e5f","outcome":"findings"}
+{"path":"tests/ende-worker-test.el","digest":"6c5c16f1c3fc5bbb33b1dc2590f23658ceabc6fa34a2c0e15c936b2a016adb93","outcome":"findings"}
+{"path":"tests/ende-work-buffer-test.el","digest":"8951c1bd6d7743430d7f553397313ead9a6ae85749e174bce4c0a2db6122d3be","outcome":"findings"}
+{"path":"lisp/ende-mcp.el","digest":"a12502e42d1e4c538c0afcda18cf0047b5e3300bef630e3c74d8ca0642a12596","outcome":"findings"}
+{"path":"tests/ende-codex-session-test.el","digest":"71ca0d93fdd74b3bbf3760427ba1ca536eea8b9b8e3bc043f26692faf72f056a","outcome":"findings"}
+{"path":"benchmark/ende-work-buffer-benchmark.el","digest":"526a71ebe17215085102f794f5dc4f9a64400ad8e5d9ea3fc18a0aa107c6ec16","outcome":"findings"}
+{"path":"benchmark/ende-worker-benchmark.el","digest":"19b6dd52d1306a373cd00e1edf09deb9b3d05ade8da828f476d7a48c10ab28f0","outcome":"findings"}
