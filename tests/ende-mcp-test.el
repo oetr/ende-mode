@@ -255,16 +255,22 @@ sys.stdin.read()
               (should-not (ende-mcp-client-process (car clients))))
           (mapc #'ende-mcp-close clients))))))
 
+(defun ende-mcp-test--prepare-ok (clients)
+  "Wait for CLIENTS to finish preparation with a single success callback."
+  (let (replies)
+    (ende-mcp-prepare clients (lambda (failure) (push failure replies)))
+    (should (equal (ende-test--wait-for (lambda () replies) :description "MCP client preparation")
+                   '(nil)))))
+
 (ert-deftest ende-test/mcp-codex-app-calls-redact-errors-and-stop-without-replay ()
   (dolist (action '(cancel timeout))
     (ende-mcp-test--with-codex (bin 'errors)
       (let* ((policy (plist-get (ende-mcp-test--environment '((tools (mcp notes "notes.find")))) :access-policy))
              (clients (ende-mcp-clients (plist-get policy :mcp-tools)))
-             (client (car clients)) ready cancel replies)
+             (client (car clients)) cancel replies)
         (unwind-protect
             (progn
-              (ende-mcp-prepare clients (lambda (error) (setq ready (or error t))))
-              (should (eq t (ende-test--wait-for (lambda () ready))))
+              (ende-mcp-test--prepare-ok clients)
               (let* ((server (ende-mcp-client-process client))
                      (ende-tools--local-tools (ende-mcp-tools clients policy))
                      (name (caar ende-tools--local-tools))
@@ -823,12 +829,10 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
     (dolist (exclude '(nil t))
       (let* ((forms (append '((tools (mcp docs "*"))) (when exclude '((clear-tools (mcp docs "hidden"))))))
              (policy (plist-get (ende-mcp-test--environment forms) :access-policy))
-             (clients (ende-mcp-clients (plist-get policy :mcp-tools)))
-             ready reply)
+             (clients (ende-mcp-clients (plist-get policy :mcp-tools))) reply)
         (unwind-protect
             (progn
-              (ende-mcp-prepare clients (lambda (error) (setq ready (or error t))))
-              (should (eq t (ende-test--wait-for (lambda () ready))))
+              (ende-mcp-test--prepare-ok clients)
               (let ((ende-tools--local-tools (ende-mcp-tools clients policy)))
                 (should (equal (mapcar #'car ende-tools--local-tools)
                                (if exclude '(mcp__docs__lookup) '(mcp__docs__hidden mcp__docs__lookup))))
@@ -1156,10 +1160,9 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
   (let ((server (ende-test--web-http-server (list (cons "/mcp" (ende-mcp-test--http-route))) nil nil t)) clients)
     (unwind-protect
         (ende-mcp-test--with-catalog `((mcp-server issues (http ,(format "http://127.0.0.1:%s/mcp" (plist-get server :port)))))
-          (let ((policy (plist-get (ende-mcp-test--environment '((tools (mcp issues "lookup")))) :access-policy)) response)
+          (let ((policy (plist-get (ende-mcp-test--environment '((tools (mcp issues "lookup")))) :access-policy)))
             (setq clients (ende-mcp-clients (plist-get policy :mcp-tools)))
-            (ende-mcp-prepare clients (lambda (failure) (setq response (or failure :ready))))
-            (should (eq (ende-test--wait-for (lambda () response)) :ready))
+            (ende-mcp-test--prepare-ok clients)
             (should (equal (mapcar #'car (ende-mcp-tools clients policy)) '(mcp__issues__lookup)))
             (cl-flet ((text () (gethash "text" (aref (gethash "content" (gethash "result" (ende-mcp-test--call-lookup clients policy))) 0))))
               (should (equal (text) "streamed"))
