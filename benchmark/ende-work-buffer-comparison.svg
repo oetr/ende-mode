@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="360" viewBox="0 0 440 360" role="img" aria-labelledby="title desc" stroke="none">
+<title id="title">Dashboard Work buffer: time to render and longest timer gap</title>
+<desc id="desc">For 641 entries, the median longest gap in a 1 ms timer fell from 333.4 to 29.8 ms cold and from 297.2 to 7.2 ms on reopening. Bars start at zero on the same scale, before above after. The tables compare first progress and full load, then a separate single large reply. Batch Emacs measures event loop delays, not graphical redisplay.</desc>
+<!--
+Offline batch Emacs 31.1.90, Org 9.8.12, x86_64-pc-linux-gnu. Same checkout, before then after.
+Use the entry point in benchmark/ende-work-buffer-benchmark.el from f696cf1 (SHA-256 prefix 526a71ebe1721508).
+Byte-compiled viewer: before 2acee09 (unchanged in f696cf1), after e457d81. GC before each visit, 16 MiB, 0%.
+One warm-up pair per case, then five fresh jobs, each visited cold and again after killing the viewer.
+Each row holds five samples in run order. Times in ms, from dashboard visit through first progress or
+last refresh, including initial scheduling. Gap includes the first and last intervals. No exclusions.
+Bars: 0.8 units/ms. First = load when refreshes = 1. Both versions produced the same text hashes.
+
+rounds: 160 calls, 641 entries, stdout 12346 bytes per call. SHA-256 prefix f8c9e19a281df8af.
+Before: 1 refresh and 100 timer ticks per visit. After: 21 refreshes per visit.
+cold before gap   367.078 332.755 336.045 333.442 330.598
+cold before load  467.154 432.827 436.116 433.513 430.674
+cold before gc     24.982  23.687  24.889  25.071  23.212
+cold after gap     26.966  29.424  29.836  47.075  36.728
+cold after first    5.790   5.728   5.783   6.588   8.395
+cold after load   146.466 144.922 148.380 181.302 167.975
+cold after gc      22.689  25.312  25.718  41.414  32.465
+cold after ticks      118     114     117     132     130
+reopen before gap  297.417 326.147 297.161 296.392 297.248
+reopen before load 397.486 426.220 397.232 396.463 397.320
+reopen after gap     6.030   7.370   7.332   7.191   5.901
+reopen after first   5.294   5.127   5.173   5.592   5.236
+reopen after load  112.185 129.240 116.022 116.596 111.182
+reopen after ticks     111     125     114     114     110
+No timed GC on reopen.
+
+single: 3 entries, reply 1048599 bytes. SHA-256 prefix f0b880557ab0d8b1.
+1 refresh per visit, 100 ticks before and 1 after. No timed GC.
+cold before gap     99.014 100.212  99.424  86.975 125.463
+cold before load   199.086 200.282 199.492 187.047 225.534
+cold after gap       3.734   3.518   3.583   3.747   3.744
+cold after load      4.810   4.596   4.659   4.822   4.818
+reopen before gap  139.619  94.367 115.157  87.412  97.033
+reopen before load 239.699 194.437 215.232 187.482 197.102
+reopen after gap     3.641   4.712   3.824   3.607   3.653
+reopen after load    4.714   5.789   4.899   4.686   4.731
+
+Separate after-only stress check: rounds fixture with 800 calls (3201 entries), one timed pair
+following warm-up. SHA-256 prefix f39b9d522a178eea. Not included in chart medians.
+Cold:   first 7.736 load 1543.848 gap 42.542 refreshes 177 ticks 1336 gc 191.386
+Reopen: first 6.985 load 1379.290 gap 43.873 refreshes 165 ticks 1234 gc 132.904
+-->
+<rect width="440" height="360" rx="10" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, sans-serif" font-size="13" fill="#152d42">
+  <text x="16" y="26" font-size="19" font-weight="bold">Work · 641 entries</text>
+  <rect x="260" y="15" width="13" height="11" fill="#546e89"/>
+  <text x="279" y="26">Before</text>
+  <rect x="354" y="15" width="13" height="11" fill="#006d62"/>
+  <text x="373" y="26">After</text>
+  <text x="16" y="47" fill="#435c70">Longest gap in a 1 ms timer · median of 5 runs (ms)</text>
+  <text x="16" y="79">Cold</text><text x="16" y="120">Reopen</text>
+  <rect x="88" y="60" width="266.754" height="12" fill="#546e89"/>
+  <rect x="88" y="76" width="23.869" height="12" fill="#006d62"/>
+  <rect x="88" y="101" width="237.798" height="12" fill="#546e89"/>
+  <rect x="88" y="117" width="5.753" height="12" fill="#006d62"/>
+  <text x="363" y="71">333.4</text><text x="120" y="87" font-weight="bold">29.8</text>
+  <text x="334" y="112">297.2</text><text x="102" y="128" font-weight="bold">7.2</text>
+  <path fill="#e2ecf2" d="M0 141H440V165H0ZM0 248H440V272H0Z"/>
+  <g font-weight="bold">
+    <text x="16" y="158">641 entries · median ms</text>
+    <text x="16" y="265">1 MiB reply · median ms</text>
+    <g text-anchor="end">
+      <text x="332" y="158">Before</text><text x="424" y="158">After</text>
+      <text x="332" y="265">Before</text><text x="424" y="265">After</text>
+    </g>
+  </g>
+  <text x="16" y="182">First entry · cold</text><text x="16" y="201">First entry · reopen</text>
+  <text x="16" y="220">Full load · cold</text><text x="16" y="239">Full load · reopen</text>
+  <text x="16" y="289">Longest timer gap · cold</text><text x="16" y="308">Longest timer gap · reopen</text>
+  <text x="16" y="327">Full load · cold</text><text x="16" y="346">Full load · reopen</text>
+  <g text-anchor="end">
+    <text x="332" y="182">433.5</text><text x="332" y="201">397.3</text>
+    <text x="332" y="220">433.5</text><text x="332" y="239">397.3</text>
+    <text x="332" y="289">99.4</text><text x="332" y="308">97.0</text>
+    <text x="332" y="327">199.5</text><text x="332" y="346">197.1</text>
+    <g font-weight="bold" fill="#006d62">
+      <text x="424" y="182">5.8</text><text x="424" y="201">5.2</text>
+      <text x="424" y="220">148.4</text><text x="424" y="239">116.0</text>
+      <text x="424" y="289">3.7</text><text x="424" y="308">3.7</text>
+      <text x="424" y="327">4.8</text><text x="424" y="346">4.7</text>
+    </g>
+  </g>
+</g>
+</svg>
