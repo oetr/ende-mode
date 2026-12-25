@@ -22,3 +22,4 @@
 {"path":"lisp/ende-evidence.el","digest":"39f694e7ea8f1537364b30df0f3388d80c2fcb3c3f982e6d7a12554280abd481","outcome":"findings"}
 {"path":"tests/ende-mcp-test.el","digest":"959184ac2a5d04733f0eefef6fbe5336d3eaa310777a96ea51cf4cb8435500c8","outcome":"findings"}
 {"path":"lisp/ende-worker.el","digest":"2a92cc240a20547ca5a9055e52ece6f2665916cd422d2c89b1467afdc0ab8eea","outcome":"findings"}
+{"path":"lisp/ende-work-buffer.el","digest":"9960e29a87cebe669242bd2d1f1b1feb057b3011928a1aa7f686fd2e35b78a89","outcome":"findings"}
