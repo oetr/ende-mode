@@ -192,6 +192,13 @@ sys.stdin.read()
              (process-environment (list (concat "HOME=" ,directory) "ENDE_MCP_TEST_SECRET=private")))
          (ende-mcp-test--with-catalog '((mcp-server notes (codex-app "private-connector"))) ,@body)))))
 
+(defun ende-mcp-test--wire-function (tools name)
+  "Return the function named NAME in decoded wire TOOLS, failing if absent."
+  (cl-loop for tool across tools
+           for fn = (gethash "function" tool)
+           when (equal (gethash "name" fn) name) return fn
+           finally (ert-fail (list "Missing wire function" name))))
+
 (ert-deftest ende-test/mcp-codex-app-schemas-and-calls-stay-with-the-granted-child ()
   (ende-mcp-test--with-codex (bin 'normal)
     (let* ((env (ende-mcp-test--environment
@@ -214,9 +221,7 @@ sys.stdin.read()
                 (ende-test--wait-for (lambda () ready))
                 (let* ((clients (gethash child ende-agent--mcp-clients))
                        (wire (json-encode (ende-agent-tool-definitions child policy)))
-                       (tool (cl-find (symbol-name alias) (json-parse-string wire) :test #'equal
-                                      :key (lambda (entry) (gethash "name" (gethash "function" entry)))))
-                       (fn (gethash "function" tool)))
+                       (fn (ende-mcp-test--wire-function (json-parse-string wire) (symbol-name alias))))
                   (setq server (ende-mcp-client-process (car clients)))
                   (should (equal (mapcar #'car (ende-mcp-tools clients policy)) (list alias)))
                   (should-not (ende-mcp-tools clients main))
@@ -864,8 +869,7 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
             (let* ((call (ende-test--wait-for (lambda () (car ende-test--calls))))
                    (wire (json-encode (ende-llm--request-body (plist-get call :messages) (plist-get call :options))))
                    (tools (gethash "tools" (json-parse-string wire)))
-                   (functions (mapcar (lambda (tool) (gethash "function" tool)) tools))
-                   (lookup (cl-find "mcp__docs__lookup" functions :key (lambda (f) (gethash "name" f)) :test #'equal))
+                   (lookup (ende-mcp-test--wire-function tools "mcp__docs__lookup"))
                    (schema (gethash "parameters" lookup)))
               (should (equal (gethash "description" lookup) "Find a document"))
               (should (eq (gethash "additionalProperties" schema) :false))
