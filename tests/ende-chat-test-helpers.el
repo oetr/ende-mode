@@ -39,15 +39,17 @@
           (mapconcat #'prin1-to-string forms "\n")
           "\n#+end_ende\n"))
 
+(defun ende-test--chat-headline (document title)
+  "Return the first headline named TITLE in DOCUMENT, failing if absent."
+  (should (cl-find-if (lambda (node)
+                        (equal (org-element-property :raw-value node) title))
+                      (ende-chat--document-headlines document))))
+
 (defun ende-test--chat-config-at (document title)
   "Resolve configuration for the headline named TITLE in DOCUMENT."
-  (let ((headline
-         (cl-find-if (lambda (node)
-                       (equal (org-element-property :raw-value node) title))
-                     (ende-chat--document-headlines document))))
-    (should headline)
-    (ende-chat-config-resolve (ende-chat--document-tree document)
-                              (ende-chat--document-parent document) headline)))
+  (ende-chat-config-resolve (ende-chat--document-tree document)
+                            (ende-chat--document-parent document)
+                            (ende-test--chat-headline document title)))
 
 (defun ende-test--tool-definition-names (definitions)
   "Return the provider names in tool DEFINITIONS."
