@@ -323,7 +323,7 @@ sys.stdin.read()
 
 (defun ende-mcp-test--cwd-server (cwd)
   "Return a server entry reporting its actual CWD as a tool description."
-  `(mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server "--cwd")
+  `(mcp-server docs ,(ende-mcp-test--stdio-transport "--cwd")
                ,@(when cwd `((cwd ,cwd)))))
 
 (defun ende-mcp-test--job-cwd (policy)
@@ -818,7 +818,7 @@ sys.stdin.read()
 
 (ert-deftest ende-test/mcp-wildcard-discovers-pages-and-calls-by-name ()
   (skip-unless (executable-find "python3"))
-  (ende-mcp-test--with-catalog `((mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+  (ende-mcp-test--with-catalog `((mcp-server docs ,(ende-mcp-test--stdio-transport)))
     (dolist (exclude '(nil t))
       (let* ((forms (append '((tools (mcp docs "*"))) (when exclude '((clear-tools (mcp docs "hidden"))))))
              (policy (plist-get (ende-mcp-test--environment forms) :access-policy))
@@ -839,7 +839,7 @@ sys.stdin.read()
 
 (ert-deftest ende-test/mcp-stdio-schemas-and-calls-use-the-requesting-job ()
   (skip-unless (executable-find "python3"))
-  (ende-mcp-test--with-catalog `((mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+  (ende-mcp-test--with-catalog `((mcp-server docs ,(ende-mcp-test--stdio-transport)))
     (let* ((process-environment (cons "ENDE_MCP_TEST_SECRET=private" process-environment))
            (policy (plist-get (ende-mcp-test--environment '((tools (mcp docs "lookup")))) :access-policy))
            (job (ende--make-job :id 42 :type 'agent :state 'running :access-policy policy

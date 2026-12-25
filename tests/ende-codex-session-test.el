@@ -195,7 +195,7 @@
   (skip-unless (executable-find "python3"))
   (ende-codex-session-test--with-org
     (ende-mcp-test--with-catalog
-        `((mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+        `((mcp-server docs ,(ende-mcp-test--stdio-transport)))
       (let* ((ende-auto-compact '(:tokens 10000)) (ende-source-name-disclosure nil)
              (name "mcp__docs__lookup") (args "{\"key\":\"needle\"}")
              (native (ende-protocol-json-read-string
@@ -236,7 +236,7 @@
   (ende-codex-session-test--with-org
     (ende-mcp-test--with-catalog
         `((mcp-server broken (stdio ,(executable-find "python3") "-c" "pass"))
-          (mcp-server docs (stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server)))
+          (mcp-server docs ,(ende-mcp-test--stdio-transport)))
       (with-temp-buffer
         (org-mode)
         (insert (ende-test--chat-config-block '((tools (mcp broken "search") (mcp docs "lookup"))))

@@ -94,6 +94,10 @@ for line in sys.stdin:
     else: assert m['id'] == 'ask' and m['error']['code'] == -32601
 ")
 
+(defun ende-mcp-test--stdio-transport (&rest args)
+  "Return a stdio transport for the Python test server with script ARGS."
+  `(stdio ,(executable-find "python3") "-u" "-c" ,ende-mcp-test--stdio-server ,@args))
+
 ;;;; Org-backed chat
 
 (defun ende-test--native-tool-result (backend)
