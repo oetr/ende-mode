@@ -322,6 +322,11 @@
   (ende-worker-test--with-project nil
     (with-temp-file "target" (insert ";; original"))
     (make-symbolic-link "target" "unloaded.el")
+    (let* ((default-directory temporary-file-directory)
+           (ende-worker--directory (directory-file-name ende-worker--directory))
+           (worker (ende-worker-test--ready))
+           (pid (process-id (ende-worker--worker-process worker))))
+      (should (= pid (ende-worker-test--call #'ende-worker-run-prewarmed '(emacs-pid)))))
     (dolist (change '(membership target))
       (let* ((worker (ende-worker-test--ready))
              (process (ende-worker--worker-process worker))

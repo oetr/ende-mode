@@ -168,10 +168,12 @@ same path, but a newly resolved target must receive its own decision."
         (setq previous path))
       decision)))
 
-(defun ende-worker--signature-entry (file attributes)
-  "Snapshot FILE from ATTRIBUTES, following links and ignoring access times."
+(defun ende-worker--signature-entry (file attributes &optional directory)
+  "Snapshot FILE from ATTRIBUTES, following links and ignoring access times.
+With DIRECTORY, FILE is a literal basename in that directory."
   (let* ((link (file-attribute-type attributes))
-         (target (and (stringp link) (file-truename file)))
+         (target (and (stringp link)
+                      (file-truename (if directory (file-name-concat directory file) file))))
          (resolved (if target (file-attributes target 'integer) attributes)))
     (list file link target (file-attribute-size resolved)
           (file-attribute-modification-time resolved)
@@ -186,9 +188,11 @@ same path, but a newly resolved target must receive its own decision."
 
 (defun ende-worker--source-signature ()
   "Snapshot local sources, bytecode, and directory membership."
-  (cl-loop for (file . attributes) in (directory-files-and-attributes
-                                      ende-worker--directory t "\\.elc?\\'" nil 'integer)
-           collect (ende-worker--signature-entry file attributes)))
+  (let* ((directory (file-name-as-directory ende-worker--directory))
+         (files (directory-files-and-attributes directory nil "\\.elc?\\'" nil 'integer)))
+    (cons directory
+          (cl-loop for (file . attributes) in files
+                   collect (ende-worker--signature-entry file attributes directory)))))
 
 (defun ende-worker--dependency-signature ()
   "Snapshot loaded libraries and their source/bytecode alternatives."
