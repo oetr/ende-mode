@@ -364,10 +364,10 @@
       (should (= (length calls) 1))
       (when (memq case '(provider profile character-limit)) (should (eq (ende-job-state job) 'failed))))))
 
-(defun ende-compact-test--enqueue (type provider)
-  "Start a serial job of TYPE on PROVIDER for a controlled compaction."
-  (ende-enqueue (cons type (cdr (ende-test--dashboard-request
-                                 (list :name provider :model "test" :parallel nil))))))
+(defun ende-compact-test--enqueue (type provider &optional limit)
+  "Queue TYPE on PROVIDER, serially unless given a parallel LIMIT."
+  (let ((profile (list :name provider :model "test" :parallel (and limit t) :max-concurrency (or limit 1))))
+    (ende-enqueue (cons type (cdr (ende-test--dashboard-request profile))))))
 
 (ert-deftest ende-compact-burst-defers-history-and-checkpoints-across-providers ()
   (ende-test--reset)
@@ -381,6 +381,7 @@
                                                   (ende-agent--compaction-context job input (car messages)))
                             :apply-compaction #'ende-agent--apply-compaction))
            prepared sent)
+      (ende-test--wait-for (lambda () (cl-every #'ende-job-current-p jobs)))
       (dolist (job jobs)
         (let ((owner job) (state (ende-compact-start job '(:tokens 100))))
           (ende-compact-observe state (ende-job-profile job) messages '(:prompt_tokens 101))
@@ -417,14 +418,16 @@
              (ende-agent-compaction-limit 1)
              (first (ende-compact-test--enqueue 'agent 'a))
              (waiting (ende-compact-test--enqueue 'agent 'b))
-             (other (ende-compact-test--enqueue 'agent 'c))
+             ;; Only this family can share the busy provider.
+             (other (ende-compact-test--enqueue 'agent 'b 2))
              started)
+        (ende-test--wait-for (lambda () (cl-every #'ende-job-current-p (list first waiting other))))
         (ende-job-start-compaction first #'ignore)
         (ende-job-start-compaction waiting (lambda () (push 'waiting started)))
+        (ende-job-start-compaction other (lambda () (push 'other started)))
         (let ((busy (ende-compact-test--enqueue 'agent 'b))
               (later (ende-compact-test--enqueue kind 'b)))
-          (should (ende-job-current-p busy))
-          (ende-job-start-compaction other (lambda () (push 'other started)))
+          (ende-test--wait-for (lambda () (ende-job-current-p busy)))
           (ende-job-finish first)
           (ende-test--wait-for (lambda () started))
           (should (equal started '(other)))

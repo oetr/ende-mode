@@ -773,6 +773,11 @@ HANDLER receives one `ende-job' object."
               (ende-job-family-policy-frozen-p family) t)))
     family))
 
+(defun ende--job-provider-limit (job)
+  "Return JOB's effective provider concurrency limit, one for serial work."
+  (let ((policy (ende--family-scheduling-policy job)))
+    (if (eq (plist-get policy :parallel) t) (plist-get policy :max-concurrency) 1)))
+
 (defun ende-job-explanation (job &optional resuming)
   "Return a pure readiness explanation for queued JOB.
 With RESUMING, test a suspended job as if queued at its current position.
@@ -811,13 +816,8 @@ if user pause were ignored."
                 ende--active-jobs)))
           (when writers
             (push (list :kind 'buffer :jobs writers) blockers))))
-      (let* ((active (ende--active-provider-jobs job))
-             (policy (ende--family-scheduling-policy job))
-             (parallel (eq (plist-get policy :parallel) t))
-             (limit (plist-get policy :max-concurrency)))
-        (when (if parallel
-                  (>= (length active) limit)
-                active)
+      (let ((active (ende--active-provider-jobs job)))
+        (when (>= (length active) (ende--job-provider-limit job))
           (push (list :kind 'provider :jobs active) blockers))))
     (setq blockers (nreverse blockers))
     (list :ready (null blockers) :blockers blockers)))
@@ -1321,9 +1321,16 @@ When RESULT is non-nil, retain it for history and job inspection."
 (defun ende--next-compaction ()
   "Return the oldest ready result or the oldest admissible waiting agent."
   (or (car (cl-find-if #'cdr ende--compactions))
-      (and (< (length ende--compactions) (max 1 ende-agent-compaction-limit))
-           (cl-find-if (lambda (job) (plist-get (ende-job-explanation job t) :ready))
-                       ende--compaction-waiters))))
+      (when (and ende--compaction-waiters (< (length ende--compactions) (max 1 ende-agent-compaction-limit)))
+        ;; A saturated provider can have dozens of waiters.  Share the load
+        ;; count, not the limit: each family has its own frozen policy.
+        (let ((loads (make-hash-table :test #'equal)))
+          (dolist (active ende--active-jobs)
+            (cl-incf (gethash (ende--job-provider-key active) loads 0)))
+          (cl-find-if (lambda (job)
+                        (and (< (gethash (ende--job-provider-key job) loads 0) (ende--job-provider-limit job))
+                             (plist-get (ende-job-explanation job t) :ready)))
+                      ende--compaction-waiters)))))
 
 (defun ende--advance-compaction (job)
   "Apply one result or return JOB to normal dispatch with a reserved slot."
