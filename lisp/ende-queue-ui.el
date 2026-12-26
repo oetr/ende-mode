@@ -265,7 +265,8 @@
           (current-column))))
 
 (defun ende-queue-ui--restore-position (saved positions)
-  "Move to SAVED's job and column, falling back to an ancestor or index in POSITIONS."
+  "Restore the SAVED job and column using the visible row POSITIONS.
+If the job is hidden or gone, use a visible ancestor or the old row index."
   (if (null positions)
       (goto-char (point-min))
     (pcase-let* ((`(,key ,index ,column) saved)
