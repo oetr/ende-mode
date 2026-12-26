@@ -388,16 +388,18 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                              (user-error "Marked jobs changed; refresh first")))
             (hash-table-keys ende-queue-ui--marked-ids))))
 
-(defun ende-queue-ui--confirm-cancellation (ids)
-  "Confirm cancellation of IDS and their live descendants."
+(defun ende-queue-ui-confirm-cancellation (ids &optional prompt)
+  "Confirm cancellation of IDS and their live descendants using PROMPT.
+By default, ask about the number of selected jobs."
   (let ((count (length ids)))
-    (when (yes-or-no-p (format "Cancel %d selected job%s? " count (if (= count 1) "" "s")))
+    (when (yes-or-no-p (or prompt (format "Cancel %d selected job%s? " count
+                                         (if (= count 1) "" "s"))))
       (ende-queue-cancel-ids ids))))
 
 (defun ende-queue-ui-cancel ()
   "Confirm the selection, then cancel its remaining live jobs and descendants."
   (interactive)
-  (ende-queue-ui--confirm-cancellation
+  (ende-queue-ui-confirm-cancellation
    (if (> (hash-table-count ende-queue-ui--marked-ids) 0)
        (hash-table-keys ende-queue-ui--marked-ids)
      (list (ende-job-id (ende-queue-ui--current-job))))))
@@ -405,7 +407,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
 (defun ende-queue-ui-cancel-all ()
   "Cancel all live work without clearing retained history."
   (interactive)
-  (ende-queue-ui--confirm-cancellation
+  (ende-queue-ui-confirm-cancellation
    (mapcar #'ende-job-id (ende-queue-ui--live-jobs))))
 
 (defun ende-queue-ui-change-policy ()
@@ -415,12 +417,16 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
     (ende-queue-change-policy ids (intern (completing-read "Policy: "
                                                          '("parallel" "sequential") nil t)))))
 
+(defun ende-queue-ui-guide-job (job)
+  "Read and queue user guidance for JOB."
+  (unless (ende-job-can-accept-guidance-p job)
+    (user-error "Selected job cannot accept guidance"))
+  (ende-queue-add-guidance job (read-string "User guidance: ")))
+
 (defun ende-queue-ui-inject-guidance ()
   "Queue user guidance for the selected live chat or agent."
   (interactive)
-  (let ((job (ende-queue-ui--current-job t)))
-    (unless (ende-job-can-accept-guidance-p job) (user-error "Selected job cannot accept guidance"))
-    (ende-queue-add-guidance job (read-string "User guidance: "))))
+  (ende-queue-ui-guide-job (ende-queue-ui--current-job t)))
 
 (defun ende-queue-ui-move-up ()
   "Move an eligible queued root earlier under existing scheduler semantics."

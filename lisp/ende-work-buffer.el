@@ -41,6 +41,8 @@
 (require 'ende-tool-store)
 
 (declare-function ende-queue-open "ende-queue-ui" ())
+(declare-function ende-queue-ui-guide-job "ende-queue-ui" (job))
+(declare-function ende-queue-ui-confirm-cancellation "ende-queue-ui" (ids &optional prompt))
 
 (cl-defstruct (ende-work-buffer--section
                (:constructor ende-work-buffer--make-section))
@@ -82,6 +84,7 @@
 (define-minor-mode ende-work-buffer-mode
   "Inspect a job transcript with ordinary, read-only Org navigation.
 Use TAB to fold, r to inspect original data, and s to toggle live streaming.
+Use i/I to give guidance or k/K to cancel this job and its live descendants.
 Use q to kill the viewer and return to the queue dashboard."
   :lighter " Work"
   :keymap (make-sparse-keymap)
@@ -96,6 +99,10 @@ Use q to kill the viewer and return to the queue dashboard."
 (define-key ende-work-buffer-mode-map (kbd "q") #'ende-work-buffer-quit)
 (define-key ende-work-buffer-mode-map (kbd "r") #'ende-work-buffer-inspect-raw)
 (define-key ende-work-buffer-mode-map (kbd "s") #'ende-work-buffer-toggle-stream)
+(define-key ende-work-buffer-mode-map (kbd "i") #'ende-work-buffer-inject-guidance)
+(define-key ende-work-buffer-mode-map (kbd "I") #'ende-work-buffer-inject-guidance)
+(define-key ende-work-buffer-mode-map (kbd "k") #'ende-work-buffer-cancel)
+(define-key ende-work-buffer-mode-map (kbd "K") #'ende-work-buffer-cancel)
 
 (defun ende-work-buffer--one-line (value)
   "Make VALUE safe for a host-owned heading."
@@ -958,6 +965,25 @@ fallbacks use the entry's explicit filename, never the viewer's local defaults."
           (goto-char (point-min))))
       (pop-to-buffer buffer)
       buffer)))
+
+(defun ende-work-buffer--current-job ()
+  "Return the job displayed in this Work viewer."
+  (unless (ende-work-buffer--viewer-p) (user-error "Not a work viewer"))
+  ende-work-buffer--job)
+
+(defun ende-work-buffer-inject-guidance ()
+  "Queue user guidance for the job displayed in this Work viewer."
+  (interactive)
+  (require 'ende-queue-ui)
+  (ende-queue-ui-guide-job (ende-work-buffer--current-job)))
+
+(defun ende-work-buffer-cancel ()
+  "Confirm cancellation of this job and its live descendants, keeping Work open."
+  (interactive)
+  (require 'ende-queue-ui)
+  (let ((id (ende-job-id (ende-work-buffer--current-job))))
+    (ende-queue-ui-confirm-cancellation
+     (list id) (format "Cancel job %d and its live descendants? " id))))
 
 (defun ende-work-buffer-quit ()
   "Kill this Work viewer and its stream pane, then return to the queue dashboard."
