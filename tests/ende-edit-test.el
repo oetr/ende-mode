@@ -346,12 +346,15 @@
 			      (should (= (length (ende-review--overlays-in-buffer)) 3))))))
 
 (ert-deftest ende-test/structured-edit-normalized-expansion-is-bounded ()
-  (let ((ende-max-normalized-edits 2))
-    (should-error
-     (ende-edit-parse-insertions
-      "{\"version\":1,\"edits\":[{\"anchor\":\"x\",\"position\":\"before\",\"all\":true,\"text\":\"!\"}]}"
-      "x x x")
-     :type 'ende-edit-resource-error)))
+  (let ((ende-max-normalized-edits 2)
+        (content
+         "{\"version\":1,\"edits\":[{\"anchor\":\"aa\",\"position\":\"before\",\"all\":true,\"text\":\"!\"}]}"))
+    (let ((parsed (ende-edit-parse-insertions content "aaa")))
+      (should (equal (mapcar (lambda (edit) (plist-get edit :offset))
+                             (plist-get parsed :edits))
+                     '(0 1))))
+    (should-error (ende-edit-parse-insertions content "aaaa")
+                  :type 'ende-edit-resource-error)))
 
 (ert-deftest ende-test/structured-edit-conflicts-use-a-sweep ()
   (let ((parsed

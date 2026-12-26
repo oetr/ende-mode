@@ -107,13 +107,15 @@ When ALLOW-EMPTY is non-nil, accept an empty edits array.  MAXIMUM overrides
   "Return zero-based SOURCE offsets at which ANCHOR occurs.
 When LIMIT is non-nil, signal as soon as more than LIMIT offsets are found."
   (let ((case-fold-search nil)
+        (regexp (regexp-quote anchor))
         (start 0)
+        (count 0)
         (offsets nil))
     (while (and (< start (length source))
-                (string-match (regexp-quote anchor) source start))
-      (push (match-beginning 0) offsets)
-      (when (and limit (> (length offsets) limit))
+                (string-match regexp source start))
+      (when (and limit (> (cl-incf count) limit))
         (ende-edit--normalized-limit-error))
+      (push (match-beginning 0) offsets)
       (setq start (1+ (match-beginning 0))))
     (nreverse offsets)))
 
@@ -164,17 +166,12 @@ When ALLOW-EMPTY-TEXT is non-nil, accept an empty `text' value."
            (offsets (ende-edit--anchor-offsets source anchor offset-limit))
            (selected-offsets
             (cond
-             (all
-              (when (and normalized-limit
-                         (> (length offsets) normalized-limit))
-                (ende-edit--normalized-limit-error))
-              offsets)
+             (all offsets)
              (occurrence
               (unless (<= occurrence (length offsets))
                 (error "occurrence %d is not present" occurrence))
               (list (nth (1- occurrence) offsets)))
-             ((= (length offsets) 1) offsets)
-             ((zerop (length offsets)) nil)
+             ((null (cdr offsets)) offsets)
              (t (error "anchor matches %d times; specify occurrence or all"
                        (length offsets))))))
       (when (and normalized-limit
