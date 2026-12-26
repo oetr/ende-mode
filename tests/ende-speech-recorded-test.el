@@ -7,13 +7,16 @@
 
 (require 'ert)
 (require 'ende-speech)
+(require 'ende-queue-dashboard-test)
 (require 'ende-test-http)
 (require 'ende-test-wait)
 
 (defvar ende-speech-recorded-test--uploads nil)
 
-(cl-defun ende-speech-recorded-test--with-session (function &key (model "org/voice") real-upload)
+(cl-defun ende-speech-recorded-test--with-session (function &key (model "org/voice") real-upload
+                                                          (start #'ende-speech-start-talking))
   "Run FUNCTION in a talk window with an inert recorder and selected MODEL.
+Call START to open the talk window.
 Use controlled uploads unless REAL-UPLOAD requests the curl transport."
   (let* ((dir (make-temp-file "ende-recorded-test" t))
          (temporary-file-directory (file-name-as-directory dir))
@@ -46,7 +49,7 @@ Use controlled uploads unless REAL-UPLOAD requests the curl transport."
                            (setq ende-speech-recorded-test--uploads
                                  (nconc ende-speech-recorded-test--uploads (list request)))
                            (lambda () (setf (plist-get request :cancelled) t)))))))
-            (ende-speech-start-talking)
+            (funcall start)
             (funcall function ende-speech--active-session source (current-buffer))))
       (when ende-speech--active-session
         (kill-buffer (ende-speech--session-buffer ende-speech--active-session)))
@@ -274,6 +277,43 @@ Use controlled uploads unless REAL-UPLOAD requests the curl transport."
        (should (equal (with-current-buffer source (buffer-string)) "abdictated typedcd"))
        (should-not (buffer-live-p talk))
        (should-not (file-exists-p file))))))
+
+(ert-deftest ende-test/dashboard-voice-guidance-keeps-the-original-job-through-retry ()
+  (ende-test--with-dashboard-source
+    (let ((root (ende-enqueue (ende-test--dashboard-request ende-test--dashboard-profile))))
+      (setf (ende-job-family-policy-frozen-p (ende-job-family root)) t)
+      (let* ((worker (ende-test--dashboard-child root "Worker"))
+             (other (ende-test--dashboard-child root "Other"))
+             (dashboard (ende-queue-open)))
+        (goto-char (ende-queue-ui--position-for-key (cons 'job (ende-job-id other))))
+        (ende-queue-ui-mark)
+        (ende-queue-ui-previous-job)
+        (ende-speech-recorded-test--with-session
+         (lambda (session _source talk)
+           (should (string-search (format "job %d" (ende-job-id worker)) (ende-speech--header-line)))
+           (ende-speech-recorded-test--feed session "ab")
+           (ende-speech-recorded-test--press "C-c C-r")
+           (insert " plus edits")
+           (ende-speech-recorded-test--press "C-c C-c")
+           (with-selected-window (get-buffer-window dashboard)
+             (ende-queue-ui-next-job)
+             (ende-queue-ui--render)
+             (should (eq (ende-queue-ui--current-job) other)))
+           (funcall (plist-get (car ende-speech-recorded-test--uploads) :done) nil "HTTP 503")
+           (should-not (ende-job-pending-guidance worker))
+           (ende-speech-recorded-test--press "C-c C-t")
+           (insert "!")
+           (let ((retry (plist-get (cadr ende-speech-recorded-test--uploads) :done)))
+             (with-temp-buffer (funcall retry "Dictated" nil))
+             (funcall retry "duplicate" nil))
+           (should (equal (ende-job-pending-guidance worker) '("Dictated plus edits!")))
+           (should-not (ende-job-pending-guidance other))
+           (should-not (buffer-live-p talk))
+           (should-not ende-speech--active-session)
+           (should (eq (window-buffer (selected-window)) dashboard)))
+         :start (lambda ()
+                  (switch-to-buffer dashboard)
+                  (ende-speech-recorded-test--press "V")))))))
 
 (ert-deftest ende-speech/recorded-cancel-and-buffer-kill-invalidate-all-work ()
   (dolist (action '(cancel kill))

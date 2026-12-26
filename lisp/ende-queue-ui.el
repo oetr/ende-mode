@@ -35,6 +35,7 @@
 (require 'ende-recorder)
 (require 'ende-render)
 (require 'ende-history)
+(require 'ende-speech)
 (require 'ende-work-buffer)
 (require 'ende-debug-ui)
 
@@ -339,7 +340,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                  (if ende-queue-paused "PAUSED" "ACTIVE")
                  (if ende-queue-paused "R: resume" "P: pause")) nil 'ende-queue-ui-heading-face)
         (ende-queue-ui--line
-         "c: policy  w: agent work  i: inject user guidance  k: kill agent")
+         "c: policy  w: work  i: guidance  v/V: voice guidance  k/K: cancel selected/all")
         (insert "\n")
         (ende-queue-ui--recorder now)
         (ende-queue-ui--line (concat (ende-queue-ui--columns-text headers widths) "  Task"))
@@ -417,16 +418,24 @@ By default, ask about the number of selected jobs."
     (ende-queue-change-policy ids (intern (completing-read "Policy: "
                                                          '("parallel" "sequential") nil t)))))
 
-(defun ende-queue-ui-guide-job (job)
-  "Read and queue user guidance for JOB."
+(defun ende-queue-ui-guide-job (job &optional voice)
+  "Read and queue guidance for JOB, using the speech editor if VOICE."
   (unless (ende-job-can-accept-guidance-p job)
     (user-error "Selected job cannot accept guidance"))
-  (ende-queue-add-guidance job (read-string "User guidance: ")))
+  (if voice
+      (ende-speech-start-talking (apply-partially #'ende-queue-add-guidance job)
+                                 (format "Guidance for job %d" (ende-job-id job)))
+    (ende-queue-add-guidance job (read-string "User guidance: "))))
 
 (defun ende-queue-ui-inject-guidance ()
   "Queue user guidance for the selected live chat or agent."
   (interactive)
   (ende-queue-ui-guide-job (ende-queue-ui--current-job t)))
+
+(defun ende-queue-ui-voice-guidance ()
+  "Dictate and edit guidance for the live chat or agent at point."
+  (interactive)
+  (ende-queue-ui-guide-job (ende-queue-ui--current-job t) t))
 
 (defun ende-queue-ui-move-up ()
   "Move an eligible queued root earlier under existing scheduler semantics."
@@ -495,7 +504,7 @@ By default, ask about the number of selected jobs."
   "Show available dashboard commands."
   (interactive)
   (with-help-window "*ende-queue help*"
-    (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\nw Inspect work   d Diagnostics   P/R Pause/resume   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\ni Inject guidance   M-<up/down> Reorder queued roots\nr Retry recorder writes now   g Refresh   q Quit\n")))
+    (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\nw Inspect work   d Diagnostics   P/R Pause/resume   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\ni Type guidance   v/V Voice guidance   M-<up/down> Reorder queued roots\nr Retry recorder writes now   g Refresh   q Quit\n")))
 (defun ende-queue-ui-quit ()
   "Quit without cancelling jobs or clearing retained history."
   (interactive) (quit-window))
@@ -508,6 +517,7 @@ By default, ask about the number of selected jobs."
                          ("TAB" . ende-queue-ui-toggle-entry) ("q" . ende-queue-ui-quit)
                          ("j" . ende-queue-ui-visit-source) ("RET" . ende-queue-ui-visit-source)
                          ("w" . ende-queue-ui-visit-agent-work) ("i" . ende-queue-ui-inject-guidance)
+                         ("v" . ende-queue-ui-voice-guidance) ("V" . ende-queue-ui-voice-guidance)
                          ("d" . ende-queue-ui-diagnostics)
                          ("P" . ende-queue-pause) ("R" . ende-queue-resume)
                          ("r" . ende-queue-ui-retry-recorder)
@@ -520,7 +530,9 @@ By default, ask about the number of selected jobs."
         map))
 
 (define-derived-mode ende-queue-ui-mode special-mode "ende-queue"
-  "Inspect active and retained task families in one global tree."
+  "Inspect active and retained task families in one global tree.
+Use i to type guidance or v/V to dictate and edit it for the job at point.
+Use ? to list dashboard commands."
   (setq-local truncate-lines t)
   (buffer-disable-undo)
   (setq ende-queue-ui--buffer (current-buffer))

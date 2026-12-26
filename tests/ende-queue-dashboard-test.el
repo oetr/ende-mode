@@ -255,8 +255,8 @@
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
                 (ende-queue-ui-cancel))
               (should (eq (ende-job-state finished) 'completed))
-              (dolist (command '(ende-queue-ui-mark
-                                 ende-queue-ui-inject-guidance ende-queue-ui-move-up))
+              (dolist (command '(ende-queue-ui-mark ende-queue-ui-inject-guidance
+                                 ende-queue-ui-voice-guidance ende-queue-ui-move-up))
                 (should-error (funcall command) :type 'user-error))
               (should truncate-lines)
               (should-not (get-text-property (point) 'ende-queue-ui-owner)))))
@@ -332,6 +332,38 @@
             (should buffer-read-only))
           (call-interactively (key-binding (kbd "q")))
           (should (eq (current-buffer) dashboard)))))))
+
+(ert-deftest ende-test/work-voice-guidance-discards-or-sends-the-edited-transcript ()
+  (ende-test--with-dashboard-source
+    (let* ((job (ende-enqueue (list 'agent :profile ende-test--dashboard-profile
+                                    :instruction '(:task "Worker") :prepare #'ende-agent-private-target)))
+           (work (switch-to-buffer (ende-work-buffer-open job)))
+           (ende-speech-mode 'realtime)
+           (ende-speech--active-session nil))
+      (cl-letf (((symbol-function 'executable-find) (lambda (_) "/mock/parec"))
+                ((symbol-function 'ende-speech--connect-realtime) #'ignore)
+                ((symbol-function 'read-string) (lambda (&rest _) (ert-fail "Unexpected prompt"))))
+        (unwind-protect
+            (progn
+              (call-interactively (key-binding (kbd "v")))
+              (should (get-buffer-window work))
+              (should (string-search (format "job %d" (ende-job-id job)) (ende-speech--header-line)))
+              (insert "Discard this")
+              (call-interactively (key-binding (kbd "C-c C-k")))
+              (should (eq (current-buffer) work))
+              (should (ende-job-live-p job))
+              (should-not (ende-job-pending-guidance job))
+              (call-interactively (key-binding (kbd "V")))
+              (ende-speech--handle-delta ende-speech--active-session "Spoken")
+              (insert " and typed\n")
+              (let ((kill-ring '("pasted"))) (yank))
+              (call-interactively (key-binding (kbd "C-c C-c")))
+              (should (equal (ende-job-pending-guidance job) '("Spoken and typed\npasted")))
+              (should-not ende-speech--active-session)
+              (should (eq (current-buffer) work))
+              (should buffer-read-only))
+          (when ende-speech--active-session
+            (kill-buffer (ende-speech--session-buffer ende-speech--active-session))))))))
 
 (ert-deftest ende-test/dashboard-cancellation-counts-selection-and-cancels-descendants ()
   (dolist (multiple '(nil t))
@@ -655,7 +687,7 @@
                            ende-work-buffer--render-cache))
                 (with-current-buffer dashboard
                   (should (eq (key-binding (kbd "i")) #'ende-queue-ui-inject-guidance))
-                  (should (memq (key-binding (kbd "v")) '(nil undefined)))
+                  (should (eq (key-binding (kbd "v")) #'ende-queue-ui-voice-guidance))
                   (should (eq (key-binding (kbd "d")) #'ende-queue-ui-diagnostics)))
                 (dolist (observer '(ende-chat--release-recovery ende-chat--job-event
                                      ende-queue-ui--job-event))

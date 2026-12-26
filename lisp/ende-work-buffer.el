@@ -41,7 +41,7 @@
 (require 'ende-tool-store)
 
 (declare-function ende-queue-open "ende-queue-ui" ())
-(declare-function ende-queue-ui-guide-job "ende-queue-ui" (job))
+(declare-function ende-queue-ui-guide-job "ende-queue-ui" (job &optional voice))
 (declare-function ende-queue-ui-confirm-cancellation "ende-queue-ui" (ids &optional prompt))
 
 (cl-defstruct (ende-work-buffer--section
@@ -84,7 +84,8 @@
 (define-minor-mode ende-work-buffer-mode
   "Inspect a job transcript with ordinary, read-only Org navigation.
 Use TAB to fold, r to inspect original data, and s to toggle live streaming.
-Use i/I to give guidance or k/K to cancel this job and its live descendants.
+Use i/I to type guidance or v/V to dictate and edit it for this job.
+Use k/K to cancel this job and its live descendants.
 Use q to kill the viewer and return to the queue dashboard."
   :lighter " Work"
   :keymap (make-sparse-keymap)
@@ -101,6 +102,8 @@ Use q to kill the viewer and return to the queue dashboard."
 (define-key ende-work-buffer-mode-map (kbd "s") #'ende-work-buffer-toggle-stream)
 (define-key ende-work-buffer-mode-map (kbd "i") #'ende-work-buffer-inject-guidance)
 (define-key ende-work-buffer-mode-map (kbd "I") #'ende-work-buffer-inject-guidance)
+(define-key ende-work-buffer-mode-map (kbd "v") #'ende-work-buffer-voice-guidance)
+(define-key ende-work-buffer-mode-map (kbd "V") #'ende-work-buffer-voice-guidance)
 (define-key ende-work-buffer-mode-map (kbd "k") #'ende-work-buffer-cancel)
 (define-key ende-work-buffer-mode-map (kbd "K") #'ende-work-buffer-cancel)
 
@@ -976,6 +979,12 @@ fallbacks use the entry's explicit filename, never the viewer's local defaults."
   (interactive)
   (require 'ende-queue-ui)
   (ende-queue-ui-guide-job (ende-work-buffer--current-job)))
+
+(defun ende-work-buffer-voice-guidance ()
+  "Dictate and edit guidance for the job displayed in this Work viewer."
+  (interactive)
+  (require 'ende-queue-ui)
+  (ende-queue-ui-guide-job (ende-work-buffer--current-job) t))
 
 (defun ende-work-buffer-cancel ()
   "Confirm cancellation of this job and its live descendants, keeping Work open."

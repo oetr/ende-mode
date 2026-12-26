@@ -120,9 +120,13 @@ Capture stops and queues the clip when its remaining allowance is used."
 
 (cl-defstruct (ende-speech--session
                (:constructor ende-speech--make-session))
-  state marker buffer source-window transcript-window websocket recorder
+  state destination buffer source-window transcript-window websocket recorder
   recorder-stderr clear-pending needs-separator status cleanup-timer
   (transcript-bytes 0))
+
+(cl-defstruct (ende-speech--recipient (:constructor ende-speech--make-recipient))
+  "A transcript destination that accepts text instead of inserting at a marker."
+  source label on-accept)
 
 (cl-defstruct (ende-speech--recorded (:include ende-speech--session)
                                     (:constructor ende-speech--make-recorded))
@@ -242,7 +246,8 @@ Capture stops and queues the clip when its remaining allowance is used."
 (define-key ende-speech-transcript-mode-map (kbd "C-c C-m") #'ende-speech-select-model)
 
 (define-derived-mode ende-speech-transcript-mode fundamental-mode "Ende-Speech"
-  "Editable transcript buffer for speech dictation."
+  "Edit the transcript, then use C-c C-c to accept or C-c C-k to discard.
+In Recorded mode, C-c C-r toggles recording and C-c C-t retries failed clips."
   (unless (ende-speech--recorded-p ende-speech--active-session)
     (add-hook 'pre-command-hook #'ende-speech--before-command nil t)
     (add-hook 'post-command-hook #'ende-speech--after-command nil t))
@@ -254,10 +259,14 @@ Capture stops and queues the clip when its remaining allowance is used."
                       ende-speech--active-session)))
     (if (and session (eq (ende-speech--session-buffer session)
                          (current-buffer)))
-        (if (ende-speech--recorded-p session)
-            (ende-speech--recorded-header session)
-          (format "Ende speech — %s | C-c C-c accept | C-c C-k cancel"
-                  (ende-speech--session-status session)))
+        (let ((destination (ende-speech--session-destination session)))
+          (concat (when-let* (((ende-speech--recipient-p destination))
+                              (label (ende-speech--recipient-label destination)))
+                    (concat label " | "))
+                  (if (ende-speech--recorded-p session)
+                      (ende-speech--recorded-header session)
+                    (format "Ende speech — %s | C-c C-c accept | C-c C-k cancel"
+                            (ende-speech--session-status session)))))
       "Ende speech — closed")))
 
 (defun ende-speech--configuration-buffer ()
@@ -963,8 +972,10 @@ Backpressure defers cleanup until a writable callback, bounded by a timeout."
 (defun ende-speech--clear-session (session kill-buffer)
   "Finish cleanup for SESSION; KILL-BUFFER controls transcript-buffer killing."
   (let* ((buffer (ende-speech--session-buffer session))
-         (marker (ende-speech--session-marker session))
-         (source (and (markerp marker) (marker-buffer marker)))
+         (destination (ende-speech--session-destination session))
+         (source (cond ((markerp destination) (marker-buffer destination))
+                       ((ende-speech--recipient-p destination)
+                        (ende-speech--recipient-source destination))))
          (source-window (ende-speech--session-source-window session))
          (transcript-window (ende-speech--session-transcript-window session)))
     (when (and kill-buffer (window-live-p transcript-window)
@@ -974,8 +985,9 @@ Backpressure defers cleanup until a writable callback, bounded by a timeout."
       (condition-case nil (delete-window transcript-window) (error nil)))
     (when (and kill-buffer (buffer-live-p buffer))
       (condition-case nil (kill-buffer buffer) (error nil)))
-    (when (markerp marker)
-      (set-marker marker nil))
+    (if (markerp destination)
+        (set-marker destination nil)
+      (setf (ende-speech--session-destination session) nil))
     (when (eq session ende-speech--active-session)
       (setq ende-speech--active-session nil))
     (when (and (buffer-live-p source)
@@ -984,10 +996,9 @@ Backpressure defers cleanup until a writable callback, bounded by a timeout."
       (unless (eq (window-buffer source-window) source)
         (set-window-buffer source-window source)))))
 
-(defun ende-speech--insert-at-marker (session text)
-  "Insert TEXT at SESSION's saved source marker."
-  (let* ((marker (ende-speech--session-marker session))
-         (buffer (and (markerp marker) (marker-buffer marker))))
+(defun ende-speech--insert-at-marker (marker text)
+  "Insert TEXT at the saved source MARKER."
+  (let ((buffer (and (markerp marker) (marker-buffer marker))))
     (unless (and (buffer-live-p buffer) (marker-position marker))
       (error "Original destination buffer or marker no longer exists"))
     (with-current-buffer buffer
@@ -1005,7 +1016,8 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
     ;; Terminal state comes first so recording and transcript callbacks are inert.
     (setf (ende-speech--session-state session) 'terminal)
     (let ((text (and accept (ende-speech--transcript-text session)))
-          inserted insertion-error)
+          (destination (ende-speech--session-destination session))
+          delivered delivery-error)
       (unwind-protect
           (progn
             (ende-speech--stop-recorder session)
@@ -1014,16 +1026,19 @@ REPORT, when non-nil, is shown to the user; KILL-BUFFER controls buffer killing.
             (when accept
               (condition-case err
                   (progn
-                    (ende-speech--insert-at-marker session text)
-                    (setq inserted t))
-                ((error quit) (setq insertion-error err)))))
+                    (if (ende-speech--recipient-p destination)
+                        (funcall (ende-speech--recipient-on-accept destination) text)
+                      (ende-speech--insert-at-marker destination text))
+                    (setq delivered t))
+                ((error quit) (setq delivery-error err)))))
         (ende-speech--clear-session
-         session (and kill-buffer (or (not accept) inserted))))
+         session (and kill-buffer (or (not accept) delivered))))
       (cond
-       (insertion-error
-        (user-error "Insertion failed; transcript preserved in %s: %s"
+       (delivery-error
+        (user-error "%s failed; transcript preserved in %s: %s"
+                    (if (ende-speech--recipient-p destination) "Delivery" "Insertion")
                     (buffer-name (ende-speech--session-buffer session))
-                    (error-message-string insertion-error)))
+                    (error-message-string delivery-error)))
        (report (message "ende speech: %s" report))))))
 
 (defun ende-speech--fail (session reason)
@@ -1226,8 +1241,10 @@ and retries, not to an upload already in flight."
                                           (plist-get info :cause) (plist-get info :code)
                                           (plist-get info :reason)))))))))
 
-(defun ende-speech-start-talking ()
-  "Open a speech transcript for insertion at point.
+(defun ende-speech-start-talking (&optional on-accept label)
+  "Open an editable speech transcript for insertion at point.
+If ON-ACCEPT is non-nil, call it with the accepted text instead of inserting
+it, and show the optional destination LABEL in the transcript header.
 Recorded mode starts the microphone immediately, even during model discovery.
 Use C-c C-m to choose a model, C-c C-r for another clip, C-c C-c to finish,
 C-c C-k to cancel, or C-c C-t to retry failures."
@@ -1249,7 +1266,10 @@ C-c C-k to cancel, or C-c C-t to retry failures."
          (source-window (selected-window))
          (source-buffer (current-buffer))
          (buffer (generate-new-buffer "*ende-speech*")))
-    (setf (ende-speech--session-marker session) (copy-marker (point) t)
+    (setf (ende-speech--session-destination session)
+          (if on-accept
+              (ende-speech--make-recipient :source source-buffer :label label :on-accept on-accept)
+            (copy-marker (point) t))
           (ende-speech--session-buffer session) buffer
           (ende-speech--session-source-window session) source-window)
     (setq ende-speech--active-session session)
