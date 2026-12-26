@@ -46,6 +46,38 @@
                 :instruction (list :task title) :prepare #'ende-agent-private-target)
    (ende-job-next-child-path parent)))
 
+(ert-deftest ende-test/dashboard-keeps-job-column-on-ticks-and-reopen ()
+  (save-window-excursion
+    (ende-test--dashboard-reset)
+    (let ((ende--queue-suspended t))
+      (unwind-protect
+          (with-temp-buffer
+            (ende-enqueue (ende-test--dashboard-request ende-test--dashboard-profile))
+            (let ((source (current-buffer))
+                  (job (ende-enqueue (ende-test--dashboard-request ende-test--dashboard-profile))))
+              (setf (ende-job-title job) "源")
+              (let ((dashboard (ende-queue-open)))
+                (ende-queue-ui-next-job)
+                (move-end-of-line nil)
+                (let ((column (current-column)))
+                  (dotimes (_ 2)
+                    (ende-queue-ui--clock dashboard)
+                    (should (eq (ende-queue-ui--current-job) job))
+                    (should (= (current-column) column)))
+                  (switch-to-buffer source)
+                  (should-not (get-buffer-window dashboard t))
+                  (setf (ende-job-title job) "abc")
+                  (ende-queue-open)
+                  (should (eq (ende-queue-ui--current-job) job))
+                  (should (= (current-column) column))
+                  (should (looking-at "c$"))
+                  (setf (ende-job-title job) "a")
+                  (ende-queue-ui--clock dashboard)
+                  (should (eq (ende-queue-ui--current-job) job))
+                  (should (eolp))
+                  (should (< (current-column) column))))))
+        (ende-test--dashboard-reset)))))
+
 (ert-deftest ende-test/dashboard-recorder-retry-preserves-selection-and-folds ()
   (save-window-excursion
     (ende-test--dashboard-reset)

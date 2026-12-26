@@ -252,19 +252,38 @@
         (forward-line 1))
       (nreverse positions))))
 
-(defun ende-queue-ui--position-for-key (key)
-  "Resolve stable KEY to its visible row."
+(defun ende-queue-ui--position-for-key (key &optional positions)
+  "Resolve stable KEY to its visible row, reusing POSITIONS if supplied."
   (cl-find-if (lambda (position) (equal key (ende-queue-ui--entry-key-at position)))
-              (ende-queue-ui--entry-positions)))
+              (or positions (ende-queue-ui--entry-positions))))
+
+(defun ende-queue-ui--remember-position (positions)
+  "Return the job key, index in POSITIONS and display column at point."
+  (let ((line (line-beginning-position)))
+    (list (ende-queue-ui--entry-key-at line)
+          (or (cl-position line positions) 0)
+          (current-column))))
+
+(defun ende-queue-ui--restore-position (saved positions)
+  "Move to SAVED's job and column, falling back to an ancestor or index in POSITIONS."
+  (if (null positions)
+      (goto-char (point-min))
+    (pcase-let* ((`(,key ,index ,column) saved)
+                 (position (and key (ende-queue-ui--position-for-key key positions)))
+                 (job (and key (ende-queue-retained-job-by-id (cdr key)))))
+      (while (and (not position) job (ende-job-parent job))
+        (setq job (ende-job-parent job)
+              position (ende-queue-ui--position-for-key (cons 'job (ende-job-id job)) positions)))
+      (goto-char (or position (nth index positions) (car (last positions))))
+      (when key (move-to-column column)))))
 
 (defun ende-queue-ui--render ()
   "Render one global tree, retaining identity and sensible window positions."
   (interactive)
   (unless ende-queue-ui--rendering
     (let* ((ende-queue-ui--rendering t)
-           (key (ende-queue-ui--entry-key-at (line-beginning-position)))
            (old-positions (ende-queue-ui--entry-positions))
-           (old-index (or (cl-position (line-beginning-position) old-positions) 0))
+           (saved-point (ende-queue-ui--remember-position old-positions))
            (starts (mapcar (lambda (window)
                              (cons window (line-number-at-pos (window-start window))))
                            (get-buffer-window-list (current-buffer) nil t)))
@@ -328,15 +347,7 @@
             (ende-queue-ui--line (format "%s (%d)" (car section) (length (cdr section)))
                                  nil 'ende-queue-ui-heading-face)
             (dolist (root (cdr section)) (tree root "" "")))))
-      (let ((position (and key (ende-queue-ui--position-for-key key)))
-            (positions (ende-queue-ui--entry-positions))
-            (job (and key (ende-queue-retained-job-by-id (cdr key)))))
-        (while (and (not position) job (ende-job-parent job))
-          (setq job (ende-job-parent job)
-                position (ende-queue-ui--position-for-key (cons 'job (ende-job-id job)))))
-        (goto-char (or position
-                       (nth (min old-index (max 0 (1- (length positions)))) positions)
-                       (point-min))))
+      (ende-queue-ui--restore-position saved-point (ende-queue-ui--entry-positions))
       (dolist (entry starts)
         (when (window-live-p (car entry))
           (set-window-start
