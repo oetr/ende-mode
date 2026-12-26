@@ -321,7 +321,7 @@
              (ende-llm-function (lambda (input _callbacks options)
                                   (should (eq (plist-get options :request-phase) 'compact))
                                   (setq summary input))))
-        (ende-compact-observe state profile previous usage)
+        (ende-compact-observe state (ende-provider-config-copy profile) previous usage)
         (pcase case
           ('model (setf (ende-job-profile job) (plist-put (copy-sequence profile) :model "other")))
           ('edited (setf (plist-get (car (last (ende-content-body (car messages)))) :text) "b")))
@@ -333,6 +333,23 @@
           (should-not summary)
           (should (eq work messages))
           (when ende-max-request-chars (should-error (ende--validate-messages work))))))))
+
+(ert-deftest ende-compact-uses-tool-schemas-at-dispatch ()
+  (let* ((tool (list (cons :name "check") (cons :description "Original")))
+         (profile (list :api 'openai-responses :tool-definitions `(((:function . ,tool)))))
+         (job (ende--make-job :id 7 :state 'running :profile profile))
+         (ende--active-jobs (list job))
+         (state (ende-compact-state-create :policy '(:tokens 100)))
+         (messages '(("user" . "Task")))
+         reply work
+         (ende-llm-function (lambda (_input callbacks _options) (setq reply (plist-get callbacks :on-done)))))
+    (ende-agent--send-work job messages nil (list :compaction-state state) 0 nil)
+    (setf (alist-get :description tool) "Changed while waiting")
+    (funcall reply '(:usage (:input_tokens 101)))
+    (ende-compact-before-send job messages state
+                              (list :compaction-context (lambda (_job input) (list :messages input)))
+                              (lambda (input) (setq work input)))
+    (should (eq work messages))))
 
 (ert-deftest ende-compact-failed-or-stale-summary-never-fences-or-resumes ()
   (dolist (case '(provider profile cancel generation character-limit))
@@ -346,7 +363,7 @@
            (ende-max-request-chars 10000)
            calls work
            (ende-llm-function (lambda (_messages callbacks _options) (push callbacks calls))))
-      (ende-compact-observe state profile messages '(:input_tokens 101))
+      (ende-compact-observe state (ende-provider-config-copy profile) messages '(:input_tokens 101))
       (ende-compact-before-send
        job messages state (list :compaction-context (lambda (owner input) (ende-agent--compaction-context owner input task))
                                 :apply-compaction #'ende-agent--apply-compaction)
@@ -384,7 +401,7 @@
       (ende-test--wait-for (lambda () (cl-every #'ende-job-current-p jobs)))
       (dolist (job jobs)
         (let ((owner job) (state (ende-compact-start job '(:tokens 100))))
-          (ende-compact-observe state (ende-job-profile job) messages '(:prompt_tokens 101))
+          (ende-compact-observe state (ende-provider-config-copy (ende-job-profile job)) messages '(:prompt_tokens 101))
           (ende-compact-before-send
            job messages state callbacks
            (lambda (input)

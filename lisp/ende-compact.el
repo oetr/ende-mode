@@ -292,10 +292,11 @@ between questions while the main model receives the same input."
            unless (memq key '(:job-id :credential-binding :codex-binding :image-profile))
            append (list key value)))
 
-(defun ende-compact-observe (state profile messages usage)
-  "Save the latest work request's USAGE and immutable input in STATE."
-  (let ((record (when-let* ((tokens (ende-compact-input-tokens usage (plist-get profile :api))))
-                  (list :profile (ende-provider-config-copy (ende-compact--work-profile profile))
+(defun ende-compact-observe (state profile-snapshot messages usage)
+  "Record work USAGE and immutable MESSAGES in STATE.
+Take ownership of PROFILE-SNAPSHOT, detached before dispatch."
+  (let ((record (when-let* ((tokens (ende-compact-input-tokens usage (plist-get profile-snapshot :api))))
+                  (list :profile (ende-compact--work-profile profile-snapshot)
                         :messages messages :tokens tokens))))
     (if (buffer-live-p (ende-compact-state-chat-buffer state))
         (with-current-buffer (ende-compact-state-chat-buffer state) (setq ende-compact--last-chat-observation record))

@@ -966,7 +966,7 @@ Keep the snapshot beside its source without changing the stored messages."
                   messages))
          (state (and (not (eq (ende-job-request-phase job) 'title))
                      (plist-get callbacks :compaction-state)))
-         (profile (when state (ende-provider-config-copy (ende-job-profile job)))))
+         (profile-snapshot (when state (ende-provider-config-copy (ende-job-profile job)))))
     (ende--dispatch-llm
      job input
      (lambda (result)
@@ -975,7 +975,7 @@ Keep the snapshot beside its source without changing the stored messages."
           job
           (lambda ()
             (when state
-              (ende-compact-observe state profile input
+              (ende-compact-observe state profile-snapshot input
                                     (or (plist-get result :usage)
                                         (ende-transcript-usage (ende-job-transcript job)))))
             (ende-agent--handle-result
