@@ -100,6 +100,19 @@
   "Maximum completed top-level job trees retained in this Emacs session."
   :type 'natnum :group 'ende)
 
+(defcustom ende-agent-compaction-limit 4
+  "Maximum concurrent automatic agent compactions across all providers.
+Provider limits still apply.  Waiting agents release their provider slots.
+Values below one mean one.  This does not enable compaction or limit chats."
+  :type 'natnum :group 'ende)
+
+(defvar ende--compaction-waiters nil
+  "Suspended agents awaiting compaction admission, oldest first.")
+
+(defvar ende--compactions nil
+  "Admitted agents in start order, paired with a continuation once ready.
+Keep the slot until the checkpoint can be applied in its original execution.")
+
 (defvar ende--finished-families nil
   "Retained terminal families, newest completion first.")
 
@@ -760,8 +773,9 @@ HANDLER receives one `ende-job' object."
               (ende-job-family-policy-frozen-p family) t)))
     family))
 
-(defun ende-job-explanation (job)
+(defun ende-job-explanation (job &optional resuming)
   "Return a pure readiness explanation for queued JOB.
+With RESUMING, test a suspended job as if queued at its current position.
 
 The result plist contains `:ready' and ordered `:blockers'.  A blocker is a
 plist whose `:kind' is `fence', `behind', `buffer', or `provider'.  Global
@@ -771,9 +785,10 @@ if user pause were ignored."
         (provider (ende--job-provider-key job))
         (before t)
         earlier-provider)
-    (when (eq (ende-job-state job) 'suspended)
+    (when (and (not resuming) (eq (ende-job-state job) 'suspended))
       (push (list :kind 'suspended) blockers))
-    (when (eq (ende-job-state job) 'queued)
+    (when (or (eq (ende-job-state job) 'queued)
+              (and resuming (eq (ende-job-state job) 'suspended)))
       (dolist (entry ende-queue)
         (cond
          ((eq entry job) (setq before nil))
@@ -1106,6 +1121,8 @@ scheduler callbacks are permitted to observe the child."
       (let ((ende--queue-suspended t))
         (dolist (job jobs)
           (push (cons job (ende-job-cancel-function job)) cancellations)
+          (setq ende--compaction-waiters (delq job ende--compaction-waiters)
+                ende--compactions (assq-delete-all job ende--compactions))
           (setf (ende-job-state job)
                 (if (memq job selected) state 'cancelled)
                 (ende-job-result job) (and (memq job selected) result)
@@ -1278,6 +1295,46 @@ When RESULT is non-nil, retain it for history and job inspection."
         ((error quit)
          (ende-job-fail job caught)))))))
 
+(defun ende-job-start-compaction (job start)
+  "Run START for JOB, deferring competing agents before preparing history."
+  (cond
+   ((not (and (eq (ende-job-type job) 'agent) (ende-job-family job)))
+    (funcall start))
+   ((or ende--compactions ende--compaction-waiters)
+    (let ((generation (1+ (ende-job-execution-generation job))))
+      (setq ende--compaction-waiters (nconc ende--compaction-waiters (list job)))
+      (ende-job-suspend job (lambda ()
+                              (when (ende-job-execution-current-p job generation)
+                                (funcall start))))))
+   (t
+    (push (list job) ende--compactions)
+    (funcall start))))
+
+(defun ende-job-finish-compaction (job resume)
+  "Run RESUME for JOB, spreading simultaneous replies across editor turns."
+  (let ((slot (assq job ende--compactions)))
+    (if (and slot (or ende--compaction-waiters (cdr ende--compactions)))
+        (progn (setcdr slot resume) (ende-process-next))
+      (when slot (setq ende--compactions nil))
+      (funcall resume))))
+
+(defun ende--next-compaction ()
+  "Return the oldest ready result or the oldest admissible waiting agent."
+  (or (car (cl-find-if #'cdr ende--compactions))
+      (and (< (length ende--compactions) (max 1 ende-agent-compaction-limit))
+           (cl-find-if (lambda (job) (plist-get (ende-job-explanation job t) :ready))
+                       ende--compaction-waiters))))
+
+(defun ende--advance-compaction (job)
+  "Apply one result or return JOB to normal dispatch with a reserved slot."
+  (if-let* ((resume (alist-get job ende--compactions)))
+      (progn
+        (setq ende--compactions (assq-delete-all job ende--compactions))
+        (funcall resume))
+    (setq ende--compaction-waiters (delq job ende--compaction-waiters)
+          ende--compactions (nconc ende--compactions (list (list job))))
+    (ende-job-resume-queued job)))
+
 (defun ende--cancel-dispatch ()
   "Invalidate the current scheduler turn and cancel both wakeups."
   (cl-incf ende--dispatch-generation)
@@ -1288,10 +1345,11 @@ When RESULT is non-nil, retain it for history and job inspection."
 (defun ende--continue-dispatch (generation)
   "Continue scheduling on the main thread if GENERATION is still current."
   (when (and (eq (current-thread) main-thread) (= generation ende--dispatch-generation))
-    (ende-process-next)))
+    (ende-process-next t)))
 
-(defun ende-process-next ()
-  "Process a bounded turn of admissible jobs, scheduling any continuation."
+(defun ende-process-next (&optional continuation)
+  "Process a bounded turn of admissible jobs, scheduling any continuation.
+Only a scheduler CONTINUATION may advance a contested compaction."
   ;; A one-shot timer leaves `timer-list' before its callback runs.  The
   ;; same check handles a lost timer, but only on the editor's timer list.
   (when (and ende--dispatch-timer (eq (current-thread) main-thread)
@@ -1308,6 +1366,14 @@ When RESULT is non-nil, retain it for history and job inspection."
           (dispatched 0)
           done)
       (ende--queue-maintain-fences)
+      (when-let* ((job (ende--next-compaction)))
+        ;; Let foreground work go first, but don't let a stream of new
+        ;; agents take every provider slot from an eligible waiter.
+        (let ((next (car (ende--next-admissible-cell))))
+          (when (or (not next) (eq (ende-job-type next) 'agent))
+            (if continuation
+                (progn (cl-incf dispatched) (ende--advance-compaction job))
+              (setq done 'compact)))))
       (while (and (not ende-queue-paused)
                   (not ende--queue-suspended)
                   (not ende--aborting)
@@ -1323,11 +1389,13 @@ When RESULT is non-nil, retain it for history and job inspection."
                   (cl-incf dispatched)
                   (ende--dispatch-job job))
               (setq done t)))))
-      (when (eq done 'yield)
-        (setq ende--dispatch-timer
-              (run-at-time 0.01 nil #'ende--continue-dispatch generation)
-              ende--dispatch-fallback
-              (run-at-time 0.1 nil #'ende--continue-dispatch generation)))))))
+      (when (and (= generation ende--dispatch-generation) (not ende-queue-paused))
+        (when-let* ((delay (cond ((or (eq done 'compact) (ende--next-compaction)) 0.001)
+                                 ((eq done 'yield) 0.01))))
+          (setq ende--dispatch-timer
+                (run-at-time delay nil #'ende--continue-dispatch generation)
+                ende--dispatch-fallback
+                (run-at-time 0.1 nil #'ende--continue-dispatch generation))))))))
 
 ;;;; Synchronization fences
 

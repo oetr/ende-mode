@@ -338,6 +338,43 @@ between questions while the main model receives the same input."
             (throw 'changed nil)))))
     t))
 
+(defun ende-compact--finish (job generation resume)
+  "Run RESUME only in JOB's original GENERATION, even after a scheduler turn."
+  (let ((phase ende-tools--request-phase))
+    (ende-job-finish-compaction
+     job (lambda ()
+           (when (ende-job-execution-current-p job generation)
+             (let ((ende-tools--request-phase phase))
+               (ende--call-with-job-error job resume)))))))
+
+(defun ende-compact--prepare (job messages record callbacks send present)
+  "Check RECORD against JOB's MESSAGES after admission for compaction.
+Use PRESENT for the wire input and CALLBACKS for the checkpoint before SEND."
+  ;; Suspension starts a new execution, so capture its identity here.
+  (let* ((generation (or (ende-job-execution-generation job) 0))
+         (profile (ende-job-profile job))
+         (input (if present (funcall present messages) messages)))
+    (if (not (and (ende-protocol-json-equal-p (ende-compact--work-profile profile) (plist-get record :profile))
+                  (ende-compact--work-prefix-p (plist-get record :messages) input profile)))
+        (ende-compact--finish job generation (lambda () (funcall send messages)))
+      (let ((profile (ende-provider-config-copy profile))
+            (snapshot (funcall (plist-get callbacks :compaction-context) job messages)))
+        (setf (plist-get snapshot :tokens-before) (plist-get record :tokens))
+        (cl-labels ((resume (summary metadata)
+                      (unless (ende-protocol-json-equal-p profile (ende-job-profile job))
+                        (error "Compaction request changed while summarizing"))
+                      (setf (plist-get snapshot :compact-response)
+                            (list :request-phase 'compact
+                                  :metadata (ende-provider-response-metadata profile nil metadata)
+                                  :duration-ms (plist-get metadata :duration-ms)
+                                  :duration-kind (plist-get metadata :duration-kind)))
+                      (funcall send (funcall (plist-get callbacks :apply-compaction) job snapshot summary))))
+          (ende-compact-summarize
+           job input
+           (lambda (summary metadata)
+             (ende-compact--finish job generation (lambda () (resume summary metadata))))
+           (lambda (failure) (ende-job-fail job failure))))))))
+
 (defun ende-compact-before-send (job messages state callbacks send &optional present)
   "Gate one pending work send with STATE and context CALLBACKS.
 Call SEND with the original input unless matching reported work usage exceeds
@@ -346,34 +383,16 @@ and send its replacement.  A failed summary never resumes work.  PRESENT
 adds work-time capabilities to the wire input, not to the stored sources."
   (let* ((refresh (plist-get callbacks :refresh-context))
          (messages (if refresh (funcall refresh job messages) messages))
-         (input (if present (funcall present messages) messages))
          (record (ende-compact--take-observation state))
-         (profile (ende-job-profile job))
          (tokens (plist-get record :tokens))
-         (threshold (and tokens (ende-compact-threshold profile (ende-compact-state-policy state)))))
-    (if (not (and threshold (> tokens threshold)
-                  (ende-protocol-json-equal-p (ende-compact--work-profile profile) (plist-get record :profile))
-                  (ende-compact--work-prefix-p (plist-get record :messages) input profile)))
-        (funcall send messages)
-      (let ((generation (or (ende-job-execution-generation job) 0))
-            (profile (ende-provider-config-copy profile))
-            (snapshot (funcall (plist-get callbacks :compaction-context) job messages)))
-        (setf (plist-get snapshot :tokens-before) tokens)
-        (ende-compact-summarize
-         job input
-         (lambda (summary metadata)
-           (when (ende-job-execution-current-p job generation)
-             (ende--call-with-job-error
-              job (lambda ()
-                    (unless (ende-protocol-json-equal-p profile (ende-job-profile job))
-                      (error "Compaction request changed while summarizing"))
-                    (setf (plist-get snapshot :compact-response)
-                          (list :request-phase 'compact
-                                :metadata (ende-provider-response-metadata profile nil metadata)
-                                :duration-ms (plist-get metadata :duration-ms)
-                                :duration-kind (plist-get metadata :duration-kind)))
-                    (funcall send (funcall (plist-get callbacks :apply-compaction) job snapshot summary))))))
-         (lambda (failure) (ende-job-fail job failure)))))))
+         (threshold (and tokens (ende-compact-threshold (ende-job-profile job) (ende-compact-state-policy state)))))
+    (if (and threshold (> tokens threshold))
+        (let ((phase ende-tools--request-phase))
+          (ende-job-start-compaction
+           job (lambda ()
+                 (let ((ende-tools--request-phase phase))
+                   (ende-compact--prepare job messages record callbacks send present)))))
+      (funcall send messages))))
 
 (provide 'ende-compact)
 ;;; ende-compact.el ends here
