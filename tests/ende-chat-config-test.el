@@ -1035,6 +1035,51 @@
       (when (get-buffer "*ende config*")
         (kill-buffer "*ende config*")))))
 
+(ert-deftest ende-test/chat-config-grouped-patterns-match-repeated-rules ()
+  (let* ((grouped
+          (ende-test--agent-environment
+           '(resource notes
+                      (include "*.txt" "*.org") (include "*.el")
+                      (exclude "Spellbook.org" "music.org" "DONE.org"))
+           '(resource docs :type url
+                      (include "a.example.com" "b.example.com")
+                      (exclude "https://a.example.com/old")
+                      (exclude "https://a.example.com/draft" "https://b.example.com/draft"))))
+         (repeated
+          (ende-test--agent-environment
+           '(resource notes
+                      (include "*.txt") (include "*.org") (include "*.el")
+                      (exclude "Spellbook.org") (exclude "music.org") (exclude "DONE.org"))
+           '(resource docs :type url
+                      (include "a.example.com") (include "b.example.com")
+                      (exclude "https://a.example.com/old")
+                      (exclude "https://a.example.com/draft")
+                      (exclude "https://b.example.com/draft"))))
+         (resources (plist-get (plist-get grouped :access-policy) :resources))
+         (notes (alist-get 'notes resources))
+         (docs (alist-get 'docs resources)))
+    (should (equal grouped repeated))
+    (should (ende-tools--resource-allows-p "notes.org" notes))
+    (should-not (ende-tools--resource-allows-p "DONE.org" notes))
+    (should (ende-tools--url-resource-allows-p
+             (ende-url-normalize "https://b.example.com/public") docs))
+    (should-not (ende-tools--url-resource-allows-p
+                 (ende-url-normalize "https://b.example.com/draft") docs))))
+
+(ert-deftest ende-test/chat-config-grouped-patterns-reject-invalid-rules ()
+  (dolist (form '((resource files (include "*.el") (include))
+                  (resource files (include "*.el") (exclude))
+                  (resource files (include "*.el" . "*.org"))
+                  (resource files (include "*.el" "../secret"))
+                  (resource files (include "*.el") (exclude "a.el" nil))
+                  (resource docs :type url (include "example.com" 42))
+                  (resource docs :type url (include "example.com")
+                            (exclude "https://example.com/old" "/draft"))
+                  (resource docs :type url :allow-private-addresses t
+                            (include "example.com" "https://*.example.com/**"))))
+    (ert-info ((format "Resource: %S" form))
+      (should-error (ende-test--agent-environment form)))))
+
 (ert-deftest ende-test/chat-config-supports-rootless-typed-url-resources ()
   (let ((tool-name 'ende-test-url-policy-probe)
         (ende-test-root (make-temp-file "ende-rootless-url-" t)))

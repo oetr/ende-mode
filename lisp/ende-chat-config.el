@@ -459,6 +459,20 @@ in its fifth field.  Never mutate a grant inherited from another scope."
      "invalid path pattern in resource %s: %S" resource value))
   value)
 
+(defun ende-chat-config--resource-pattern (value type resource)
+  "Validate VALUE for RESOURCE of TYPE, compiling URL patterns."
+  (if (eq type 'file)
+      (ende-chat-config--file-pattern value resource)
+    (unless (stringp value)
+      (ende-chat-config--error
+       "URL pattern in resource %s must be a string" resource))
+    (condition-case caught
+        (ende-url-pattern-compile value)
+      (error
+       (ende-chat-config--error
+        "invalid URL pattern in resource %s: %s"
+        resource (error-message-string caught))))))
+
 (defun ende-chat-config--resource-type (value resource)
   "Validate resource type VALUE for RESOURCE."
   (unless (memq value '(file url))
@@ -706,28 +720,17 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
       (let ((form-part (pop tail)))
         (cond
          ((and (ende-chat-config--proper-list-p form-part)
-               (= (length form-part) 2)
+               (cdr form-part)
                (memq (car form-part) '(include exclude)))
           (setq rules-seen t)
-          (let ((pattern
-                 (if (eq type 'file)
-                     (ende-chat-config--file-pattern (cadr form-part) name)
-                   (unless (stringp (cadr form-part))
-                     (ende-chat-config--error
-                      "URL pattern in resource %s must be a string" name))
-                   (condition-case caught
-                       (ende-url-pattern-compile (cadr form-part))
-                     (error
-                      (ende-chat-config--error
-                       "invalid URL pattern in resource %s: %s"
-                       name (error-message-string caught)))))))
-            (if (eq (car form-part) 'include)
-                (progn (push (cadr form-part) includes)
-                       (when (eq type 'url)
-                         (push pattern include-patterns)))
-              (push (cadr form-part) excludes)
+          (dolist (value (cdr form-part))
+            (let ((include (eq (car form-part) 'include))
+                  (pattern (ende-chat-config--resource-pattern value type name)))
+              (if include (push value includes) (push value excludes))
               (when (eq type 'url)
-                (push pattern exclude-patterns)))))
+                (if include
+                    (push pattern include-patterns)
+                  (push pattern exclude-patterns))))))
          ((memq form-part '(:type :root :allow-private-addresses))
           (when rules-seen
             (ende-chat-config--error
