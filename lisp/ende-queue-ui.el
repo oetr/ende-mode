@@ -277,16 +277,36 @@
       (goto-char (or position (nth index positions) (car (last positions))))
       (when key (move-to-column column)))))
 
+(defun ende-queue-ui--remember-window (window positions)
+  "Save WINDOW's job among POSITIONS, its row on screen and horizontal scroll."
+  (save-excursion
+    (goto-char (window-point window))
+    (let ((line (line-beginning-position)))
+      (list window (ende-queue-ui--remember-position positions)
+            (count-lines (min line (window-start window)) line)
+            (window-hscroll window)))))
+
+(defun ende-queue-ui--restore-window (saved positions)
+  "Restore SAVED window state using the new visible job POSITIONS."
+  (pcase-let ((`(,window ,position ,row ,hscroll) saved))
+    (when (and (window-live-p window) (eq (window-buffer window) (current-buffer)))
+      (save-excursion
+        (ende-queue-ui--restore-position position positions)
+        (set-window-point window (point))
+        (if (car position) (forward-line (- row)) (goto-char (point-min)))
+        (set-window-start window (point) t)
+        (set-window-hscroll window hscroll)))))
+
 (defun ende-queue-ui--render ()
-  "Render one global tree, retaining identity and sensible window positions."
+  "Render the global tree, keeping each reader on the same job and column."
   (interactive)
   (unless ende-queue-ui--rendering
     (let* ((ende-queue-ui--rendering t)
            (old-positions (ende-queue-ui--entry-positions))
            (saved-point (ende-queue-ui--remember-position old-positions))
-           (starts (mapcar (lambda (window)
-                             (cons window (line-number-at-pos (window-start window))))
-                           (get-buffer-window-list (current-buffer) nil t)))
+           (windows (mapcar (lambda (window)
+                              (ende-queue-ui--remember-window window old-positions))
+                            (get-buffer-window-list (current-buffer) nil t)))
            (active (mapcar #'ende-job-family-root (ende-queue-family-markers)))
            (finished (mapcar #'ende-job-family-root ende--finished-families))
            (roots (append active finished))
@@ -347,13 +367,10 @@
             (ende-queue-ui--line (format "%s (%d)" (car section) (length (cdr section)))
                                  nil 'ende-queue-ui-heading-face)
             (dolist (root (cdr section)) (tree root "" "")))))
-      (ende-queue-ui--restore-position saved-point (ende-queue-ui--entry-positions))
-      (dolist (entry starts)
-        (when (window-live-p (car entry))
-          (set-window-start
-           (car entry)
-           (save-excursion
-             (goto-char (point-min)) (forward-line (1- (cdr entry))) (point)) t))))))
+      (let ((positions (ende-queue-ui--entry-positions)))
+        (ende-queue-ui--restore-position saved-point positions)
+        (dolist (state windows)
+          (ende-queue-ui--restore-window state positions))))))
 
 (defun ende-queue-ui--current-job (&optional live)
   "Resolve the current row through the retained index, requiring live if LIVE."
