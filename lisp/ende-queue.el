@@ -733,34 +733,34 @@ HANDLER receives one `ende-job' object."
 
 (defun ende--family-scheduling-policy (job)
   "Return JOB's effective family scheduling policy without freezing it."
-  (let* ((family (ende-job-family job))
-         (profile (ende-job-profile job))
-         (overrides (ende-job-scheduling-overrides job))
-         (parallel-default
-          (let* ((buffer (and (ende-target-p (ende-job-target job))
-                              (ende-target-buffer (ende-job-target job))))
-                 (selection (and (buffer-live-p buffer)
-                                 (ende-model-selection-provider-for-buffer
-                                  (plist-get profile :name) buffer))))
-            (if (and selection (plist-member selection :parallel))
-                (eq (plist-get selection :parallel) t)
-              (let ((runtime (ende-provider--runtime-value
-                              (plist-get profile :name) :parallel)))
-                (if (eq runtime :unset)
-                    (ende-provider-parallel-enabled-p profile)
-                  (eq runtime t))))))
-         (limit-default (ende-provider-max-concurrency profile)))
+  (let ((family (ende-job-family job)))
     (if (and family (ende-job-family-policy-frozen-p family))
         (list :parallel (ende-job-family-parallel family)
               :max-concurrency (ende-job-family-max-concurrency family))
-      (list :parallel
-            (if (plist-member overrides :parallel)
-                (plist-get overrides :parallel)
-              parallel-default)
-            :max-concurrency
-            (if (plist-member overrides :max-concurrency)
-                (plist-get overrides :max-concurrency)
-              limit-default)))))
+      (let* ((profile (ende-job-profile job))
+             (overrides (ende-job-scheduling-overrides job))
+             (buffer (and (ende-target-p (ende-job-target job))
+                          (ende-target-buffer (ende-job-target job))))
+             (selection (and (buffer-live-p buffer)
+                             (ende-model-selection-provider-for-buffer
+                              (plist-get profile :name) buffer)))
+             (parallel-default
+              (if (and selection (plist-member selection :parallel))
+                  (eq (plist-get selection :parallel) t)
+                (let ((runtime (ende-provider--runtime-value
+                                (plist-get profile :name) :parallel)))
+                  (if (eq runtime :unset)
+                      (ende-provider-parallel-enabled-p profile)
+                    (eq runtime t)))))
+             (limit-default (ende-provider-max-concurrency profile)))
+        (list :parallel
+              (if (plist-member overrides :parallel)
+                  (plist-get overrides :parallel)
+                parallel-default)
+              :max-concurrency
+              (if (plist-member overrides :max-concurrency)
+                  (plist-get overrides :max-concurrency)
+                limit-default))))))
 
 (defun ende--freeze-family-policy (job)
   "Freeze JOB's effective scheduling policy on its family's first start."
