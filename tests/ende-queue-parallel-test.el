@@ -145,6 +145,7 @@
 			    (let ((first (ende-test--parallel-insert profile))
 				  (second (ende-test--parallel-insert profile))
 				  (third nil))
+			      (ende-test--wait-for (lambda () (eq (ende-job-state second) 'running)))
 			      (ende-fence-all)
 			      (setq third
 				    (ende-test--parallel-insert profile))
@@ -155,7 +156,7 @@
 			      (ende-test--complete-call (nth 0 ende-test--calls))
 			      (should (eq (ende-job-state third) 'queued))
 			      (ende-test--complete-call (nth 1 ende-test--calls))
-			      (should (eq (ende-job-state third) 'running))
+			      (ende-test--wait-for (lambda () (eq (ende-job-state third) 'running)))
                               (should-not (ende-queue-fences))
 			      (ende-test--complete-call (nth 2 ende-test--calls))
 			      (should (string= (buffer-string) "baseABC"))))))
