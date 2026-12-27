@@ -1081,7 +1081,7 @@ explicit efforts yields no choices instead of an error."
      (ende-codex--session-stream session) outcome value "output_tokens"
      (plist-get (ende-codex--session-profile session) :model) "OpenAI"
      (ende-codex--result-fields session)
-     (ende-codex--output-slot session replay-items) nil t)))
+     (ende-codex--output-slot session replay-items))))
 
 (defun ende-codex--fail (session error)
   "Settle SESSION with structured ERROR."

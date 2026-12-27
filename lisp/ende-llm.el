@@ -125,8 +125,7 @@ The :callbacks argument initializes the composed transport lifecycle."
     (ende-stream-settle-generation
      (ende-llm--session-stream session) outcome value "completion_tokens"
      (ende-llm--session-model session) nil extra-fields
-     (or (ende-llm--session-reasoning-content-parts session)
-         tool-calls) nil nil)))
+     (ende-llm--session-reasoning-content-parts session))))
 
 (defun ende-llm--fail (session error)
   "Settle SESSION with structured ERROR."

@@ -566,6 +566,21 @@ Use COMMAND for the process, or a silent sleep process by default."
                      '(:start :error :on-error)))
       (should (plist-get cancelled :cleaned)))))
 
+(ert-deftest ende-test/stream-retains-tool-only-output-but-not-a-lone-finish-reason ()
+  (let* ((call (concat "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\","
+                       "\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n"))
+         (finish "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+         (empty (ende-test--run-stream-request 'chat (list finish)))
+         (out (ende-test--run-stream-request 'chat (list call finish)))
+         (partial (cl-find :partial-result (plist-get out :events)
+                           :key (lambda (event) (plist-get event :type))))
+         (result (plist-get partial :result)))
+    (should (eq (ende-error-kind (plist-get empty :error)) 'incomplete))
+    (should-not (memq :partial-result (plist-get empty :order)))
+    (should (eq (ende-error-kind (plist-get out :error)) 'incomplete))
+    (should (equal (plist-get result :finish-reason) "length"))
+    (should (equal (plist-get (car (plist-get result :tool-calls)) :arguments) "{"))))
+
 (ert-deftest ende-test/stream-transports-share-output-limit-ordering ()
   (dolist (transport '(chat codex))
     (let* ((ende-max-output-chars 2)

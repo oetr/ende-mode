@@ -313,14 +313,12 @@ TOKEN-KEY is the provider-specific output-token field."
        (list :output-parts (reverse parts)))
      extra-fields)))
 
-(defun ende-stream-has-result-p (stream &optional protocol-state allow-finish)
+(defun ende-stream-has-result-p (stream &optional protocol-state)
   "Return non-nil if STREAM or PROTOCOL-STATE has partial result data."
   (or (ende-stream-session-output-parts stream)
       (ende-stream-session-content-parts stream)
       (ende-stream-session-thinking-parts stream)
       (ende-stream-session-usage stream)
-      (and allow-finish
-           (ende-stream-session-finish-reason stream))
       protocol-state))
 
 (defun ende-stream-append-preview (stream chunk)
@@ -590,17 +588,15 @@ types, or nil to skip validation."
 
 (defun ende-stream-settle-generation
     (stream outcome value token-key model-fallback provider-fallback
-            &optional extra-fields protocol-state allow-finish allow-tool-calls)
+            &optional extra-fields protocol-state)
   "Settle a normalized generation and include its partial result when useful.
-EXTRA-FIELDS extends the result plist; PROTOCOL-STATE can indicate additional
-provider-specific partial data."
+EXTRA-FIELDS extends the result plist.  Its :tool-calls or provider-specific
+PROTOCOL-STATE warrant a partial result even without streamed text."
   (unless (ende-stream-terminal-p stream)
     (ende-stream-settle
      stream outcome value
-     (when (or (ende-stream-has-result-p
-                stream protocol-state allow-finish)
-               (and allow-tool-calls
-                    (plist-get extra-fields :tool-calls)))
+     (when (or (ende-stream-has-result-p stream protocol-state)
+               (plist-get extra-fields :tool-calls))
        (ende-stream-result stream token-key model-fallback provider-fallback
                            extra-fields)))))
 
