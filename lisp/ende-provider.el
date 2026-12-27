@@ -881,9 +881,9 @@ hosts and IP addresses otherwise retain their host spelling."
   "Return display metadata for PROFILE, cached METADATA, and RESULT.
 Provider and model values reported by RESULT take precedence over discovery
 metadata and configured profile values."
-  (let ((metadata (copy-sequence
-                   (or metadata
-                       (ende-provider-cached-metadata profile))))
+  (let ((metadata (or (copy-sequence metadata)
+                      (ende-provider--catalog-attribution
+                       profile (ende-provider--catalog-for-profile profile))))
         (reported-model (and (listp result) (plist-get result :model)))
         (reported-provider (and (listp result)
                                 (plist-get result :provider))))
@@ -1084,20 +1084,19 @@ selection without starting another model-list request."
   (cl-loop for detail in details
            when (equal model (plist-get detail :id)) return detail))
 
-(defun ende-provider--catalog-metadata (profile catalog)
-  "Project runtime discovery metadata for PROFILE from CATALOG."
+(defun ende-provider--catalog-attribution (profile catalog &optional snapshot)
+  "Return fresh attribution metadata for PROFILE from CATALOG, or nil.
+If supplied, SNAPSHOT is a fresh plist of model data to splice in."
   (when catalog
     (let* ((model (plist-get profile :model))
-           (models (plist-get catalog :models))
            (details (plist-get catalog :details))
            (match (if model
                       (ende-provider--find-model-detail model details)
                     (car details)))
            (provider (plist-get catalog :provider))
-           (metadata (list :source :discovery
-                           :model (or (and match (plist-get match :id)) model)
-                           :models (copy-sequence models)
-                           :model-details (copy-tree details))))
+           (metadata (cl-list* :source :discovery
+                               :model (or (plist-get match :id) model)
+                               snapshot)))
       (when (stringp provider)
         (setq metadata (plist-put metadata :provider provider)))
       (when (and match (stringp (plist-get match :owner)))
@@ -1108,6 +1107,14 @@ selection without starting another model-list request."
               (plist-put metadata :client
                          (ende-provider-client-name profile metadata))))
       metadata)))
+
+(defun ende-provider--catalog-metadata (profile catalog)
+  "Return a discovery snapshot for PROFILE with its own model lists."
+  (when catalog
+    (ende-provider--catalog-attribution
+     profile catalog
+     (list :models (copy-sequence (plist-get catalog :models))
+           :model-details (copy-tree (plist-get catalog :details))))))
 
 (defun ende-provider-cached-models (profile)
   "Return PROFILE's unexpired cached model IDs and generation, or nil.

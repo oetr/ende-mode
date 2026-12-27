@@ -295,6 +295,23 @@
 
 
 
+(ert-deftest ende-test/provider-discovery-snapshot-is-independent-of-result-labels ()
+  (let ((ende-provider--catalog-cache (make-hash-table :test #'equal))
+        (ende-provider-discovery-ttl nil)
+        (profile '(:models-url "https://example.test/models" :model "b")))
+    (puthash (ende-provider--catalog-key profile)
+             (list :time (float-time) :models (list "a" "b")
+                   :details (list (list :id "a" :owner "other")
+                                  (list :id "b" :owner "selected")))
+             ende-provider--catalog-cache)
+    (let ((snapshot (ende-provider-cached-metadata profile)))
+      (setcar (plist-get snapshot :models) "changed")
+      (setf (plist-get (cadr (plist-get snapshot :model-details)) :owner) "changed"))
+    (should (equal (ende-provider-result-display-metadata profile nil nil)
+                   '(:client "selected" :model "b")))
+    (should (equal (plist-get (ende-provider-cached-metadata profile) :models)
+                   '("a" "b")))))
+
 (ert-deftest ende-test/provider-discovery-is-async-and-cached ()
   (let ((profile '(:name local
 			 :url "http://localhost:8080/v1/chat/completions" :models-url "http://localhost:8080/v1/models"
