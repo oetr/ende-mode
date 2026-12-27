@@ -1200,6 +1200,20 @@
        (should (plist-get value :ok))))
     (should (= calls 1))))
 
+(ert-deftest ende-test/async-tool-dispatch-keeps-sync-failure-context-and-recovery ()
+  (let ((ende-tools--registry nil)
+        (policy '(:active-tools (write)))
+        (report [(:path "file" :status "restored")])
+        replies)
+    (ende-tool-register
+     'write "Mutation" ende-tools--empty-object-schema
+     (lambda (_arguments _root) (signal 'ende-tool-mutation-failure (list "rolled back" report)))
+     '(:resource-kind none :requires-root nil :mutates-local t))
+    (ende-tool-call-async
+     "write" nil nil policy
+     (lambda (value) (push (list ende-tools--access-tool ende-tools--access-config value) replies)))
+    (should (equal replies `((write ,policy (:ok nil :tool "write" :error "rolled back" :recovery ,report)))))))
+
 (ert-deftest ende-test/restricted-host-process-cancellation-and-timeout-stop-work ()
   :tags '(integration)
   (let* ((root (make-temp-file "ende-host-direct-stop-" t))

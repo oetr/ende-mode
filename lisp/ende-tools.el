@@ -634,6 +634,15 @@ Pass captured media or a JSON result string to CALLBACK."
           :tool (symbol-name (ende-tool-name tool))
           :error (error-message-string caught))))
 
+(defun ende-tool--invoke-sync (tool arguments root)
+  "Run authorized synchronous TOOL with ARGUMENTS under canonical ROOT."
+  ;; Return failures before unwinding the dispatch callback's access bindings.
+  (condition-case caught
+      (ende-tool--success-result (ende-tool-name tool)
+                                 (funcall (ende-tool-handler tool) arguments root))
+    ((ende-tool-mutation-failure error quit)
+     (ende-tool--failure-result tool caught))))
+
 (defun ende-tool-call (name arguments &optional root access-config)
   "Invoke synchronous tool NAME with ARGUMENTS within project ROOT."
   (let ((tool (ende-tool--find name)))
@@ -653,7 +662,7 @@ Pass captured media or a JSON result string to CALLBACK."
                        (ende-sandbox-for-owner ende-tools--execution-owner))
               (error "tool %s requires asynchronous dispatch with a sandbox"
                      tool-name))
-            (ende-tool--success-result tool-name (funcall (ende-tool-handler tool) arguments root)))
+            (ende-tool--invoke-sync tool arguments root))
         ((ende-tool-mutation-failure error quit)
          (ende-tool--failure-result tool caught))))))
 
@@ -690,8 +699,7 @@ Pass captured media or a JSON result string to CALLBACK."
                        (ende-sandbox-for-owner ende-tools--execution-owner))
                   (ende-tools--call-sandbox-mutation
                    tool arguments call-root access-config #'deliver))
-                 (t (deliver (ende-tool-call
-                              name arguments call-root access-config)))))
+                 (t (deliver (ende-tool--invoke-sync tool arguments call-root)))))
             ((ende-tool-mutation-failure error quit)
              (deliver (ende-tool--failure-result tool caught)))))))))
 
