@@ -793,21 +793,16 @@ An unset buffer follows the current configured provider defaults."
                                ende-model-selection--provenance)))
       (when (and provenance (not (equal provenance (ende-provider-selection-provenance profile))))
         (user-error "Provider binding or catalog changed; select the provider and model again")))
-    (when (and matching-selection-p
-               (not (ende-provider-configured-models-explicit-p base-profile)))
-      (when-let* ((catalog (ende-provider-cached-models base-profile))
-                  (models (plist-get catalog :models)))
-        (unless (member model models)
-          (user-error "Model %s is no longer available; select a model again"
-                      model))))
-    (unless model
-      (let* ((catalog (ende-provider-cached-models base-profile))
-             (models (plist-get catalog :models)))
-        (if models
-            (setq model (car models)
-                  base-profile (ende-provider-profile-for-model provider model api connection)
-                  profile (ende-provider-profile-with-control-preferences base-profile preferences))
-          (user-error "Model selection required for %s; open ende-selector-open" provider))))
+    (let ((models (unless (ende-provider-configured-models-explicit-p base-profile)
+                    (plist-get (ende-provider--catalog-for-profile base-profile) :models))))
+      (when (and matching-selection-p models (not (member model models)))
+        (user-error "Model %s is no longer available; select a model again" model))
+      (unless model
+        (unless models
+          (user-error "Model selection required for %s; open ende-selector-open" provider))
+        (setq model (car models)
+              base-profile (ende-provider-profile-for-model provider model api connection)
+              profile (ende-provider-profile-with-control-preferences base-profile preferences))))
     (when (and remember (stringp model))
       (ende-model-selection-save
        (append (list :provider provider :model model)
@@ -1075,7 +1070,7 @@ selection without starting another model-list request."
       nil)))
 
 (defun ende-provider--catalog-for-profile (profile)
-  "Return PROFILE's unexpired successful catalog, or nil."
+  "Return PROFILE's unexpired successful catalog, or nil.  Treat it as read-only."
   (let ((key (ende-provider--catalog-key profile)))
     (and key (ende-provider--cached-catalog key))))
 

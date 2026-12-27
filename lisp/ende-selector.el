@@ -719,18 +719,10 @@ ignored.  Return a cancellation function."
 
 (defun ende-selector--set-provisional-models (profile preferred)
   "Show PROFILE's provisional models while discovery validates PREFERRED."
-  (let ((configured (ende-provider-models profile)))
-    (cond
-     ((and preferred (not (ende-provider-configured-models-explicit-p profile)))
-      (ende-selector--set-models
-       (if (member preferred configured)
-           configured
-         (cons preferred configured))
-       preferred profile))
-     ((ende-provider-configured-models-explicit-p profile)
-      (ende-selector--set-models configured nil profile))
-     (t
-      (ende-selector--set-models nil nil profile)))))
+  (ende-selector--set-models
+   (when preferred
+     (cl-adjoin preferred (ende-provider-models profile) :test #'equal))
+   preferred profile))
 
 (defun ende-selector--apply-model-probe-error (profile preferred error)
   "Keep explicit PROFILE models usable and retain the discovery ERROR."
@@ -858,22 +850,21 @@ PREFERRED is selected only when it is present in MODELS."
                              (gethash (ende-selector--model-key)
                                       ende-selector--draft-models))
                         (ende-selector--preferred-model provider profile)))
-         (catalog (ende-provider-cached-models profile)))
+         (dynamic-p (and (not (ende-provider-configured-models-explicit-p profile))
+                         (ende-provider-model-discovery-available-p profile)))
+         (catalog (and dynamic-p (ende-provider-cached-models profile))))
     (setq profile
           (cond
-           ((ende-provider-configured-models-explicit-p profile)
+           ((not dynamic-p)
             (ende-selector--apply-model-catalog
              profile (ende-provider-models profile) 0 preferred))
            (catalog
             (ende-selector--apply-model-catalog
              profile (plist-get catalog :models) (plist-get catalog :generation) preferred))
-           ((ende-provider-model-discovery-available-p profile)
+           (t
             (setq profile (ende-selector--set-provisional-models profile preferred))
             (setq ende-selector--model-state :validating)
-            (ende-selector--probe-current-provider preferred-model profile))
-           (t
-            (ende-selector--apply-model-catalog
-             profile (ende-provider-models profile) 0 preferred))))
+            (ende-selector--probe-current-provider preferred-model profile))))
     (ende-selector--set-control-context profile)
     (ende-selector--remember-model profile)
     (ende-selector--start-usage-refresh profile)
