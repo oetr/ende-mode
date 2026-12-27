@@ -1148,7 +1148,7 @@
        (ende-test--complete-call (car ende-test--calls))
        (should (= (length (ende-job-children root)) 2))
        (dolist (index '(1 2 3))
-         (ende-test--complete-call (nth index ende-test--calls)))
+         (ende-test--complete-call (ende-test--wait-for (lambda () (nth index ende-test--calls)))))
        (should (eq (ende-job-state root) 'completed))
        (should (= (length ende-test--calls) 4))
        ;; Identify the backend call by its user task, not by sibling run order.
@@ -1214,7 +1214,8 @@
          (let ((ende-custom-providers nil) (ende-builtin-provider-settings nil))
            (ende-test--complete-call (car ende-test--calls))
            (should (= (length (ende-job-children root)) 2))
-           (dolist (index '(1 2 3)) (ende-test--complete-call (nth index ende-test--calls))))
+           (dolist (index '(1 2 3))
+             (ende-test--complete-call (ende-test--wait-for (lambda () (nth index ende-test--calls))))))
          (should (eq (ende-job-state root) 'completed))
          (should (= (length ende-test--calls) 4))
          (let (grants models)
