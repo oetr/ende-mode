@@ -87,15 +87,6 @@ An invalid setting allows only the smallest failure response (12 bytes)."
   :type '(restricted-sexp :match-alternatives (ende-tools--valid-browse-limit-p))
   :group 'ende)
 
-;; On an in-place reload, the old defcustom may still be bound solely by
-;; its former standard initialization.  Do not convert that into a permanent
-;; explicit search ceiling.  Never edit Custom's saved settings or init file.
-(let* ((old 'ende-tools-max-search-output-bytes) (standard (get old 'standard-value)))
-  (when (and (default-boundp old) (equal (default-toplevel-value old) 16384)
-             standard (equal (eval (car standard) t) 16384)
-             (not (or (get old 'saved-value) (get old 'customized-value) (get old 'theme-value))))
-    (set-default-toplevel-value old nil)))
-
 (defcustom ende-tools-max-search-output-bytes nil
   "Legacy search-only ceiling, or nil to use `ende-tools-max-browse-output-bytes'.
 An explicit value can further limit search, but cannot enlarge the shared
@@ -1597,7 +1588,8 @@ or if a nonliteral search skips SOURCE because of a decoded NUL."
    (not (plist-get ende-tools--project-context :literal))))
 
 (defun ende-tools--search-record (line bol eol start end before after bytes)
-  "Describe the first match START..END on LINE within BYTES.
+  "Return (RECORD . SIZE) for the first match START..END on LINE.
+SIZE counts encoded JSON bytes.  Return nil if no record fits BYTES.
 BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
   (when (> bytes 0)
     (let* ((width (- eol bol)) (requested (or (> before 0) (> after 0)))
@@ -1617,9 +1609,12 @@ BOL..EOL bounds its source line.  BEFORE and AFTER request context lines."
                            (record (append (list :line line :char_offset (- start bol)
                                                  :match (buffer-substring-no-properties beg (+ beg n)))
                                            (when (< n width) (list :partial_line t :snippet_offset (- beg bol)))))
-                           (room (- bytes (ende-tools--browse-json-bytes record))))
-                      (cond ((and context-cost (<= context-cost room)) (append record context))
-                            ((<= fallback-cost room) (if fallback (append record fallback) record))))))
+                           (size (ende-tools--browse-json-bytes record))
+                           (room (- bytes size)))
+                      (cond ((and context-cost (<= context-cost room))
+                             (cons (append record context) (+ size context-cost)))
+                            ((<= fallback-cost room)
+                             (cons (if fallback (append record fallback) record) (+ size fallback-cost)))))))
           (ende-tools--fit-window 1 (min width bytes) #'build #'identity))))))
 
 (defun ende-tools--search-regexp (arguments)
@@ -1762,13 +1757,13 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
                   source regexp
                   (lambda (attributes line bol eol start end)
                     (let* ((room (- match-room (if matches 1 0)))
-                           (record (and (>= room (funcall hit-floor line))
-                                        (ende-tools--search-record line bol eol start end context-before context-after
-                                                                   (min per-hit room)))))
-                      (if (null record) (setq omitted t)
+                           (fit (and (>= room (funcall hit-floor line))
+                                     (ende-tools--search-record line bol eol start end context-before context-after
+                                                                (min per-hit room)))))
+                      (if (null fit) (setq omitted t)
                         (unless matches (plist-put file :source_version (ende-tools--disk-version attributes)))
-                        (push record matches) (cl-incf count)
-                        (setq match-room (- room (ende-tools--browse-json-bytes record))))
+                        (push (car fit) matches) (cl-incf count)
+                        (setq match-room (- room (cdr fit))))
                       (and (< count maximum)
                            (>= (- match-room (if matches 1 0)) (funcall hit-floor (1+ line)))))))
                (setq omitted t))
