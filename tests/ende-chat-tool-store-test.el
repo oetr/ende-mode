@@ -240,7 +240,7 @@
       (let ((grant (list (ende-evidence-stored-item stored "turn" "read_file" file))))
         (ende-test--with-capture-job (first)
           (setf (ende-job-family first) family (plist-get (ende-job-instruction first) :assigned-evidence) grant)
-          (let ((call (car (ende-agent--prepare-calls first '((:id "private" :name "read_file" :arguments "{}")) nil))))
+          (let ((call (car (ende-agent--prepare-calls first '((:id "private" :name "read_file" :arguments "{}"))))))
             (ende-agent--tool-result-message first call "first only"))
           (ende-test--with-capture-job (second 54)
             (setf (ende-job-family second) family (plist-get (ende-job-instruction second) :assigned-evidence) grant)

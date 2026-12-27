@@ -1380,8 +1380,9 @@
             (args '(:command (:program "sh" :args ["-c" "printf x >> runs; cat runs"]))))
         (setf (ende-job-access-policy leaf) policy)
         (cl-flet ((run (id &optional destination)
-                    (let* ((call (car (ende-agent--prepare-calls leaf (list (list :id id :name "run_host_command"
-                                                                                 :arguments (json-encode (append args destination)))) nil)))
+                    (let* ((request (list :id id :name "run_host_command"
+                                          :arguments (json-encode (append args destination))))
+                           (call (car (ende-agent--prepare-calls leaf (list request))))
                            (wire (ende-test--tool-response call policy)))
                       (ende-agent--tool-result-message leaf call wire)
                       (json-parse-string wire :object-type 'plist))))

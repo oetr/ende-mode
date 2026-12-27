@@ -137,7 +137,7 @@
                              :protocol-item-keys '(2 4 7)))
                (call (car (ende-agent--prepare-calls
                            (ende--make-job :id "child" :transcript transcript)
-                           '((:key 2 :id "call" :name "inspect" :arguments "{}")) result)))
+                           '((:key 2 :id "call" :name "inspect" :arguments "{}")))))
                (response (ende-transcript-response transcript)))
           (observe (list :type :item :key 4 :kind 'opaque :provider "openai-responses"
                          :item (copy-hash-table opaque)))

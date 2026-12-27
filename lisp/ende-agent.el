@@ -506,23 +506,17 @@ clarification; do not proceed with the disputed change.\n\n"
 
 (ende-register-job-handler 'agent #'ende-agent--run-child)
 
-(defun ende-agent--prepare-calls (job calls result)
-  "Give child CALLS stable execution identities without changing RESULT."
-  (let ((transcript (ende-job-ensure-transcript job))
-        (protocol (plist-get result :protocol-items)))
+(defun ende-agent--prepare-calls (job calls)
+  "Return private execution records for child JOB's CALLS."
+  (let ((transcript (ende-job-ensure-transcript job)))
     (mapcar
      (lambda (call)
-       (let* ((id (ende-tools-call-value call :id)) (name (ende-tools-call-value call :name))
-              (item (and (eq (car-safe protocol) 'openai-responses)
-                         (cl-find id (cdr protocol)
-                                  :key (lambda (item) (ende-protocol-json-get "call_id" item))
-                                  :test #'equal))))
+       (let ((name (ende-tools-call-value call :name)))
          (list :key (ende-tools-call-value call :key)
-               :id id :name name
+               :id (ende-tools-call-value call :id) :name name
                :arguments (ende-tools-call-value call :arguments)
                :execution-id (ende-transcript-next-execution-id transcript (ende-job-id job))
-               :evidence-id (ende-evidence-reserve-private-id job name)
-               :protocol-provider (when item "openai-responses") :protocol-item item)))
+               :evidence-id (ende-evidence-reserve-private-id job name))))
      calls)))
 
 (defun ende-agent--continuation-call (call &optional stored-id)
@@ -546,7 +540,7 @@ A non-nil STORED-ID overrides the call ID on replay."
   "Record JOB's RESULT and CALLS and return their continuation data.
 SYNTHETIC records a separate exchange without changing the provider response."
   (let* ((transcript (ende-job-ensure-transcript job))
-         (stored-calls (ende-agent--prepare-calls job calls result))
+         (stored-calls (ende-agent--prepare-calls job calls))
          (message (ende-agent--assistant-tool-turn (or (plist-get result :content) "") calls result)))
     (ende-transcript-accept
      transcript result stored-calls
