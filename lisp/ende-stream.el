@@ -180,6 +180,10 @@ Return non-nil if accepted.  Call LIMIT-CALLBACK if the limit is exceeded."
         (setf (ende-stream-session-estimated-chars stream) total)
         t))))
 
+(defun ende-stream--text-part (text)
+  "Return a mixed-media output part for TEXT."
+  (list :type :text :text text))
+
 (defun ende-stream-record-delta (stream channel text limit-callback &optional item-key)
   "Accumulate and emit TEXT on CHANNEL for STREAM.
 Call LIMIT-CALLBACK with a resource error if the output limit is exceeded.
@@ -191,8 +195,9 @@ Return non-nil when the delta was accepted and STREAM remains active."
     (if (eq channel :content)
         (progn
           (push text (ende-stream-session-content-parts stream))
-          (push (list :type :text :text text)
-                (ende-stream-session-output-parts stream)))
+          (when (ende-stream-session-output-parts stream)
+            (push (ende-stream--text-part text)
+                  (ende-stream-session-output-parts stream))))
       (push text (ende-stream-session-thinking-parts stream)))
     (ende-stream-note-generation-start stream)
     (ende-stream-emit
@@ -208,9 +213,13 @@ FIELDS supplies its raw :item, normalized :call, or full :text."
                   fields)))
 
 (defun ende-stream-record-image (stream part)
-  "Record generated image PART without emitting its bytes as an event."
+  "Record generated image PART without emitting its bytes as an event.
+Only the first image needs to collect preceding text, also newest first."
   (ende-stream-note-generation-start stream)
-  (push part (ende-stream-session-output-parts stream)))
+  (setf (ende-stream-session-output-parts stream)
+        (cons part (or (ende-stream-session-output-parts stream)
+                       (mapcar #'ende-stream--text-part
+                               (ende-stream-session-content-parts stream))))))
 
 (defun ende-stream-record-usage (stream usage token-key)
   "Record USAGE on STREAM and emit its normalized usage event.
@@ -300,9 +309,8 @@ TOKEN-KEY is the provider-specific output-token field."
                          provider-fallback)
            :model (or (ende-stream-session-actual-model stream)
                       model-fallback))
-     (when (cl-some (lambda (part) (eq (plist-get part :type) :generated-image))
-                    (ende-stream-session-output-parts stream))
-       (list :output-parts (reverse (ende-stream-session-output-parts stream))))
+     (when-let* ((parts (ende-stream-session-output-parts stream)))
+       (list :output-parts (reverse parts)))
      extra-fields)))
 
 (defun ende-stream-has-result-p (stream &optional protocol-state allow-finish)
