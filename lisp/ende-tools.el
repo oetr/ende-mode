@@ -732,20 +732,16 @@ have already been canonicalized by configuration resolution."
           :case-fold case-fold-search
           :ignore-case (file-name-case-insensitive-p root))))
 
-(defun ende-tools--resolved-scope (context canonical scope &optional relative)
-  "Describe authorized CANONICAL through prepared SCOPE in CONTEXT.
-RELATIVE, when supplied, is the known scope-relative name."
-  (let* ((root (plist-get scope :root))
-         (relative (or relative (ende-project--relative-name canonical root))))
-    (list :scope-id (plist-get scope :id) :root root :relative relative
-          :public-path (if (plist-get scope :fixed-root) canonical
-                         (if (equal root (plist-get context :root)) relative
-                           (ende-project--relative-name canonical (plist-get context :root))))
-          :fixed-root (plist-get scope :fixed-root))))
+(defun ende-tools--resolved-scope (canonical scope relative)
+  "Describe CANONICAL in the authorizing SCOPE, where its name is RELATIVE."
+  (let ((fixed (plist-get scope :fixed-root)))
+    (list :root (plist-get scope :root) :relative relative
+          :public-path (if fixed canonical relative) :fixed-root fixed)))
 
-(defun ende-tools--matching-path-scopes (context canonical &optional first-only)
-  "Evaluate prepared CONTEXT for resolved CANONICAL.
-Stop at the first matching scope when FIRST-ONLY is non-nil."
+(defun ende-tools--matching-path-scopes (context canonical &optional first-only details)
+  "Return prepared scopes in CONTEXT that authorize CANONICAL.
+Stop at the first match when FIRST-ONLY is non-nil.  With DETAILS,
+return resolved path descriptions for reads and mutations instead."
   (let ((case-fold-search (plist-get context :case-fold))
         (ende-project-excluded-path-patterns (plist-get context :excluded))
         scopes)
@@ -759,7 +755,8 @@ Stop at the first matching scope when FIRST-ONLY is non-nil."
               (when (and (not (ende-project--excluded-p relative))
                          (or (null resource)
                              (ende-tools--resource-allows-p relative resource)))
-                (push (ende-tools--resolved-scope context canonical scope relative) scopes)
+                (push (if details (ende-tools--resolved-scope canonical scope relative) scope)
+                      scopes)
                 (when first-only (throw 'matched nil))))))))
     (nreverse scopes)))
 
@@ -784,7 +781,7 @@ Stop at the first matching scope when FIRST-ONLY is non-nil."
     (when canonical
       (ende-tools--matching-path-scopes
        (ende-tools--prepare-path-context tool root project-only)
-       canonical first-only))))
+       canonical first-only t))))
 
 (defun ende-tools--path-scope-for
     (tool path root &optional no-follow-final project-only)
@@ -957,10 +954,9 @@ When NO-FOLLOW-FINAL is non-nil, PATH's final component is not followed."
          (current (ende-project--file-truename path)))
     (unless (equal current path)
       (unless (and ende-tools--project-context
-                   (ende-tools--project-source
+                   (ende-tools--project-path-allowed-p
                     ende-tools--project-context current
-                    (file-relative-name current (plist-get ende-tools--project-context :root))
-                    (file-attributes current)))
+                    (file-relative-name current (plist-get ende-tools--project-context :root))))
         (error "project source target is no longer authorized: %s" path))
       (setq path current))
     (ende-project-assert-readable-file path)
@@ -1311,57 +1307,54 @@ Only an exact single-file listing is local; traversal uses a cancellable worker.
                                                   (length glob)))))))
     (append context (list :key key :glob-regexp regexp :literal literal :prefix prefix))))
 
-(defun ende-tools--project-source (context path relative attributes)
-  "Authorize resolved PATH, reusing only successful decisions for this context."
-  (let* ((key (cons (plist-get context :tool) path))
-         (allowed (and ende-tools--project-cache
+(defun ende-tools--project-path-allowed-p (context path relative)
+  "Return non-nil if CONTEXT permits PATH named RELATIVE in the project.
+Reuse only positive decisions from a scope still present in CONTEXT."
+  (let* ((allowed (and ende-tools--project-cache
                        (ende-project-cache-allowed ende-tools--project-cache)))
-         (id (and allowed (gethash key allowed)))
-         (prepared (and id (cl-find id (plist-get context :scopes)
-                                    :key (lambda (scope) (plist-get scope :id)))))
-         (scope
-          (if prepared
-              (ende-tools--resolved-scope context path prepared)
-            (let ((case-fold-search (plist-get context :case-fold))
-                  (ende-project-excluded-path-patterns (plist-get context :excluded)))
-              (when (and (ende-project--contains-p
-                          path (plist-get context :root) (plist-get context :ignore-case))
-                         (not (ende-project--excluded-p relative)))
-                (car (ende-tools--matching-path-scopes context path t)))))))
-    (when scope
-      (when (and allowed (not id) (> ende-tools--project-cache-room 0)
-                 (< (hash-table-count allowed) ende-project-cache-limit))
-        (setq id (plist-get scope :scope-id))
-        (puthash key id allowed)
-        (push (cons relative id) ende-tools--project-cache-delta)
-        (cl-decf ende-tools--project-cache-room))
-      (append (list :kind 'file :path path :attributes attributes)
-              scope (list :project-relative relative)))))
+         (key (and allowed (cons (plist-get context :tool) path)))
+         (id (and allowed (gethash key allowed))))
+    (or (and id (cl-some (lambda (scope) (eq id (plist-get scope :id)))
+                         (plist-get context :scopes)))
+        (let ((case-fold-search (plist-get context :case-fold))
+              (ende-project-excluded-path-patterns (plist-get context :excluded)))
+          (when-let* (((ende-project--contains-p
+                        path (plist-get context :root) (plist-get context :ignore-case)))
+                      ((not (ende-project--excluded-p relative)))
+                      (scope (car (ende-tools--matching-path-scopes context path t))))
+            (when (and allowed (not id) (> ende-tools--project-cache-room 0)
+                       (< (hash-table-count allowed) ende-project-cache-limit))
+              (setq id (plist-get scope :id))
+              (puthash key id allowed)
+              (push (cons relative id) ende-tools--project-cache-delta)
+              (cl-decf ende-tools--project-cache-room))
+            t)))))
 
 (defun ende-tools--map-project-sources (context visit &optional stop-p)
   "Call VISIT for currently discovered, selected, authorized sources.
+Each source has :kind, :path, :attributes and :project-relative.
 Return non-nil when selection was exhausted.  On directory walks STOP-P
 can also stop traversal before the next entry is examined."
   (let* ((root (plist-get context :root))
          (literal (plist-get context :literal))
          (regexp (plist-get context :glob-regexp))
          (prefix (plist-get context :prefix))
-         (case-fold-search (plist-get context :case-fold)))
+         (case-fold-search (plist-get context :case-fold))
+         (visit-file
+          (lambda (path relative attributes)
+            (or (not (ende-tools--project-path-allowed-p context path relative))
+                (funcall visit (list :kind 'file :path path :attributes attributes
+                                     :project-relative relative))))))
     (if literal
         (let ((path (ende-tools--resolved-path literal root nil)))
           (if (and path (ende-project--contains-p
                          path root (plist-get context :ignore-case))
                    (file-regular-p path))
-              (let ((source (ende-tools--project-source
-                             context path (ende-project--relative-name path root)
-                             (file-attributes path))))
-                (or (null source) (funcall visit source)))
+              (funcall visit-file path (ende-project--relative-name path root)
+                       (file-attributes path))
             t))
       (ende-project--map-files
-       root
-       (lambda (path relative attributes)
-         (let ((source (ende-tools--project-source context path relative attributes)))
-           (or (null source) (funcall visit source))))
+       root visit-file
        (and prefix
             (lambda (relative)
               (let ((directory (file-name-as-directory relative)))
@@ -1385,12 +1378,10 @@ can also stop traversal before the next entry is examined."
   "Return an opaque change token for file ATTRIBUTES, not a content digest."
   (secure-hash ende-tools--disk-version-hash (ende-worker--print (ende-tools--file-identity attributes))))
 
-(defun ende-tools--file-record (source attributes details &optional visitor)
-  "Describe SOURCE from ATTRIBUTES, with optional stat DETAILS and VISITOR.
+(defun ende-tools--file-record (path attributes details &optional visitor)
+  "Describe public PATH from ATTRIBUTES, with optional stat DETAILS and VISITOR.
 Project listings fill in visiting state in bulk on the host."
-  (append (list :path (or (plist-get source :project-relative)
-                          (plist-get source :public-path))
-                :source_kind "file" :byte_count (file-attribute-size attributes))
+  (append (list :path path :source_kind "file" :byte_count (file-attribute-size attributes))
           (when details
             (list :disk_mtime (format-time-string "%Y-%m-%dT%H:%M:%S%z"
                                                   (file-attribute-modification-time attributes))
@@ -1445,7 +1436,8 @@ Project listings fill in visiting state in bulk on the host."
      (apply-partially #'ende-tools--map-project-sources ende-tools--project-context)
      (lambda (source)
        (ende-project-assert-readable-file (plist-get source :path))
-       (ende-tools--file-record source (plist-get source :attributes) details)))))
+       (ende-tools--file-record (plist-get source :project-relative)
+                                (plist-get source :attributes) details)))))
 
 (defun ende-tools--file-content-metadata (path identity &optional coding)
   "In a worker, describe authorized plain PATH if it still has IDENTITY.
@@ -1474,7 +1466,7 @@ line counting uses the bounded browsing decoder with the host's CODING."
          (path (plist-get source :path))
          (visitor (ende-tools--first-visiting-buffer path))
          (attributes (file-attributes path))
-         (record (ende-tools--file-record source attributes t visitor)))
+         (record (ende-tools--file-record (plist-get source :public-path) attributes t visitor)))
     (if (not (eq (ende-tools--argument arguments "include_content_metadata") t))
         (funcall callback record nil)
       ;; Match the authorized canonical name here, before dispatch.
