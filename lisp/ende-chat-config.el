@@ -789,10 +789,10 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
                    (cl-adjoin name (cdr (assq (car entry) revoked)))
                    revoked))))
         (setq configuration
-              (plist-put configuration :revoked-resources revoked))))
-    (setq configuration
-          (ende-chat-config--remove-grants
-           (lambda (grant) (eq (car grant) name)) configuration))
+              (plist-put configuration :revoked-resources revoked)))
+      (setq configuration
+            (ende-chat-config--remove-grants
+             (lambda (grant) (eq (car grant) name)) configuration)))
     (plist-put configuration :resources
                (ende-chat-config--put
                 name (list :type type
