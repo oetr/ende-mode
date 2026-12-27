@@ -706,10 +706,6 @@ the current buffer's character tables and interactive space matching."
              (not (cl-some (lambda (regexp) (string-match-p regexp relative))
                            (plist-get resource :exclude-regexps))))))))
 
-(defun ende-tools--file-resource-root (resource project-root)
-  "Return RESOURCE's fixed root, or PROJECT-ROOT when it has none."
-  (or (plist-get resource :root) project-root))
-
 (defun ende-tools--prepare-path-context (tool root &optional project-only)
   "Prepare TOOL's policy once for canonical ROOT.
 PROJECT-ONLY excludes resources with fixed roots.  Configured resource roots
@@ -803,10 +799,6 @@ When NO-FOLLOW-FINAL is non-nil, PATH's final component is not followed."
   (and (ende-tools--path-scope-for
         tool path root no-follow-final)
        t))
-
-(defun ende-tools--path-authorized-p (path root)
-  "Return non-nil when canonical PATH is allowed by the current tool policy."
-  (ende-tools--path-authorized-for-p ende-tools--access-tool path root))
 
 (defun ende-tools--authorized-project-files (tool root)
   "Return project files authorized for TOOL below ROOT."
@@ -1539,11 +1531,15 @@ Check LIMIT before starting the worker that runs CAPTURE with BINDINGS."
   (ende-tools--list-page
    'list_project_buffers :buffers arguments
    (lambda (visit)
-     (seq-every-p visit (sort (cl-remove-if-not
-                               (lambda (buffer)
-                                 (ende-tools--path-authorized-p (ende-project-buffer-path buffer) root))
-                               (ende-project-buffers root))
-                              (lambda (a b) (string< (buffer-file-name a) (buffer-file-name b))))))
+     (let* ((context (ende-tools--prepare-path-context ende-tools--access-tool root))
+            (buffers
+             (cl-remove-if-not
+              (lambda (buffer)
+                (when-let* ((path (ende-project-buffer-path buffer))
+                            (canonical (ende-tools--resolved-path path root nil)))
+                  (ende-tools--matching-path-scopes context canonical t)))
+              (ende-project-buffers root))))
+       (seq-every-p visit (sort buffers (lambda (a b) (string< (buffer-file-name a) (buffer-file-name b)))))))
    (lambda (buffer)
      (with-current-buffer buffer
        (save-restriction

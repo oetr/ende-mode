@@ -1290,12 +1290,7 @@
                    (project-resource
                     (cdr (assq 'project (plist-get changed :resources))))
                    (external-resource
-                    (cdr (assq 'external (plist-get changed :resources))))
-                   (project-read
-                    (ende-tool-call 'read_file '(:path "source.txt") nil changed))
-                   (external-read
-                    (ende-tool-call 'read_file (list :path external-file)
-                                    nil changed)))
+                    (cdr (assq 'external (plist-get changed :resources)))))
               (should (equal (plist-get original :root)
                              (ende-project-normalize-root project-a)))
               (should (equal (plist-get changed :root)
@@ -1303,22 +1298,14 @@
               (should-not (plist-get project-resource :root))
               (should (equal (plist-get external-resource :root)
                              (ende-project-normalize-root external)))
-              (should (equal (ende-tools--file-resource-root
-                              project-resource (plist-get original :root))
-                             (ende-project-normalize-root project-a)))
-              (should (equal (ende-tools--file-resource-root
-                              project-resource (plist-get changed :root))
-                             (ende-project-normalize-root project-b)))
-              (should (equal (ende-tools--file-resource-root
-                              external-resource (plist-get original :root))
-                             (ende-tools--file-resource-root
-                              external-resource (plist-get changed :root))))
-              (should (plist-get project-read :ok))
-              (should (equal (plist-get (plist-get project-read :result) :content)
-                             "project B\n"))
-              (should (plist-get external-read :ok))
-              (should (equal (plist-get (plist-get external-read :result) :path)
-                             (file-truename external-file)))))
+              (pcase-dolist (`(,config ,expected) `((,original "project A\n") (,changed "project B\n")))
+                (let ((project-read (ende-tool-call 'read_file '(:path "source.txt") nil config))
+                      (external-read (ende-tool-call 'read_file (list :path external-file) nil config)))
+                  (should (plist-get project-read :ok))
+                  (should (equal (plist-get (plist-get project-read :result) :content) expected))
+                  (should (plist-get external-read :ok))
+                  (should (equal (plist-get (plist-get external-read :result) :path)
+                                 (file-truename external-file)))))))
           (dolist (forms
                    (list
                     `((resource bad :type url :root ,external
