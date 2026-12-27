@@ -303,24 +303,24 @@ LOUDLY is passed to the buffer's original fontifier."
                   :payload-start (make-marker) :payload-end (copy-marker nil t))
                  ende-work-buffer--sections))))
 
-(defun ende-work-buffer--update-heading (section entry)
-  "Update SECTION's bounded heading for ENTRY, leaving its body untouched."
-  (let* ((title (ende-work-buffer--title entry section))
-         (properties (ende-work-buffer--properties entry))
+(defun ende-work-buffer--update-heading (section entry response streaming)
+  "Update SECTION's heading for ENTRY using RESPONSE and STREAMING state.
+Return non-nil if the heading was replaced, leaving the body untouched."
+  (let* ((title (ende-work-buffer--title entry section response streaming))
+         (properties (ende-work-buffer--properties entry response))
          (drawer (not (string-empty-p properties)))
          (old (ende-work-buffer--section-heading section))
          (heading (concat "* " (ende-work-buffer--one-line title) "\n"
                           (when drawer (concat ":PROPERTIES:\n" properties ":END:\n")) "\n")))
-    (when-let* ((response (ende-work-buffer--response-for entry)))
-      (unless (eq response (ende-work-buffer--section-response section))
-        (when-let* ((entries (gethash (ende-work-buffer--section-response section)
-                                     ende-work-buffer--dependents)))
-          (remhash entry entries))
-        (let ((entries (or (gethash response ende-work-buffer--dependents)
-                           (puthash response (make-hash-table :test #'eq)
-                                    ende-work-buffer--dependents))))
-          (puthash entry t entries))
-        (setf (ende-work-buffer--section-response section) response)))
+    (when (and response (not (eq response (ende-work-buffer--section-response section))))
+      (when-let* ((entries (gethash (ende-work-buffer--section-response section)
+                                    ende-work-buffer--dependents)))
+        (remhash entry entries))
+      (let ((entries (or (gethash response ende-work-buffer--dependents)
+                         (puthash response (make-hash-table :test #'eq)
+                                  ende-work-buffer--dependents))))
+        (puthash entry t entries))
+      (setf (ende-work-buffer--section-response section) response))
     (unless (equal old heading)
       (let ((folded (and old (ende-work-buffer--folded-p section)))
             (empty (= (ende-work-buffer--section-body-start section)
@@ -351,7 +351,8 @@ LOUDLY is passed to the buffer's original fontifier."
             ;; The generated drawer ends at :END: before the two newlines.
             (org-fold-region (line-end-position 2)
                              (- (ende-work-buffer--section-body-start section) 2)
-                             t 'drawer)))))))
+                             t 'drawer))))
+      t)))
 
 (defun ende-work-buffer--record-response (entry)
   "Index ENTRY's attribution, deferring formatting to its first heading."
@@ -387,20 +388,22 @@ LOUDLY is passed to the buffer's original fontifier."
       (unless (eq (ende-transcript-entry-kind entry) 'context-fence)
         (gethash (ende-transcript-entry-round entry) ende-work-buffer--rounds))))
 
-(defun ende-work-buffer--streaming-p (entry)
-  "Whether ENTRY is still receiving output from its owning response."
+(defun ende-work-buffer--streaming-p (entry &optional response)
+  "Whether ENTRY is still receiving output from RESPONSE.
+In the live pane, resolve a summary's response in its owning viewer."
   (or (eq (ende-transcript-entry-status entry) 'streaming)
       (and (eq (ende-transcript-entry-kind entry) 'summary)
            (null (ende-transcript-entry-status entry))
-           (with-current-buffer (or ende-work-buffer--stream-owner (current-buffer))
-             (when-let* ((response (ende-work-buffer--response-for entry)))
-               (eq (ende-transcript-entry-status response) 'streaming))))))
+           (when-let* ((source (if ende-work-buffer--stream-owner
+                                   (with-current-buffer ende-work-buffer--stream-owner
+                                     (ende-work-buffer--response-for entry))
+                                 response)))
+             (eq (ende-transcript-entry-status source) 'streaming)))))
 
-(defun ende-work-buffer--properties (entry)
-  "Return available provenance and tool identity properties for ENTRY."
-  (let* ((response (ende-work-buffer--response-for entry))
-         (kind (ende-transcript-entry-kind entry))
-         (call (plist-get (ende-transcript-entry-data entry) :call)))
+(defun ende-work-buffer--properties (entry response)
+  "Return provenance and tool identity properties for ENTRY and RESPONSE."
+  (let ((kind (ende-transcript-entry-kind entry))
+        (call (plist-get (ende-transcript-entry-data entry) :call)))
     (concat
      (and response (or (gethash (ende-transcript-entry-id response) ende-work-buffer--metadata)
                        (ende-work-buffer--response-properties response)))
@@ -432,17 +435,18 @@ LOUDLY is passed to the buffer's original fontifier."
             (unless (string-empty-p (or summary ""))
               (concat (if request " " " --> ") summary)))))
 
-(defun ende-work-buffer--style-heading (section entry)
-  "Refresh SECTION's semantic heading face even when its text is unchanged."
+(defun ende-work-buffer--heading-face (kind presentation)
+  "Return the semantic heading face for KIND and PRESENTATION."
+  (if (eq kind 'tool-call) 'ende-render-request-face
+    (pcase (plist-get presentation :state)
+      ('success 'ende-render-success-face)
+      ('warning 'ende-render-warning-face)
+      ('error 'ende-render-error-face))))
+
+(defun ende-work-buffer--style-heading (section face)
+  "Apply FACE to SECTION's heading and subdue its leading star."
   (let* ((start (marker-position (ende-work-buffer--section-start section)))
-         (end (save-excursion (goto-char start) (line-end-position)))
-         (kind (ende-transcript-entry-kind entry))
-         (state (plist-get (ende-work-buffer--section-presentation section) :state))
-         (face (if (eq kind 'tool-call) 'ende-render-request-face
-                 (pcase state
-                   ('success 'ende-render-success-face)
-                   ('warning 'ende-render-warning-face)
-                   ('error 'ende-render-error-face)))))
+         (end (save-excursion (goto-char start) (line-end-position))))
     (remove-text-properties start end '(ende-render-face nil))
     (put-text-property start (1+ start) 'ende-render-face 'ende-render-subdued-face)
     (when face (put-text-property (+ start 2) end 'ende-render-face face))
@@ -453,14 +457,13 @@ LOUDLY is passed to the buffer's original fontifier."
   (let ((text (string-trim (replace-regexp-in-string "\\*\\*" "*" (ende-work-buffer--bounded text)))))
     (concat "Agent: " (if (string-prefix-p "*" text) text (concat "*" text "*")))))
 
-(defun ende-work-buffer--title (entry section)
-  "Return ENTRY's heading without formatting its body."
+(defun ende-work-buffer--title (entry section response streaming)
+  "Return ENTRY's title for SECTION, RESPONSE and STREAMING state."
   (let ((data (ende-transcript-entry-data entry)))
     (pcase (ende-transcript-entry-kind entry)
       ('response (ende-org--provider-call-title data))
       ('text
-       (let* ((response (ende-work-buffer--response-for entry))
-              (response-data (and response (ende-transcript-entry-data response)))
+       (let* ((response-data (and response (ende-transcript-entry-data response)))
               (final (and (plist-get response-data :final)
                           (eq entry (cl-find 'text (reverse (plist-get response-data :items))
                                             :key #'ende-transcript-entry-kind)))))
@@ -471,7 +474,7 @@ LOUDLY is passed to the buffer's original fontifier."
       ('context-fence "Agent: Context Fence")
       ('opaque "Agent: Opaque BS")
       ('thinking "Agent: Reasoning")
-      ('summary (if (ende-work-buffer--streaming-p entry)
+      ('summary (if streaming
                     "Agent: Reasoning summary · streaming"
                   (ende-work-buffer--summary-title (ende-transcript-entry-prefix entry 180))))
       ('progress (ende-work-buffer--summary-title
@@ -484,21 +487,24 @@ LOUDLY is passed to the buffer's original fontifier."
   (let* ((id (ende-transcript-entry-id entry))
          (new (not (gethash id ende-work-buffer--sections)))
          (kind (ende-transcript-entry-kind entry))
-         (deferred (memq kind '(capabilities skills opaque)))
-         (streaming (ende-work-buffer--streaming-p entry)))
+         (deferred (memq kind '(capabilities skills opaque))))
     (unless (and (eq kind 'response) (plist-get (ende-transcript-entry-data entry) :synthetic))
       (let* ((section (ende-work-buffer--ensure-section id entry))
+             (response (ende-work-buffer--response-for entry))
+             (streaming (ende-work-buffer--streaming-p entry response))
              (previous (ende-work-buffer--section-presentation section))
              (presentation
               (cond ((and streaming (memq kind '(tool-call text thinking summary)))
                      (list :summary "streaming" :body "" :folded (not (eq kind 'text))))
                     ((memq kind '(tool-call tool-result text thinking summary progress))
-                     (ende-work-buffer--presentation entry change)))))
+                     (ende-work-buffer--presentation entry change))))
+             (face (ende-work-buffer--heading-face kind presentation)))
         (setf (ende-work-buffer--section-presentation section) presentation)
         (when (plist-get presentation :pending)
           (ende-work-buffer--queue-change entry 'replace))
-        (ende-work-buffer--update-heading section entry)
-        (ende-work-buffer--style-heading section entry)
+        (when (or (ende-work-buffer--update-heading section entry response streaming)
+                  (not (eq face (ende-work-buffer--heading-face kind previous))))
+          (ende-work-buffer--style-heading section face))
         (cond
          (presentation
           (when (or new (not (equal presentation previous)))

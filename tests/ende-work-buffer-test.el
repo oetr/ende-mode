@@ -504,6 +504,28 @@
         (dolist (item (list buffer child-buffer raw-buffer))
           (when (buffer-live-p item) (kill-buffer item)))))))
 
+(ert-deftest ende-test/work-result-changes-face-without-changing-heading ()
+  (let* ((job (ende--make-job :id 808))
+         (transcript (ende-job-ensure-transcript job))
+         (entry (ende-transcript-tool-result transcript '(:name "future_tool")
+                                             "{\"ok\":true,\"result\":{}}"))
+         (buffer (ende-work-buffer-open job)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (ende-test-work--refresh buffer)
+          (let* ((section (ende-test-work--section entry))
+                 (heading (ende-work-buffer--section-heading section))
+                 (position (+ 2 (ende-work-buffer--section-start section))))
+            (should (eq (get-text-property position 'ende-render-face) 'ende-render-success-face))
+            (setf (ende-transcript-entry-content entry) "{\"ok\":true,\"result\":{\"truncated\":true}}")
+            (ende-transcript-notify transcript entry 'replace)
+            (ende-test-work--refresh buffer)
+            (font-lock-ensure)
+            (should (equal heading (ende-work-buffer--section-heading section)))
+            (let ((face (get-text-property position 'face)))
+              (should (memq 'ende-render-warning-face (if (listp face) face (list face)))))))
+      (when (buffer-live-p buffer) (kill-buffer buffer)))))
+
 (ert-deftest ende-test/work-live-pane-is-independent-and-disposable ()
   (save-window-excursion
     (delete-other-windows)
