@@ -476,16 +476,12 @@ clarification; do not proceed with the disputed change.\n\n"
            :after-startup (when defer (lambda (ranges) (setcdr task-message (funcall handoff ranges))))
            :tool-name (lambda (call)
                         (ende-tools-call-value call :name))
-           :tool-arguments (lambda (call)
-                             (ende-tools-call-value call :arguments))
            :execute-tool #'ende-tools-call-async
            :execute-spawn-batch #'ende-agent--spawn-batch
            :omit-source-metadata t
            :assistant-message #'ende-agent--assistant-message
            :tool-result-message #'ende-agent--tool-result-message
-           :after-tool-round
-           (lambda (child messages)
-             (append messages (ende-agent--consume-user-guidance child)))
+           :after-tool-round #'ende-agent--consume-user-guidance
            :before-final
            (lambda (child result messages)
              (if (ende-job-pending-guidance-p child)
@@ -1000,27 +996,18 @@ Keep the snapshot beside its source without changing the stored messages."
             (error "ende-agent-max-tool-rounds must be a positive integer"))
           (when (>= rounds maximum)
             (error "Agent exceeded %d tool-call rounds" maximum))
-          (let* ((assistant-data
-                  (ende-agent--invoke callbacks :assistant-message
-                                      job result calls))
-                 (assistant (if (plist-member assistant-data :message)
-				(plist-get assistant-data :message)
-                              assistant-data))
-                 (execution-calls (or (plist-get assistant-data :calls) calls))
-                 (next-messages (append messages (when assistant (list assistant)))))
+          (let* ((turn (ende-agent--invoke callbacks :assistant-message job result calls))
+                 (assistant (plist-get turn :message)))
             (ende-agent--invoke callbacks :on-tool-request job result calls)
             (ende-agent--run-tools
-             job execution-calls configuration callbacks
+             job (plist-get turn :calls) configuration callbacks
              (lambda (tool-messages)
                (when (and tool-messages (ende-job-current-p job))
-                 (let* ((next-messages (append next-messages tool-messages))
-                        (next-messages
-                         (or (ende-agent--invoke callbacks :after-tool-round
-                                                 job next-messages)
-                             next-messages)))
-                   (ende-agent--send job next-messages configuration callbacks
+                 (let ((next (append messages (list assistant) tool-messages
+                                     (ende-agent--invoke callbacks :after-tool-round job))))
+                   (ende-agent--send job next configuration callbacks
                                      (1+ rounds) base-messages))))
-             next-messages input)))))))
+             messages assistant input)))))))
 
 (defconst ende-agent--title-control
   "Ende temporary title phase. Call generate_title exactly once for the original
@@ -1047,12 +1034,8 @@ by the following host capability snapshot."
   "Keep title RESULT transient and continue from BASE-MESSAGES after title."
   (cl-incf (ende-job-title-attempts job))
   (let* ((calls (ende-agent--invoke callbacks :tool-calls result))
-         (assistant-data (ende-agent--invoke callbacks :assistant-message
-                                             job result calls))
-         (assistant (if (plist-member assistant-data :message)
-                        (plist-get assistant-data :message) assistant-data))
-         (execution-calls (or (plist-get assistant-data :calls) calls))
-         (prefix (append messages (when assistant (list assistant)))))
+         (turn (ende-agent--invoke callbacks :assistant-message job result calls))
+         (execution-calls (plist-get turn :calls)))
     (cl-labels
         ((continue (tool-messages)
            (when (ende-job-current-p job)
@@ -1064,13 +1047,13 @@ by the following host capability snapshot."
                     job base-messages configuration callbacks rounds
                     base-messages))
                (let ((next
-                      (append prefix tool-messages
+                      (append messages (list (plist-get turn :message)) tool-messages
                               (list
                                (cons "user"
                                      "Title correction: call generate_title exactly once with a valid plain title. Do not perform the actual task. The title phase remains active.")))))
                  (ende-agent--send
                   job next configuration callbacks rounds base-messages))))))
-      (if calls
+      (if execution-calls
           (ende-agent--run-tools job execution-calls configuration callbacks
                                  #'continue)
         (continue nil)))))
@@ -1095,9 +1078,9 @@ by the following host capability snapshot."
       "title generation was not requested"
     (format "Tool disabled during %s phase" phase)))
 
-(defun ende-agent--run-tools (job calls configuration callbacks done &optional work-prefix input)
+(defun ende-agent--run-tools (job calls configuration callbacks done &optional history assistant input)
   "Run bounded turns of sequential CALLS for JOB, returning results via DONE.
-WORK-PREFIX is the selected conversation through the current assistant turn.
+HISTORY and ASSISTANT are the selected conversation and current work turn.
 INPUT is the work request before that turn, including temporary capabilities."
   (let ((remaining (copy-sequence calls))
         (phase (or (ende-job-request-phase job) 'work))
@@ -1183,8 +1166,8 @@ INPUT is the work request before that turn, including temporary capabilities."
                         (ende-tools--request-phase phase)
                         (ende-tools--execution-owner (ende-job-id job))
                         (ende-memory--messages
-                         (and work-prefix (equal name "updated_memory")
-                              (append work-prefix (reverse messages))))
+                         (and assistant (equal name "updated_memory")
+                              (append history (cons assistant (reverse messages)))))
                         (ende-tools--diagnostics-context (ende-job-diagnostics-context job))
                         (ende-tools--generate-title-function
                          (lambda (title)
@@ -1323,9 +1306,12 @@ INPUT is the work request before that turn, including temporary capabilities."
 (defun ende-agent-run (job messages configuration callbacks &optional startup-calls)
   "Run the reusable request and tool loop for JOB.
 
-CALLBACKS supplies :tool-calls, :execute-tool, :on-final,
-:assistant-message, :tool-request, and :tool-result-message functions, with
-optional :before-final and :after-tool-round message transforms.
+CALLBACKS supplies :tool-calls, :tool-name, :execute-tool, :on-final,
+:assistant-message and :tool-result-message functions.  :assistant-message
+returns the continuation :message and execution :calls.  Optional
+:on-tool-request observes the original calls.  :after-tool-round, if set,
+receives JOB and returns only messages to append after all tool results.
+Optional :before-final returns :finish or the next conversation.
 Chat persistence and guidance stay in those callbacks.  For a child, execute
 validated STARTUP-CALLS with its own tools before its first work request.
 Optional :after-startup receives the returned evidence ranges before send."

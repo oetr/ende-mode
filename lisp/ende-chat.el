@@ -5634,20 +5634,20 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                   :tool-call-id (ende-tools-call-value call :id)
                   :content content)))
         :after-tool-round
-        (lambda (job messages)
+        (lambda (job)
           (let ((pending (plist-get (ende-job-instruction job) :generated-artifacts)))
-            (append messages
-                    (when pending
-                      (let* ((instruction (ende-job-instruction job))
-                             (prepared (ende-chat--prepare-response
-                                        job '(:content "") (1+ (plist-get instruction :response-level)))))
-                        (setf (ende-job-instruction job)
-                              (plist-put (ende-job-instruction job) :reply-artifacts
-                                         (append (plist-get (ende-job-instruction job) :reply-artifacts) pending)))
-                        (when live-context
-                          (ende-chat--record-response job '(:content "") nil prepared nil t))
-                        (list (list :role "assistant" :content (plist-get prepared :parts)))))
-                    (ende-chat--consume-user-guidance job))))
+            (append
+             (when pending
+               (let* ((instruction (ende-job-instruction job))
+                      (prepared (ende-chat--prepare-response
+                                 job '(:content "") (1+ (plist-get instruction :response-level)))))
+                 (setf (ende-job-instruction job)
+                       (plist-put (ende-job-instruction job) :reply-artifacts
+                                  (append (plist-get (ende-job-instruction job) :reply-artifacts) pending)))
+                 (when live-context
+                   (ende-chat--record-response job '(:content "") nil prepared nil t))
+                 (list (list :role "assistant" :content (plist-get prepared :parts)))))
+             (ende-chat--consume-user-guidance job))))
         :before-final
         (lambda (job result messages)
           (condition-case failure

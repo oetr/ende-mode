@@ -385,7 +385,8 @@
                               (list :id "set" :name "updated_memory" :arguments
                                     (json-encode '(:set [(:key "check" :value "pass" :path "a" :source_version "v2")])))
                               (list :id "remove" :name "updated_memory" :arguments (json-encode '(:remove ["check"])))))
-                 (prefix (list '("user" . "Task") (ende-agent--assistant-tool-turn "" calls nil)))
+                 (history '(("user" . "Task")))
+                 (assistant (ende-agent--assistant-tool-turn "" calls nil))
                  pending delivered)
             (ende-agent--run-tools
              job calls '(:active-tools (updated_memory))
@@ -395,13 +396,14 @@
                                      (ende-tools-call-async call config callback)))
                    :tool-result-message (lambda (_job call content)
                                           (list :role "tool" :tool-call-id (plist-get call :id) :content content)))
-             (lambda (messages) (push messages delivered)) prefix)
+             (lambda (messages) (push messages delivered)) history assistant)
             (should-not delivered)
             (with-temp-buffer
               (funcall pending (json-encode '(:ok t :tool "file_info" :result (:path "a" :source_version "v2"))))
               (funcall pending "duplicate"))
             (should (= (length delivered) 1))
-            (let* ((results (car delivered))
+            (let* ((prefix (append history (list assistant)))
+                   (results (car delivered))
                    (parsed (mapcar (lambda (msg) (json-parse-string (ende-content-body msg))) results)))
               (should (equal (mapcar (lambda (obj) (gethash "ok" obj)) parsed) '(t :false t t)))
               (should (= 1 (gethash "removed" (gethash "result" (car (last parsed))))))
