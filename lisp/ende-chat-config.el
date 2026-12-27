@@ -637,10 +637,6 @@ STACK contains the canonical filenames currently being expanded."
           (_ (push source local)))))
     (nconc (nreverse imports) (nreverse local))))
 
-(defun ende-chat-config--copy (configuration)
-  "Return an independent copy of CONFIGURATION."
-  (copy-tree configuration))
-
 (defun ende-chat-config--lookup (name definitions)
   "Return NAME's definition in alist DEFINITIONS."
   (cdr (assq name definitions)))
@@ -1451,8 +1447,7 @@ PARENT-TABLE supplies ancestry.  Optionally reuse TREE's BLOCKS-BY-NODE index."
                   (push source ordinary-forms))))
             (setq configuration
                   (ende-chat-config--apply-forms
-                   (nreverse ordinary-forms)
-                   (ende-chat-config--copy configuration))
+                   (nreverse ordinary-forms) configuration)
                   definitions
                   (ende-chat-config--merge-agent-definitions
                    definitions (nreverse local-definitions)))))))
