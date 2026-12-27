@@ -77,6 +77,8 @@
 (defvar-local ende-work-buffer--pending-order nil)
 (defvar-local ende-work-buffer--backlog nil
   "History entries awaiting display in first-observation order.")
+(defvar-local ende-work-buffer--backlog-tail nil
+  "Last cons of `ende-work-buffer--backlog', or nil when empty.")
 (defvar-local ende-work-buffer--changes nil
   "Coalesced change for each entry in the history backlog.")
 (defvar-local ende-work-buffer--rendering nil)
@@ -606,7 +608,7 @@ In the live pane, resolve a summary's response in its owning viewer."
   "Index notifications and update the live pane ahead of history painting."
   (let ((order (nreverse ende-work-buffer--pending-order))
         (pending ende-work-buffer--pending)
-        dependents new)
+        dependents)
     (setq ende-work-buffer--pending (make-hash-table :test #'eq)
           ende-work-buffer--pending-order nil)
     ;; A summary can precede its response, even across a slice boundary.
@@ -621,11 +623,14 @@ In the live pane, resolve a summary's response in its owning viewer."
     (ende-work-buffer--stream-refresh order pending)
     (dolist (entry order)
       (let ((old (gethash entry ende-work-buffer--changes)))
-        (unless old (push entry new))
+        (unless old
+          (let ((cell (list entry)))
+            (if ende-work-buffer--backlog-tail
+                (setcdr ende-work-buffer--backlog-tail cell)
+              (setq ende-work-buffer--backlog cell))
+            (setq ende-work-buffer--backlog-tail cell)))
         (puthash entry (ende-work-buffer--merge-change old (gethash entry pending))
-                 ende-work-buffer--changes)))
-    (when new
-      (setq ende-work-buffer--backlog (nconc ende-work-buffer--backlog (nreverse new))))))
+                 ende-work-buffer--changes)))))
 
 (defun ende-work-buffer--render-pending ()
   "Paint one history slice, leaving notifications during rendering pending."
@@ -643,6 +648,7 @@ In the live pane, resolve a summary's response in its owning viewer."
        (while (and ende-work-buffer--backlog (< count ende-work-buffer--batch-size)
                    (or (zerop count) (and (< (float-time) deadline) (not (input-pending-p)))))
          (let ((entry (pop ende-work-buffer--backlog)))
+           (unless ende-work-buffer--backlog (setq ende-work-buffer--backlog-tail nil))
            (ende-work-buffer--entry entry (gethash entry ende-work-buffer--changes))
            (remhash entry ende-work-buffer--changes)
            (cl-incf count)))))))
@@ -713,7 +719,8 @@ In the live pane, resolve a summary's response in its owning viewer."
   (setq ende-work-buffer-mode nil ende-work-buffer--refresh-timer nil
         ende-work-buffer--rendering nil
         ende-work-buffer--pending nil ende-work-buffer--pending-order nil
-        ende-work-buffer--backlog nil ende-work-buffer--changes nil
+        ende-work-buffer--backlog nil ende-work-buffer--backlog-tail nil
+        ende-work-buffer--changes nil
         ende-work-buffer--job nil ende-work-buffer--transcript nil
         ende-work-buffer--sections nil ende-work-buffer--responses nil
         ende-work-buffer--rounds nil ende-work-buffer--metadata nil
