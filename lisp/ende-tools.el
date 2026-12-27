@@ -819,10 +819,12 @@ When NO-FOLLOW-FINAL is non-nil, PATH's final component is not followed."
 
 (defun ende-tools--authorized-project-files (tool root)
   "Return project files authorized for TOOL below ROOT."
-  (let ((root (ende-project-normalize-root root)))
+  (let* ((root (ende-project-normalize-root root))
+         (context (ende-tools--prepare-path-context tool root t)))
     (cl-remove-if-not
      (lambda (path)
-       (ende-tools--path-scope-for tool path root nil t))
+       (when-let* ((canonical (ende-tools--resolved-path path root nil)))
+         (ende-tools--matching-path-scopes context canonical t)))
      (ende-project-files root))))
 
 (defun ende-tools--assert-path-authorized-for
