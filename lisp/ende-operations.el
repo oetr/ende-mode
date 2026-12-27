@@ -700,19 +700,9 @@ PREVIOUS contains failures from the preceding structured pass."
      failures)))
 
 (defun ende--structured-annotate-result (result state)
-  "Return RESULT annotated with structured STATE summary and failures."
-  (let* ((annotated (if (listp result)
-                        (copy-sequence result)
-                      (list :content result)))
-         (failures (plist-get state :failures))
-         (type (plist-get state :type)))
-    (when failures
-      (setq annotated
-            (if (eq type 'insert-anywhere)
-                (ende-edit-add-insertion-failures annotated failures)
-              (ende-edit-add-replacement-failures annotated failures))))
-    (plist-put annotated :structured-summary
-               (ende--structured-summary state))))
+  "Return RESULT annotated with the structured-edit summary from STATE."
+  (plist-put (if (listp result) (copy-sequence result) (list :content result))
+             :structured-summary (ende--structured-summary state)))
 
 (defun ende--structured-report (state)
   "Report the aggregate outcome represented by structured STATE."

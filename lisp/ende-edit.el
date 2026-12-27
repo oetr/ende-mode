@@ -337,28 +337,6 @@ the complete request if `:errors' is non-nil."
                "")))
    failures (or separator "\n")))
 
-(defun ende-edit-format-insertion-failures (failures &optional separator)
-  "Format insertion FAILURES using SEPARATOR, defaulting to a newline."
-  (ende-edit-format-failures failures separator))
-
-(defun ende-edit-add-insertion-failures (result failures)
-  "Return RESULT annotated with insertion FAILURES."
-  (if (null failures)
-      result
-    (if (listp result)
-        (let ((annotated (copy-sequence result)))
-          (plist-put annotated :insert-anywhere-errors failures))
-      (list :content result :insert-anywhere-errors failures))))
-
-(defun ende-edit-add-replacement-failures (result failures)
-  "Return RESULT annotated with replacement FAILURES."
-  (if (null failures)
-      result
-    (if (listp result)
-        (let ((annotated (copy-sequence result)))
-          (plist-put annotated :write-anywhere-errors failures))
-      (list :content result :write-anywhere-errors failures))))
-
 (provide 'ende-edit)
 
 ;;; ende-edit.el ends here

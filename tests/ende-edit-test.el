@@ -504,6 +504,22 @@
 				(should (string-match-p "Structured edits" (buffer-string)))
 				(should (string-match-p "Repaired: 1" (buffer-string))))))))
 
+(ert-deftest ende-test/structured-edit-retains-skips-on-repair-transport-error ()
+  (ende-test--reset)
+  (let* ((response
+          (json-serialize
+           '(:version 1
+             :edits [(:anchor "one" :position "after" :text "!")
+                     (:anchor "missing" :position "after" :text "?")])))
+         (ende-llm-function (ende-test--fake-llm (list response :error))))
+    (ende-test--with-buffer "one two"
+      (let ((job (ende-insert-anywhere)))
+        (should (eq (ende-job-state job) 'failed))
+        (should (equal (buffer-string) "one! two"))
+        (with-current-buffer ende-history--buffer-object
+          (should (string-match-p "mock failure" (buffer-string)))
+          (should (string-match-p "Edit 2: anchor was not found" (buffer-string))))))))
+
 (ert-deftest ende-test/structured-edit-rejects-read-only-before-dispatch ()
   (ende-test--reset)
   (let ((ende-llm-function

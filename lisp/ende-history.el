@@ -337,12 +337,8 @@
                             (ende-history--format-token-count cached))
                   ""))))))
 
-(defun ende-history--skipped-edit-errors-string (errors)
-  "Format skipped structured-edit ERRORS for a history entry."
-  (ende-edit-format-failures errors))
-
 (defun ende-history--structured-summary (result)
-  "Return structured-edit counters from RESULT, when present."
+  "Return structured-edit counters and failures from RESULT, when present."
   (and (listp result)
        (listp (plist-get result :structured-summary))
        (plist-get result :structured-summary)))
@@ -404,13 +400,6 @@
            (structured-summary
             (or (ende-history--structured-summary result)
                 (ende-history--structured-summary partial-result)))
-           (skipped-edit-errors
-            (or (and (listp result)
-                     (or (plist-get result :write-anywhere-errors)
-                         (plist-get result :insert-anywhere-errors)))
-                (and (listp partial-result)
-                     (or (plist-get partial-result :write-anywhere-errors)
-                         (plist-get partial-result :insert-anywhere-errors)))))
            (metadata (ende-history--entry-metadata entry))
            (status (ende-history--entry-status entry))
            (buffer (ende-history--buffer)))
@@ -440,11 +429,9 @@
               (ende-history--insert-section "Thinking" thinking)
               (ende-history--insert-section "Output" content)
               (ende-history--insert-section "Diagnostics" diagnostics)
-              (when skipped-edit-errors
+              (when-let* ((failures (plist-get structured-summary :final-failures)))
                 (ende-history--insert-section
-                 "Skipped edits"
-                 (ende-history--skipped-edit-errors-string
-                  skipped-edit-errors)))
+                 "Skipped edits" (ende-edit-format-failures failures)))
               (when structured-summary
                 (ende-history--insert-section
                  "Structured edits"
