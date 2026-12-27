@@ -565,24 +565,21 @@ HANDLER receives one `ende-job' object."
           (setq ende--queue-tail previous))
         entry))))
 
-(defun ende--queue-sync-tail ()
-  "Refresh the queue tail after a structural queue mutation."
-  (setq ende--queue-tail (last ende-queue)))
-
-(defun ende--queue-refresh-family-hints ()
-  "Refresh family marker and tail cells after rebuilding queue conses."
-  (let ((family nil))
-    (cl-loop for cell on ende-queue do
-	     (let ((entry (car cell)))
-               (cond
-		((ende-job-family-p entry)
-		 (setq family entry)
-		 (setf (ende-job-family-queue-marker family) cell
-                       (ende-job-family-queue-tail family) cell))
-		((and family (ende-job-p entry)
-		      (eq (ende-job-family entry) family))
-		 (setf (ende-job-family-queue-tail family) cell))
-		(t (setq family nil)))))))
+(defun ende--queue-refresh-markers-and-tails ()
+  "Restore the queue tail and each family's marker and tail after a rebuild."
+  (let (family tail)
+    (cl-loop for cell on ende-queue
+             for entry = (car cell) do
+             (setq tail cell)
+             (cond
+              ((ende-job-family-p entry)
+               (setq family entry)
+               (setf (ende-job-family-queue-marker family) cell
+                     (ende-job-family-queue-tail family) cell))
+              ((and family (ende-job-p entry) (eq (ende-job-family entry) family))
+               (setf (ende-job-family-queue-tail family) cell))
+              (t (setq family nil))))
+    (setq ende--queue-tail tail)))
 
 (defun ende--schedule-path-before-p (left right)
   "Return non-nil when numeric path LEFT precedes RIGHT lexicographically."
@@ -649,9 +646,8 @@ HANDLER receives one `ende-job' object."
                                      live)))))
                (setq changed t)))
            ende-queue))
-    (ende--queue-refresh-family-hints)
+    (ende--queue-refresh-markers-and-tails)
     (when changed
-      (ende--queue-sync-tail)
       (ende-queue-emit-event '(:type :families)))))
 
 (defun ende--same-provider-p (left right)
@@ -708,8 +704,7 @@ HANDLER receives one `ende-job' object."
         (push entry entries)))
     (when changed
       (setq ende-queue (nreverse entries))
-      (ende--queue-sync-tail)
-      (ende--queue-refresh-family-hints)
+      (ende--queue-refresh-markers-and-tails)
       (ende-queue-emit-event '(:type :fences)))))
 
 (defun ende--family-scheduling-policy (job)
@@ -974,8 +969,7 @@ Return the newly created `ende-job'."
       (unless published
         (ende--unregister-source-job job)
         (setq ende-queue (delq family (delq job ende-queue)))
-        (ende--queue-refresh-family-hints)
-        (ende--queue-sync-tail)
+        (ende--queue-refresh-markers-and-tails)
         (remhash (ende-job-id job) ende--retained-jobs)
         (when (markerp (ende-job-family-source-marker family))
           (set-marker (ende-job-family-source-marker family) nil))
@@ -1041,7 +1035,7 @@ scheduler callbacks are permitted to observe the child."
         (setf (ende-job-family-members family)
               (delq job (ende-job-family-members family)))
         (setq ende-queue (delq job ende-queue))
-        (ende--queue-sync-tail)
+        (ende--queue-refresh-markers-and-tails)
         (setf (ende-job-children parent)
               (delq job (ende-job-children parent)))
         (ende--job-cleanup-unpublished job)))))
@@ -1121,13 +1115,12 @@ scheduler callbacks are permitted to observe the child."
               (cl-remove-if
                (lambda (entry) (and (ende-job-p entry) (memq entry jobs)))
                ende-queue))
-        (ende--queue-refresh-family-hints)
+        (ende--queue-refresh-markers-and-tails)
         (dolist (job jobs)
           (when-let* ((parent (ende-job-parent job)))
             (setf (ende-job-children parent)
                   (delq job (ende-job-children parent))))
           (setf (ende-job-children job) nil))
-        (ende--queue-sync-tail)
         (dolist (job jobs)
           (ende--unregister-source-job job)
           (ende-ignore-errors #'ende-target-release (ende-job-target job)))
@@ -1373,7 +1366,6 @@ Only a scheduler CONTINUATION may advance a contested compaction."
           (let ((cell (ende--next-admissible-cell)))
             (if cell
                 (let ((job (ende--queue-remove-cell cell)))
-                  (ende--queue-sync-tail)
                   (cl-incf dispatched)
                   (ende--dispatch-job job))
               (setq done t)))))
@@ -1406,7 +1398,6 @@ Only a scheduler CONTINUATION may advance a contested compaction."
     (when (> pending 0)
       (setf (ende-queue-fence-id fence) (cl-incf ende--next-fence-id))
       (ende--queue-push fence)
-      (ende--queue-sync-tail)
       (ende-queue-emit-event '(:type :fences)))
     (ende-process-next)
     (message "ende: %s fence created for %d existing job%s"
@@ -1557,8 +1548,7 @@ is changed, making a batch update atomic with respect to scheduler dispatch."
             (nth other-index segments) segment))
     (setq ende-queue (apply #'append segments))
     (ende--queue-update-moved-job-fences job)
-    (ende--queue-sync-tail)
-    (ende--queue-refresh-family-hints)
+    (ende--queue-refresh-markers-and-tails)
     (ende--queue-maintain-fences)
     (ende-queue-emit-event '(:type :reordered))
     (ende-process-next)
