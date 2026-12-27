@@ -140,6 +140,8 @@
                    (vector t json-false nil)))
     (should (equal base '(:top_p 0.9 :nested (:x 1) :keep nil)))
     (should-not (ende-provider-config-merge-parameters base nil))
+    (should (equal (ende-provider-config-merge-parameters base '("top_p" nil))
+                   '(:nested (:x 1) :keep nil "top_p" nil)))
     (should (equal (json-read-from-string (json-encode json))
                    '((keep) (top_p . 0.8) (nested (y . [t :json-false nil])))))))
 

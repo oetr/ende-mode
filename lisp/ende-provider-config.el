@@ -31,6 +31,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'ende-core)
+(require 'ende-protocol)
 (require 'ende-controls)
 (require 'ende-curl)
 (require 'ende-codex-methods)
@@ -501,19 +502,14 @@ at every nesting level; arbitrary values are not guaranteed nonsecret."
   "Merge raw parameter maps BASE and OVERRIDES by normalized top-level key.
 Nil OVERRIDES clears BASE.  Nested objects and arrays replace whole values."
   (ende-provider-config-parameters base)
-  (ende-provider-config-parameters overrides)
-  (when overrides
-    (let ((result (ende-provider-config-copy base)))
-      (cl-loop for (key value) on overrides by #'cddr
-               for name = (ende-controls--json-key-name key)
-               do (setq result
-                        (cl-loop for (old-key old-value) on result by #'cddr
-                                 unless (equal name (ende-controls--json-key-name old-key))
-                                 append (list old-key old-value)))
-               do (setq result
-                        (append result (list (ende-provider-config-copy key)
-                                             (ende-provider-config-copy value)))))
-      result)))
+  (let ((override-map (ende-provider-config-parameters overrides)))
+    (when overrides
+      (ende-provider-config-copy
+       (nconc (cl-loop for (key value) on base by #'cddr
+                       for name = (ende-controls--json-key-name key)
+                       unless (ende-protocol-json-has-key-p name override-map)
+                       nconc (list key value))
+              overrides)))))
 
 (defun ende-provider-config-encode-parameters (body profile)
   "Return adapter BODY extended with PROFILE's validated raw parameters."
