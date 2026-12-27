@@ -287,6 +287,7 @@ Call LIMIT-CALLBACK if STREAM's output limit is exceeded."
 (defun ende-stream-result
     (stream token-key model-fallback provider-fallback &optional extra-fields)
   "Build a normalized result from STREAM, extended with EXTRA-FIELDS.
+Include :output-parts only when the stream contains a generated image.
 TOKEN-KEY is the provider-specific output-token field."
   (let* ((usage (ende-stream-session-usage stream))
          (reported (and usage (ende-protocol-json-get token-key usage)))
@@ -309,7 +310,9 @@ TOKEN-KEY is the provider-specific output-token field."
                          provider-fallback)
            :model (or (ende-stream-session-actual-model stream)
                       model-fallback))
-     (when-let* ((parts (ende-stream-session-output-parts stream)))
+     (when-let* ((parts (ende-stream-session-output-parts stream))
+                 ((cl-some (lambda (part) (eq (plist-get part :type) :generated-image))
+                           parts)))
        (list :output-parts (reverse parts)))
      extra-fields)))
 

@@ -640,6 +640,15 @@ Use COMMAND for the process, or a silent sleep process by default."
         (should (= (length estimated) (if (eq transport 'chat) 1 0)))
         (should (plist-get out :cleaned))))))
 
+(ert-deftest ende-test/stream-result-omits-text-only-output-parts ()
+  (let ((stream (ende-stream-create (ende-transport-session-create nil nil) nil)))
+    (ende-stream-record-delta stream :content "plain" #'ert-fail)
+    ;; A direct caller can retain a stream with text-only parts across reload.
+    (setf (ende-stream-session-output-parts stream) '((:type :text :text "plain")))
+    (let ((result (ende-stream-result stream "output_tokens" nil nil)))
+      (should (equal (plist-get result :content) "plain"))
+      (should-not (plist-member result :output-parts)))))
+
 (ert-deftest ende-test/stream-collects-ordered-output-parts-from-the-first-image ()
   (let* ((stream (ende-stream-create (ende-transport-session-create nil nil) nil))
          (first '(:type :generated-image :bytes "first"))
