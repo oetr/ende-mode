@@ -358,8 +358,10 @@ PARTIAL retains incomplete observations without preparing or executing calls."
 
 (defun ende-transcript-accept (transcript result calls &optional data final)
   "Accept a completed RESULT and CALLS, retaining prepared semantic DATA.
-DATA may include :items, :prepared, :metadata, and :synthetic.  FINAL marks
-one final reply; accepting the current response again does not duplicate it."
+DATA may include :items, :prepared, :metadata, and :synthetic.
+The :items list must contain already attached entries in provider order,
+which may differ from TRANSCRIPT's observation order.  FINAL marks one
+final reply; accepting the current response again does not duplicate it."
   (let* ((synthetic (plist-get data :synthetic))
          (entry (if synthetic
                     (ende-transcript-append transcript 'response "" '(:synthetic t) 'streaming)
@@ -392,8 +394,6 @@ one final reply; accepting the current response again does not duplicate it."
                 (ende-transcript-entry-status item) 'complete)
           (when (eq (ende-transcript-entry-kind item) 'text)
             (setf (plist-get (ende-transcript-entry-data item) :completed-at) time))
-          (unless (memq item (ende-transcript-entries transcript))
-            (ende-transcript--append-entry transcript item))
           (ende-transcript-notify transcript item
                                   (if (eq (ende-transcript-entry-kind item) 'tool-call)
                                       'replace 'metadata)))

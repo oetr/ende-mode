@@ -42,3 +42,14 @@
 {"path":"lisp/ende-compact.el","digest":"9205abeb70d04032045a2c2054cf84d6b857eb696870e07f865f353ce8e7d84c","outcome":"findings"}
 {"path":"lisp/ende-mcp.el","digest":"acf328b0da7dbf3b2f17c938ba11b0c87d974cf953b371fdb714943abf4b797b","outcome":"findings"}
 {"path":"lisp/ende-edit.el","digest":"ce4e4a0799c92829fe673e1bb7dcc904c6c899940fae7fa258435b859de18b22","outcome":"findings"}
+{"path":"lisp/ende-edit.el","digest":"edc4d6f3409aa277e6ef5b86c57e9c4de75b0bb417e5b5d4e33d19e9e3223576","outcome":"findings"}
+{"path":"lisp/ende-queue.el","digest":"b1b6bf080774a425767594c27af8bba9d23298249cafa7952ff38629079b028d","outcome":"findings"}
+{"path":"lisp/ende-tools.el","digest":"f32bc45b54a64c8e55cc3fe5f224e857b1193041e8eb78fa6c749bdb8d8b6556","outcome":"findings"}
+{"path":"lisp/ende-agent.el","digest":"4dff4a9120b383e7504f122e52e9d349498de62f7625b7cc434543c6303dbfdd","outcome":"findings"}
+{"path":"lisp/ende-chat-config.el","digest":"e24fa7a2bee153715b3bbd248b48778c615a518d12c0b4ccf6d1d0c14158fd1c","outcome":"findings"}
+{"path":"lisp/ende-provider.el","digest":"2a6bdacec32b64cfece523d6b4ab5c4a869bbbcf22431223304e3ad9adaa4210","outcome":"findings"}
+{"path":"lisp/ende-provider-config.el","digest":"ace3294833c636b614544ebf525646b63d31f6848cd6afbf0d3b1d6742e963db","outcome":"findings"}
+{"path":"lisp/ende-transcript.el","digest":"3043bd27e260ef4f75dcc1ad46b4aa01568b5e48b76b72a3566c5a3a3f2ba6f7","outcome":"findings"}
+{"path":"lisp/ende-stream.el","digest":"2eef067689395a8a5956ead1867819d696b2c7e7032b4a1a036e9cd5bf338076","outcome":"findings"}
+{"path":"lisp/ende-work-buffer.el","digest":"cc8b5f86ce8b28a40e082b8993d00bc0d02e5488498bb22db7bbd5de98bc7031","outcome":"findings"}
+{"path":"lisp/ende-mcp.el","digest":"dc5d1fa88e06f40710c0ec8f00db3b76c7ad082a0c88ab67c601c175789b2dbb","outcome":"findings"}
