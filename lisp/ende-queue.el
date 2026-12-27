@@ -1484,25 +1484,6 @@ is changed, making a batch update atomic with respect to scheduler dispatch."
     (ende-process-next)
     jobs))
 
-(defun ende--queue-entry-position-before-p (job fence)
-  "Return non-nil when queued JOB occurs before FENCE."
-  (let ((before t)
-        found)
-    (dolist (entry ende-queue)
-      (cond
-       ((eq entry job) (setq found before))
-       ((eq entry fence) (setq before nil))))
-    found))
-
-(defun ende--queue-update-moved-job-fences (job)
-  "Update scoped fence membership for moved queued JOB."
-  (dolist (fence (ende-queue-fences))
-    (when (ende--fence-applies-p fence job)
-      (if (ende--queue-entry-position-before-p job fence)
-          (cl-pushnew job (ende-queue-fence-jobs fence) :test #'eq)
-        (setf (ende-queue-fence-jobs fence)
-              (delq job (ende-queue-fence-jobs fence)))))))
-
 (defun ende--queue-segments ()
   "Return the queue as ordered family, fence, and orphan-job segments."
   (let (segments current)
@@ -1542,12 +1523,17 @@ is changed, making a batch update atomic with respect to scheduler dispatch."
     (unless (and other-index (>= other-index 0)
                  (< other-index (length segments)))
       (user-error "Job is already at that end of the queue"))
-    (let ((segment (nth index segments))
-          (other (nth other-index segments)))
+    (let* ((segment (nth index segments))
+           (other (nth other-index segments))
+           (neighbor (car other)))
       (setf (nth index segments) other
-            (nth other-index segments) segment))
-    (setq ende-queue (apply #'append segments))
-    (ende--queue-update-moved-job-fences job)
+            (nth other-index segments) segment)
+      (setq ende-queue (apply #'append segments))
+      (when (and (ende-queue-fence-p neighbor) (ende--fence-applies-p neighbor job))
+        (if (= direction -1)
+            (cl-pushnew job (ende-queue-fence-jobs neighbor) :test #'eq)
+          (setf (ende-queue-fence-jobs neighbor)
+                (delq job (ende-queue-fence-jobs neighbor))))))
     (ende--queue-refresh-markers-and-tails)
     (ende--queue-maintain-fences)
     (ende-queue-emit-event '(:type :reordered))
