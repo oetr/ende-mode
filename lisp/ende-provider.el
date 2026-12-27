@@ -1110,15 +1110,13 @@ selection without starting another model-list request."
       metadata)))
 
 (defun ende-provider-cached-models (profile)
-  "Return a copy of PROFILE's cached model catalog, or nil.
+  "Return PROFILE's unexpired cached model IDs and generation, or nil.
 
-The returned plist contains `:models', `:details', `:error', and
+The returned plist contains a copy of the `:models' list and its
 `:generation'.  This function never starts discovery."
   (let ((entry (ende-provider--catalog-for-profile profile)))
     (when entry
       (list :models (copy-sequence (plist-get entry :models))
-            :details (copy-tree (plist-get entry :details))
-            :error nil
             :generation (plist-get entry :generation)))))
 
 (defun ende-provider-stale-models (profile)
