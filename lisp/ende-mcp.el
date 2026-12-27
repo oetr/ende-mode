@@ -37,7 +37,7 @@
 (cl-defstruct (ende-mcp-client (:constructor ende-mcp--client))
   transport cwd grants version ready tools (catalog-generation 0) closed
   (sequence 0) pending timer callback (received 0)
-  process stderr input stdio-stream (stdio-buffered 0) http-session http-requests codex-thread
+  process stderr stdio-stream (stdio-buffered 0) http-session http-requests codex-thread
   downloads download-cancel)
 
 (defun ende-mcp--codex-app-p (client)
@@ -138,8 +138,7 @@ When FAILURE is non-nil, settle the abandoned exchange; otherwise cancel it."
                            :timeout 2 :limit 4096)))
   (let ((process (ende-mcp-client-process client)) (stderr (ende-mcp-client-stderr client)))
     (setf (ende-mcp-client-process client) nil (ende-mcp-client-stderr client) nil
-          (ende-mcp-client-timer client) nil (ende-mcp-client-input client) nil
-          (ende-mcp-client-stdio-buffered client) 0
+          (ende-mcp-client-timer client) nil (ende-mcp-client-stdio-buffered client) 0
           (ende-mcp-client-version client) nil (ende-mcp-client-codex-thread client) nil
           (ende-mcp-client-tools client) nil
           (ende-mcp-client-ready client) nil)
@@ -200,7 +199,7 @@ A non-nil ID requires a response.  Never grant approvals or provide input."
   "Return a line reader for CLIENT, accounting for undelivered input.
 A response callback can start a new exchange while later bytes are already
 queued.  Transfer only complete lines to the current exchange's byte count."
-  (let ((line (ende-mcp-client-input client)) (bytes 0))
+  (let ((line (ende-stream-text-create)) (bytes 0))
     (lambda (chunk start end)
       (let* ((newline (ende-protocol-find-newline chunk start end))
              (next (if newline (1+ newline) end))
@@ -252,8 +251,7 @@ queued.  Transfer only complete lines to the current exchange's byte count."
                                                    '("HOME" "PATH" "USER" "LOGNAME" "LANG" "TMPDIR" "TMP" "TEMP"
                                                      "APPDATA" "LOCALAPPDATA" "SystemRoot" "SYSTEMROOT" "USERPROFILE")))
                             (default-value 'process-environment))))
-    (setf (ende-mcp-client-input client) (ende-stream-text-create)
-          (ende-mcp-client-stderr client)
+    (setf (ende-mcp-client-stderr client)
           (make-pipe-process :name "ende-mcp-stderr" :buffer nil :filter #'ignore :sentinel #'ignore :noquery t)
           (ende-mcp-client-process client)
           (make-process :name "ende-mcp" :buffer nil :connection-type 'pipe :coding 'utf-8-unix :noquery t

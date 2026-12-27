@@ -64,7 +64,7 @@
     (ende-mcp-latency--measure
      'stdio-8192
      (lambda (done)
-       (let ((client (ende-mcp--client :process 'wire :input (ende-stream-text-create) :pending 1
+       (let ((client (ende-mcp--client :process 'wire :pending 1
                                        :callback (lambda (result _failure) (when (hash-table-p result) (funcall done))))))
          (ende-mcp--stdio-input client 'wire stdio))))
     (ende-mcp-benchmark--with-curl '(200 "text/event-stream")

@@ -6,8 +6,8 @@
 ;; Run `make benchmark-mcp'.  Time decoded tools/list pages and wire input
 ;; separately, not network, curl or server latency.  No catalog is needed.
 ;; Run queued turns immediately here; `ende-mcp-latency' uses real timers.
-;; For the pre-queue baseline, copy both benchmark modules to the benchmark/
-;; directory of a clean checkout, then run `make check' and the two batch
+;; For the pre-queue baseline, copy both benchmark modules from ddd6985 into
+;; benchmark/ in a clean checkout, then run `make check' and the two batch
 ;; Emacs invocations from the current benchmark-mcp rule in that checkout.
 
 ;;; Code:
@@ -104,7 +104,7 @@ With WILDCARD exclude every fourth name.  Time ROUNDS full discoveries."
          (chunks (if split (seq-partition wire 4096) (list wire)))
          (name (format "%s-%dB-%dchunks" kind (string-bytes wire) (length chunks)))
          (headers (list 200 (if (eq kind 'sse) "text/event-stream" "application/json; charset=utf-8")))
-         (client (ende-mcp--client :process 'wire :input (ende-stream-text-create)))
+         (client (ende-mcp--client :process 'wire))
          result)
     ;; Exercise start, mode selection, filter, sentinel and settlement without
     ;; creating a process.  The fake curl always exits successfully.
@@ -118,18 +118,15 @@ With WILDCARD exclude every fourth name.  Time ROUNDS full discoveries."
                (setf (ende-mcp-client-pending client) 1 (ende-mcp-client-received client) 0
                      (ende-mcp-client-callback client) (lambda (value _failure) (setq result value)))
                (dolist (chunk chunks) (ende-mcp--stdio-input client 'wire chunk))
-               ;; Older revisions dispatched synchronously in both filters.
-               (when (fboundp 'ende-mcp-client-stdio-stream)
-                 (ende-mcp-benchmark--drain (ende-mcp-client-stdio-stream client))))
+               (ende-mcp-benchmark--drain (ende-mcp-client-stdio-stream client)))
            (let ((request (ende-mcp-http-start
                            "https://example.invalid/mcp" :id 1 :body "{}" :timeout 30 :limit 1048576
                            :on-end (lambda (_request message _failure)
                                      (setq result (ende-protocol-json-get "result" message))))))
              (dolist (chunk chunks) (ende-mcp-http--input request nil chunk))
              (ende-mcp-http--sentinel request nil "finished")
-             (when (fboundp 'ende-mcp-http-stream)
-               (when-let* ((stream (ende-mcp-http-stream request)))
-                 (ende-mcp-benchmark--drain stream)))))
+             (when-let* ((stream (ende-mcp-http-stream request)))
+               (ende-mcp-benchmark--drain stream))))
          (unless (equal text (ende-protocol-json-get "text" result))
            (error "Incorrect delivery in %s" name)))))))
 

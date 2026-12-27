@@ -966,7 +966,7 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
   "Run BODY with a fresh stdio CLIENT and pipe PROCESS, closing both on exit."
   (declare (indent 1) (debug ((symbolp symbolp) body)))
   `(let* ((,process (make-pipe-process :name "mcp-test" :noquery t))
-          (,client (ende-mcp--client :process ,process :input (ende-stream-text-create))))
+          (,client (ende-mcp--client :process ,process)))
      (unwind-protect (progn ,@body)
        (ende-mcp-close ,client))))
 
@@ -1000,6 +1000,22 @@ paused transfers and REPLIES to the collected replies.  Close CLIENT on exit."
       (ende-test--wait-for (lambda () (not (ende-mcp-client-process client))))
       (should (equal replies '("final")))
       (should-not (ende-mcp-client-stdio-stream client)))))
+
+(ert-deftest ende-test/mcp-stdio-reconnect-discards-an-unfinished-line ()
+  (skip-unless (executable-find "python3"))
+  (let* ((server "import json, sys
+request = json.loads(sys.stdin.readline())
+if request['method'] == 'ping': sys.stdout.write('{')
+else: print(json.dumps(dict(jsonrpc='2.0', id=request['id'], result={'text':'fresh'})))")
+         (client (ende-mcp--client :transport `(stdio ,(executable-find "python3") "-c" ,server)))
+         replies)
+    (unwind-protect
+        (dolist (method '("ping" "tools/list"))
+          (ende-mcp--exchange client method nil
+                              (lambda (value error) (push (or error (gethash "text" value)) replies)))
+          (ende-test--wait-for (lambda () (not (ende-mcp-client-process client)))))
+      (ende-mcp-close client))
+    (should (equal replies '("fresh" "MCP stdio server disconnected")))))
 
 (ert-deftest ende-test/mcp-stdio-byte-limit-survives-a-reentrant-exchange ()
   (let* ((first "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
