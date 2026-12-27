@@ -34,7 +34,7 @@
 (require 'ende-queue-source)
 (require 'ende-recorder)
 (require 'ende-render)
-(require 'ende-history)
+(require 'ende-ui)
 (require 'ende-speech)
 (require 'ende-work-buffer)
 (require 'ende-debug-ui)
@@ -210,7 +210,7 @@
           (number-to-string (ende-job-id job))
           (ende-queue-ui--policy job) (ende-queue-ui--job-status job)
           (if-let* ((input (plist-get (ende--usage-token-counts (ende-job-last-usage job)) :input)))
-              (ende-history--format-token-count input)
+              (ende-ui--format-count (max 0 input))
             "–")
           (ende-queue-ui--duration
            (- (or (ende-job-finished-at job) now)

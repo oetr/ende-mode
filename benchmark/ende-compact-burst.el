@@ -178,7 +178,7 @@ Capture the offline provider REQUESTS for checks outside the timed interval."
   "Measure a burst in a clean batch Emacs with COUNT agents (default 200)."
   (setq count (or count 200))
   (unless (and noninteractive (not (or (ende-all-live-jobs) ende--finished-families (process-list)
-                                       (buffer-live-p ende-queue-ui--buffer) (buffer-live-p ende-history--buffer-object)))
+                                       (buffer-live-p ende-queue-ui--buffer)))
                (integerp count) (> count 0) (zerop (% count 5)))
     (error "Use a clean batch Emacs and a positive multiple of five agents"))
   (let* ((gc-cons-threshold (* 16 1024 1024)) (gc-cons-percentage 0.0)
@@ -210,8 +210,7 @@ Capture the offline provider REQUESTS for checks outside the timed interval."
           (when (buffer-live-p ende-queue-ui--buffer) (kill-buffer ende-queue-ui--buffer))
           (ende--cancel-dispatch)
           (let ((ende--queue-suspended t)) (ende-queue-cancel-ids (mapcar #'ende-job-id (ende-all-live-jobs))))
-          (dolist (family ende--finished-families) (ende-queue-evict-family family))
-          (when (buffer-live-p ende-history--buffer-object) (kill-buffer ende-history--buffer-object)))))))
+          (dolist (family ende--finished-families) (ende-queue-evict-family family)))))))
 
 (provide 'ende-compact-burst)
 ;;; ende-compact-burst.el ends here

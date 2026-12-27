@@ -28,7 +28,7 @@
 ;; worksheet, then request insertion-only feedback with
 ;; `ende-rubber-duck-review'.
 ;; The minor mode coexists with the source's major mode.  Starting another
-;; exercise replaces the current worksheet; reviews use normal request history.
+;; exercise replaces the current worksheet.
 
 ;;; Code:
 

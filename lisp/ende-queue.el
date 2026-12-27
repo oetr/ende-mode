@@ -1207,7 +1207,7 @@ scheduler callbacks are permitted to observe the child."
 
 (defun ende-job-fail (job error &optional result)
   "Fail live JOB with ERROR and advance the queue.
-When RESULT is non-nil, retain it for history and job inspection."
+When RESULT is non-nil, retain it for job inspection."
   (when (ende-job-live-p job)
     (let ((id (ende-job-id job)))
       (ende--job-settle job 'failed result error)

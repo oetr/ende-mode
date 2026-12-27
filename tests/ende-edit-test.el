@@ -33,6 +33,17 @@
 (require 'ende-test-helpers)
 (require 'cl-lib)
 
+(defun ende-test--check-missing-anchor (job requested index)
+  "Check that JOB skipped just edit INDEX of REQUESTED for a missing anchor."
+  (let* ((summary (plist-get (ende-job-result job) :structured-summary))
+         (failures (plist-get summary :final-failures))
+         (failure (car failures)))
+    (should (= (plist-get summary :requested) requested))
+    (should (= (plist-get summary :skipped) (length failures) 1))
+    (should (= (plist-get failure :index) index))
+    (should (equal (plist-get failure :message) "anchor was not found"))
+    (should (equal (gethash "anchor" (plist-get failure :raw)) "missing"))))
+
 (ert-deftest ende-test/anchors-match-literally-regardless-of-buffer-settings ()
   (dolist (case-fold-search '(nil t))
     (should (equal '(4) (ende-edit--anchor-offsets "Foo foo" "foo" 'all nil)))
@@ -135,15 +146,7 @@
 			      (should (eq (ende-job-state job) 'completed))
 			      (should (string= (buffer-string) "ONE two!"))
 			      (should (= (length (ende-review--overlays-in-buffer)) 2))
-			      (with-current-buffer ende-history--buffer-object
-				(let ((history (buffer-string)))
-				  (should (string-match-p "Skipped edits" history))
-				  (should (string-match-p "COMPLETED WITH WARNINGS" history))
-				  (should (string-match-p "Requested: 3" history))
-				  (should (string-match-p "Edit 2: anchor was not found" history))
-				  (should (string-match-p
-					   (regexp-quote "{\"anchor\":\"missing\"")
-					   history))))))))
+			      (ende-test--check-missing-anchor job 3 1)))))
 
 (ert-deftest ende-test/write-anywhere-supports-occurrence-and-all-anchors ()
   (ende-test--reset)
@@ -176,13 +179,7 @@
 			      (should (eq (ende-job-state job) 'failed))
 			      (should (string= (buffer-string) "test"))
 			      (should-not (ende-review--overlays-in-buffer))
-			      (with-current-buffer ende-history--buffer-object
-				(let ((history (buffer-string)))
-				  (should (string-match-p "Skipped edits" history))
-				  (should (string-match-p "Edit 1: anchor was not found" history))
-				  (should (string-match-p
-					   (regexp-quote "{\"anchor\":\"missing\"")
-					   history))))))))
+			      (ende-test--check-missing-anchor job 1 0)))))
 
 (ert-deftest ende-test/anywhere-matches-only-selected-source ()
   (dolist (type '(insert-anywhere write-anywhere))
@@ -337,14 +334,7 @@
 			      (should (eq (ende-job-state job) 'completed))
 			      (should (string= (buffer-string) "Aaa\nbbB"))
 			      (should (= (length (ende-review--overlays-in-buffer)) 2))
-			      (should (string-match-p
-				       "Skipped edits"
-				       (with-current-buffer ende-history--buffer-object
-					 (buffer-string))))
-			      (should (string-match-p
-				       "Edit 2: anchor was not found"
-				       (with-current-buffer ende-history--buffer-object
-					 (buffer-string))))))))
+			      (ende-test--check-missing-anchor job 3 1)))))
 
 (ert-deftest ende-test/insert-anywhere-supports-occurrence-and-all-anchors ()
   (ende-test--reset)
@@ -516,10 +506,7 @@
 			      (should (string-match-p "Name: example\\.el" repair-user))
 			      (should (string-match-p "Fix every item" repair-user))
 			      (should (string-match-p "occurrence 2 is not present" repair-user))
-			      (should (string-match-p "Current document:\nONE two" repair-user))
-			      (with-current-buffer ende-history--buffer-object
-				(should (string-match-p "Structured edits" (buffer-string)))
-				(should (string-match-p "Repaired: 1" (buffer-string))))))))
+			      (should (string-match-p "Current document:\nONE two" repair-user))))))
 
 (ert-deftest ende-test/structured-edit-retains-skips-on-repair-transport-error ()
   (ende-test--reset)
@@ -533,9 +520,8 @@
       (let ((job (ende-insert-anywhere)))
         (should (eq (ende-job-state job) 'failed))
         (should (equal (buffer-string) "one! two"))
-        (with-current-buffer ende-history--buffer-object
-          (should (string-match-p "mock failure" (buffer-string)))
-          (should (string-match-p "Edit 2: anchor was not found" (buffer-string))))))))
+        (should (equal (ende-error-message (ende-job-error job)) "mock failure"))
+        (ende-test--check-missing-anchor job 2 1)))))
 
 (ert-deftest ende-test/structured-edit-rejects-read-only-before-dispatch ()
   (ende-test--reset)
@@ -626,10 +612,7 @@
 			      (should (eq (ende-job-state job) 'completed))
 			      (should (string= (buffer-string) "user\ntest!"))
 			      (should (= (length (ende-review--overlays-in-buffer)) 1))
-			      (should (string-match-p
-				       "Skipped edits"
-				       (with-current-buffer ende-history--buffer-object
-					 (buffer-string))))))))
+			      (ende-test--check-missing-anchor job 2 1)))))
 
 (ert-deftest ende-test/write-anywhere-applies-from-another-current-buffer ()
   (ende-test--reset)

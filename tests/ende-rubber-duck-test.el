@@ -143,7 +143,6 @@
    (erase-buffer)
    (insert "first explanation\nlast")
    (let* ((submission (buffer-string))
-          (ende-history-enabled t)
           (job (ende-rubber-duck-review)))
      (should-error (ende-rubber-duck-review) :type 'user-error)
      (ende-test--complete-call (car ende-test--calls))
@@ -156,11 +155,7 @@
      (should (string-suffix-p "Coverage: Explain the boundary condition.\n"
                               (buffer-string)))
      (should (= 3 (length (ende-review--overlays-in-buffer))))
-     (should-not (ende-history--entry job))
-     (should (buffer-live-p ende-history--buffer-object))
-     (with-current-buffer ende-history--buffer-object
-       (should (string-match-p "AI: one" (buffer-string)))
-       (should (string-match-p "Accurate main idea" (buffer-string))))
+     (should (string-match-p "Accurate main idea" (buffer-string)))
      (ende-reject-all-output)
      (should (equal submission (buffer-string)))
      ;; Rejecting feedback does not turn the exercise into a retry session.
@@ -364,21 +359,20 @@
 			  (should (buffer-live-p old))
 			  (should (eq exercise ende-rubber-duck--exercise)))))
 
-(ert-deftest ende-test/rubber-duck-replacement-from-worksheet-keeps-history ()
+(ert-deftest ende-test/rubber-duck-replacement-from-worksheet-resets-review ()
   (ende-test--with-duck (list (ende-test--duck-result))
 			(goto-char (point-max))
 			(insert " explanation")
 			(ende-rubber-duck-review)
 			(ende-test--complete-call (car ende-test--calls))
+			(should ende-rubber-duck--reviewed)
 			(let ((old (current-buffer)))
 			  (ende-test--select 1 9 9)
 			  (ende-rubber-duck 'overview)
 			  (should-not (buffer-live-p old))
 			  (with-current-buffer ende-rubber-duck--buffer
 			    (should (equal (buffer-string) "original"))
-			    (should-not ende-rubber-duck--reviewed))
-			  (with-current-buffer ende-history--buffer-object
-			    (should (string-match-p "Accurate main idea" (buffer-string)))))))
+			    (should-not ende-rubber-duck--reviewed)))))
 
 (provide 'ende-rubber-duck-test)
 

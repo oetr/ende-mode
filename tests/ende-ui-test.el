@@ -34,19 +34,13 @@
 (require 'cl-lib)
 
 (ert-deftest ende-test/reset-does-not-kill-unowned-named-buffers ()
-  (let* ((ende-history-buffer-name " *ende-unowned-history*")
-         (ende-summary-buffer-name " *ende-unowned-summary*")
-         (history (get-buffer-create ende-history-buffer-name))
+  (let* ((ende-summary-buffer-name " *ende-unowned-summary*")
          (summary (get-buffer-create ende-summary-buffer-name)))
     (unwind-protect
         (progn
-          (setq ende-history--buffer-object nil
-                ende-summary--buffer-object nil)
+          (setq ende-summary--buffer-object nil)
           (ende-test--reset)
-          (should (buffer-live-p history))
           (should (buffer-live-p summary)))
-      (when (buffer-live-p history)
-        (kill-buffer history))
       (when (buffer-live-p summary)
         (kill-buffer summary)))))
 

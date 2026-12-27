@@ -263,10 +263,6 @@ Operations in BODY must cancel their own workers before returning."
                :tokens (plist-get response :tokens)
                :speed (plist-get response :speed)
                :usage (plist-get response :usage))))
-      (when (listp (plist-get response :partial))
-        (ende-test--callback
-         call :on-event
-         (list :type :partial-result :result (plist-get response :partial))))
       (ende-test--callback call :on-done
                            (if (plist-member response :content)
                                response
@@ -550,10 +546,6 @@ non-nil, is signalled from the event callback."
   (clrhash ende-model-selection--shared-control-preferences)
   (clrhash ende-model-selection--buffer-control-preferences)
   (ende-provider-clear-runtime-settings)
-  (clrhash ende-history--entries)
-  (when (buffer-live-p ende-history--buffer-object)
-    (kill-buffer ende-history--buffer-object))
-  (setq ende-history--buffer-object nil)
   (when (buffer-live-p ende-summary--buffer-object)
     (kill-buffer ende-summary--buffer-object))
   (setq ende-summary--buffer-object nil)

@@ -359,7 +359,7 @@ source is captured."
 ;;;; Result application
 
 (defun ende--apply-job-metadata (job metadata)
-  "Apply endpoint METADATA to JOB's overlay and history."
+  "Update JOB and its overlay with endpoint METADATA."
   (when (ende-job-current-p job)
     (let* ((source (plist-get metadata :source))
            (rank (pcase source (:response 2) (:discovery 1) (_ 0)))

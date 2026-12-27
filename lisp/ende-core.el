@@ -38,7 +38,7 @@
 
 
 (defcustom ende-tool-diagnostics t
-  "Non-nil to retain tool diagnostics in job history for every provider.
+  "Non-nil to emit tool diagnostic events for every provider.
 
 Diagnostics show the tool names sent and response item types.  They omit tool
 arguments and response content."

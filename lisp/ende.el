@@ -68,11 +68,22 @@
 (require 'ende-chat)
 (require 'ende-commands)
 (require 'ende-rubber-duck)
-(require 'ende-history)
 (require 'ende-speech)
 (require 'ende-selector)
 (require 'ende-queue-ui)
 (require 'ende-debug-ui)
+
+;; A reload can leave an observer from a deleted library installed.
+;; `unload-feature' does not recognize these abnormal hooks.
+(when (featurep 'ende-history)
+  (remove-hook 'ende-job-event-functions 'ende-history-event)
+  (remove-hook 'ende-queue-event-functions 'ende-history--queue-event)
+  (let ((buffer (bound-and-true-p ende-history--buffer-object)))
+    (when (and (buffer-live-p buffer)
+               (buffer-local-value 'ende-history--owned-buffer buffer)
+               (not (buffer-file-name buffer)))
+      (kill-buffer buffer)))
+  (unload-feature 'ende-history t))
 
 ;;;; Keymap and Minor Mode
 
