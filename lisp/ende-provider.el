@@ -1079,6 +1079,11 @@ selection without starting another model-list request."
   (let ((key (ende-provider--catalog-key profile)))
     (and key (ende-provider--cached-catalog key))))
 
+(defun ende-provider--find-model-detail (model details)
+  "Return the entry for MODEL in DETAILS, or nil.  Treat it as read-only."
+  (cl-loop for detail in details
+           when (equal model (plist-get detail :id)) return detail))
+
 (defun ende-provider--catalog-metadata (profile catalog)
   "Project runtime discovery metadata for PROFILE from CATALOG."
   (when catalog
@@ -1086,9 +1091,7 @@ selection without starting another model-list request."
            (models (plist-get catalog :models))
            (details (plist-get catalog :details))
            (match (if model
-                      (cl-find model details :key (lambda (detail)
-                                                    (plist-get detail :id))
-                               :test #'equal)
+                      (ende-provider--find-model-detail model details)
                     (car details)))
            (provider (plist-get catalog :provider))
            (metadata (list :source :discovery
@@ -1138,6 +1141,17 @@ The returned plist contains `:models', `:details', `:error', and
 (defun ende-provider-model-details (profile)
   "Return copied model details from PROFILE's cached catalog, or nil."
   (copy-tree (plist-get (ende-provider--catalog-for-profile profile) :details)))
+
+(defun ende-provider-cached-model-limit (profile)
+  "Return the cached context window or input limit for PROFILE's model.
+Use only positive integers from the selected model's unexpired entry.
+Return nil if unavailable.  Never start discovery."
+  (when-let* ((model (plist-get profile :model))
+              (catalog (ende-provider--catalog-for-profile profile))
+              (detail (ende-provider--find-model-detail model (plist-get catalog :details))))
+    (cl-loop for key in '(:context-window :max-input-tokens)
+             for value = (plist-get detail key)
+             when (and (integerp value) (> value 0)) return value)))
 
 (defun ende-provider--catalog-from-models (models)
   "Normalize bounded MODEL IDs and optional :id/:name details."

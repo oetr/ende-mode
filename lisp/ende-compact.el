@@ -166,11 +166,7 @@ if unavailable, the input limit.  Never start discovery."
     (or (plist-get policy :tokens)
         (let ((limit (or (ende-compact--positive (plist-get profile :context-window))
                          (ende-compact--positive (plist-get profile :max-input-tokens))
-                         (when-let* ((model (plist-get profile :model))
-                                     (detail (cl-find model (ende-provider-model-details profile)
-                                                      :key (lambda (item) (plist-get item :id)) :test #'equal)))
-                           (or (ende-compact--positive (plist-get detail :context-window))
-                               (ende-compact--positive (plist-get detail :max-input-tokens)))))))
+                         (ende-provider-cached-model-limit profile))))
           (if limit (floor (* limit (plist-get policy :percent)) 100)
             (plist-get policy :fallback-tokens))))))
 
