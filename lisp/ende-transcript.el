@@ -74,6 +74,21 @@
     (if (ende-stream-text-p text) (ende-stream-text-substring text start end)
       (substring (or text "") start end))))
 
+(defun ende-transcript-entry-cursor (entry)
+  "Return a reader's position at the end of ENTRY's fragments, or nil."
+  (when-let* ((text (ende-transcript-entry-text entry))
+              ((ende-stream-text-p text))
+              (tail (ende-stream-text-tail text)))
+    (cons text tail)))
+
+(defun ende-transcript-entry-suffix (entry start cursor)
+  "Return detached text appended to ENTRY since START.
+CURSOR is the `ende-transcript-entry-cursor' captured at START.
+An append guarantees the prefix, not the identity of its stream."
+  (if (and cursor (eq (car cursor) (ende-transcript-entry-text entry)))
+      (ende-stream-text-after (cdr cursor))
+    (ende-transcript-entry-substring entry start)))
+
 (defun ende-transcript-entry-prefix (entry limit)
   "Return at most LIMIT characters of ENTRY without materializing its tail."
   (ende-transcript-entry-substring entry 0 (min limit (ende-transcript-entry-length entry))))

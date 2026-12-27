@@ -54,7 +54,7 @@ TEXT ownership of the string and must not modify it after this call."
   "Return detached TEXT between START and END, without joining other text."
   (let* ((size (ende-stream-text-length text))
          (end (or end size))
-         ;; Live panes often request just the latest append.
+         ;; A slice within the last fragment needs no prefix walk.
          (remaining (ende-stream-text-tail text))
          (offset (- size (length (car remaining))))
          parts)
@@ -70,6 +70,10 @@ TEXT ownership of the string and must not modify it after this call."
                            (min (length part) (- end offset))) parts))
         (setq offset next)))
     (mapconcat #'identity (nreverse parts) "")))
+
+(defun ende-stream-text-after (tail)
+  "Return detached text appended after a non-nil `ende-stream-text-tail' TAIL."
+  (mapconcat #'identity (cdr tail) ""))
 
 (defun ende-stream-text-string (text)
   "Return a detached snapshot of TEXT."

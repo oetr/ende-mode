@@ -526,6 +526,34 @@
               (should (memq 'ende-render-warning-face (if (listp face) face (list face)))))))
       (when (buffer-live-p buffer) (kill-buffer buffer)))))
 
+(ert-deftest ende-test/work-stream-readers-advance-independently ()
+  (let ((entry (ende-transcript-new-entry (ende-transcript-create) 'text)))
+    (cl-labels ((deliver (&rest fragments)
+                  (dolist (part fragments) (ende-transcript--append-text entry part)))
+                (show (change expected)
+                  (unless ende-work-buffer--sections
+                    (setq ende-work-buffer--sections (make-hash-table :test #'eql)))
+                  (ende-work-buffer--stream-entry entry change)
+                  (should (equal (ende-test-work--payload (ende-test-work--section entry))
+                                 expected))))
+      (with-temp-buffer
+        (deliver "α")
+        (show 'replace "α")
+        (deliver "β")
+        (with-temp-buffer
+          (show 'replace "αβ")
+          (deliver "😀" "λ")
+          (show 'append "αβ😀λ"))
+        (show 'append "αβ😀λ")
+        (setf (ende-transcript-entry-content entry) "γ")
+        (show 'replace "γ")
+        (deliver "δ" "ε")
+        (show 'append "γδε")
+        ;; An unchanged prefix may be backed by a new stream.
+        (setf (ende-transcript-entry-content entry) "γδε")
+        (deliver "ζ" "η")
+        (show 'append "γδεζη")))))
+
 (ert-deftest ende-test/work-live-pane-is-independent-and-disposable ()
   (save-window-excursion
     (delete-other-windows)

@@ -47,7 +47,7 @@
 (cl-defstruct (ende-work-buffer--section
                (:constructor ende-work-buffer--make-section))
   entry response start body-start body-end heading
-  payload-start payload-end rendered-length
+  payload-start payload-end cursor
   (revision 0) presentation stale)
 
 (defvar ende-work-buffer--viewers (make-hash-table :test #'eq)
@@ -691,7 +691,8 @@ In the live pane, resolve a summary's response in its owning viewer."
 (add-hook 'ende-transcript-change-functions #'ende-work-buffer--transcript-change)
 
 (defun ende-work-buffer--release-section (section)
-  "Release SECTION's buffer positions."
+  "Release SECTION's buffer and stream positions."
+  (setf (ende-work-buffer--section-cursor section) nil)
   (dolist (marker (list (ende-work-buffer--section-start section)
                        (ende-work-buffer--section-body-start section)
                        (ende-work-buffer--section-body-end section)
@@ -846,19 +847,21 @@ Use s to hide the stream or q to kill it without closing its Work viewer."
             (set-marker (ende-work-buffer--section-payload-end section) start)
             (set-marker (ende-work-buffer--section-body-end section) (point))))
         (unless (and (not new) (eq change 'metadata))
-          (if (and (not new) (eq change 'append))
-              (let ((suffix (ende-transcript-entry-substring
-                             entry (ende-work-buffer--section-rendered-length section))))
-                (goto-char (ende-work-buffer--section-payload-end section))
-                (ende-work-buffer--insert section suffix)
-                (cl-incf (ende-work-buffer--section-rendered-length section) (length suffix)))
-            (let ((raw (or (ende-work-buffer--raw-payload entry) "")))
-              (delete-region (ende-work-buffer--section-body-start section)
-                             (ende-work-buffer--section-payload-end section))
-              (goto-char (ende-work-buffer--section-body-start section))
-              (ende-work-buffer--insert section raw)
-              (setf (ende-work-buffer--section-rendered-length section) (length raw))
-              (cl-incf (ende-work-buffer--section-revision section)))))))))
+          ;; Capture the boundary before buffer changes can trigger more deltas.
+          (let ((cursor (ende-transcript-entry-cursor entry))
+                (start (ende-work-buffer--section-body-start section))
+                (end (ende-work-buffer--section-payload-end section)))
+            (if (and (not new) (eq change 'append))
+                (let ((suffix (ende-transcript-entry-suffix
+                               entry (- end start) (ende-work-buffer--section-cursor section))))
+                  (goto-char end)
+                  (ende-work-buffer--insert section suffix))
+              (let ((raw (or (ende-work-buffer--raw-payload entry) "")))
+                (delete-region start end)
+                (goto-char start)
+                (ende-work-buffer--insert section raw)
+                (cl-incf (ende-work-buffer--section-revision section))))
+            (setf (ende-work-buffer--section-cursor section) cursor)))))))
 
 (defun ende-work-buffer--stream-refresh (entries &optional changes)
   "Show the latest output in ENTRIES, applying incremental CHANGES when supplied."
