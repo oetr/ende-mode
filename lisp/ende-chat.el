@@ -2347,20 +2347,22 @@ materializing any of its stored bodies for the index."
        (plist-get instruction :tool-store-file)))))
 
 (defun ende-chat--history-witness (doc fence)
-  "Read FENCE's host witness, checking all ownership claims in DOC."
-  (when-let* ((id (ende-chat--property doc fence :history-item)))
-    (let* ((record (ende-tool-store--load-protocol-item id)) (item (plist-get record :item)))
+  "Return (ID . WITNESS) for FENCE after checking ownership in DOC.
+Return nil without a fence ID or reference; signal on an invalid reference."
+  (when-let* ((id (ende-chat--history-fence-id doc fence))
+              (reference (ende-chat--property doc fence :history-item)))
+    (let* ((record (ende-tool-store--load-protocol-item reference)) (item (plist-get record :item)))
       (unless (and (equal (plist-get record :provider) "ende") (equal (plist-get record :kind) "compaction")
-                   (equal (gethash "fence" item) (ende-chat--history-fence-id doc fence))
+                   (equal (gethash "fence" item) id)
                    (equal (gethash "question" item) (ende-chat--property doc fence :reply-to))
                    (equal (gethash "request" item) (ende-chat--property doc fence :request-id))
                    (vectorp (gethash "sources" item)))
         (error "Missing or mismatched context fence witness"))
-      item)))
+      (cons id item))))
 
 (defun ende-chat--selected-fence-id (doc fence)
   "Return FENCE's identity only when its selected Org and host witness agree."
-  (when-let* ((id (ende-chat--history-fence-id doc fence)) ((ignore-errors (ende-chat--history-witness doc fence)))) id))
+  (car (ignore-errors (ende-chat--history-witness doc fence))))
 
 (defun ende-chat--history-nodes (doc at task)
   "Select headers in DOC before AT, without reading payloads.
@@ -2524,19 +2526,20 @@ chain under PARENT."
                    (when (funcall visit-tool id (ende-chat--property doc node :request-id) name file)
                      (puthash id t seen))))))
           (if-let* (((or (not batch) (eq (car batch) (ende-chat--parent doc node))))
-                    (id (ende-chat--selected-fence-id doc node)) ((fresh id)))
-              (ende-chat--map-fence-history doc node seen visit-tool visit-text batch)
+                    (selected (ignore-errors (ende-chat--history-witness doc node))) ((fresh (car selected))))
+              (ende-chat--map-fence-history doc node selected seen visit-tool visit-text batch)
             (when-let* ((visit-text) (key (ende-chat--history-message-key doc node)) ((fresh key)))
               (puthash key t seen)
               (funcall visit-text key t))))))))
 
-(defun ende-chat--map-fence-history (doc fence seen visit-tool visit-text &optional batch preview)
+(defun ende-chat--map-fence-history (doc fence selected seen visit-tool visit-text &optional batch preview)
   "Visit FENCE's still-visible witnessed inputs in DOC, then FENCE itself.
+SELECTED is the (ID . WITNESS) validated for this DOC, or nil for PREVIEW.
 SEEN, VISIT-TOOL, VISIT-TEXT and BATCH are as in `ende-chat--map-history-nodes'.
 In a worker PREVIEW supplies the prospective outer fence's captured keys.
 That fence has no identity yet; all earlier fences still require witnesses."
-  (let* ((id (ende-chat--history-fence-id doc fence)) (request (ende-chat--property doc fence :request-id))
-         (witness (unless preview (ende-chat--history-witness doc fence)))
+  (let* ((id (car selected)) (witness (cdr selected))
+         (request (ende-chat--property doc fence :request-id))
          (covered (make-hash-table :test #'equal))
          (auto (ende-chat--property doc fence :context-sources))
          (task (when auto (ende-chat--find-by-property doc :id (ende-chat--property doc fence :reply-to) (ende-chat--root doc fence))))
@@ -2553,7 +2556,9 @@ That fence has no identity yet; all earlier fences still require witnesses."
     (if (and owners (not batch))
         (ende-chat--expanded-projection
          doc (ende-chat--history-archive-batch doc fence nodes owners seen covered) fence
-         (lambda (d f) (ende-chat--map-fence-history d f seen visit-tool visit-text nil preview)))
+         (lambda (d f)
+           (ende-chat--map-fence-history d f (unless preview (ende-chat--history-witness d f))
+                                         seen visit-tool visit-text nil preview)))
       (when batch
         ;; Only earlier siblings are guaranteed to stay behind FENCE in the
         ;; outer selection.  Other branches and later anchors expand in scope.
@@ -2606,7 +2611,7 @@ Return only portable data.  Readers must be bound to the live selection."
       (if (not preview) (ende-chat--map-history-nodes doc fences seen #'tool #'text)
         (unless (and (length= fences 1) (= (org-element-begin (car fences)) (plist-get preview :position)))
           (error "Prospective history fence not selected"))
-        (ende-chat--map-fence-history doc (car fences) seen #'tool #'text nil (plist-get preview :history))))
+        (ende-chat--map-fence-history doc (car fences) nil seen #'tool #'text nil (plist-get preview :history))))
     (list :events events :tools tools :messages messages :started (ende-chat--property doc (ende-chat--root doc pending) :time))))
 
 (defun ende-chat--history-rows (doc index)
