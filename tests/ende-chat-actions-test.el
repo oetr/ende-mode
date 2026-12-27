@@ -2421,6 +2421,35 @@ Two provider slots allow one child to run during correction, not both."
         (ende-test--reset)
         (delete-directory directory t)))))
 
+(ert-deftest ende-test/chat-auto-compaction-retains-only-the-submitted-root-task ()
+  (ende-test--reset)
+  (dolist (ende-chat-context-policy '(root-prefix current-section-only))
+    (let ((ende-auto-compact '(:tokens 1000))
+          (ende-llm-function
+           (ende-test--fake-llm
+            '((:usage (:prompt_tokens 1001) :tool-calls
+               ((:id "work" :name "about_thinking" :arguments "{\"title\":\"Reading\",\"status\":\"Checking\"}")))
+              "Summary" "Done") t)))
+      (unwind-protect
+          (ende-test--with-buffer "* Review\nReview only.\n** Details\nCheck the migration.\n"
+            (org-mode)
+            (goto-char (point-min))
+            (let ((job (ende-ask (ende-test--request-profile '(:name remote :model "fixture")))))
+              (dotimes (index 3)
+                (let ((call (ende-test--wait-for (lambda () (nth index ende-test--calls)))))
+                  (should (eq (plist-get (plist-get call :options) :request-phase) (nth index '(work compact work))))
+                  (when (zerop index)
+                    (goto-char (point-max))
+                    (insert "** Draft\nImplement the migration.\n"))
+                  (ende-test--complete-call call)))
+              (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+              (should (eq (ende-job-state job) 'completed))
+              (ende-test--chat-goto "** Agent: Reply")
+              (dolist (messages (list (plist-get (nth 2 ende-test--calls) :messages) (ende-chat-context-at-point)))
+                (should (string-search "Review only.\n** Details\nCheck the migration." (ende-test--user-message messages)))
+                (should-not (string-search "Implement the migration." (ende-test--chat-context-text messages))))))
+        (ende-test--reset)))))
+
 (ert-deftest ende-test/chat-auto-compaction-lifecycle ()
   (ende-test--reset)
   (let* ((directory (make-temp-file "ende-auto-context-" t))

@@ -1104,8 +1104,9 @@ Otherwise OMIT-P prunes subtrees before applying fences."
       (nreverse messages))))
 
 (defun ende-chat--current-headlines
-    (document question &optional instructions include-reasoning)
+    (document question &optional instructions include-reasoning end)
   "Return QUESTION and eligible unmarked descendants in source order.
+If END is given, stop before descendants beginning at or after that position.
 INSTRUCTIONS reads the current section even when archived as hidden;
 independently marked descendants remain excluded.  INCLUDE-REASONING includes
 all non-hidden sections within the current question subtree."
@@ -1123,20 +1124,21 @@ all non-hidden sections within the current question subtree."
                           (included-p headline)))
              (when (included-p headline)
                (push headline result))
-             (dolist (child (ende-chat--children document headline))
-               (walk child root)))))
+             (cl-loop for child in (ende-chat--children document headline)
+                      while (or (not end) (< (org-element-begin child) end))
+                      do (walk child root)))))
       (walk question question))
     (nreverse result)))
 
 (defun ende-chat--current-text
-    (document question &optional instructions include-reasoning)
+    (document question &optional instructions include-reasoning end)
   "Return QUESTION's selected text in DOCUMENT.
-INSTRUCTIONS and INCLUDE-REASONING have the same meanings as in
+INSTRUCTIONS, INCLUDE-REASONING and END have the same meanings as in
 `ende-chat--current-headlines'."
   (mapconcat (lambda (headline)
                (ende-chat--section-text document headline))
              (ende-chat--current-headlines
-              document question instructions include-reasoning)
+              document question instructions include-reasoning end)
              ""))
 
 (defun ende-chat--instruction-body (document question)
@@ -2126,7 +2128,7 @@ whether to issue a fresh snapshot, only inspect headers, not discarded Work."
         (error "Retained tool execution identities changed")))
     (ende-memory-with-batch
      (append (ende-chat--fence-summary-messages document fence)
-             (unless before (ende-chat--selected-task-messages document task))
+             (unless before (ende-chat--selected-task-messages document task fence))
              (when cap (list (ende-chat--protocol-host-message document cap)))
              (when skills-id (list (ende-skills-omit-hints (ende-chat--retained-skills document fence skills-id) omit-hints))))
      (when batch (ende-chat--tool-batch-messages document work batch)))))
@@ -2266,12 +2268,12 @@ when all completed entries are already materialized."
                      (destination (ende-chat--request-state-headline projected id "pending")))
                 (funcall function projected destination)))))))))))
 
-(defun ende-chat--selected-task-messages (document task)
-  "Read TASK and its reasoning ancestry with the original selection rules."
+(defun ende-chat--selected-task-messages (document task boundary)
+  "Read TASK and its reasoning ancestry before BOUNDARY in DOCUMENT."
   (let ((ende-chat-context-policy 'current-section-only))
     (when-let* ((ende-chat--history-capture) (key (ende-chat--history-message-key document task)))
       (push key (car ende-chat--history-capture)))
-    (ende-chat--serialize document task)))
+    (ende-chat--serialize document task (org-element-begin boundary))))
 
 (defun ende-chat--entry-fence-id (job entry)
   "Return the durable recall identity for JOB's transcript fence ENTRY."
@@ -2805,7 +2807,8 @@ REGISTER with the active cancellation function, then nil on completion."
          (request-id (ende-chat--answer-id document destination))
          (root (ende-chat--root document task))
          (ancestors (ende-chat--reasoning-ancestors document task))
-         (selected (ende-chat--current-headlines document task nil ancestors))
+         (end (org-element-property (if through :end :begin) destination))
+         (selected (ende-chat--current-headlines document task nil ancestors end))
          (parent (ende-chat--parent document destination))
          (omit (lambda (node)
                  (or (ende-chat--other-answer-p document node task request-id)
@@ -2818,8 +2821,7 @@ REGISTER with the active cancellation function, then nil on completion."
     (ende-tool-store-call-with-replay
      (lambda ()
        (ende-chat--section-messages
-        document root (ende-chat--context-start document root destination omit)
-        (org-element-property (if through :end :begin) destination)
+        document root (ende-chat--context-start document root destination omit) end
         (lambda (node)
           (or (memq node selected) (memq node ancestors)
               (and (or include-prefix
@@ -3020,7 +3022,7 @@ BIND-INPUT records the selection when actually replacing the work loop's input."
     (let* ((canonical (cons system context))
            (retained (append (list system)
                              (ende-chat--job-file-context
-                              job document (lambda () (ende-chat--selected-task-messages document task)))
+                              job document (lambda () (ende-chat--selected-task-messages document task pending)))
                              (delq nil (list caps skills)))))
       (list :job job :generation (or (ende-job-execution-generation job) 0)
             :messages canonical :retained retained :recent recent :sources sources
@@ -3280,12 +3282,13 @@ Include reasoning ANCESTORS even under the current-section-only policy."
        (when ende-chat--expired-history-in-request
          (message "Some protocol payloads are unavailable; omitting affected history")))))
 
-(defun ende-chat--serialize (document question)
-  "Serialize QUESTION and its preceding context as ordered role-tagged messages."
+(defun ende-chat--serialize (document question &optional end)
+  "Serialize QUESTION and its preceding context as ordered role-tagged messages.
+If END is given, select only descendants before that position."
   (ende-chat--with-history-notice
     (let* ((ancestors (ende-chat--reasoning-ancestors document question))
            (prefix (ende-chat--context-prefix document question :ancestors ancestors))
-           (content (ende-chat--content (ende-chat--current-text document question nil ancestors))))
+           (content (ende-chat--content (ende-chat--current-text document question nil ancestors end))))
       (append prefix (unless (ende-content-empty-p content) (list (ende-chat--message 'user content)))))))
 
 (defun ende-chat--live-request (document owner)
