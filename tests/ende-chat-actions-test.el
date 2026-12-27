@@ -2283,11 +2283,12 @@ Two provider slots allow one child to run during correction, not both."
                                    "{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"one\",\"name\":\"read_file\",\"arguments\":\"{ }\",\"extra\":[null,false]}"
                                    "{\"type\":\"function_call\",\"id\":\"fc2\",\"call_id\":\"two\",\"name\":\"read_file\",\"arguments\":\"{}\"}")))
                   (protocol (cons 'openai-responses items))
-                  (calls (mapcar (lambda (item)
-                                   (ende-chat--prepare-tool-call
+                  (calls (ende-chat--prepare-tool-calls
+                          (mapcar (lambda (item)
                                     (list :id (gethash "call_id" item) :name "read_file"
-                                          :arguments (gethash "arguments" item)) store protocol))
-                                 (cdr items)))
+                                          :arguments (gethash "arguments" item)))
+                                  (cdr items))
+                          store protocol))
                   (ids-in-call-order (cl-map 'vector (lambda (call) (plist-get call :execution-id)) calls)))
              (ende-test--wait-for (lambda () ende-test--calls))
              (ende-test--complete-call (car ende-test--calls))

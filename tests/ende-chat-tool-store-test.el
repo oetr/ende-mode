@@ -2396,6 +2396,22 @@
                  (ende-chat--validate-generated-work-section
                   doc (car (ende-chat--request-work-sections doc request-id))))))))))))
 
+(ert-deftest ende-test/chat-tool-store-matches-the-first-native-function-call ()
+  (ende-test--with-project (root)
+    (pcase-let* ((file (expand-file-name "chat.sqlite" root))
+                 (result (ende-test--native-tool-result 'openai-responses))
+                 (calls (plist-get result :tool-calls))
+                 (`(,provider ,reasoning ,item) (plist-get result :protocol-items))
+                 (duplicate (copy-hash-table item))
+                 (missing '(:id "missing" :name "read_file" :arguments "{}")))
+      (puthash "call_id" (gethash "call_id" item) reasoning)
+      (puthash "arguments" "{ }" duplicate)
+      (let ((stored (ende-chat--prepare-tool-calls
+                     (cons missing calls) file (list provider reasoning item duplicate))))
+        (should-not (plist-get (car stored) :protocol-item))
+        (should (eq (plist-get (cadr stored) :protocol-item) item)))
+      (should-error (ende-chat--prepare-tool-calls calls file (list provider duplicate item))))))
+
 (ert-deftest ende-test/chat-roundtrips-provider-calls-between-turns ()
   (ende-test--reset)
   (let* ((ende-tools--registry (copy-sequence ende-tools--registry))
@@ -2576,7 +2592,7 @@
                  (protocol-items (cons 'openai-responses (list after function-call)))
                  (call (ende-chat--prepare-tool-call
                         '(:id "provider-call" :name "read_file" :arguments "{}")
-                        file protocol-items)))
+                        file function-call)))
             (cl-letf (((symbol-function 'ende-chat--checkpoint-transcript) #'ignore))
               (ende-chat--record-response
                job (list :content "Before."

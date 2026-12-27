@@ -4798,18 +4798,12 @@ COMPACT marks the completed response as a context fence."
   (concat (ende-chat--reply-header level question-id request-id nil compact result-properties)
           (plist-get normalized :content) "\n\n"))
 
-(defun ende-chat--prepare-tool-call (call &optional store-file protocol-items)
-  "Store CALL and its matching PROTOCOL-ITEMS entry in STORE-FILE."
+(defun ende-chat--prepare-tool-call (call &optional store-file item)
+  "Store CALL and its optional native Responses ITEM in STORE-FILE."
   (let* ((store-file (or store-file (ende-tool-store--filename)))
          (id (ende-tools-call-value call :id))
          (name (ende-tools-call-value call :name))
          (arguments (ende-tools-call-value call :arguments))
-         (item (when (eq (car-safe protocol-items) 'openai-responses)
-                 (cl-find-if
-                  (lambda (item)
-                    (and (equal (ende-protocol-json-get "type" item) "function_call")
-                         (equal (ende-protocol-json-get "call_id" item) id)))
-                  (cdr protocol-items))))
          (execution (ende-tool-store-create-execution
                      id name arguments store-file
                      (when item "openai-responses") item)))
@@ -4824,6 +4818,22 @@ COMPACT marks the completed response as a context fence."
           :evidence-id (plist-get execution :evidence-id)
           :publications nil
           :store-file store-file)))
+
+(defun ende-chat--prepare-tool-calls (calls store-file protocol-items)
+  "Store CALLS in STORE-FILE without changing their order.
+Use the first Responses function call in PROTOCOL-ITEMS for each call ID."
+  (let (by-id)
+    (when (eq (car-safe protocol-items) 'openai-responses)
+      (setq by-id (make-hash-table :test #'equal))
+      (dolist (item (cdr protocol-items))
+        (when (equal (ende-protocol-json-get "type" item) "function_call")
+          (let ((id (ende-protocol-json-get "call_id" item)))
+            (unless (gethash id by-id)
+              (puthash id item by-id))))))
+    (mapcar (lambda (call)
+              (ende-chat--prepare-tool-call
+               call store-file (and by-id (gethash (ende-tools-call-value call :id) by-id))))
+            calls)))
 
 (defun ende-chat--store-tool-result (call content &optional request time status evidence outcome)
   "Store CALL's exact CONTENT with REQUEST, TIME, STATUS and EVIDENCE or OUTCOME."
@@ -5614,11 +5624,8 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
                  (stored-calls
                   (if title-phase
                       calls
-                    (mapcar (lambda (call)
-                              (ende-chat--prepare-tool-call
-                               call (plist-get instruction :tool-store-file)
-                               (plist-get result :protocol-items)))
-                            calls)))
+                    (ende-chat--prepare-tool-calls
+                     calls (plist-get instruction :tool-store-file) (plist-get result :protocol-items))))
                  (assistant (ende-agent--assistant-tool-turn
                              (if title-phase (or (ende--result-content result) "") (plist-get prepared :parts))
                              calls result)))
