@@ -35,8 +35,25 @@
 
 (ert-deftest ende-test/anchors-match-literally-regardless-of-buffer-settings ()
   (dolist (case-fold-search '(nil t))
-    (should (equal '(4) (ende-edit--anchor-offsets "Foo foo" "foo")))
-    (should (equal '(0) (ende-edit--anchor-offsets "a.b axb" "a.b")))))
+    (should (equal '(4) (ende-edit--anchor-offsets "Foo foo" "foo" 'all nil)))
+    (should (equal '(0) (ende-edit--anchor-offsets "a.b axb" "a.b" 'all nil)))))
+
+(ert-deftest ende-test/structured-edit-counts-overlapping-occurrences ()
+  (let* ((ende-max-normalized-edits 1)
+         (content
+          (json-serialize
+           '(:version 1
+             :edits [(:anchor "éé" :position "after" :text "!" :occurrence 2)
+                     (:anchor "éé" :position "before" :text "?")
+                     (:anchor "éé" :position "before" :text "?" :occurrence 4)])))
+         (parsed (ende-edit-parse-insertions content "λéééé")))
+    (should (equal (mapcar (lambda (edit) (plist-get edit :offset))
+                           (plist-get parsed :edits))
+                   '(2)))
+    (should (equal (mapcar (lambda (failure) (plist-get failure :message))
+                           (plist-get parsed :errors))
+                   '("anchor matches 3 times; specify occurrence or all"
+                     "occurrence 4 is not present")))))
 
 (ert-deftest ende-test/structured-edit-parsing-propagates-quit ()
   (cl-letf (((symbol-function 'ende-edit--parse-anchor-edits)

@@ -95,20 +95,33 @@ When ALLOW-EMPTY is non-nil, accept an empty edits array.  MAXIMUM overrides
       (error "%s result contains too many edits" operation))
     edits))
 
-(defun ende-edit--anchor-offsets (source anchor &optional limit)
-  "Return zero-based SOURCE offsets at which ANCHOR occurs.
-When LIMIT is non-nil, signal as soon as more than LIMIT offsets are found."
+(defun ende-edit--anchor-offsets (source anchor selection limit)
+  "Return selected zero-based offsets of ANCHOR in SOURCE, including overlaps.
+SELECTION is `all', a one-based occurrence, or nil to require a unique match.
+LIMIT bounds the number of selected offsets, or nil for no limit."
   (let ((case-fold-search nil)
         (regexp (regexp-quote anchor))
+        (all (eq selection 'all))
+        (occurrence (and (integerp selection) selection))
         (start 0)
         (count 0)
         (offsets nil))
-    (while (and (< start (length source))
+    (while (and (or (null occurrence) (< count occurrence))
+                (< start (length source))
                 (string-match regexp source start))
-      (when (and limit (> (cl-incf count) limit))
+      (cl-incf count)
+      (when (and all limit (> count limit))
         (ende-edit--normalized-limit-error))
-      (push (match-beginning 0) offsets)
+      (when (or all (= count (or occurrence 1)))
+        (push (match-beginning 0) offsets))
       (setq start (1+ (match-beginning 0))))
+    (cond
+     ((and occurrence (null offsets))
+      (error "occurrence %d is not present" occurrence))
+     ((null offsets) (error "anchor was not found"))
+     ((and (null selection) (> count 1))
+      (error "anchor matches %d times; specify occurrence or all" count))
+     ((and limit (<= limit 0)) (ende-edit--normalized-limit-error)))
     (nreverse offsets)))
 
 (defun ende-edit--parse-anchor-edits
@@ -130,7 +143,6 @@ When ALLOW-EMPTY-TEXT is non-nil, accept an empty `text' value."
                            (ende-protocol-json-has-key-p "all" raw)))
          (all-value (and all-present
                          (ende-protocol-json-get "all" raw)))
-         (all (eq all-value t))
          (text (and (hash-table-p raw)
                     (ende-protocol-json-get "text" raw))))
     (unless (and (hash-table-p raw)
@@ -154,24 +166,9 @@ When ALLOW-EMPTY-TEXT is non-nil, accept an empty `text' value."
     (when (and occurrence-present
                (not (and (integerp occurrence) (>= occurrence 1))))
       (error "occurrence must be a positive integer"))
-    (let* ((offset-limit (and all normalized-limit))
-           (offsets (ende-edit--anchor-offsets source anchor offset-limit))
-           (selected-offsets
-            (cond
-             (all offsets)
-             (occurrence
-              (unless (<= occurrence (length offsets))
-                (error "occurrence %d is not present" occurrence))
-              (list (nth (1- occurrence) offsets)))
-             ((null (cdr offsets)) offsets)
-             (t (error "anchor matches %d times; specify occurrence or all"
-                       (length offsets))))))
-      (when (and normalized-limit
-                 (<= normalized-limit 0)
-                 selected-offsets)
-        (ende-edit--normalized-limit-error))
-      (unless selected-offsets
-        (error "anchor was not found"))
+    (let ((selected-offsets (ende-edit--anchor-offsets
+                             source anchor (if (eq all-value t) 'all occurrence)
+                             normalized-limit)))
       (mapcar
        (lambda (offset)
          (let ((edit-start (if (equal position "after")
