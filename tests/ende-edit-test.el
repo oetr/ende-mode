@@ -356,6 +356,29 @@
     (should-error (ende-edit-parse-insertions content "aaaa")
                   :type 'ende-edit-resource-error)))
 
+(ert-deftest ende-test/structured-edit-budget-counts-only-successful-expansions ()
+  (let ((content
+         (json-serialize
+          '(:version 1
+            :edits [(:anchor "a" :position "before" :text "!" :all t)
+                    (:anchor "missing" :position "after" :text "?")
+                    (:anchor "b" :position "after" :text "!" :all t)
+                    (:anchor "absent" :position "before" :text "?")])))
+        (source "b b a a"))
+    (dolist (parser '(ende-edit-parse-insertions ende-edit-parse-replacements))
+      (dolist (ende-max-normalized-edits '(4 nil))
+        (let ((parsed (funcall parser content source)))
+          (should (equal (cl-loop for edit in (plist-get parsed :edits)
+                                  collect (list (plist-get edit :index)
+                                                (plist-get edit :offset)))
+                         '((0 4) (0 6) (2 0) (2 2))))
+          (should (equal (cl-loop for failure in (plist-get parsed :errors)
+                                  collect (plist-get failure :index))
+                         '(1 3)))))
+      (let ((ende-max-normalized-edits 3))
+        (should-error (funcall parser content source)
+                      :type 'ende-edit-resource-error)))))
+
 (ert-deftest ende-test/structured-edit-conflicts-use-a-sweep ()
   (let ((parsed
          (ende-edit-parse-replacements

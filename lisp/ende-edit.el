@@ -186,34 +186,37 @@ When ALLOW-EMPTY-TEXT is non-nil, accept an empty `text' value."
 			edit-start))))
        selected-offsets))))
 
+(defun ende-edit--collect-anchor-edits
+    (raw-edits source positions &optional allow-empty-text)
+  "Expand RAW-EDITS against SOURCE, returning `:edits' and `:errors' in order.
+POSITIONS and ALLOW-EMPTY-TEXT are as in `ende-edit--parse-anchor-edits'."
+  (let ((remaining ende-max-normalized-edits)
+        chunks errors)
+    (dotimes (index (length raw-edits))
+      (let ((raw (aref raw-edits index)))
+        (condition-case caught
+            (let ((parsed (ende-edit--parse-anchor-edits
+                           index raw source positions remaining allow-empty-text)))
+              (when remaining
+                (cl-decf remaining (length parsed)))
+              (push parsed chunks))
+          (ende-edit-resource-error
+           (signal (car caught) (cdr caught)))
+          (error
+           (push (list :index index :message (error-message-string caught)
+                       :raw raw)
+                 errors)))))
+    (list :edits (apply #'nconc (nreverse chunks))
+          :errors (nreverse errors))))
+
 (defun ende-edit-parse-insertions (content source &optional allow-empty)
   "Parse insertion edits from CONTENT against SOURCE.
 Return a plist containing `:edits' and individual `:errors'.
 When ALLOW-EMPTY is non-nil, accept an empty edits array."
   (let* ((document (ende-edit--parse-document content "insert-anywhere"))
          (raw-edits (ende-edit--validate-document
-                     document "insert-anywhere" allow-empty))
-         (edits nil)
-         (errors nil))
-    (dotimes (index (length raw-edits))
-      (condition-case caught
-          (let ((parsed
-                 (ende-edit--parse-anchor-edits
-                  index (aref raw-edits index) source
-                  '("before" "after")
-                  (and ende-max-normalized-edits
-                       (- ende-max-normalized-edits
-                          (length edits))))))
-            (setq edits (nconc edits parsed)))
-        (ende-edit-resource-error
-         (signal (car caught) (cdr caught)))
-        (error
-         (push (list :index index
-                     :message (error-message-string caught)
-                     :raw (aref raw-edits index))
-               errors))))
-    (setq errors (nreverse errors))
-    (list :edits edits :errors errors)))
+                     document "insert-anywhere" allow-empty)))
+    (ende-edit--collect-anchor-edits raw-edits source '("before" "after"))))
 
 (defun ende-edit--record-conflict (conflicts left right)
   (let ((left-index (plist-get left :index))
@@ -246,27 +249,10 @@ CONTENT may also be a vector of already parsed edit objects."
                 (when (and limit (> (length content) limit))
                   (error "%s result contains too many edits" operation)))
               content)))
-         (edits nil)
-         (errors nil))
-    (dotimes (index (length raw-edits))
-      (condition-case caught
-          (let ((parsed
-                 (ende-edit--parse-anchor-edits
-                  index (aref raw-edits index) source
-                  '("before" "after" "replace")
-                  (and ende-max-normalized-edits
-                       (- ende-max-normalized-edits
-                          (length edits)))
-                  allow-empty-text)))
-            (setq edits (nconc edits parsed)))
-        (ende-edit-resource-error
-         (signal (car caught) (cdr caught)))
-        (error
-         (push (list :index index
-                     :message (error-message-string caught)
-                     :raw (aref raw-edits index))
-               errors))))
-    (setq errors (nreverse errors))
+         (parsed (ende-edit--collect-anchor-edits
+                  raw-edits source '("before" "after" "replace") allow-empty-text))
+         (edits (plist-get parsed :edits))
+         (errors (plist-get parsed :errors)))
     (let ((conflict-messages (make-hash-table :test #'eql))
           (max-end nil)
           (max-edit nil)
