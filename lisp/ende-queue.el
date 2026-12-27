@@ -718,19 +718,6 @@ HANDLER receives one `ende-job' object."
       (ende--queue-refresh-family-hints)
       (ende-queue-emit-event '(:type :fences)))))
 
-(defun ende--queue-fence-blockers (job)
-  "Return unsettled fences positioned before queued JOB that apply to it."
-  (let ((before t)
-        blockers)
-    (dolist (entry ende-queue)
-      (cond
-       ((eq entry job) (setq before nil))
-       ((and before (ende-queue-fence-p entry)
-             (ende--fence-applies-p entry job)
-             (ende--fence-unfinished-p entry))
-        (push entry blockers))))
-    (nreverse blockers)))
-
 (defun ende--family-scheduling-policy (job)
   "Return JOB's effective family scheduling policy without freezing it."
   (let ((family (ende-job-family job)))
@@ -783,26 +770,26 @@ HANDLER receives one `ende-job' object."
 With RESUMING, test a suspended job as if queued at its current position.
 
 The result plist contains `:ready' and ordered `:blockers'.  A blocker is a
-plist whose `:kind' is `fence', `behind', `buffer', or `provider'.  Global
-pause is intentionally excluded: readiness describes whether JOB could start
-if user pause were ignored."
+plist whose `:kind' is `suspended', `fence', `behind', `buffer', or
+`provider'.  Global pause is intentionally excluded: readiness describes
+whether JOB could start if user pause were ignored."
   (let ((blockers nil)
         (provider (ende--job-provider-key job))
-        (before t)
         earlier-provider)
     (when (and (not resuming) (eq (ende-job-state job) 'suspended))
       (push (list :kind 'suspended) blockers))
     (when (or (eq (ende-job-state job) 'queued)
               (and resuming (eq (ende-job-state job) 'suspended)))
-      (dolist (entry ende-queue)
-        (cond
-         ((eq entry job) (setq before nil))
-         ((and before (ende-job-p entry)
-               (eq (ende-job-state entry) 'queued)
-               (equal provider (ende--job-provider-key entry)))
-          (unless earlier-provider (setq earlier-provider entry)))))
-      (dolist (fence (ende--queue-fence-blockers job))
-        (push (list :kind 'fence :fence fence) blockers))
+      (cl-loop for entry in ende-queue until (eq entry job) do
+               (cond
+                ((and (ende-queue-fence-p entry)
+                      (ende--fence-applies-p entry job)
+                      (ende--fence-unfinished-p entry))
+                 (push (list :kind 'fence :fence entry) blockers))
+                ((and (not earlier-provider) (ende-job-p entry)
+                      (eq (ende-job-state entry) 'queued)
+                      (equal provider (ende--job-provider-key entry)))
+                 (setq earlier-provider entry))))
       (when earlier-provider
         (push (list :kind 'behind :job earlier-provider) blockers))
       (when (ende--write-job-p job)

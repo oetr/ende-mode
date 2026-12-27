@@ -220,6 +220,11 @@
 							   (ende-job-explanation third) :blockers))
 						     :fence)
 					  fence-one))
+			      (ende-queue-move (ende-job-id third) 1)
+			      (should (equal (plist-get (ende-job-explanation third) :blockers)
+					     (list (list :kind 'fence :fence fence-one)
+						   (list :kind 'fence :fence fence-two)
+						   (list :kind 'behind :job first))))
 			      (should (equal (mapcar #'ende-job-id
 						     (ende-queue-fence-unfinished-predecessors fence-one))
 					     (list (ende-job-id first) (ende-job-id second))))))))
