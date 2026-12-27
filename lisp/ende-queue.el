@@ -372,9 +372,10 @@ When EXPECTED is non-nil, update only if it is still JOB's cancellation."
    (ende-physical-waiting-jobs)))
 
 (defun ende-all-live-jobs ()
-  "Return a snapshot of all live jobs in stable active and waiting order."
-  (cl-delete-duplicates
-   (append (ende-running-jobs) (ende-physical-waiting-jobs)) :test #'eq))
+  "Return a fresh list of active jobs, then queued and suspended jobs.
+Active jobs are in reverse dispatch order, waiting jobs in queue order."
+  ;; Dispatch removes the queue entry; suspension releases the worker first.
+  (append ende--active-jobs (ende-physical-waiting-jobs)))
 
 (defun ende-job-family-roots ()
   "Return live top-level job representatives in scheduler order."
@@ -1384,8 +1385,7 @@ Only a scheduler CONTINUATION may advance a contested compaction."
   (let* ((fence (ende--make-fence
                  :provider provider))
          (jobs (let (roots)
-                 (dolist (job (append ende--active-jobs
-                                      (ende-physical-waiting-jobs)))
+                 (dolist (job (ende-all-live-jobs))
                    (when (ende--fence-applies-p fence job)
                      (let ((root (or (and (ende-job-family job)
                                           (ende-job-family-root

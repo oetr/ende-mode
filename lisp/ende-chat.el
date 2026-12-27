@@ -4895,7 +4895,7 @@ Include REQUEST-ID and any additional PROPERTIES for this KIND."
      result-properties)))
 
 (defun ende-chat--other-compaction-pending-p (job question-id)
-  "Return non-nil when another queued compaction still uses QUESTION-ID."
+  "Return non-nil when another live compaction still uses QUESTION-ID."
   (cl-some
    (lambda (other)
      (and (not (eq other job))
@@ -4903,7 +4903,7 @@ Include REQUEST-ID and any additional PROPERTIES for this KIND."
           (not (ende-job-terminal-p other))
           (equal (plist-get (ende-job-instruction other) :question-id)
                  question-id)))
-   (append (ende-running-jobs) (ende-physical-waiting-jobs))))
+   (ende-all-live-jobs)))
 
 (defun ende-chat--marked-question-document (job)
   "Parse JOB's marked question subtree, without scanning the transcript."
