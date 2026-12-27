@@ -312,11 +312,9 @@ chat configuration cannot disable them."
 
 (defun ende-tool--find (name &optional local-tools)
   "Find NAME in the registry, also searching job-owned LOCAL-TOOLS if supplied."
-  (let ((name (if (symbolp name) (symbol-name name) (format "%s" name))))
-    (cdr (cl-find-if
-          (lambda (entry)
-            (string= name (symbol-name (car entry))))
-          (append local-tools ende-tools--registry)))))
+  (unless (or (symbolp name) (stringp name)) (setq name (format "%s" name)))
+  (cdr (or (assoc name local-tools #'string=)
+           (assoc name ende-tools--registry #'string=))))
 
 (defun ende-tool-active-names (configured)
   "Return CONFIGURED names plus always-available tools, without duplicates.

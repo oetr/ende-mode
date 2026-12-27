@@ -694,6 +694,18 @@ Report readiness or failure to CALLBACK without starting a model turn."
                                           (if (eq error :expired) (ende-mcp--initialize client #'next) (next error)))))))))
       (next nil))))
 
+(defun ende-mcp-call-tools (clients policy name)
+  "Return the first POLICY-granted NAME in ready CLIENTS as a tool alist."
+  (when-let* ((clients) (grants (plist-get policy :mcp-tools))
+              (name (if (symbolp name) (symbol-name name) name))
+              ;; Both plain and hashed `ende-chat-config--mcp-alias' names start this way.
+              ((and (stringp name) (string-prefix-p "mcp" name))))
+    (cl-loop for client in clients
+             for entry = (and (ende-mcp-client-ready client)
+                              (assoc-string name (ende-mcp-client-tools client)))
+             when (and entry (member (ende-tool-mcp-grant (cdr entry)) grants))
+             return (list entry))))
+
 (defun ende-mcp-tools (clients policy)
   "Return only discovered tools of CLIENTS that are explicitly granted by POLICY."
   (when-let* ((clients) (grants (plist-get policy :mcp-tools)))
