@@ -1881,15 +1881,14 @@ RETAINED-BYTES is preparation data already held by the rest of the operation."
                   (+ (or retained-bytes 0) (string-bytes bytes))))
          (decoded (ende-tools--decode-file-bytes bytes))
          (after (file-attributes path))
-         (after-bytes (ende-tools--literal-file-bytes path))
-         (raw-digest (secure-hash 'sha256 bytes)))
+         (after-bytes (ende-tools--literal-file-bytes path)))
     (unless (and after
                  (equal before-identity (ende-tools--file-identity after))
-                 (string= raw-digest (secure-hash 'sha256 after-bytes)))
+                 (string= bytes after-bytes))
       (error "source changed while preparing mutation: %s" path))
     (list :content (plist-get decoded :content)
           :bytes bytes
-          :raw-digest raw-digest
+          :raw-digest (secure-hash 'sha256 bytes)
           :coding-system (plist-get decoded :coding-system)
           :file-mode (file-modes path)
           :identity before-identity)))

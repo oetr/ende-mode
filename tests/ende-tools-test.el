@@ -2575,6 +2575,17 @@
                                       :status) "applied"))
             (should-not (file-exists-p (expand-file-name "plain.txt" root)))))))))
 
+(ert-deftest ende-test/mutation-snapshot-rejects-changing-bytes-with-stable-metadata ()
+  (ende-test--with-project (root)
+    (let ((path (expand-file-name "source.bin" root))
+          (reads (list (unibyte-string 0 128) (unibyte-string 0 255))))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region (car reads) nil path nil 'silent))
+      (cl-letf (((symbol-function 'ende-tools--literal-file-bytes)
+                 (lambda (_path) (pop reads))))
+        (let ((failure (should-error (ende-tools--capture-file path))))
+          (should (string-match-p "source changed" (error-message-string failure))))))))
+
 (ert-deftest ende-test/mutation-snapshots-honor-active-local-content-handlers ()
   (ende-test--with-project (root)
     (let ((path (expand-file-name "protected@.txt" root)))
