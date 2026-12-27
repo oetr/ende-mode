@@ -634,13 +634,6 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
       (delete-file path))
     path))
 
-(defun ende-sandbox-source-file (owner relative)
-  "Return OWNER's regular workspace file named RELATIVE."
-  (let ((sandbox (ende-sandbox-for-owner owner)))
-    (unless (and sandbox (not (ende-sandbox-closing sandbox)))
-      (error "the current job has no active sandbox"))
-    (ende-sandbox--workspace-path sandbox relative)))
-
 (defun ende-sandbox--cwd (sandbox cwd)
   "Resolve model-supplied CWD to a safe directory inside SANDBOX."
   (unless (and (stringp cwd) (not (string-empty-p cwd))

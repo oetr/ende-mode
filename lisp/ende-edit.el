@@ -95,14 +95,6 @@ When ALLOW-EMPTY is non-nil, accept an empty edits array.  MAXIMUM overrides
       (error "%s result contains too many edits" operation))
     edits))
 
-(defun ende-edit--required-fields (object fields)
-  "Return missing JSON FIELDS from OBJECT."
-  (and (hash-table-p object)
-       (cl-remove-if
-        (lambda (field)
-          (ende-protocol-json-has-key-p field object))
-        fields)))
-
 (defun ende-edit--anchor-offsets (source anchor &optional limit)
   "Return zero-based SOURCE offsets at which ANCHOR occurs.
 When LIMIT is non-nil, signal as soon as more than LIMIT offsets are found."

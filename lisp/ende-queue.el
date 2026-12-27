@@ -341,12 +341,6 @@ When EXPECTED is non-nil, update only if it is still JOB's cancellation."
         (add-hook 'kill-buffer-hook #'ende--source-buffer-killed -50 t))))
   job)
 
-(defun ende--job-release-current (job)
-  "Release JOB from the active set and release its target."
-  (ende--job-release-worker job)
-  (ende--unregister-source-job job)
-  (ende-ignore-errors #'ende-target-release (ende-job-target job)))
-
 ;;;; Queue state
 
 (defvar ende-queue nil
@@ -1571,10 +1565,6 @@ is changed, making a batch update atomic with respect to scheduler dispatch."
     job))
 
 ;;;; Cancellation and status
-
-(defun ende--job-cancel (job)
-  "Cancel JOB through the atomic scheduler cancellation path."
-  (ende--cancel-live-jobs (list job)))
 
 (defun ende--cancel-live-jobs (jobs)
   "Cancel JOBS and their owned descendants in one scheduler transaction."
