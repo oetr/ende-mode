@@ -920,10 +920,7 @@ When NO-FOLLOW-FINAL is non-nil, PATH's final component is not followed."
           :relative relative :buffer-id buffer-id)))
 
 (defun ende-tools--resolve-disk-source (arguments root)
-  "Resolve an authorized file in ARGUMENTS below project ROOT.
-
-The returned source always reads from disk, even when a visiting buffer
-exists.  Visiting-buffer state is retained only as separate metadata."
+  "Resolve an authorized disk file in ARGUMENTS below project ROOT."
   (let* ((path-value (ende-tools--required-string arguments "path"))
          (_ (when (file-remote-p path-value)
               (error "remote/TRAMP paths are not supported")))
@@ -947,16 +944,11 @@ exists.  Visiting-buffer state is retained only as separate metadata."
          (relative (plist-get scope :relative)))
     (ende-project-assert-readable-file path)
     (list :kind 'file :path path :root (plist-get scope :root)
-          :relative relative :public-path (plist-get scope :public-path)
-          :visiting-buffer
-          (car (ende-tools--visiting-buffers-for-path path)))))
+          :relative relative :public-path (plist-get scope :public-path))))
 
-
-(defun ende-tools--source-visiting-buffer (source)
-  "Return the buffer associated with SOURCE, if any."
-  (if (eq (plist-get source :kind) 'buffer)
-      (plist-get source :buffer)
-    (plist-get source :visiting-buffer)))
+(defun ende-tools--first-visiting-buffer (path)
+  "Return the first buffer visiting PATH for reports, not mutation checks."
+  (car (ende-tools--visiting-buffers-for-path path)))
 
 (defun ende-tools--visit-state (buffer)
   "Describe BUFFER for disk presentation, without reading its contents."
@@ -966,15 +958,6 @@ exists.  Visiting-buffer state is retained only as separate metadata."
   "Return the visiting fields for STATE, updating RECORD when supplied."
   (plist-put (plist-put record :visiting_buffer (and state t))
              :visiting_buffer_modified (eq state 'modified)))
-
-(defun ende-tools--source-buffer-metadata (source)
-  "Return visiting-buffer status for SOURCE without using its contents."
-  (let* ((buffer (ende-tools--source-visiting-buffer source))
-         (state (ende-tools--visit-state buffer)))
-    (if (eq (plist-get source :kind) 'buffer)
-        (list :buffer_id (and buffer (ende-project-buffer-id buffer))
-              :buffer_modified (eq state 'modified))
-      (ende-tools--visit-fields state))))
 
 (defun ende-tools--with-disk-file (source function)
   "Call FUNCTION with SOURCE's checked path and attributes for one disk read."
@@ -1109,6 +1092,8 @@ METADATA includes its version.  LINES and CHARS bound the requested window."
   "Return a bounded excerpt from SOURCE for ARGUMENTS.
 For a live buffer, an evidence DESTINATION returns a receipt instead."
   (let* ((disk (eq (plist-get source :kind) 'file))
+         (buffer (if disk (ende-tools--first-visiting-buffer (plist-get source :path))
+                   (plist-get source :buffer)))
          (tool (if disk 'read_file 'read_buffer))
          (line (ende-tools--bounded-integer arguments "start_line" 1 most-positive-fixnum))
          (offset (ende-tools--bounded-integer arguments "char_offset" 0 most-positive-fixnum 0))
@@ -1123,9 +1108,13 @@ For a live buffer, an evidence DESTINATION returns a receipt instead."
     (cl-labels ((metadata (version)
                   (unless (or (null expected) (equal expected "") (equal expected version))
                     (error "Source changed since the requested version"))
-                  (append (list :path (or (plist-get source :public-path) (plist-get source :relative))
-                                :source_kind (if disk "file" "buffer") :source_version version)
-                          (ende-tools--source-buffer-metadata source))))
+                  (let ((state (ende-tools--visit-state buffer)))
+                    (append (list :path (or (plist-get source :public-path) (plist-get source :relative))
+                                  :source_kind (if disk "file" "buffer") :source_version version)
+                            (if disk
+                                (ende-tools--visit-fields state)
+                              (list :buffer_id (ende-project-buffer-id buffer)
+                                    :buffer_modified (eq state 'modified)))))))
       (if disk
           (ende-tools--with-disk-file
            source (lambda (path attributes)
@@ -1133,7 +1122,7 @@ For a live buffer, an evidence DESTINATION returns a receipt instead."
                       (ende-browse-with-file-buffer (coding path)
                         (ende-browse-insert-window path (file-attribute-size attributes) coding line offset chars lines)
                         (ende-tools--read-at-point tool info line offset lines chars)))))
-        (with-current-buffer (plist-get source :buffer)
+        (with-current-buffer buffer
           (save-excursion
             (save-restriction
               (widen)
@@ -1404,8 +1393,9 @@ can also stop traversal before the next entry is examined."
   "Return an opaque change token for file ATTRIBUTES, not a content digest."
   (secure-hash ende-tools--disk-version-hash (ende-worker--print (ende-tools--file-identity attributes))))
 
-(defun ende-tools--file-record (source attributes details)
-  "Describe authorized SOURCE from ATTRIBUTES, with optional stat DETAILS."
+(defun ende-tools--file-record (source attributes details &optional visitor)
+  "Describe SOURCE from ATTRIBUTES, with optional stat DETAILS and VISITOR.
+Project listings fill in visiting state in bulk on the host."
   (append (list :path (or (plist-get source :project-relative)
                           (plist-get source :public-path))
                 :source_kind "file" :byte_count (file-attribute-size attributes))
@@ -1413,7 +1403,7 @@ can also stop traversal before the next entry is examined."
             (list :disk_mtime (format-time-string "%Y-%m-%dT%H:%M:%S%z"
                                                   (file-attribute-modification-time attributes))
                   :source_version (ende-tools--disk-version attributes)))
-          (ende-tools--source-buffer-metadata source)))
+          (ende-tools--visit-fields (ende-tools--visit-state visitor))))
 
 (defun ende-tools--list-page (tool field arguments map-sources describe)
   "Collect one FIELD page from MAP-SOURCES using DESCRIBE and TOOL's limits."
@@ -1488,8 +1478,11 @@ line counting uses the bounded browsing decoder with the host's CODING."
 
 (defun ende-tools--file-info (arguments root callback)
   "Return authorized disk stats via CALLBACK, reading only on explicit opt-in."
-  (let* ((source (ende-tools--resolve-disk-source arguments root)) (path (plist-get source :path))
-         (attributes (file-attributes path)) (record (ende-tools--file-record source attributes t)))
+  (let* ((source (ende-tools--resolve-disk-source arguments root))
+         (path (plist-get source :path))
+         (visitor (ende-tools--first-visiting-buffer path))
+         (attributes (file-attributes path))
+         (record (ende-tools--file-record source attributes t visitor)))
     (if (not (eq (ende-tools--argument arguments "include_content_metadata") t))
         (funcall callback record nil)
       ;; Match the authorized canonical name here, before dispatch.
@@ -2092,12 +2085,12 @@ Return canonical target and root-relative/public path details."
                             (ende-change-set-raw-digest change-set)))
           (error "source changed since mutation preparation: %s"
                  (ende-change-set-path change-set)))))
-    (let ((buffers (ende-tools--visiting-buffers-for-path path)))
-      (when (and (ende-change-set-strict-buffer-policy change-set)
-                 (ende-tools--modified-buffers buffers))
-        (error "unsaved visiting buffer prevents mutation of %s"
-               (ende-change-set-path change-set)))
-      (setf (ende-change-set-visiting-buffers change-set) buffers))
+    (when (ende-change-set-strict-buffer-policy change-set)
+      (let ((buffers (ende-tools--visiting-buffers-for-path path)))
+        (when (ende-tools--modified-buffers buffers)
+          (error "unsaved visiting buffer prevents mutation of %s"
+                 (ende-change-set-path change-set)))
+        (setf (ende-change-set-visiting-buffers change-set) buffers)))
     path))
 
 (defun ende-tools--validate-change-sets (change-sets)
@@ -2771,35 +2764,23 @@ No visiting buffer or review state is involved in this operation."
 
 (defun ende-tools--apply-edit-change-set-object (change-set)
   "Commit prepared disk-file CHANGE-SET after revalidating its source."
-  (let* ((application
-          (progn
-            (setf (ende-change-set-expected-exists change-set) t)
-            (ende-tools--commit-change-sets (list change-set))
-            (list :applied_edits (ende-change-set-edit-count change-set))))
-         (visiting-buffer
-          (car (ende-tools--visiting-buffers-for-path
-                (ende-change-set-absolute-path change-set))))
-         (visiting-modified
-          (and visiting-buffer
-               (with-current-buffer visiting-buffer
-                 (buffer-modified-p))))
-         (result
-          (append (ende-tools--change-set-result change-set)
-                  application
-                  (list :write_target "disk_file"
-                        :visiting_buffer (and visiting-buffer t)
-                        :visiting_buffer_modified visiting-modified
-                        :visiting_buffer_warning
-                        (and visiting-buffer
-                             (if visiting-modified
-                                 (concat
-                                  "The visiting buffer was left unchanged. "
-                                  "It has unsaved changes; saving that old "
-                                  "buffer later could overwrite this disk edit.")
-                               (concat
-                                "The visiting buffer was left unchanged and "
-                                "may not reflect this disk edit.")))))))
-    result))
+  (setf (ende-change-set-expected-exists change-set) t)
+  (ende-tools--commit-change-sets (list change-set))
+  (let* ((visitor (ende-tools--first-visiting-buffer (ende-change-set-absolute-path change-set)))
+         (modified (and visitor (buffer-modified-p visitor))))
+    (append (ende-tools--change-set-result change-set)
+            (list :applied_edits (ende-change-set-edit-count change-set)
+                  :write_target "disk_file"
+                  :visiting_buffer (and visitor t)
+                  :visiting_buffer_modified modified
+                  :visiting_buffer_warning
+                  (cond (modified
+                         (concat "The visiting buffer was left unchanged. "
+                                 "It has unsaved changes; saving that old "
+                                 "buffer later could overwrite this disk edit."))
+                        (visitor
+                         (concat "The visiting buffer was left unchanged and "
+                                 "may not reflect this disk edit.")))))))
 
 (defun ende-tools--delete-file (arguments root)
   "Move one authorized regular file to Trash without touching visiting buffers."
