@@ -1261,8 +1261,7 @@ Copy only group and resource definitions from VISIBLE."
 (defun ende-chat-config--capability-set (values)
   "Return a sorted, duplicate-free copy of capability VALUES."
   (sort (delete-dups (copy-sequence values))
-        (lambda (left right)
-          (string< (prin1-to-string left) (prin1-to-string right)))))
+        :key #'prin1-to-string :lessp #'string< :in-place t))
 
 (defun ende-chat-config-spawn-roles (policy)
   "Return role IDs directly callable under normalized POLICY."
