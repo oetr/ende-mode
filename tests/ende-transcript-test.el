@@ -90,6 +90,24 @@
       (should (equal (plist-get (ende-transcript-entry-data response) :thinking)
                      (apply #'concat (make-list 100 "cd")))))))
 
+(ert-deftest ende-transcript-summary-deltas-can-reenter-on-first-observation ()
+  (let* ((transcript (ende-transcript-create))
+         changes
+         (ende-transcript-change-functions
+          (list (lambda (tape entry change)
+                  (push (list change (ende-transcript-entry-content entry)
+                              (plist-get (ende-transcript-entry-data entry) :item-key))
+                        changes)
+                  (unless (cdr changes)
+                    (ende-transcript-event
+                     tape (list :type :reasoning-summary :item (copy-sequence "plan")
+                                :item-key 2 :text "nested")))))))
+    (ende-transcript-event
+     transcript '(:type :reasoning-summary :item "plan" :item-key 1 :text " outer"))
+    (should (length= (ende-transcript-entries transcript) 1))
+    (should (equal (nreverse changes)
+                   '((replace "" 1) (append "nested" 2) (append "nested outer" 1))))))
+
 (ert-deftest ende-transcript-response-boundaries ()
   (let ((transcript (ende-transcript-create :task "Task")) previous-items)
     (cl-labels ((leaf (kind key)

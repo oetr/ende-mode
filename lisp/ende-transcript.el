@@ -44,7 +44,8 @@
 
 (cl-defstruct (ende-transcript (:constructor ende-transcript-create))
   task entries tail (next-id 0) (round 0) response terminal metadata usage
-  (sources (make-hash-table :test #'equal)) initial-messages)
+  (sources (make-hash-table :test #'equal)) initial-messages
+  (summaries (make-hash-table :test #'equal)))
 
 (cl-defstruct (ende-transcript-entry (:constructor ende-transcript--entry))
   id kind round response-id text status data thinking)
@@ -130,6 +131,13 @@ content change; `metadata' changes only status, headings, or attribution."
         (setcdr (ende-transcript-tail transcript) cell)
       (setf (ende-transcript-entries transcript) cell))
     (setf (ende-transcript-tail transcript) cell)
+    ;; An observer can deliver another delta during the first notification.
+    (when (and (eq (ende-transcript-entry-kind entry) 'summary)
+               (= (ende-transcript-entry-round entry) (ende-transcript-round transcript)))
+      (let ((summaries (ende-transcript-summaries transcript))
+            (item (plist-get (ende-transcript-entry-data entry) :item)))
+        (unless (gethash item summaries)
+          (puthash item entry summaries))))
     (ende-transcript-notify transcript entry 'replace)
     entry))
 
@@ -198,6 +206,7 @@ work round or changing the current work response."
   "Start a provider response boundary in TRANSCRIPT."
   (ende-transcript--interrupt-response transcript)
   (cl-incf (ende-transcript-round transcript))
+  (clrhash (ende-transcript-summaries transcript))
   (setf (ende-transcript-response transcript) nil
         (ende-transcript-metadata transcript) nil
         (ende-transcript-usage transcript) nil
@@ -521,18 +530,11 @@ TIME and STATUS may reuse the durable record's completion metadata."
          (ende-transcript--upsert transcript (ende-transcript-sources transcript)
                                  response observation (plist-get event :append)))))
     (:reasoning-summary
-     (let* ((round (ende-transcript-round transcript))
-            (item (plist-get event :item))
-            (entry (cl-find-if
-                    (lambda (entry)
-                      (and (eq (ende-transcript-entry-kind entry) 'summary)
-                           (= (ende-transcript-entry-round entry) round)
-                           (equal (plist-get (ende-transcript-entry-data entry) :item) item)))
-                    (ende-transcript-entries transcript))))
-       (unless entry
-         (setq entry (ende-transcript-append
-                      transcript 'summary ""
-                      (list :item item :item-key (plist-get event :item-key)))))
+     (let* ((item (plist-get event :item))
+            (entry (or (gethash item (ende-transcript-summaries transcript))
+                       (ende-transcript-append
+                        transcript 'summary ""
+                        (list :item item :item-key (plist-get event :item-key))))))
        (when (plist-member event :item-key)
          (setf (ende-transcript-entry-data entry)
                (plist-put (ende-transcript-entry-data entry) :item-key (plist-get event :item-key))))
