@@ -1241,8 +1241,7 @@ Return nil if unavailable.  Never start discovery."
                  error))
     ((error quit) nil)))
 
-(defun ende-provider--finish-catalog-flight
-    (key flight catalog error &optional no-cache)
+(defun ende-provider--finish-catalog-flight (key flight catalog error)
   "Complete FLIGHT, caching successful CATALOG and notifying its waiters."
   (when (eq flight (gethash key ende-provider--catalog-inflight))
     (when (and (null error)
@@ -1250,7 +1249,7 @@ Return nil if unavailable.  Never start discovery."
       (setq error
             (ende-error-create :kind 'discovery
                                :message "Provider returned no models")))
-    (when (and (null error) catalog (not no-cache))
+    (unless error
       (ende-provider--prune-cache ende-provider--catalog-cache)
       (setq catalog (plist-put catalog :time (float-time)))
       (setq catalog
@@ -1259,7 +1258,6 @@ Return nil if unavailable.  Never start discovery."
       (puthash key catalog ende-provider--catalog-cache)
       (remhash key ende-provider--discovery-failures))
     (when (and error
-               (not no-cache)
                (cl-some (lambda (waiter)
                           (eq (plist-get waiter :type) 'runtime))
                         (ende-provider--catalog-flight-waiters flight)))
@@ -1519,21 +1517,20 @@ This is the uncached request primitive used by catalog and capability probes."
   "Discover PROFILE metadata asynchronously and invoke CALLBACK with it.
 Successful endpoint catalogs are cached; runtime failures are throttled for
 `ende-provider-discovery-ttl' seconds.  CALLBACK receives nil on failure."
-  (let* ((callback (or callback #'ignore))
-         (key (ende-provider--catalog-key profile)))
+  (let ((callback (or callback #'ignore))
+        (key (ende-provider--catalog-key profile))
+        catalog)
     (ende-validate-resource-options)
     (ende-provider--validate-discovery-options)
     (cond
      ((or (ende-provider-configured-models-explicit-p profile)
-          (not ende-provider-discovery-enabled))
+          (not ende-provider-discovery-enabled)
+          (not key))
       (ende-provider--invoke-discovery-callback callback nil)
       nil)
-     ((not key)
-      (ende-provider--invoke-discovery-callback callback nil)
-      nil)
-     ((ende-provider--catalog-for-profile profile)
+     ((setq catalog (ende-provider--cached-catalog key))
       (ende-provider--invoke-discovery-callback
-       callback (ende-provider-cached-metadata profile))
+       callback (ende-provider--catalog-metadata profile catalog))
       nil)
      ((ende-provider--cached-failure-p key)
       (ende-provider--invoke-discovery-callback callback nil)
@@ -1547,7 +1544,8 @@ CALLBACK receives (MODELS ERROR).  Return a cancellation function that removes
 this consumer; an unused shared request is cancelled.  Failures are retried.
 REFRESH discards the cached success for this binding before probing."
   (let ((key (ende-provider--catalog-key profile))
-        (probe (plist-get profile :model-discovery-function)))
+        (probe (plist-get profile :model-discovery-function))
+        catalog)
     (when (and refresh key) (remhash key ende-provider--catalog-cache))
     (cond
      ((ende-provider-configured-models-explicit-p profile)
@@ -1564,12 +1562,9 @@ REFRESH discards the cached success for this binding before probing."
                                "Provider model discovery is disabled")))
         ((error quit) nil))
       (lambda () nil))
-     ((ende-provider--catalog-for-profile profile)
-      (let ((catalog (ende-provider--catalog-for-profile profile)))
-        (condition-case nil
-            (funcall callback (copy-sequence (plist-get catalog :models)) nil)
-          ((error quit) nil)))
-      (lambda () nil))
+     ((setq catalog (ende-provider--cached-catalog key))
+      (ende-provider--invoke-catalog-waiter profile 'models callback catalog nil)
+      #'ignore)
      (t
       (ende-provider--join-catalog-flight profile key 'models callback)))))
 
