@@ -153,6 +153,16 @@
 
 ;;;; SSE parser
 
+(ert-deftest ende-test/stream-text-slices-are-detached-character-ranges ()
+  (let ((text (ende-stream-text-create)))
+    (ende-stream-text-append text "β")
+    (ende-stream-text-append text (propertize "a😀z" 'face 'bold))
+    (should (equal-including-properties (ende-stream-text-substring text 2 3)
+                                        (propertize "😀" 'face 'bold)))
+    (aset (ende-stream-text-substring text 1) 0 ?x)
+    (ende-stream-text-append text "!")
+    (should (equal (ende-stream-text-substring text 1) "a😀z!"))))
+
 (ert-deftest ende-test/stream-text-transfer-and-reuse ()
   (let ((text (ende-stream-text-create)) (fragment (copy-sequence "123")))
     (ende-stream-text-append text fragment)

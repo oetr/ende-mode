@@ -52,19 +52,23 @@ TEXT ownership of the string and must not modify it after this call."
 
 (defun ende-stream-text-substring (text start &optional end)
   "Return detached TEXT between START and END, without joining other text."
-  (let* ((length (ende-stream-text-length text))
-         (end (or end length))
-         (offset 0) parts)
-    (unless (<= 0 start end length)
-      (signal 'args-out-of-range (list start end length)))
-    (let ((remaining (ende-stream-text-parts text)))
-      (while (and remaining (< offset end))
-        (let* ((part (pop remaining))
-               (next (+ offset (length part))))
-          (when (> next start)
-            (push (substring part (max 0 (- start offset))
-                             (min (length part) (- end offset))) parts))
-          (setq offset next))))
+  (let* ((size (ende-stream-text-length text))
+         (end (or end size))
+         ;; Live panes often request just the latest append.
+         (remaining (ende-stream-text-tail text))
+         (offset (- size (length (car remaining))))
+         parts)
+    (unless (<= 0 start end size)
+      (signal 'args-out-of-range (list start end size)))
+    (when (< start offset)
+      (setq remaining (ende-stream-text-parts text) offset 0))
+    (while (and remaining (< offset end))
+      (let* ((part (pop remaining))
+             (next (+ offset (length part))))
+        (when (> next start)
+          (push (substring part (max 0 (- start offset))
+                           (min (length part) (- end offset))) parts))
+        (setq offset next)))
     (mapconcat #'identity (nreverse parts) "")))
 
 (defun ende-stream-text-string (text)
@@ -89,10 +93,6 @@ TEXT ownership of the string and must not modify it after this call."
         (mapc #'insert parts)
         (goto-char (point-min))
         (ende-protocol-json-read-buffer))))))
-
-(defun ende-stream-text-prefix (text limit)
-  "Return at most LIMIT characters of TEXT without joining its remainder."
-  (ende-stream-text-substring text 0 (min limit (ende-stream-text-length text))))
 
 (cl-defstruct (ende-stream-capture (:include ende-stream-text)
                                    (:constructor ende-stream-capture-create (limit)))
