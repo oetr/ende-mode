@@ -4510,9 +4510,10 @@ Reject other incomplete responses, final replies, and calls without results.
 With PREFIX, stop before the first rejected response instead of signaling."
   (let* ((transcript (ende-job-transcript job))
          (entries (and transcript (ende-transcript-entries transcript)))
-         (results (cl-loop for entry in entries
-                           when (eq (ende-transcript-entry-kind entry) 'tool-result)
-                           collect (plist-get (ende-transcript-entry-data entry) :call))))
+         (results (make-hash-table :test #'eq)))
+    (dolist (entry entries)
+      (when (eq (ende-transcript-entry-kind entry) 'tool-result)
+        (puthash (plist-get (ende-transcript-entry-data entry) :call) t results)))
     (if-let* ((end (cl-position-if
                     (lambda (entry)
                       (and (eq (ende-transcript-entry-kind entry) 'response)
@@ -4521,7 +4522,7 @@ With PREFIX, stop before the first rejected response instead of signaling."
                                  ('interrupted (eq entry (ende-transcript-response transcript)))
                                  (_ t))
                                (plist-get (ende-transcript-entry-data entry) :final)
-                               (cl-some (lambda (call) (not (memq call results)))
+                               (cl-some (lambda (call) (not (gethash call results)))
                                         (plist-get (ende-transcript-entry-data entry) :calls)))))
                     entries)))
         (if prefix (cl-subseq entries 0 end) (error "Cannot checkpoint an active exchange or final response"))
