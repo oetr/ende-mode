@@ -666,6 +666,19 @@ STACK contains the canonical filenames currently being expanded."
      "podman-image must be pinned with a sha256 digest"))
   value)
 
+(defun ende-chat-config--podman-args (args)
+  "Validate and return the trusted Podman run options ARGS."
+  ;; A bare option could consume the next argument, and a positional
+  ;; argument would replace the pinned image instead of configuring it.
+  (let ((case-fold-search nil))
+    (dolist (arg args args)
+      (unless (and (stringp arg)
+                   (string-match "\\`--\\([a-z][a-z0-9-]*\\)=[^[:cntrl:]]*\\'" arg))
+        (ende-chat-config--error "podman-args expects --option=value strings"))
+      (let ((name (match-string 1 arg)))
+        (when (member name '("detach" "entrypoint" "name" "pull" "rootfs"))
+          (ende-chat-config--error "podman-args: Ende manages --%s" name))))))
+
 (defun ende-chat-config--remove-grants (predicate configuration)
   "Remove grants matching PREDICATE from CONFIGURATION.
 Grants are (RESOURCE . TARGET) pairs, keyed by tool."
@@ -1010,6 +1023,9 @@ Only ADDITIVE assignments may target previously assigned tools."
        (ende-chat-config--error "podman-image expects one image string"))
      (plist-put configuration :podman-image
                 (ende-chat-config--podman-image (cadr form))))
+    ('podman-args
+     (plist-put configuration :podman-args
+                (ende-chat-config--podman-args (cdr form))))
     ('spawn-agent-config
      (unless (and (cdr form) (not (memq nil (cdr form))))
        (ende-chat-config--error "spawn-agent-config expects one or more role IDs"))
@@ -1097,8 +1113,8 @@ Only ADDITIVE assignments may target previously assigned tools."
          (key (pcase operation
                 ((or 'group 'resource 'agent-config)
                  (cons operation (cadr form)))
-                ((or 'root 'skills 'podman-image 'spawn-agent-config 'purpose
-                     'system-prompt 'restrict-host-commands 'models)
+                ((or 'root 'skills 'podman-image 'podman-args 'spawn-agent-config
+                     'purpose 'system-prompt 'restrict-host-commands 'models)
                  operation))))
     (when (and role (memq operation '(purpose provider model models)))
       (let ((fixed (not (eq operation 'models))))
@@ -1151,8 +1167,8 @@ Duplicate declarations are local to this evaluation, not inherited state."
 
 (defun ende-chat-config--empty ()
   "Return fresh resolver state, including activation and grant provenance."
-  (list :root nil :skills nil :podman-image nil :groups nil :resources nil
-        :provider nil :model nil
+  (list :root nil :skills nil :podman-image nil :podman-args nil
+        :groups nil :resources nil :provider nil :model nil
         :active-targets nil :excluded-tools nil :mcp-tools nil
         :host-command-policy nil
         :grants nil :revoked-resources nil))
@@ -1173,6 +1189,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
           :model (plist-get configuration :model)
           :reasoning-effort (plist-get configuration :reasoning-effort)
           :podman-image (plist-get configuration :podman-image)
+          :podman-args (plist-get configuration :podman-args)
           :groups (plist-get configuration :groups)
           :resources (plist-get configuration :resources)
           :mcp-tools (plist-get configuration :mcp-tools)

@@ -168,6 +168,8 @@
     (":reasoning-effort" option ":reasoning-effort STRING — Require this effort on the selected role's model; omit it to retain normal model settings.")
     ("podman-image" top-level
      "podman-image IMAGE — Select a digest-pinned Podman image.")
+    ("podman-args" top-level
+     "podman-args [ARG...] — Replace inherited podman run options. Use one literal --option=value string per argument, e.g. \"--device=nvidia.com/gpu=0\". An empty form clears them. Only use trusted options: they can expose host files and weaken isolation.")
     ("group" top-level "group NAME TOOL... — Define a named tool group.")
     ("resource" top-level "resource NAME ... — Define a named file or URL resource.")
     ("tools" top-level "tools NAME... — Activate one or more tools or tool groups.")

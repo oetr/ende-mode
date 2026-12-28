@@ -56,17 +56,18 @@
        (ende-chat--document-tree document)
        (ende-chat--document-parent document) job))))
 
-(defun ende-test--sandbox-config (root &optional image)
-  "Resolve a sandbox-enabled chat policy for ROOT."
+(defun ende-test--sandbox-config (root &optional image &rest forms)
+  "Resolve a sandbox policy for ROOT with IMAGE and additional FORMS."
   (ende-test--sandbox-config-forms
    root
-   '((resource project (include "**") (exclude "private/**"))
+   `((resource project (include "**") (exclude "private/**"))
      (resource output (include "out/**"))
      (tools run_sandbox_command copy_from_sandbox list_project_files
             edit_file create_file delete_file)
      (set-tool-resources run_sandbox_command list_project_files edit_file
                          create_file delete_file :resources project)
-     (set-tool-resources copy_from_sandbox :resources output))
+     (set-tool-resources copy_from_sandbox :resources output)
+     ,@forms)
    image))
 
 (defun ende-test--sandbox-workspace (sandbox relative)
@@ -276,6 +277,37 @@
           (should-error (ende-test--sandbox-config root "ubuntu:latest")
                         :type 'error))
       (delete-directory root t))))
+
+(ert-deftest ende-test/sandbox-podman-args-follow-policy-scope ()
+  (with-temp-buffer
+    (org-mode)
+    (insert (ende-test--chat-config-block
+             `((root ".") (podman-image ,ende-test--sandbox-pin)
+               (tools run_sandbox_command)
+               (podman-args "--device=nvidia.com/gpu=0" "--env=A=two words")
+               (agent-config worker)))
+            "* Inherited\n** Replaced\n"
+            (ende-test--chat-config-block '((podman-args "--shm-size=1g")))
+            "*** Cleared\n" (ende-test--chat-config-block '((podman-args))))
+    (let* ((doc (ende-chat--build-document))
+           (env (ende-chat--environment doc (ende-test--chat-headline doc "Inherited")))
+           (worker (alist-get 'worker (plist-get env :registry))))
+      (should (equal (plist-get (plist-get env :access-policy) :podman-args)
+                     '("--device=nvidia.com/gpu=0" "--env=A=two words")))
+      (should-not (plist-get worker :podman-args))
+      (should-not (string-search "two words" (ende-chat-config-capabilities env)))
+      (should (equal (plist-get (ende-test--chat-config-at doc "Replaced") :podman-args)
+                     '("--shm-size=1g")))
+      (should-not (plist-get (ende-test--chat-config-at doc "Cleared") :podman-args)))))
+
+(ert-deftest ende-test/sandbox-podman-args-reject-invalid-options ()
+  (dolist (arg '(nil "" "--" "--env" "other-image" "--env=X=\0" "--name=other"
+                 "--detach=false" "--pull=always" "--rootfs=true" "--entrypoint=sh"))
+    (ert-info ((format "Option: %S" arg))
+      (should-error (ende-test--sandbox-config-forms
+                     default-directory `((podman-args ,arg))))))
+  (should-error (ende-test--sandbox-config-forms
+                 default-directory '((podman-args "--env=A=1") (podman-args)))))
 
 (ert-deftest ende-test/sandbox-command-without-resources-starts-empty ()
   (let* ((root (make-temp-file "ende-sandbox-empty-" t))
@@ -1388,7 +1420,8 @@
     (unwind-protect
         (progn
           (ende-test--sandbox-make-project root)
-          (let ((configuration (ende-test--sandbox-config root image)))
+          (let ((configuration (ende-test--sandbox-config
+                                root image '(podman-args "--env=ENDE_MARKER=two words"))))
             (ende-test--with-capture-job (job owner-one)
               (let* ((result (ende-test--sandbox-run
                               '(:command "printf 'done\\n'; (yes x | head -c 70100; printf 'sandbox-tail%d' 37; yes x | head -c 12000) >&2; exit 9"
@@ -1450,7 +1483,7 @@
             (let ((timed
                    (ende-test--sandbox-run
                     `(("command" . ,(format
-                                     "printf kept > public/timeout.txt; printf root > /tmp/ende-%d; sleep 10"
+                                     "printf '%%s' \"$ENDE_MARKER\" > public/timeout.txt; printf root > /tmp/ende-%d; sleep 10"
                                      owner-one))
                       ("timeout" . 1))
                     root configuration owner-one)))
@@ -1458,11 +1491,11 @@
             (let ((restarted
                    (ende-test--sandbox-run
                     `(("command" . ,(format
-                                     "cat public/timeout.txt; test ! -e /tmp/ende-%d"
+                                     "cat public/timeout.txt; printf '|%%s' \"$ENDE_MARKER\"; test ! -e /tmp/ende-%d"
                                      owner-one)))
                     root configuration owner-one)))
               (should (= (plist-get restarted :exit_code) 0))
-              (should (equal (plist-get restarted :stdout) "kept")))
+              (should (equal (plist-get restarted :stdout) "two words|two words")))
             (let ((isolated
                    (ende-test--sandbox-run
                     '(("command" . "test ! -e public/build/result && cat public/main.c"))
