@@ -266,8 +266,11 @@
        (not (ende--comment-before-p start))
        (ende--config-block-at-p start)))
 
-(defun ende--font-lock-match-class (class limit)
-  "Match vocabulary entries of CLASS before LIMIT."
+(defvar-local ende--font-lock-token-face nil
+  "Face for the current match of `ende--font-lock-match-token'.")
+
+(defun ende--font-lock-match-token (limit)
+  "Match an Ende configuration token before LIMIT and select its face."
   (let (found)
     (while (and (not found)
                 (re-search-forward
@@ -276,31 +279,19 @@
              (end (match-end 0))
              (token (match-string-no-properties 0))
              (entry (ende--config-entry token)))
-        (when (and entry
-                   (eq (nth 1 entry) class)
-                   (ende--config-token-context-p start end))
+        (when (and entry (ende--config-token-context-p start end))
           (set-match-data (list start end))
-          (setq found t))
+          (setq ende--font-lock-token-face
+                (pcase (cadr entry)
+                  ('top-level 'font-lock-keyword-face)
+                  ('rule 'font-lock-builtin-face)
+                  ('option 'font-lock-type-face)
+                  ('value 'font-lock-constant-face))
+                found t))
         ;; Some syntax/parser helpers move point, so advance only after all
         ;; candidate checks have finished.
         (goto-char end)))
     found))
-
-(defun ende--font-lock-match-top-level (limit)
-  "Match top-level Ende forms before LIMIT."
-  (ende--font-lock-match-class 'top-level limit))
-
-(defun ende--font-lock-match-rule (limit)
-  "Match Ende resource rules before LIMIT."
-  (ende--font-lock-match-class 'rule limit))
-
-(defun ende--font-lock-match-option (limit)
-  "Match Ende options before LIMIT."
-  (ende--font-lock-match-class 'option limit))
-
-(defun ende--font-lock-match-value (limit)
-  "Match fixed Ende values before LIMIT."
-  (ende--font-lock-match-class 'value limit))
 
 (defun ende--font-lock-match-comment (limit)
   "Match Ende comment delimiters and text before LIMIT."
@@ -317,16 +308,32 @@
           (goto-char (1+ start)))))
     found))
 
+(defun ende--replace-font-lock-keywords (old new)
+  "Replace OLD with NEW in active buffers without reordering other rules."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (bound-and-true-p ende-mode)
+        (let ((rules (if (eq (car font-lock-keywords) t)
+                         (cadr font-lock-keywords)
+                       font-lock-keywords)))
+          (font-lock-add-keywords
+           nil (cl-loop for rule in rules
+                        if (equal rule (car old)) append new
+                        else unless (member rule old) collect rule)
+           'set))))))
+
 (defconst ende--font-lock-keywords
-  '((ende--font-lock-match-delimiter
-     (1 font-lock-preprocessor-face t))
-    (ende--font-lock-match-top-level (0 font-lock-keyword-face t))
-    (ende--font-lock-match-rule (0 font-lock-builtin-face t))
-    (ende--font-lock-match-option (0 font-lock-type-face t))
-    (ende--font-lock-match-value (0 font-lock-constant-face t))
-    (ende--font-lock-match-comment
-     (1 font-lock-comment-delimiter-face t)
-     (2 font-lock-comment-face t)))
+  (let ((old (bound-and-true-p ende--font-lock-keywords))
+        (new '((ende--font-lock-match-delimiter
+                (1 font-lock-preprocessor-face t))
+               (ende--font-lock-match-token (0 ende--font-lock-token-face t))
+               (ende--font-lock-match-comment
+                (1 font-lock-comment-delimiter-face t)
+                (2 font-lock-comment-face t)))))
+    ;; Active buffers retain their installed keywords across `ende-reload'.
+    (when (and old (not (equal old new)))
+      (ende--replace-font-lock-keywords old new))
+    new)
   "Font-lock rules installed by `ende-mode'.")
 
 (defun ende--config-entry-at-point ()
@@ -379,6 +386,7 @@
         (add-hook 'eldoc-documentation-functions
                   #'ende--eldoc-documentation nil t))
     (font-lock-remove-keywords nil ende--font-lock-keywords)
+    (kill-local-variable 'ende--font-lock-token-face)
     (remove-hook 'eldoc-documentation-functions
                  #'ende--eldoc-documentation t))
   (ende--refresh-fontification))
