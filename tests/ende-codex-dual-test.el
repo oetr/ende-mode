@@ -240,6 +240,78 @@
                    "1h: 75% left · weekly: 50% left · reset in 1h"))
     (should-error (ende-codex--parse-usage "{\"rate_limit\":{}}"))))
 
+(ert-deftest ende-codex-dual-images-use-the-queued-account-after-refresh ()
+  (ende-codex-auth-test--with-store
+    (let* ((ende-builtin-provider-settings nil)
+           (ende-credentials--bindings (make-hash-table :test #'eq))
+           (ende-codex--refresh-flights (make-hash-table :test #'equal))
+           (_ (ende-codex-auth--register
+               'codex-oauth 'personal
+               (plist-put (ende-codex-dual-test--credentials 'codex-oauth) :expires-at 0)))
+           (profile (ende-codex--ensure-session-id
+                     (ende-codex-capture-binding
+                      (ende-provider--compose-profile 'openai-codex "chat-model" nil
+                                                      '(:auth-method codex-oauth :account personal)))))
+           (original (copy-tree profile))
+           flight cancelled results turns
+           (receive (lambda (&rest result) (push result results))))
+      (cl-letf (((symbol-function 'ende-codex--start-refresh-flight)
+                 (lambda (pending) (setq flight pending))))
+        (let ((cancel (ende-codex-resolve-image-request profile (lambda (&rest _) (setq cancelled t)))))
+          (should (functionp (ende-codex-resolve-image-request profile receive)))
+          (should flight)
+          (should-not results)
+          (funcall cancel)
+          (ende-codex--refresh-response
+           flight 200 (ende-codex-auth--json
+                       "{\"access_token\":\"renewed\",\"token_type\":\"Bearer\",\"expires_in\":1800}")))
+        (should-not cancelled)
+        (should (zerop (hash-table-count ende-codex--refresh-flights)))
+        (should (= 1 (length results)))
+        (should-not (ende-codex-resolve-image-request profile receive))
+        (should (= 2 (length results))))
+      (pcase-dolist (`(,url ,headers ,failure) results)
+        (should-not failure)
+        (should (equal url "https://chatgpt.com/backend-api/codex/images/generations"))
+        (should (member "Authorization: Bearer renewed" headers))
+        (should (member "ChatGPT-Account-Id: workspace" headers))
+        (should (member (concat "session-id: " (plist-get original :codex-session-id)) headers))
+        (let ((turn (cl-find-if (lambda (h) (string-prefix-p "x-codex-image-turn-id: " h)) headers)))
+          (should turn)
+          (should-not (member turn turns))
+          (push turn turns)))
+      (should (equal original profile)))))
+
+(ert-deftest ende-codex-dual-images-reject-untrusted-or-replaced-connections ()
+  (ende-codex-auth-test--with-store
+    (let* ((ende-builtin-provider-settings nil)
+           (ende-credentials--bindings (make-hash-table :test #'eq))
+           (auth (ende-codex-auth--register 'codex-oauth 'personal
+                                            (ende-codex-dual-test--credentials 'codex-oauth)))
+           (native (ende-codex-capture-binding
+                    (ende-provider--compose-profile 'openai-codex "model" nil
+                                                    '(:auth-method codex-oauth :account personal))))
+           (siwc (ende-codex-capture-binding
+                  (ende-provider--compose-profile 'openai-codex "model" nil
+                                                  '(:auth-method chatgpt-plan-oauth :account personal))))
+           requested results
+           (receive (lambda (&rest result) (push result results))))
+      (cl-letf (((symbol-function 'ende-codex--resolve-auth) (lambda (&rest _) (setq requested t))))
+        (dolist (profile (list siwc (plist-put (copy-tree native) :service 'openai)
+                               (plist-put (copy-tree native) :codex-binding nil)
+                               (plist-put (copy-tree native) :url "https://example.org/responses")))
+          (should-not (ende-codex-resolve-image-request profile receive)))
+        (should-not requested))
+      (ende-codex-auth--register 'codex-oauth 'personal (ende-codex-dual-test--credentials 'codex-oauth)
+                                 (plist-get auth :revision) t)
+      (should-not (ende-codex-resolve-image-request native receive))
+      (should (= 5 (length results)))
+      (pcase-dolist (`(,url ,headers ,failure) results)
+        (should-not url)
+        (should-not headers)
+        (should (stringp failure))
+        (should-not (string-match-p "synthetic" failure))))))
+
 (ert-deftest ende-codex-dual-selector-method-draft-and-apply ()
   (save-window-excursion
     (let* ((source (generate-new-buffer " *dual-selector-source*"))

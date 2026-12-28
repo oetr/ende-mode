@@ -35,6 +35,7 @@
      :authorize-url "https://auth.openai.com/oauth/authorize"
      :token-url "https://auth.openai.com/oauth/token"
      :responses-url "https://chatgpt.com/backend-api/codex/responses"
+     :images-url "https://chatgpt.com/backend-api/codex/images/generations"
      :models-url "https://chatgpt.com/backend-api/codex/models"
      :usage-url "https://chatgpt.com/backend-api/wham/usage"
      :scopes "openid profile email offline_access"

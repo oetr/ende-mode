@@ -1811,6 +1811,40 @@ Return a cancellation function.  ChatGPT-plan OAuth is deliberately refused."
       (push (concat header ": " (plist-get auth :chatgpt-account-id)) headers))
     headers))
 
+(defun ende-codex--image-headers (auth profile)
+  "Build private headers for one image turn using AUTH and PROFILE."
+  (let ((id (string-remove-prefix "urn:uuid:" (ende-codex-auth--new-id))))
+    (cons (concat "x-codex-image-turn-id: " id)
+          (ende-codex--inference-headers 'codex-oauth auth profile))))
+
+(defun ende-codex-resolve-image-request (profile callback)
+  "Resolve an image request for the queued native Codex chat PROFILE.
+Call CALLBACK with (URL INTERNAL-HEADERS ERROR-STRING).  Only pass the
+private headers to the returned URL.  Return an auth canceller or nil."
+  (let ((url (ende-codex--auth-property 'codex-oauth :images-url))
+        finished)
+    (if (and (eq (plist-get profile :service) 'openai-codex)
+             (eq (plist-get profile :auth-method) 'codex-oauth)
+             (plist-get profile :codex-binding)
+             (condition-case nil
+                 (and (ende-provider-validate-profile profile)
+                      (ende-codex-auth--endpoint url url))
+               ((error quit) nil)))
+        (ende-codex--resolve-auth
+         (lambda (auth)
+           (unless finished
+             (setq finished t)
+             (let ((headers (condition-case nil
+                                (unless (ende-error-p auth)
+                                  (ende-codex--image-headers auth profile))
+                              ((error quit) nil))))
+               (if headers
+                   (funcall callback url headers nil)
+                 (funcall callback nil nil "Codex image authentication failed; check the connection selector")))))
+         profile)
+      (funcall callback nil nil "Image generation requires a valid codex-oauth connection")
+      nil)))
+
 (defun ende-codex--start-prepared (session auth data body record)
   "Start SESSION with AUTH, prepared DATA, BODY and debug RECORD."
   (let* ((default-directory (ende-curl-local-directory))
