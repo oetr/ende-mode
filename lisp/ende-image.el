@@ -38,17 +38,11 @@
 (require 'ende-transport)
 (require 'ende-worker)
 
-(declare-function ende-chat--build-document "ende-chat")
-(declare-function ende-chat--find-by-property "ende-chat")
-(declare-function ende-chat--root "ende-chat")
-(declare-function ende-chat--property "ende-chat")
+(declare-function ende-chat--artifact-storage "ende-chat" (job))
 
 (defgroup ende-image nil
   "Image generation."
   :group 'ende-artifact)
-
-(defvar ende-image--record-publications nil
-  "Function attaching host-only image provenance to the executing chat call.")
 
 (defcustom ende-image-api 'openai
   "Image backend.  `reuse' uses the calling chat or agent's connection.
@@ -476,48 +470,59 @@ CURRENT-P optionally rejects stale worker results before publication."
                 (start (plist-get profile :url) nil nil))))
         ((error quit) (finish nil (error-message-string failure)))))))
 
+(defun ende-image--record (entry images)
+  "Keep validated IMAGES on their host transcript ENTRY, not in model text."
+  (when images
+    (setf (ende-transcript-entry-data entry)
+          (plist-put (ende-transcript-entry-data entry) :generated-images images))))
+
+(defun ende-image--handoff (child entry)
+  "Pass completed CHILD's image metadata to its parent's spawn ENTRY."
+  (when (and entry (eq (ende-job-state child) 'completed) (ende-job-transcript child))
+    (ende-image--record
+     entry (cl-loop for item in (ende-transcript-entries (ende-job-transcript child))
+                    when (eq (ende-transcript-entry-kind item) 'tool-call)
+                    append (plist-get (ende-transcript-entry-data item) :generated-images)))))
+
+(defun ende-image--published-result (entry images caption)
+  "Record IMAGES and CAPTION on ENTRY, returning only names to the caller."
+  (let (names records)
+    (dolist (info images)
+      (let* ((path (file-truename (plist-get info :path)))
+             (name (file-name-nondirectory path)))
+        (push name names)
+        (push (list :artifact (list :name name :caption caption)
+                    :publication (list :path path :media (plist-get info :media-type)
+                                       :sha256 (plist-get info :sha256))) records)))
+    (ende-image--record entry (nreverse records))
+    (list :ok t :artifacts (vconcat (nreverse names)))))
+
 (defun ende-image--generate (arguments _root callback)
-  "Generate only into the current conversation; never accept model paths."
-  (let* ((record ende-image--record-publications)
+  "Use the caller's image profile and its family's Org artifact store."
+  (let* ((entry ende-tools--call-entry)
          (caption (ende-artifact--caption (ende-tools--argument arguments "caption")))
          (job (and ende-tools--execution-owner
                    (ende-queue-live-job-by-id ende-tools--execution-owner)))
-         (buffer (and job (ende-target-buffer (ende-job-target job))))
+         (family (and job (ende-job-family job)))
+         (chat (and family (ende-job-family-root family)))
          (generation (and job (ende-job-execution-generation job))))
-    (unless (and job (eq (ende-job-type job) 'chat) (buffer-live-p buffer) record)
+    (unless (and entry (plist-get (plist-get (ende-transcript-entry-data entry) :call) :execution-id)
+                 (ende-job-live-p chat) (eq (ende-job-type chat) 'chat)
+                 (buffer-live-p (ende-target-buffer (ende-job-target chat)))
+                 (plist-get (ende-job-profile job) :image-profile)
+                 (ende-job-execution-current-p job generation))
       (error "generate_image requires a stored tool execution in an active Org conversation"))
-    (with-current-buffer buffer
-      (let* ((instruction (ende-job-instruction job))
-             (document (ende-chat--build-document))
-             (question (ende-chat--find-by-property document "ENDE_CHAT_ID"
-                                                    (plist-get instruction :question-id)))
-             (id (ende-chat--property document (ende-chat--root document question) :id))
-             (base (ende-artifact-base)))
-        (ende-image--request
-         arguments (plist-get (ende-job-profile job) :image-profile) base id
-         (lambda (images error)
-           (if error (funcall callback nil error)
-             (when (ende-job-execution-current-p job generation)
-               (condition-case nil
-                   (let* ((publications (mapcar (lambda (info)
-                                                  (list :path (file-truename (plist-get info :path))
-                                                        :media (plist-get info :media-type) :sha256 (plist-get info :sha256))) images))
-                          (names (mapcar (lambda (image) (file-name-nondirectory (plist-get image :path))) publications))
-                          (instruction (ende-job-instruction job))
-                          (artifacts (mapcar (lambda (name) (list :name name :caption caption)) names)))
-                     (funcall record (vconcat publications))
-                     (setf (ende-job-instruction job)
-                           (plist-put instruction :generated-artifacts
-                                      (append (plist-get instruction :generated-artifacts) artifacts)))
-                     (funcall
-                      callback
-                      (list :ok t
-                            :artifacts
-                            (vconcat names))
-                      nil))
-                 (error (funcall callback nil "Generated image could not be validated or stored"))))))
-         ende-tools--register-cancellation-function
-         (lambda () (ende-job-execution-current-p job generation)))))))
+    (pcase-let ((`(,base ,id) (ende-chat--artifact-storage chat)))
+      (ende-image--request
+       arguments (plist-get (ende-job-profile job) :image-profile) base id
+       (lambda (images error)
+         (if error (funcall callback nil error)
+           (when (ende-job-execution-current-p job generation)
+             (if-let* ((result (ignore-errors (ende-image--published-result entry images caption))))
+                 (funcall callback result nil)
+               (funcall callback nil "Generated image could not be validated or stored")))))
+       ende-tools--register-cancellation-function
+       (lambda () (ende-job-execution-current-p job generation))))))
 
 (ende-tool-register
  'generate_image

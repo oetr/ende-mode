@@ -5014,6 +5014,15 @@ Keep it while another queued compaction still refers to its durable identity."
          (time (ende-transcript-utc-now)) (status (ende-transcript-result-status content))
          (data (when entry (ende-transcript-entry-data entry)))
          (evidence (ende-evidence-result-snapshot job call content status (plist-get data :observation))))
+    ;; Spawn results arrive here in call order, even when children finish out of order.
+    (when-let* ((images (plist-get data :generated-images))
+                (instruction (ende-job-instruction job)))
+      (setf (plist-get call :publications)
+            (vconcat (mapcar (lambda (image) (plist-get image :publication)) images))
+            (ende-job-instruction job)
+            (plist-put instruction :generated-artifacts
+                       (append (plist-get instruction :generated-artifacts)
+                               (mapcar (lambda (image) (plist-get image :artifact)) images)))))
     (ende-chat--store-tool-result call content (plist-get (ende-job-instruction job) :request-id) time status evidence
                                   (plist-get data :outcome))
     ;; Captured streams belong only to evidence, not the replay transcript.
@@ -5294,6 +5303,16 @@ APPENDAGES on the last fragment; FINAL puts only that fragment at LEVEL."
         (setq begin end)))
     (nreverse fragments)))
 
+(defun ende-chat--artifact-storage (job)
+  "Return the artifact base and conversation ID for chat JOB."
+  (with-current-buffer (ende-target-buffer (ende-job-target job))
+    (org-with-wide-buffer
+     (let* ((document (ende-chat--build-document))
+            (question (ende-chat--find-by-property
+                       document ende-chat-id-property (plist-get (ende-job-instruction job) :question-id))))
+       (unless question (error "Chat question no longer exists"))
+       (list (ende-artifact-base) (ende-chat--property document (ende-chat--root document question) :id))))))
+
 (defun ende-chat--prepare-response (job result level &optional final)
   "Prepare JOB's RESULT as normalized Org and ordered context parts at LEVEL.
 FINAL includes retained tool images and trims compaction output."
@@ -5320,20 +5339,7 @@ FINAL includes retained tool images and trims compaction output."
             (source-length 0) (text-offset 0)
             storage chunks run last-blocks source-chunks source-edits boundaries appendages)
        (cl-labels
-           ((storage ()
-              (or storage
-                  (setq storage
-                        (with-current-buffer buffer
-                          (save-excursion
-                            (save-restriction
-                              (widen)
-                              (let* ((document (ende-chat--build-document))
-                                     (question (ende-chat--find-by-property
-                                                document ende-chat-id-property
-                                                (plist-get instruction :question-id))))
-                                (list (ende-artifact-base)
-                                      (ende-chat--property document
-                                                           (ende-chat--root document question) :id)))))))))
+           ((storage () (or storage (setq storage (ende-chat--artifact-storage job))))
             (flush (&optional before-image)
               (when run
                 (let* ((raw (apply #'concat (nreverse run)))
@@ -5613,11 +5619,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
         :apply-compaction #'ende-chat-apply-compaction
         :tool-calls #'ende-agent--tool-call-list
         :tool-name (lambda (call) (ende-tools-call-value call :name))
-        :execute-tool (lambda (call policy callback)
-                        (let ((ende-image--record-publications
-                               (when (and (listp call) (plist-get call :execution-id))
-                                 (lambda (images) (setf (plist-get call :publications) images)))))
-                          (ende-tools-call-async call policy callback)))
+        :execute-tool #'ende-tools-call-async
         :execute-spawn-batch #'ende-agent--spawn-batch
         :assistant-message
         (lambda (job result calls)

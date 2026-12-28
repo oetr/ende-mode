@@ -228,6 +228,7 @@ CALLBACK receives the child's final answer and no transcript."
   (unless (and (functionp callback) ende-tools--execution-owner)
     (error "spawn_agent requires an active Ende tool execution"))
   (let* ((owner ende-tools--execution-owner)
+         (entry ende-tools--call-entry)
          (parent (ende-queue-live-job-by-id owner))
          (generation (and parent (ende-job-execution-generation parent))))
     (unless (and parent (= owner (ende-job-id parent))
@@ -239,6 +240,7 @@ CALLBACK receives the child's final answer and no transcript."
        parent title task role model ids calls
        (lambda (child)
          (when (ende-job-live-p parent)
+           (ende-image--handoff child entry)
            (funcall callback (ende-agent--terminal-answer
                               (ende-agent--child-terminal-event child)) nil)))))
     nil))
