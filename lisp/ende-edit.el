@@ -224,12 +224,14 @@ When ALLOW-EMPTY is non-nil, accept an empty edits array."
       (puthash right-index (format "overlaps edit %d" (1+ left-index)) conflicts))))
 
 (defun ende-edit-parse-replacements
-    (content source &optional allow-empty-text maximum operation)
+    (content source &optional allow-empty-text maximum operation application-order)
   "Parse anchor-based replacement edits from CONTENT against SOURCE.
 Return valid `:edits' and individual `:errors'.  ALLOW-EMPTY-TEXT permits
 empty replacement text.  MAXIMUM overrides the normal raw-edit limit.
 OPERATION names the source in diagnostics, defaulting to `write-anywhere'.
-CONTENT may also be a vector of already parsed edit objects."
+CONTENT may also be a vector of already parsed edit objects.
+By default, return edits in request order.  Non-nil APPLICATION-ORDER
+requests descending starts, with replacements before insertions at ties."
   (let* ((operation (or operation "write-anywhere"))
          (raw-edits
           (if (stringp content)
@@ -256,7 +258,7 @@ CONTENT may also be a vector of already parsed edit objects."
           (last-zero-start nil)
           (last-zero-edit nil)
           (sorted
-           (sort (copy-sequence edits)
+           (sort edits :in-place application-order :lessp
                  (lambda (left right)
                    (let ((left-start (plist-get left :start))
                          (right-start (plist-get right :start))
@@ -298,29 +300,31 @@ CONTENT may also be a vector of already parsed edit objects."
                     last-zero-edit nil)
             (setq last-zero-start start
                   last-zero-edit edit))))
-      (setq edits
-            (cl-remove-if
-             (lambda (edit) (gethash (plist-get edit :index)
-                                     conflict-messages))
-             edits))
-      (dotimes (index (length raw-edits))
-        (when-let* ((message (gethash index conflict-messages)))
-          (push (list :index index :message message
-                      :raw (aref raw-edits index))
-                errors))))
+      (when application-order
+        (setq edits (nreverse sorted)))
+      (unless (zerop (hash-table-count conflict-messages))
+        (setq edits
+              (cl-delete-if
+               (lambda (edit) (gethash (plist-get edit :index) conflict-messages))
+               edits))
+        (dotimes (index (length raw-edits))
+          (when-let* ((message (gethash index conflict-messages)))
+            (push (list :index index :message message
+                        :raw (aref raw-edits index))
+                  errors)))))
     (list :edits edits :errors errors)))
 
 (defun ende-edit-parse-tool-replacements (raw-edits source maximum)
   "Parse tool RAW-EDITS against SOURCE with raw-edit limit MAXIMUM.
 RAW-EDITS must be a vector of JSON-compatible edit objects.  Matching is
-case-sensitive and empty replacement text is accepted.  Return the same
-partial-result shape as `ende-edit-parse-replacements'; callers should reject
-the complete request if `:errors' is non-nil."
+case-sensitive and empty replacement text is accepted.  Return `:edits'
+in application order and `:errors' as in `ende-edit-parse-replacements'.
+Callers should reject the complete request if `:errors' is non-nil."
   (unless (and (vectorp raw-edits) (not (stringp raw-edits)))
     (error "edit_file edits must be an array"))
   (let ((case-fold-search nil))
     (ende-edit-parse-replacements
-     raw-edits source t maximum "edit_file")))
+     raw-edits source t maximum "edit_file" t)))
 
 (defun ende-edit-format-failures (failures &optional separator)
   "Format edit FAILURES using SEPARATOR, defaulting to a newline."

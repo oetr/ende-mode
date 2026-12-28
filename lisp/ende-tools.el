@@ -2597,7 +2597,7 @@ Return canonical target and root-relative/public path details."
              edits))))
 
 (defun ende-tools--normalize-anchor-edits (raw-edits source)
-  "Resolve RAW-EDITS against SOURCE into validated replacements."
+  "Resolve RAW-EDITS against SOURCE into replacements in application order."
   (let* ((parsed (ende-edit-parse-tool-replacements
                   raw-edits source ende-tools-max-edits))
          (failures (plist-get parsed :errors)))
@@ -2611,8 +2611,7 @@ Return canonical target and root-relative/public path details."
                       :start start
                       :end end
                       :expected (substring-no-properties source start end)
-                      :replacement (plist-get edit :text)
-                      :position (plist-get edit :position))))
+                      :replacement (plist-get edit :text))))
             (plist-get parsed :edits))))
 
 (defun ende-tools--change-set-result (change-set)
@@ -2707,20 +2706,9 @@ Return canonical target and root-relative/public path details."
         :content content)))))
 
 (defun ende-tools--apply-edits-in-buffer (edits)
-  "Apply normalized descending EDITS in the current buffer.
-
-No visiting buffer or review state is involved in this operation."
-  (dolist (edit (sort (copy-sequence edits)
-                      (lambda (left right)
-                        (let ((left-start (plist-get left :start))
-                              (right-start (plist-get right :start)))
-                          (or (> left-start right-start)
-                              (and (= left-start right-start)
-                                   (equal (plist-get left :position)
-                                          "replace")
-                                   (not (equal
-                                         (plist-get right :position)
-                                         "replace"))))))))
+  "Apply normalized EDITS in the current buffer.
+EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
+  (dolist (edit edits)
     (let* ((start (+ (point-min) (plist-get edit :start)))
            (end (+ (point-min) (plist-get edit :end)))
            (expected (plist-get edit :expected))

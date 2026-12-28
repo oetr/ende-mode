@@ -394,6 +394,28 @@
     (should-not (plist-get parsed :edits))
     (should (= (length (plist-get parsed :errors)) 2))))
 
+(ert-deftest ende-test/structured-edit-orders-survivors-of-expanded-conflicts ()
+  (let* ((source "xya xya")
+         (raw (ende-protocol-json-read-string
+               (json-serialize
+                [(:anchor "x" :position "after" :text "!" :all t)
+                 (:anchor "a" :position "replace" :text "A" :all t)
+                 (:anchor "a" :position "before" :text "?" :occurrence 2)
+                 (:anchor "y" :position "replace" :text "YY" :all t)])))
+         (general (ende-edit-parse-replacements raw source))
+         (tool (ende-edit-parse-tool-replacements raw source 4)))
+    (cl-flet ((order (parsed)
+                (cl-loop for edit in (plist-get parsed :edits)
+                         collect (list (plist-get edit :index)
+                                       (plist-get edit :start)))))
+      (should (equal (order general) '((0 1) (0 5) (3 1) (3 5))))
+      (should (equal (order tool) '((3 5) (0 5) (3 1) (0 1)))))
+    (should (equal (plist-get general :errors) (plist-get tool :errors)))
+    (should (equal (cl-loop for failure in (plist-get tool :errors)
+                            collect (list (plist-get failure :index)
+                                          (plist-get failure :message)))
+                   '((2 "overlaps edit 2") (1 "overlaps edit 3"))))))
+
 (ert-deftest ende-test/structured-edit-rejects-before-replace-at-same-anchor ()
   (let ((parsed
          (ende-edit-parse-replacements
