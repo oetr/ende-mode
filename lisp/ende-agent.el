@@ -898,6 +898,9 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
   "Build JOB's request schemas under CONFIGURATION, with history if FENCED.
 Advertise only the title tool in the title phase."
   (let* ((phase (ende-job-request-phase job))
+         ;; A settings edit between tool rounds must not change the wire schema.
+         (ende-image-api (or (plist-get (plist-get (ende-job-profile job) :image-profile) :image-api)
+                             ende-image-api))
          (definitions
           (ende-tool-definitions
            (if (ende-evidence-inline-only-p job)

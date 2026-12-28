@@ -31,8 +31,10 @@
 (require 'ende-content)
 (require 'ende-tools)
 (require 'ende-provider)
+(require 'ende-codex)
 (require 'ende-queue)
 (require 'ende-curl)
+(require 'ende-request)
 (require 'ende-transport)
 (require 'ende-worker)
 
@@ -49,8 +51,11 @@
   "Function attaching host-only image provenance to the executing chat call.")
 
 (defcustom ende-image-api 'openai
-  "API used to encode image requests and decode responses."
-  :type '(choice (const :tag "OpenAI-compatible" openai)
+  "Image backend.  `reuse' uses the calling chat or agent's connection.
+Only native Codex OAuth and OpenAI API key connections support reuse.
+An OpenAI API key uses API billing.  There is no fallback between accounts."
+  :type '(choice (const :tag "Reuse connection" reuse)
+                 (const :tag "OpenAI-compatible" openai)
                  (const :tag "Stable Diffusion" stable-diffusion))
   :group 'ende-image)
 
@@ -65,8 +70,18 @@
   :group 'ende-image)
 
 (defcustom ende-image-model nil
-  "Image model to request, or nil to use the server default."
+  "Model for the fixed OpenAI-compatible endpoint, or nil for its default."
   :type '(choice (const :tag "Server default" nil) string)
+  :group 'ende-image)
+
+(defconst ende-image--automatic-model "gpt-image-2"
+  "Renderer used by native Codex image generation.")
+
+(defcustom ende-image-reuse-model nil
+  "Image model override when reusing the calling agent's connection.
+Nil uses the automatic renderer.  Overrides on Codex OAuth are experimental.
+This never changes the agent's chat model."
+  :type '(choice (const :tag "Automatic" nil) string)
   :group 'ende-image)
 
 (defconst ende-image--common-properties
@@ -80,7 +95,10 @@
   "Generation fields shared by image APIs.")
 
 (defconst ende-image--apis
-  '((openai
+  '((reuse
+     :name "Reuse connection" :model t :prompt-only t
+     :images-key "data" :decode-image ende-image--openai-image)
+    (openai
      :name "OpenAI-compatible" :model t
      :images-key "data" :decode-image ende-image--openai-image
      :properties
@@ -102,7 +120,9 @@
 
 (defun ende-image--request-properties (adapter)
   "Return generation properties supported by ADAPTER."
-  (append ende-image--common-properties (plist-get adapter :properties)))
+  (if (plist-get adapter :prompt-only)
+      (list (assq :prompt ende-image--common-properties))
+    (append ende-image--common-properties (plist-get adapter :properties))))
 
 (defun ende-image--schema (_configuration _api)
   "Return the selected image API's tool schema."
@@ -118,7 +138,16 @@
                        (mapcar #'car ende-builtin-provider-settings))))
 
 (defun ende-image--profile ()
-  "Return a validated snapshot of the image request settings."
+  "Freeze image settings without resolving the calling job's credentials."
+  (if (eq ende-image-api 'reuse)
+      (let ((model (or ende-image-reuse-model ende-image--automatic-model)))
+        (unless (and (ende-valid-model-id-p model) (not (string-blank-p model)))
+          (user-error "Invalid image model ID"))
+        (list :image-api 'reuse :model (copy-sequence model)))
+    (ende-image--fixed-profile)))
+
+(defun ende-image--fixed-profile ()
+  "Validate the separately configured image endpoint and profile."
   (let* ((adapter (ende-image--adapter))
          (model (and (plist-get adapter :model) ende-image-model)))
     (when (and ende-image-auth-profile
@@ -138,7 +167,8 @@
       profile)))
 
 (defconst ende-image--configuration-variables
-  '(ende-image-api ende-image-auth-profile ende-image-endpoint ende-image-model)
+  '(ende-image-api ende-image-auth-profile ende-image-endpoint ende-image-model
+    ende-image-reuse-model)
   "Image settings edited in the configuration buffer.")
 
 (defvar ende-image-configure-mode-map (make-sparse-keymap)
@@ -158,16 +188,18 @@
 
 (defun ende-image--render-configuration ()
   "Render the image settings in the current configuration buffer."
-  (let ((inhibit-read-only t)
-        (adapter (ende-image--adapter))
-        (encrypted (equal (downcase (or (url-type (url-generic-parse-url
-                                                 ende-image-endpoint)) ""))
-                          "https")))
+  (let* ((inhibit-read-only t)
+         (adapter (ende-image--adapter))
+         (reuse (eq ende-image-api 'reuse))
+         (encrypted (or reuse (equal (downcase (or (url-type (url-generic-parse-url
+                                                               ende-image-endpoint)) ""))
+                                     "https"))))
     (erase-buffer)
     (insert (format "%-8s - %-18s %s\n" "a" "API:" (plist-get adapter :name))
-            (format "%-8s - %-18s %s\n" "p" "Authentication:"
-                    (or ende-image-auth-profile "None"))
-            (format "%-8s - %-18s %s\n" "e" "Endpoint:" ende-image-endpoint)
+            (format "%-8s - %-18s %s\n" (if reuse "" "p") "Authentication:"
+                    (if reuse "Calling chat or agent" (or ende-image-auth-profile "None")))
+            (format "%-8s - %-18s %s\n" (if reuse "" "e") "Endpoint:"
+                    (if reuse "Automatic" ende-image-endpoint))
             (format "%-8s - %-18s " "" "Encryption:")
             (propertize (if encrypted
                             "On - TLS with certificate verification"
@@ -175,10 +207,14 @@
                         'face (if encrypted 'success 'error))
             "\n"
             (format "%-8s - %-18s %s\n"
-                    (if (plist-get adapter :model) "m" "") "Model:"
-                    (if (plist-get adapter :model)
-                        (or ende-image-model "Server default")
-                      "Server-loaded"))
+                    (if (plist-get adapter :model) "m" "") "Image model:"
+                    (cond (reuse (or ende-image-reuse-model
+                                     (format "Automatic (%s)" ende-image--automatic-model)))
+                          ((plist-get adapter :model) (or ende-image-model "Server default"))
+                          (t "Server-loaded")))
+            (if reuse
+                "\nCodex OAuth (experimental) or OpenAI API key (API billing). No fallback.\n"
+              "")
             "\n"
             (format "%-8s - Quit without saving\n" "q/Esc")
             (format "%-8s - Save and quit\n" "Enter"))))
@@ -198,6 +234,7 @@
 (defun ende-image--configure-auth-profile ()
   "Choose an optional profile for image authentication and headers."
   (interactive)
+  (when (eq ende-image-api 'reuse) (user-error "Authentication follows the calling agent"))
   (let ((choices (cons '("None")
                        (mapcar (lambda (name) (cons (symbol-name name) name))
                                (ende-image--auth-profile-names)))))
@@ -211,19 +248,31 @@
 (defun ende-image--configure-endpoint ()
   "Set the Images API endpoint."
   (interactive)
+  (when (eq ende-image-api 'reuse) (user-error "Endpoint follows the calling agent"))
   (let ((endpoint (string-trim (read-string "Image endpoint: " ende-image-endpoint))))
     (ende-curl--validated-url (list :url endpoint :allow-http t))
     (setq ende-image-endpoint endpoint))
   (ende-image--render-configuration))
 
 (defun ende-image--configure-model ()
-  "Set the image model, or use the server default with an empty value."
+  "Select the renderer for the current image backend."
   (interactive)
-  (unless (plist-get (ende-image--adapter) :model)
-    (user-error "This API uses the server-loaded model"))
-  (let ((model (string-trim (read-string "Image model (empty uses server default): "
-                                       ende-image-model))))
-    (setq ende-image-model (unless (string-empty-p model) model)))
+  (cond
+   ((eq ende-image-api 'reuse)
+    (let* ((models (list "Automatic" ende-image--automatic-model "gpt-image-1.5" "Custom..."))
+           (current (or ende-image-reuse-model "Automatic"))
+           (choice (completing-read "Image model: " models nil t nil nil
+                                    (if (member current models) current "Custom..."))))
+      (setq ende-image-reuse-model
+            (pcase choice
+              ("Automatic" nil)
+              ("Custom..." (string-trim (read-string "Image model ID: " ende-image-reuse-model)))
+              (_ choice)))))
+   ((plist-get (ende-image--adapter) :model)
+    (let ((model (string-trim (read-string "Image model (empty uses server default): "
+                                          ende-image-model))))
+      (setq ende-image-model (unless (string-empty-p model) model))))
+   (t (user-error "This API uses the server-loaded model")))
   (ende-image--render-configuration))
 
 (defun ende-image--configure-save ()
@@ -274,6 +323,10 @@
             (error "Invalid generate_image argument %s" name)))))
     (when-let* ((model (and (plist-get adapter :model) (plist-get profile :model))))
       (puthash "model" model body))
+    (when (eq (plist-get profile :image-api) 'reuse)
+      (puthash "background" "opaque" body)
+      (puthash "quality" "auto" body)
+      (puthash "size" "auto" body))
     body))
 
 (defun ende-image--openai-image (image)
@@ -315,12 +368,39 @@
               (name (ende-artifact-store directory "images" bytes (plist-get part :media-type))))
          (plist-put (ende-artifact-resolve directory "images" name) :sha256 (secure-hash 'sha256 bytes)))))))
 
+(defun ende-image--resolve-connection (connection callback)
+  "Resolve the calling job's CONNECTION for CALLBACK, never a fallback.
+Return a cancellation function if authorization is asynchronous."
+  (pcase (plist-get connection :service)
+    ('openai-codex (ende-codex-resolve-image-request connection callback))
+    ('openai
+     (unless (and (eq (plist-get connection :auth-method) 'auth-source)
+                  (plist-get connection :credential-binding))
+       (user-error "Image generation requires the calling OpenAI API key connection"))
+     (funcall callback "https://api.openai.com/v1/images/generations" nil nil)
+     nil)
+    (_ (user-error "Cannot reuse this connection for images; select Codex OAuth, OpenAI or a fixed image backend"))))
+
+(defun ende-image--http-error (status file model)
+  "Describe the MODEL failure using STATUS and a bounded preview of FILE."
+  (let ((detail (and status (>= status 400)
+                     (ignore-errors
+                       (with-temp-buffer
+                         (let ((coding-system-for-read 'utf-8-unix))
+                           (insert-file-contents file nil 0 (min 8192 (or ende-max-error-body-bytes 8192))))
+                         (ende-transport-error-detail (buffer-string)))))))
+    (concat "Image request failed"
+            (when model (format " for model %s" model))
+            (when status (format " (HTTP %d)" status))
+            (when detail (concat ": " detail)))))
+
 (defun ende-image--request (arguments profile base id callback register &optional current-p)
   "Generate from ARGUMENTS using PROFILE into BASE and ID.
 Call CALLBACK with final artifact metadata or an error.
 REGISTER attaches cancellation to the existing tool lifecycle.
 CURRENT-P optionally rejects stale worker results before publication."
-  (let* ((url (plist-get profile :url))
+  (let* ((reuse (eq (plist-get profile :image-api) 'reuse))
+         (connection (if reuse ende-tools--model-profile profile))
          (data (json-encode (ende-image--request-body arguments profile)))
          (lifecycle (ende-transport-session-create nil nil))
          (directory (make-temp-file (expand-file-name ".pending-" (ende-artifact-directory base id t)) t))
@@ -359,7 +439,7 @@ CURRENT-P optionally rejects stale worker results before publication."
                                      (ende-transport-session-headers-file lifecycle)))))
                    (unless (and (zerop (process-exit-status process))
                                 status (<= 200 status) (< status 300))
-                     (error "Image request failed"))
+                     (error "%s" (ende-image--http-error status file (plist-get profile :model))))
                    (when (and ende-max-response-bytes
                               (> (file-attribute-size (file-attributes file)) ende-max-response-bytes))
                      (error "Generated image response exceeds ende-max-response-bytes"))
@@ -369,23 +449,32 @@ CURRENT-P optionally rejects stale worker results before publication."
                      'ende-image #'ende-image--store-response
                      (list file (plist-get profile :image-api) directory ende-max-response-bytes)
                      nil #'import-images)))
-               (error (finish nil (error-message-string failure)))))))
+               (error (finish nil (error-message-string failure))))))
+         (start (url internal-headers error)
+           (unless settled
+             (condition-case failure
+                 (cond
+                  (error (finish nil error))
+                  ((and current-p (not (funcall current-p)))
+                   (finish nil "Image generation cancelled"))
+                  (t
+                   (ende-request-start-http
+                    lifecycle data :profile connection :url url :name "ende-generate-image"
+                    :internal-headers internal-headers :output-file file
+                    :command (lambda (headers config)
+                               (ende-curl-json-command connection headers config "POST"
+                                                       "application/json" t url))
+                    :filter #'ignore :sentinel #'receive)))
+               ((error quit) (finish nil (error-message-string failure)))))))
       (condition-case failure
-          (let ((request
-                 (ende-curl-start-request
-                  :profile profile :url url :name "ende-generate-image"
-                  :output-file file
-                  :command (lambda (headers config)
-                             (ende-curl-json-command profile headers config "POST"
-                                                     "application/json" t url))
-                  :filter #'ignore
-                  :sentinel #'receive)))
-            (ende-transport-session-set-resources lifecycle request)
+          (progn
             (when register (funcall register (lambda () (finish nil "Image generation cancelled"))))
             (unless settled
-              (process-send-string (plist-get request :process) data)
-              (process-send-eof (plist-get request :process))))
-        (error (finish nil (error-message-string failure)))))))
+              (if reuse
+                  (ende-transport-session-add-canceller
+                   lifecycle (ende-image--resolve-connection connection #'start))
+                (start (plist-get profile :url) nil nil))))
+        ((error quit) (finish nil (error-message-string failure)))))))
 
 (defun ende-image--generate (arguments _root callback)
   "Generate only into the current conversation; never accept model paths."
