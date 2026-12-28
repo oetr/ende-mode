@@ -125,14 +125,18 @@ LOUDLY is passed to the buffer's original fontifier."
     (when (eq (car-safe bounds) 'jit-lock-bounds)
       (setq start (min start (cadr bounds)) end (max end (cddr bounds))))
     (with-silent-modifications
-      (while (< start end)
-        (let ((next (min (next-single-property-change start 'ende-render-face nil end)
-                         (next-single-property-change start 'ende-work-buffer-hidden nil end)))
-              (face (get-text-property start 'ende-render-face)))
-          (when (get-text-property start 'ende-work-buffer-hidden)
-            (put-text-property start next 'invisible 'ende-work-buffer-hidden))
-          (when face (add-face-text-property start next face))
-          (setq start next))))
+      ;; Walk each property separately so line-number faces don't restart a
+      ;; search for the next hidden comma on every line.
+      (dolist (property '(ende-work-buffer-hidden ende-render-face))
+        (let ((pos start))
+          (while (< pos end)
+            (let ((next (next-single-property-change pos property nil end))
+                  (value (get-text-property pos property)))
+              (when value
+                (if (eq property 'ende-render-face)
+                    (add-face-text-property pos next value)
+                  (put-text-property pos next 'invisible 'ende-work-buffer-hidden)))
+              (setq pos next))))))
     bounds))
 
 (defun ende-work-buffer--hidden (text)

@@ -339,6 +339,22 @@
                                     unless (get-text-property pos 'ende-work-buffer-hidden)
                                     concat (string (char-after pos)))))))))
 
+(ert-deftest ende-test/work-refontifies-overlapping-spans-in-expanded-region ()
+  (with-temp-buffer
+    (insert (propertize "\n,*x\n" 'face 'org-block 'ende-render-face 'ende-render-error-face))
+    (put-text-property 2 3 'ende-work-buffer-hidden t)
+    (let* ((bounds '(jit-lock-bounds 2 . 5))
+           (ende-work-buffer--fontifier (lambda (&rest _) bounds)))
+      (set-buffer-modified-p nil)
+      (should (eq (ende-work-buffer--fontify-region 3 4) bounds))
+      (should-not (buffer-modified-p)))
+    (should (eq (get-text-property 2 'invisible) 'ende-work-buffer-hidden))
+    (should-not (get-text-property 3 'invisible))
+    (dolist (pos '(2 3 4))
+      (should (equal (get-text-property pos 'face) '(ende-render-error-face org-block))))
+    (dolist (pos '(1 5))
+      (should (eq (get-text-property pos 'face) 'org-block)))))
+
 (ert-deftest ende-test/work-cached-history-and-inert-payloads ()
   (save-window-excursion
     (delete-other-windows)
