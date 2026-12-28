@@ -160,7 +160,6 @@
                (ende--settled-families nil) (ende--settlement-depth 0)
                (ende--next-job-id ende--next-job-id)
                (ende--next-dispatch-order ende--next-dispatch-order)
-               (ende--next-fence-id ende--next-fence-id)
                (ende-queue-paused nil) (ende--queue-suspended nil)
                (ende--dispatching nil) (ende--aborting nil)
                (ende--dispatch-timer nil)

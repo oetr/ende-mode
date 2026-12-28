@@ -77,7 +77,7 @@
 
 (cl-defstruct (ende-queue-fence (:constructor ende--make-fence))
   "An ordered queue barrier with an explicit set of unfinished predecessors."
-  id provider jobs)
+  provider jobs)
 
 (defun ende-job-ensure-transcript (job)
   "Return JOB's independent transcript, creating it when necessary."
@@ -233,9 +233,6 @@ Keep the slot until the checkpoint can be applied in its original execution.")
 
 (defvar ende--active-jobs nil
   "Active jobs, in reverse dispatch order.")
-
-(defvar ende--next-fence-id 0
-  "Next numeric identifier assigned to a queue fence.")
 
 (defvar ende--aborting nil
   "Non-nil while queue state is being invalidated by an abort.")
@@ -1392,7 +1389,6 @@ Only a scheduler CONTINUATION may advance a contested compaction."
          (pending (length jobs)))
     (setf (ende-queue-fence-jobs fence) jobs)
     (when (> pending 0)
-      (setf (ende-queue-fence-id fence) (cl-incf ende--next-fence-id))
       (ende--queue-push fence)
       (ende-queue-emit-event '(:type :fences)))
     (ende-process-next)

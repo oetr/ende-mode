@@ -526,7 +526,6 @@ non-nil, is signalled from the event callback."
         ende--dispatching nil
         ende--next-job-id 0
         ende--next-dispatch-order 0
-        ende--next-fence-id 0
         ende-queue-paused nil
         ende-openrouter-batch--next-request-id 0
         ende-openrouter-batch--known-groups nil
