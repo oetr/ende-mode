@@ -205,16 +205,15 @@ Return non-nil when the delta was accepted and STREAM remains active."
       (push text (ende-stream-session-thinking-parts stream)))
     (ende-stream-note-generation-start stream)
     (ende-stream-emit
-     stream (append (list :type :delta :channel channel :text text)
-                    (when item-key (list :item-key item-key))))
+     stream (cl-list* :type :delta :channel channel :text text
+                      (when item-key (list :item-key item-key))))
     (not (ende-stream-terminal-p stream))))
 
 (defun ende-stream-emit-item (stream key kind provider &rest fields)
   "Emit an observation of STREAM's item KEY of KIND from PROVIDER.
 FIELDS supplies its raw :item, normalized :call, or full :text."
   (ende-stream-emit
-   stream (append (list :type :item :key key :kind kind :provider provider)
-                  fields)))
+   stream (cl-list* :type :item :key key :kind kind :provider provider fields)))
 
 (defun ende-stream-record-image (stream part)
   "Record generated image PART without emitting its bytes as an event.
@@ -253,8 +252,8 @@ Call LIMIT-CALLBACK if the output limit is exceeded."
            (puthash item (ende-stream-text-create) summaries)) text)
       (ende-stream-note-generation-start stream)
       (ende-stream-emit
-       stream (append (list :type :reasoning-summary :item item :text text)
-                      (when item-key (list :item-key item-key))))
+       stream (cl-list* :type :reasoning-summary :item item :text text
+                        (when item-key (list :item-key item-key))))
       (not (ende-stream-terminal-p stream)))))
 
 (defun ende-stream-complete-reasoning-summary
@@ -272,9 +271,9 @@ Call LIMIT-CALLBACK if STREAM's output limit is exceeded."
                limit-callback)
           (puthash item (ende-stream-text-append (ende-stream-text-create) text) summaries)
           (ende-stream-emit
-           stream (append (list :type :reasoning-summary :item item :text text
-                                :replace t)
-                          (when item-key (list :item-key item-key)))))))))
+           stream (cl-list* :type :reasoning-summary :item item :text text
+                            :replace t
+                            (when item-key (list :item-key item-key)))))))))
 
 (defun ende-stream-emit-estimated-usage (stream)
   "Emit a character-based usage estimate for STREAM."
