@@ -1838,6 +1838,22 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
     (setq buffer-file-coding-system (plist-get snapshot :coding-system))
     (ende-tools--source-digest)))
 
+(defun ende-tools--read-stable-file (path attributes &optional inspect)
+  "Return PATH's raw digest and identity, checking against ATTRIBUTES.
+If supplied, call INSPECT on the bytes between reads and include its fields."
+  (let* ((before-identity (ende-tools--file-identity attributes))
+         (bytes (ende-tools--literal-file-bytes path))
+         (fields (and inspect (funcall inspect bytes)))
+         (after (file-attributes path))
+         (after-bytes (ende-tools--literal-file-bytes path)))
+    (unless (and after
+                 (equal before-identity (ende-tools--file-identity after))
+                 (string= bytes after-bytes))
+      (error "source changed while preparing mutation: %s" path))
+    (append fields
+            (list :raw-digest (secure-hash 'sha256 bytes)
+                  :identity before-identity))))
+
 (defun ende-tools--capture-file-bytes (path &optional retained-bytes decode)
   "Capture PATH's bytes, raw digest, mode and identity consistently.
 Count RETAINED-BYTES toward the prepared-data limit.  If supplied,
@@ -1846,30 +1862,18 @@ call DECODE on the bytes between reads and include its snapshot fields."
     (error "final-component symlinks are not allowed: %s" path))
   (unless (and (file-regular-p path) (file-readable-p path))
     (error "mutation source is not a readable regular file: %s" path))
-  (when (and ende-project-max-file-bytes
-             (> (file-attribute-size (file-attributes path))
-                ende-project-max-file-bytes))
-    (error "project file is larger than the tool limit: %s" path))
-  (let* ((before (file-attributes path))
-         (before-identity (ende-tools--file-identity before))
-         (bytes (progn
-                  (ende-tools--assert-prepared-bytes
-                   (+ (or retained-bytes 0) (file-attribute-size before)))
-                  (ende-tools--literal-file-bytes path)))
-         (_limit (ende-tools--assert-prepared-bytes
-                  (+ (or retained-bytes 0) (string-bytes bytes))))
-         (decoded (and decode (funcall decode bytes)))
-         (after (file-attributes path))
-         (after-bytes (ende-tools--literal-file-bytes path)))
-    (unless (and after
-                 (equal before-identity (ende-tools--file-identity after))
-                 (string= bytes after-bytes))
-      (error "source changed while preparing mutation: %s" path))
-    (append decoded
-            (list :bytes bytes
-                  :raw-digest (secure-hash 'sha256 bytes)
-                  :file-mode (file-modes path)
-                  :identity before-identity))))
+  (let* ((attributes (file-attributes path))
+         (size (file-attribute-size attributes))
+         (retained (or retained-bytes 0)))
+    (when (and ende-project-max-file-bytes (> size ende-project-max-file-bytes))
+      (error "project file is larger than the tool limit: %s" path))
+    (ende-tools--assert-prepared-bytes (+ retained size))
+    (ende-tools--read-stable-file
+     path attributes
+     (lambda (bytes)
+       (ende-tools--assert-prepared-bytes (+ retained (string-bytes bytes)))
+       (append (and decode (funcall decode bytes))
+               (list :bytes bytes :file-mode (file-modes path)))))))
 
 (defun ende-tools--capture-file (path &optional retained-bytes)
   "Prepare a mutation snapshot of PATH including decoded text and coding.
@@ -1989,13 +1993,22 @@ Return canonical target and root-relative/public path details."
   "Return non-nil when CHANGE-SET expects an existing source."
   (eq (ende-change-set-expected-exists change-set) t))
 
-(defun ende-tools--delete-preconditions (path)
-  "Capture just the file identity and metadata for a standalone Trash move."
+(defun ende-tools--delete-preconditions (path &optional digest)
+  "Capture PATH's identity for a standalone Trash move.
+With DIGEST `raw', also hash the bytes.  With `public', include both
+the raw hash and the decoded file_info digest."
   (ende-project-assert-readable-file path)
   (let ((attributes (file-attributes path)))
     (unless (and attributes (not (file-attribute-type attributes)))
       (error "delete_file target is no longer a regular file: %s" path))
-    (list :identity (ende-tools--file-identity attributes))))
+    (if (not digest)
+        (list :identity (ende-tools--file-identity attributes))
+      (ende-tools--read-stable-file
+       path attributes
+       (when (eq digest 'public)
+         (lambda (bytes)
+           (list :public-digest (ende-tools--snapshot-public-digest
+                                 (ende-tools--decode-file-bytes bytes)))))))))
 
 (defun ende-tools--elisp-syntax-error (content)
   "Return a structural syntax error in CONTENT, or nil."
@@ -2067,10 +2080,11 @@ Return canonical target and root-relative/public path details."
                "file disappeared after mutation preparation: %s")
              (ende-change-set-path change-set)))
     (when (ende-tools--mutation-existing-p change-set)
-      ;; Patch deletes and digest-guarded moves have a full source snapshot.
+      ;; Patch deletes retain the original bytes for rollback.
       (let ((current (if (and (eq (ende-change-set-operation change-set) 'delete)
-                              (not (ende-change-set-raw-digest change-set)))
-                         (ende-tools--delete-preconditions path)
+                              (not (ende-change-set-original-bytes change-set)))
+                         (ende-tools--delete-preconditions
+                          path (and (ende-change-set-raw-digest change-set) 'raw))
                        (ende-tools--capture-file-bytes path))))
         (unless (and (equal (plist-get current :identity)
                             (ende-change-set-identity change-set))
@@ -2789,9 +2803,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
         (error "file does not exist: %s" public-path))
       (unless (file-regular-p absolute)
         (error "delete_file only removes regular files: %s" public-path))
-      (let* ((snapshot (if expected
-                           (ende-tools--capture-file absolute)
-                         (ende-tools--delete-preconditions absolute)))
+      (let* ((snapshot (ende-tools--delete-preconditions absolute (and expected 'public)))
              (change-set
               (ende-change-set--create
                :operation 'delete :root scope-root :project-root root
@@ -2800,9 +2812,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
                :absolute-path absolute :expected-exists t
                :strict-path-policy t :strict-buffer-policy t
                :authorization-tools '(delete_file))))
-        (when (and expected
-                   (not (string-equal expected
-                                      (ende-tools--snapshot-public-digest snapshot))))
+        (when (and expected (not (string-equal expected (plist-get snapshot :public-digest))))
           (error "expected_digest does not match the current file: %s" public-path))
         (ende-tools--set-snapshot change-set snapshot)
         ;; A single Trash move needs no staging or batch rollback copy.
@@ -3380,7 +3390,7 @@ defaults to the inline character limit for each stream."
                   (:description . "Project-relative path or authorized absolute path")))
         (:expected_digest . ((:type . "string")
                              (:pattern . "^[0-9a-fA-F]{64}$")
-                             (:description . "Optional decoded SHA-256 from file_info with include_content_metadata enabled. Requires reading the file within mutation size limits.")))))
+                             (:description . "Optional decoded SHA-256 from file_info with include_content_metadata enabled. Requires reading the entire file.")))))
     (:required . ("path"))
     (:additionalProperties . :json-false)))
 

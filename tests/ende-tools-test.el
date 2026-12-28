@@ -4325,7 +4325,9 @@
                    (coding-system-for-write 'utf-16)
                    (info (ende-test--tool-result
                           "file_info" '(:path "src/main.el" :include_content_metadata t) root))
-                   (public-digest (plist-get info :digest)))
+                   (public-digest (plist-get info :digest))
+                   (ende-project-max-file-bytes 1)
+                   (ende-tools-max-prepared-bytes 1))
               (should-not (equal raw-digest public-digest))
               (let ((rejected (ende-tool-call
                                "delete_file" (list :path "src/main.el" :expected_digest raw-digest) root)))
