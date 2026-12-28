@@ -1838,9 +1838,10 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
     (setq buffer-file-coding-system (plist-get snapshot :coding-system))
     (ende-tools--source-digest)))
 
-(defun ende-tools--capture-file (path &optional retained-bytes)
-  "Capture PATH's bytes, decoded text, coding, identity, and mode consistently.
-RETAINED-BYTES is preparation data already held by the rest of the operation."
+(defun ende-tools--capture-file-bytes (path &optional retained-bytes decode)
+  "Capture PATH's bytes, raw digest, mode and identity consistently.
+Count RETAINED-BYTES toward the prepared-data limit.  If supplied,
+call DECODE on the bytes between reads and include its snapshot fields."
   (when (file-symlink-p path)
     (error "final-component symlinks are not allowed: %s" path))
   (unless (and (file-regular-p path) (file-readable-p path))
@@ -1857,19 +1858,23 @@ RETAINED-BYTES is preparation data already held by the rest of the operation."
                   (ende-tools--literal-file-bytes path)))
          (_limit (ende-tools--assert-prepared-bytes
                   (+ (or retained-bytes 0) (string-bytes bytes))))
-         (decoded (ende-tools--decode-file-bytes bytes))
+         (decoded (and decode (funcall decode bytes)))
          (after (file-attributes path))
          (after-bytes (ende-tools--literal-file-bytes path)))
     (unless (and after
                  (equal before-identity (ende-tools--file-identity after))
                  (string= bytes after-bytes))
       (error "source changed while preparing mutation: %s" path))
-    (list :content (plist-get decoded :content)
-          :bytes bytes
-          :raw-digest (secure-hash 'sha256 bytes)
-          :coding-system (plist-get decoded :coding-system)
-          :file-mode (file-modes path)
-          :identity before-identity)))
+    (append decoded
+            (list :bytes bytes
+                  :raw-digest (secure-hash 'sha256 bytes)
+                  :file-mode (file-modes path)
+                  :identity before-identity))))
+
+(defun ende-tools--capture-file (path &optional retained-bytes)
+  "Prepare a mutation snapshot of PATH including decoded text and coding.
+RETAINED-BYTES is preparation data already held by the rest of the operation."
+  (ende-tools--capture-file-bytes path retained-bytes #'ende-tools--decode-file-bytes))
 
 (defun ende-tools--strict-relative-path (path)
   "Validate relative literal mutation PATH and return it unchanged."
@@ -2066,7 +2071,7 @@ Return canonical target and root-relative/public path details."
       (let ((current (if (and (eq (ende-change-set-operation change-set) 'delete)
                               (not (ende-change-set-raw-digest change-set)))
                          (ende-tools--delete-preconditions path)
-                       (ende-tools--capture-file path))))
+                       (ende-tools--capture-file-bytes path))))
         (unless (and (equal (plist-get current :identity)
                             (ende-change-set-identity change-set))
                      (equal (plist-get current :raw-digest)
