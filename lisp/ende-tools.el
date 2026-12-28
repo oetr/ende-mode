@@ -3065,8 +3065,9 @@ Return trimmed plain text without text properties."
       (error "command must be a string without NUL characters"))
     (unless sandbox
       (let ((image (plist-get ende-tools--access-config :podman-image))
+            (podman-args (plist-get ende-tools--access-config :podman-args))
             (bindings (ende-tools--sandbox-worker-bindings)))
-        (setq sandbox (ende-sandbox-create owner root image)
+        (setq sandbox (ende-sandbox-create owner root image podman-args)
               prepare
               (lambda (operation done)
                 (ende-tools--reserve-mutation-roots (list root) reservation)

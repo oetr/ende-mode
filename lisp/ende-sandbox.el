@@ -40,7 +40,7 @@
 
 (cl-defstruct (ende-sandbox (:constructor ende-sandbox--create))
   owner root base workspace hooks container image process started
-  restart-required closing cleanup-pending)
+  restart-required closing cleanup-pending podman-args)
 
 (cl-defstruct (ende-sandbox--operation
                (:constructor ende-sandbox--operation-create))
@@ -113,8 +113,9 @@
       (copy-file source destination nil t nil)))
   workspace)
 
-(defun ende-sandbox-create (owner root image)
-  "Reserve OWNER's empty tmpfs workspace below ROOT for pinned IMAGE."
+(defun ende-sandbox-create (owner root image podman-args)
+  "Reserve OWNER's empty tmpfs workspace below ROOT for pinned IMAGE.
+PODMAN-ARGS is a list of literal options for each container start."
   (unless (and (integerp owner) (>= owner 0))
     (error "run_sandbox_command requires an active Ende job"))
   (unless (and (stringp image)
@@ -150,7 +151,7 @@
             (setq sandbox
                   (ende-sandbox--create
                    :owner owner :root root :base base :workspace workspace
-                   :hooks hooks :image image))
+                   :hooks hooks :image image :podman-args podman-args))
             (puthash owner sandbox ende-sandbox--by-owner)))
       (unless sandbox
         (dolist (path (list (expand-file-name "workspace" base)
@@ -443,7 +444,7 @@ defaults to the inline character limit for each stream."
           (truncate (float-time)) (random most-positive-fixnum)))
 
 (defun ende-sandbox--run-container-argv (sandbox name)
-  "Return the fixed Podman startup argv for SANDBOX named NAME."
+  "Return the Podman startup argv for SANDBOX named NAME."
   (append
    (ende-sandbox--podman-prefix sandbox)
    (list "run" "--detach" "--pull=never" "--network=none"
@@ -451,8 +452,9 @@ defaults to the inline character limit for each stream."
          "--user=0" "--cap-drop=all"
          "--security-opt=no-new-privileges" "--memory=2g"
          "--pids-limit=256" "--http-proxy=false" "--no-hosts"
-         "--image-volume=ignore" "--stop-timeout=2" "--name" name
-         "--volume"
+         "--image-volume=ignore" "--stop-timeout=2")
+   (ende-sandbox-podman-args sandbox)
+   (list "--name" name "--volume"
          (format "%s:/workspace:rw,rprivate,Z"
                  (ende-sandbox-workspace sandbox))
          "--entrypoint" "/bin/sh" (ende-sandbox-image sandbox)

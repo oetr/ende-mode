@@ -92,7 +92,7 @@
 
 (defun ende-test--sandbox-create (owner root image files)
   "Create OWNER's snapshot from FILES and await its worker."
-  (let ((sandbox (ende-sandbox-create owner root image))
+  (let ((sandbox (ende-sandbox-create owner root image nil))
         (done nil)
         (failure nil))
     (ende-sandbox-with-quiesced-workspace
@@ -289,9 +289,10 @@
           (with-temp-file (expand-file-name "project-file.txt" root)
             (insert "not copied\n"))
           (cl-letf (((symbol-function 'ende-sandbox-create)
-                     (lambda (job root image)
+                     (lambda (job root image podman-args)
                        (should (= job owner))
                        (should (equal image ende-test--sandbox-pin))
+                       (should-not podman-args)
                        (let* ((base (make-temp-file "ende-empty-workspace-" t))
                               (workspace (expand-file-name "workspace" base)))
                          (make-directory workspace)
@@ -696,7 +697,7 @@
             (ende-test--sandbox-wait-clean (list owner))
             (should-not (file-exists-p old-base))))
           (cl-letf (((symbol-function 'ende-sandbox-create)
-                     (lambda (new-owner new-root _image)
+                     (lambda (new-owner new-root _image _podman-args)
                        (setq fresh
                              (ende-test--sandbox-fixture
                               new-owner new-root nil))))
@@ -909,7 +910,7 @@
               (lambda (function) (setq cancellation function))))
         (unwind-protect
             (cl-letf (((symbol-function 'ende-sandbox-create)
-                       (lambda (owner root _image)
+                       (lambda (owner root _image _podman-args)
                          (ende-test--sandbox-fixture owner root nil)))
                       ((symbol-function 'ende-sandbox--ensure-container)
                        (lambda (_sandbox _command _cwd _timeout callback)
@@ -990,6 +991,18 @@
         (ende-sandbox--dispose sandbox))
       (ende-test--sandbox-wait-clean (list owner))
       (delete-directory root t))))
+
+(ert-deftest ende-test/sandbox-startup-preserves-literal-podman-args ()
+  (let* ((args '("--device=nvidia.com/gpu=0" "--env=A=two words" "--env=B=$A"))
+         (sandbox (ende-sandbox--create :workspace "/workspace"
+                                        :image ende-test--sandbox-pin
+                                        :podman-args args))
+         (expected (append args '("--name" "test"))))
+    (cl-letf (((symbol-function 'ende-sandbox--podman-prefix)
+               (lambda (_sandbox) '("podman"))))
+      (let ((argv (ende-sandbox--run-container-argv sandbox "test")))
+        (should (equal (seq-take (member (car args) argv) (length expected))
+                       expected))))))
 
 (ert-deftest ende-test/sandbox-startup-error-describes-status-and-output ()
   (dolist (entry
