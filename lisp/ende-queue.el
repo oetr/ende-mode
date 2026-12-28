@@ -377,14 +377,19 @@ Active jobs are in reverse dispatch order, waiting jobs in queue order."
   ;; Dispatch removes the queue entry; suspension releases the worker first.
   (append ende--active-jobs (ende-physical-waiting-jobs)))
 
-(defun ende-job-family-roots ()
-  "Return live top-level job representatives in scheduler order."
-  (let (roots)
+(defun ende-job-family-roots (&optional fence)
+  "Return each live family root once, in `ende-all-live-jobs' order.
+With FENCE, consider only matching jobs.  A delegate may use a
+different provider from its root."
+  (let ((seen (make-hash-table :test #'eq))
+        roots)
     (dolist (job (ende-all-live-jobs))
-      (let ((root (or (and (ende-job-family job)
-                           (ende-job-family-root (ende-job-family job)))
-                      job)))
-        (cl-pushnew root roots :test #'eq)))
+      (when (or (null fence) (ende--fence-applies-p fence job))
+        (let* ((family (ende-job-family job))
+               (root (or (and family (ende-job-family-root family)) job)))
+          (unless (gethash root seen)
+            (puthash root t seen)
+            (push root roots)))))
     (nreverse roots)))
 
 (defun ende-job-origin-buffer (job)
@@ -1382,17 +1387,8 @@ Only a scheduler CONTINUATION may advance a contested compaction."
 
 (defun ende--create-fence (&optional provider)
   "Create a fence for PROVIDER, or for all providers when nil."
-  (let* ((fence (ende--make-fence
-                 :provider provider))
-         (jobs (let (roots)
-                 (dolist (job (ende-all-live-jobs))
-                   (when (ende--fence-applies-p fence job)
-                     (let ((root (or (and (ende-job-family job)
-                                          (ende-job-family-root
-                                           (ende-job-family job)))
-                                     job)))
-                       (cl-pushnew root roots :test #'eq))))
-                 (nreverse roots)))
+  (let* ((fence (ende--make-fence :provider provider))
+         (jobs (ende-job-family-roots fence))
          (pending (length jobs)))
     (setf (ende-queue-fence-jobs fence) jobs)
     (when (> pending 0)

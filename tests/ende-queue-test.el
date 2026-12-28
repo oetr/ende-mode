@@ -896,7 +896,8 @@
                                          :buffer (current-buffer)
                                          :start (point-min) :end (point-min)
                                          :cursor (point-min))
-                                        :profile (ende-job-profile job)))
+                                        :profile (ende-test--request-profile
+                                                  '(:name delegate :model "fixture"))))
                             (ende-job-next-child-path job)))
                      (setf (ende-job-delegated-settlement child)
                            (lambda (_child)
@@ -914,6 +915,8 @@
                      (should (equal (ende-all-live-jobs) (list job root later)))
                      (should (equal (ende-job-family-roots) (list root later)))
                      (should (memq fence (ende-queue-fences)))
+                     (should (equal (ende-queue-fence-jobs (ende-fence-provider 'delegate))
+                                    (list root)))
                      (ende-job-finish job "child complete")))
              (cons 'fence-later-test
                    (lambda (job)
