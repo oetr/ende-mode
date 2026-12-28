@@ -983,15 +983,12 @@ selection without starting another model-list request."
              (prin1-to-string (plist-get profile :request-headers)))))))
 
 (defun ende-provider--model-entries (payload)
-  "Return model entries from discovery PAYLOAD as a list."
+  "Return PAYLOAD's model vector if within the discovery limit, else nil.
+Treat the returned vector as read-only."
   (let ((data (ende-protocol-json-get "data" payload)))
-    (cond
-     ((and (vectorp data)
-           (<= (length data) ende-provider--max-model-count))
-      (append data nil))
-     ((and (proper-list-p data)
-           (<= (length data) ende-provider--max-model-count))
-      data))))
+    (when (and (vectorp data)
+               (<= (length data) ende-provider--max-model-count))
+      data)))
 
 (defun ende-provider--valid-price-string (value)
   "Return VALUE when it is a bounded nonnegative decimal price."
