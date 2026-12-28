@@ -596,11 +596,11 @@ In the live pane, resolve a summary's response in its owning viewer."
 
 (defun ende-work-buffer--schedule-refresh ()
   "Schedule one visible refresh from the first pending change."
-  (when (and (ende-work-buffer--viewer-p)
-             (ende-work-buffer--pending-p)
-             (ende-work-buffer--visible-p)
+  (when (and (not ende-work-buffer--refresh-timer)
              (not ende-work-buffer--rendering)
-             (not ende-work-buffer--refresh-timer))
+             (ende-work-buffer--viewer-p)
+             (ende-work-buffer--pending-p)
+             (ende-work-buffer--visible-p))
     ;; Coalesce live deltas, not finished jobs or history continuations.
     (let ((delay (if (or ende-work-buffer--backlog (ende-job-terminal-p ende-work-buffer--job)
                          (> (hash-table-count ende-work-buffer--pending) ende-work-buffer--batch-size))
