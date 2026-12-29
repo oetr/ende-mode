@@ -555,7 +555,7 @@ defaults to the inline character limit for each stream."
                      :connection-type 'pipe :coding 'utf-8-unix :noquery t
                      :filter (lambda (_proc chunk)
                                (when stdout (ende-stream-capture-append stdout chunk)))
-                     :sentinel #'on-sentinel))
+                     :sentinel (ende-worker-main-callback #'on-sentinel)))
                   timer (and timeout (run-at-time timeout nil #'on-timeout)))
             (process-put process 'ende-sandbox-timer timer)
             (setf (ende-sandbox-process sandbox) process)

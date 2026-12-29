@@ -1347,6 +1347,42 @@
                     "Podman startup timed out after 7 seconds (exit status 124)\n"
                     "Podman stderr:\nError: still starting\n")))))
 
+(ert-deftest ende-test/sandbox-nested-sentinel-resumes-on-main ()
+  :tags '(integration)
+  (let* ((sandbox (ende-sandbox--create))
+         writer calls timer fired
+         (process
+          (ende-sandbox--spawn
+           sandbox '("sh" "-c" "read line; printf out; printf err >&2; exit 7") 10
+           (lambda (&rest result)
+             (push (cons (current-thread) result) calls)
+             (setq timer (run-at-time 0 nil (lambda () (setq fired (current-thread))))))))
+         (sentinel (process-sentinel process))
+         (timeout (process-get process 'ende-sandbox-timer)))
+    (unwind-protect
+        (progn
+          ;; Hold the child at read until its real exit can be routed through a writer.
+          (set-process-sentinel
+           process
+           (lambda (proc event)
+             (ende-worker-start-writer
+              (lambda ()
+                (let ((timer-list nil) (timer-idle-list nil))
+                  (setq writer (current-thread))
+                  (funcall sentinel proc event)))
+              "sandbox-test-writer")))
+          (process-send-eof process)
+          (ende-test--wait-for (lambda () calls) :timeout 3 :description "sandbox completion")
+          (should (and writer (not (eq writer main-thread))))
+          (should (equal calls (list (list main-thread 7 "out" "err" nil nil nil))))
+          (should-not (ende-sandbox-process sandbox))
+          (should-not (memq timeout timer-list))
+          (ende-test--wait-for (lambda () fired) :timeout 3 :description "sandbox continuation")
+          (should (eq fired main-thread)))
+      (ende-sandbox--cancel-process sandbox)
+      (cancel-timer timeout)
+      (when timer (cancel-timer timer)))))
+
 (ert-deftest ende-test/sandbox-cancellation-stops-writers-before-disposal ()
   (let* ((root (make-temp-file "ende-sandbox-cancel-" t))
          (owner (cl-incf ende-test--sandbox-owner))
