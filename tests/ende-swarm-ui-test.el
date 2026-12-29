@@ -47,7 +47,8 @@
                   (,child (progn
                             (setf (ende-job-family-policy-frozen-p (ende-job-family ,root)) t)
                             (ende-job-publish-child
-                             ,root (list 'agent :profile ende-test--dashboard-profile
+                             ,root (list 'agent :profile '(:name alternate :auth-method none :model "test"
+                                                           :api anthropic-messages :url "https://remote.test/v1/messages")
                                          :title "Check fixtures" :prepare #'ende-agent-private-target
                                          :instruction '(:role tester :task "PRIVATE_TASK"))
                              (ende-job-next-child-path ,root)))))
@@ -95,6 +96,52 @@
         (should (eq queue (ende-queue-open)))
         (should (eq ordinary (ende-queue-ui--current-job)))
         (should (gethash (ende-job-id ordinary) ende-queue-ui--marked-ids))))))
+
+(ert-deftest ende-test/swarm-dashboard-coalesces-updates-and-displays-reported-usage ()
+  (ende-test--with-swarm-dashboard (root child)
+    (let* ((state (ende-job-swarm root))
+           (queue (ende-queue-open))
+           (swarm (ende-swarm-open)))
+      (delete-other-windows)
+      (set-window-buffer (split-window-below) queue)
+      (ende-queue-ui-next-job)
+      (dolist (buffer (list queue swarm))
+        (with-current-buffer buffer (cancel-timer ende-queue-ui--clock-timer)))
+      (puthash :board '(:goal "Improve coverage") state)
+      (puthash :summary "1/2 resolved" state)
+      (puthash :integration "v3 passed" state)
+      (puthash :recent '("Checked\nfixtures" "Started tests") state)
+      (ende-job-emit-event root '(:type :usage :usage (:prompt_tokens 4000 :prompt_tokens_details (:cached_tokens 3000))))
+      (let ((timer ende-queue-ui--refresh-timer))
+        (should (timerp timer))
+        (ende-job-emit-event child '(:type :usage :usage (:input_tokens 10 :cache_read_input_tokens 80
+                                                         :cache_creation_input_tokens 10)))
+        (should (eq timer ende-queue-ui--refresh-timer)))
+      (ende-test--wait-for
+       (lambda () (and (string-search "75.0%" (buffer-string))
+                       (with-current-buffer queue (string-search "4,000" (buffer-string)))))
+       :timeout 2 :description "both dashboard refresh callbacks")
+      (should (eq child (ende-queue-ui--current-job)))
+      (should-not ende-queue-ui--refresh-timer)
+      (let ((text (buffer-string)))
+        (should (string-match-p "Main .*4,000 +3,000 +75\\.0%" text))
+        (should (string-match-p "tester .*100 +80 +80\\.0% .*Check fixtures" text))
+        (should-not (string-search "PRIVATE_" text))
+        (dolist (part '("Improve coverage" "1/2 resolved" "v3 passed" "Checked fixtures" "Started tests"))
+          (should (string-search part text))))
+      (let ((times (make-hash-table :test #'eql)))
+        (puthash (ende-job-id child) 100 times)
+        (puthash :last-response times state))
+      (ende-job-emit-event root '(:type :usage :usage (:prompt_tokens 0)))
+      (cl-letf (((symbol-function 'float-time) (lambda (&optional _) 165)))
+        (ende-queue-ui--render))
+      (should (string-match-p "tester .*80\\.0% +1m05s" (buffer-string)))
+      (should (string-match-p "Main .*0 +– +–" (buffer-string)))
+      (let ((timer ende-queue-ui--refresh-timer))
+        (should (timerp timer))
+        (kill-buffer swarm)
+        (should-not (memq timer timer-list))
+        (should (buffer-live-p queue))))))
 
 (provide 'ende-swarm-ui-test)
 ;;; ende-swarm-ui-test.el ends here
