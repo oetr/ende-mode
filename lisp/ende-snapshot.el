@@ -234,6 +234,43 @@ An I/O error here must retire the workspace, never resume a partial edit."
             (ende-snapshot-summary changes)
             (list :conflicts (plist-get plan :conflicts)))))
 
+(defun ende-snapshot-changesets (store ids allowed &optional compatible-only)
+  "Load IDS from STORE, checking ALLOWED for every touched path.
+Only implicit COMPATIBLE-ONLY selection skips a publication outside scope."
+  (let (sets)
+    (dolist (id ids (nreverse sets))
+      (let ((delta (cdr (ende-snapshot-load store "cs" id))))
+        (cond ((cl-every (lambda (item) (funcall allowed (car item))) delta)
+               (push (cons id delta) sets))
+              ((not compatible-only) (error "Changeset is outside the authorized paths")))))))
+
+(defun ende-snapshot-compose (store table sets limit)
+  "Fold SETS into TABLE in selection order, using STORE and merge LIMIT.
+Return a conflict vector.  A conflicted table must never be materialized."
+  (let (conflicts)
+    (dolist (set sets)
+      (dolist (conflict (ende-snapshot-merge store table (cdr set) limit))
+        (push (append (list :changeset (car set)) conflict) conflicts)))
+    ;; Two individually valid publications can add both a file and its child.
+    (dolist (path (sort (hash-table-keys table) #'string<))
+      (let ((parent path))
+        (while (setq parent (file-name-directory (directory-file-name parent)))
+          (when (gethash (directory-file-name parent) table)
+            (push (list :path path :conflict "parent is a file") conflicts)))))
+    (vconcat (nreverse conflicts))))
+
+(defun ende-snapshot-merge-plan (store workspace sets limit)
+  "Plan an all-or-nothing merge of SETS into WORKSPACE using STORE and LIMIT."
+  (let ((before (make-hash-table :test #'equal)))
+    (dolist (set sets)
+      (dolist (entry (cdr set))
+        (let ((path (car entry)))
+          (ende-snapshot-set before path (ende-snapshot-capture store workspace path)))))
+    (let* ((after (copy-hash-table before))
+           (conflicts (ende-snapshot-compose store after sets limit)))
+      (list :conflicts conflicts
+            :changes (when (zerop (length conflicts)) (ende-snapshot-delta before after))))))
+
 (provide 'ende-snapshot)
 
 ;;; ende-snapshot.el ends here

@@ -3093,6 +3093,10 @@ Report rejected inputs as values so the container can safely resume."
                     (allowed (ende-tools--sandbox-permission root tool)))
                (unless (equal (car baseline) store) (error "Wrong sandbox baseline"))
                (pcase tool
+                 ('merge_changes
+                  (ende-snapshot-merge-plan
+                   store workspace (ende-snapshot-changesets store selection allowed)
+                   ende-tools-max-prepared-bytes))
                  ('refresh_sandbox
                   (ende-snapshot-refresh-plan
                    store base workspace root
@@ -3105,27 +3109,36 @@ Report rejected inputs as values so the container can safely resume."
            (error (list :rejected (error-message-string caught))))))
     (if (plist-member plan :changes) (ende-snapshot-apply store workspace plan) plan)))
 
+(defun ende-tools--sandbox-selection (arguments name)
+  "Validate and canonicalize ARGUMENTS' selection array NAME."
+  (let ((items (ende-tools--sequence (ende-tools--argument arguments name))))
+    (unless (and items (<= (length items) ende-tools-max-mutation-operations)
+                 (cl-every (lambda (s) (and (stringp s) (not (string-empty-p s)))) items))
+      (error "Expected 1 to %d strings in %s" ende-tools-max-mutation-operations name))
+    (sort (delete-dups (copy-sequence items)) #'string<)))
+
 (defun ende-tools--workspace-action (arguments root callback)
   "Run a collaboration operation for ARGUMENTS under ROOT and notify CALLBACK."
   (let* ((tool ende-tools--access-tool) (owner ende-tools--execution-owner)
          (sandbox (ende-sandbox-for-owner owner)) (refresh (eq tool 'refresh_sandbox))
-         (selection (ende-tools--sequence (ende-tools--argument arguments "paths")))
+         (merge (eq tool 'merge_changes))
+         (selection (ende-tools--sandbox-selection arguments (if merge "changesets" "paths")))
          (bindings (ende-tools--sandbox-worker-bindings)) (reservation (list nil)))
     (unless (and sandbox (equal root (ende-sandbox-root sandbox)))
       (error "%s requires an existing project sandbox" tool))
-    (ende-tools--assert-properties arguments (if refresh '("paths" "strategy") '("paths")) tool)
+    (ende-tools--assert-properties arguments (cond (refresh '("paths" "strategy"))
+                                                   (merge '("changesets" "target"))
+                                                   (t '("paths"))) tool)
     (when refresh (ende-tools--enum arguments "strategy" '("preserve-local")))
-    (unless (and selection (<= (length selection) ende-tools-max-mutation-operations)
-                 (cl-every #'stringp selection))
-      (error "Expected 1 to %d paths" ende-tools-max-mutation-operations))
+    (when merge (ende-tools--enum arguments "target" '("sandbox")))
     (ende-sandbox-with-quiesced-workspace
      sandbox
      (lambda (operation done)
        (when refresh (ende-tools--reserve-mutation-roots (list root) reservation))
        (ende-sandbox--run-worker
         operation 'ende-tools #'ende-tools--workspace-worker
-        (list tool root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root)
-              (sort (delete-dups (copy-sequence selection)) #'string<)) bindings done))
+        (list tool root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root) selection)
+        bindings done))
      (lambda (result error)
        (ende-tools--release-mutation-roots reservation)
        (funcall callback result (or error (plist-get result :rejected))))
@@ -3867,6 +3880,14 @@ defaults to the inline character limit for each stream."
  "Freeze selected sandbox-relative files, mode changes and deletions against the synchronized baseline. Return a family-scoped changeset ID without editing the host."
  `((:type . "object") (:properties . ((:paths . ,ende-tools--sandbox-selection-schema)))
    (:required . ("paths")) (:additionalProperties . :json-false))
+ #'ende-tools--workspace-action '(:async t))
+
+(ende-tool-register
+ 'merge_changes
+ "Three-way merge family changesets in ID order into the current sandbox only. Conflicts return fragments instead of applying any files."
+ `((:type . "object") (:properties . ((:changesets . ,ende-tools--sandbox-selection-schema)
+                                      (:target . ((:type . "string") (:enum . ("sandbox"))))))
+   (:required . ("changesets")) (:additionalProperties . :json-false))
  #'ende-tools--workspace-action '(:async t))
 
 (ende-tool-register

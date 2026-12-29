@@ -704,10 +704,12 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
          (path workspace))
     (unless (and (file-directory-p workspace) (not (file-symlink-p workspace)))
       (error "sandbox workspace is not a directory"))
-    (dolist (component components)
-      (setq path (ende-sandbox--join-component path component))
+    (while components
+      (setq path (ende-sandbox--join-component path (pop components)))
       (when (file-symlink-p path)
-        (error "sandbox source paths may not contain symlinks")))
+        (error "sandbox source paths may not contain symlinks"))
+      (when (and components (file-exists-p path) (not (file-directory-p path)))
+        (error "sandbox parent path is not a directory")))
     path))
 
 (defun ende-sandbox--workspace-path (sandbox relative)
