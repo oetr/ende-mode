@@ -207,12 +207,31 @@ Return MESSAGES itself when no sources need resolution."
       (prog1 (ende-artifact--image-data path (plist-get part :media-type))
         (when signature (ende-artifact--check-signature path signature))))))
 
+(defun ende-content--data-url-prefix (media)
+  "Return the base64 data URL prefix for MEDIA."
+  (concat "data:" media ";base64,"))
+
+(defconst ende-content--responses-audio-url-limit (* 50 1024 1024)
+  "Maximum characters in a built-in OpenAI Responses audio_url field.")
+
+(defun ende-content-audio-size-error (profile media bytes)
+  "Return a diagnostic if MEDIA of BYTES would exceed PROFILE's audio URL limit."
+  (when (and (eq (plist-get profile :api) 'openai-responses)
+             (memq (plist-get profile :service) '(openai openai-codex)))
+    (let* ((limit ende-content--responses-audio-url-limit)
+           (prefix (length (ende-content--data-url-prefix media)))
+           (size (+ prefix (* 4 (ceiling bytes 3)))))
+      (when (> size limit)
+        (format (concat "Audio is %d bytes; the Responses audio_url would be %d characters (limit %d). "
+                        "Use a shorter recording or a smaller MP3 (at most %d bytes).")
+                bytes size limit (* 3 (/ (- limit prefix) 4)))))))
+
 (defun ende-content-data-url (part)
   "Encode PART only at the provider boundary."
   (let ((data (if (eq (plist-get part :type) :audio)
                   (cons (plist-get part :media-type) (ende-artifact-audio-data part))
                 (ende-content-image-data part))))
-    (concat "data:" (car data) ";base64," (base64-encode-string (cdr data) t))))
+    (concat (ende-content--data-url-prefix (car data)) (base64-encode-string (cdr data) t))))
 
 (defun ende-content-assistant-images (content)
   "Lower supplementary assistant images in CONTENT to labelled user inputs."

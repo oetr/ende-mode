@@ -1491,13 +1491,18 @@ line counting uses the bounded browsing decoder with the host's CODING."
 
 (defun ende-tools--inspect-media (arguments root callback capture limit bindings)
   "Authorize ARGUMENTS under ROOT and return captured media to CALLBACK.
-Check LIMIT before starting the worker that runs CAPTURE with BINDINGS."
+Check LIMIT and provider limits before running CAPTURE with BINDINGS."
   (unless ende-tools--access-config
     (error "%s requires an explicit file resource grant" ende-tools--access-tool))
   (let* ((source (ende-tools--resolve-disk-source arguments root))
-         (path (plist-get source :path)) (attributes (file-attributes path)))
-    (when (> (file-attribute-size attributes) limit)
+         (path (plist-get source :path)) (attributes (file-attributes path))
+         (bytes (file-attribute-size attributes)))
+    (when (> bytes limit)
       (error "%s exceeds the size limit (%d bytes)" ende-tools--access-tool limit))
+    (when-let* (((eq ende-tools--access-tool 'listen_audio))
+                (reason (ende-content-audio-size-error ende-tools--model-profile
+                                                       (ende-artifact-audio-media path) bytes)))
+      (error "%s" reason))
     (ende-worker-run 'ende-tools #'ende-tools--capture-media
                      (list path (ende-tools--file-identity attributes) capture)
                      bindings callback ende-tools--register-cancellation-function)))
@@ -4018,7 +4023,7 @@ after matching EXPECTED, never the temporary command's writable files."
 
 (ende-tool-register
  'listen_audio
- "Listen to an authorized local MP3 or WAV with an audio-capable model. Sends the entire recording as audio, not a transcript. The default limit is 50 MiB per file."
+ "Listen to an authorized local MP3 or WAV with an audio-capable model. Sends the entire recording, not a transcript. Default file limit: 50 MiB. OpenAI and Codex Responses allow up to 39,321,582 bytes per file after accounting for base64."
  ende-tools--path-schema #'ende-tools--listen-audio '(:async t))
 
 (ende-tool-register

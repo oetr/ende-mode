@@ -784,6 +784,11 @@ Ordinary file links are prose.  No files are read or written."
 (defconst ende-artifact--audio-media-types
   '(("mp3" . "audio/mpeg") ("wav" . "audio/wav")))
 
+(defun ende-artifact-audio-media (path)
+  "Return PATH's supported audio media type without reading its contents."
+  (or (cdr (assoc (downcase (or (file-name-extension path) "")) ende-artifact--audio-media-types))
+      (error "Unsupported audio format; use MP3 or WAV")))
+
 (defun ende-artifact--header (path offset count)
   "Read up to COUNT bytes at OFFSET in PATH without loading the payload."
   (with-temp-buffer
@@ -854,11 +859,8 @@ NAME is display metadata only, never a path to resolve."
 
 (defun ende-artifact-capture-audio (path)
   "Capture an already authorized MP3 or WAV at PATH as a self-contained part."
-  (let* ((extension (downcase (or (file-name-extension path) "")))
-         (media (or (cdr (assoc extension ende-artifact--audio-media-types))
-                    (error "Unsupported audio format; use MP3 or WAV"))))
-    (ende-artifact-audio-part (file-name-nondirectory path) media
-                              (ende-artifact--read-bytes path ende-audio-input-byte-limit))))
+  (ende-artifact-audio-part (file-name-nondirectory path) (ende-artifact-audio-media path)
+                            (ende-artifact--read-bytes path ende-audio-input-byte-limit)))
 
 (defun ende-artifact-audio-data (part)
   "Return validated audio PART's captured bytes or read its unchanged file."
