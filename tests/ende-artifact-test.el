@@ -224,6 +224,46 @@
         (ende-transport-session-cleanup lifecycle))
       (should-not (file-exists-p file)))))
 
+(ert-deftest ende-artifact-audio-tool-positions-follow-the-sent-input ()
+  :tags '(integration)
+  (let* ((audio (ende-artifact-audio-part "beat.wav" "audio/wav" ende-artifact-test-wav))
+         (prefix '(("user" . "Listen.")))
+         (messages (append prefix
+                           (list '(:role "assistant" :content "" :tool-calls
+                                   ((:id "ear" :name "listen_audio" :arguments "{}")))
+                                 (list :role "tool" :tool-call-id "ear" :content (list audio))
+                                 ;; Identical label and bytes, but a direct attachment.
+                                 (list :role "user" :content
+                                       (list '(:type :text :text "Audio returned by tool call ear:") audio)))))
+         (profile '(:api openai-responses :model "music"))
+         (snapshot (list :source (list :full-body (ende-responses--request-body prefix profile))
+                         :response-id "previous" :output []))
+         positions deliveries failure
+         (lifecycle (ende-transport-session-create
+                     (list :on-tool-audio (lambda (source rows offset) (push (list source rows offset) positions)))
+                     (lambda (err) (setq failure err))))
+         (receive (lambda (data _body _record) (push data deliveries))))
+    (unwind-protect
+        (progn
+          (ende-request-prepare lifecycle 'ende-codex #'ende-responses--request-body messages profile nil receive
+                                (list #'ende-responses-ws-finalize nil snapshot))
+          (ende-test--wait-for (lambda () (or failure deliveries)))
+          (should-not failure)
+          (should (equal positions (list (list messages '((3 . "ear")) 1))))
+          (ende-request-reprepare lifecycle 'ende-codex (plist-get (car deliveries) :retained) profile nil receive
+                                  (list #'ende-responses-ws-finalize nil))
+          (ende-test--wait-for (lambda () (or failure (cdr deliveries))))
+          (should-not failure)
+          (should (equal (car positions) '(nil ((3 . "ear")) 0)))
+          (cl-loop for data in deliveries for baseline in (list nil snapshot) do
+                   (let ((expected (ende-responses-ws-finalize (ende-responses--request-body messages profile) nil baseline)))
+                     (should (equal (ende-artifact--read-bytes (plist-get data :file))
+                                    (encode-coding-string (json-encode expected) 'utf-8))))))
+      (ende-transport-session-cleanup lifecycle))
+    (dolist (data deliveries)
+      (should-not (file-exists-p (plist-get data :file)))
+      (should-not (file-exists-p (plist-get data :full-file))))))
+
 (ert-deftest ende-artifact-image-handling ()
   (ende-artifact-test-with-files
     (let ((base (ende-artifact-base))

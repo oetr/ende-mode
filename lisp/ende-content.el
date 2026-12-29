@@ -264,7 +264,7 @@ Report audio too large for PROFILE as a text result for that call only."
                                (:audio "Audio") (:image (and portable-only "Image")))))
             (let ((reason (ende-content--audio-part-size-error profile part)))
               (unless reason
-                (push (list :role "user" :content
+                (push (list :role "user" :media-call-id (plist-get message :tool-call-id) :content
                             (list (list :type :text :text
                                         (format "%s returned by tool call %s:" label (plist-get message :tool-call-id)))
                                   part)) inputs))

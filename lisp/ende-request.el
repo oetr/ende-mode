@@ -102,15 +102,29 @@
                (plist-get parameters "truncation" #'equal))
            "auto")))
 
+(defvar ende-request--observe-tool-audio nil
+  "When preparing Responses input, associate a generated audio row with its call ID.")
+
 (defun ende-request--encode (builder messages profile debug preparation &optional finalization replay)
   "Build MESSAGES for PROFILE with immutable debug PREPARATION.
-Return the outgoing bytes, encoded body, and optional capture record."
+Return the outgoing bytes, encoded body, optional record and tool audio positions."
   (unless replay
     (setq messages (ende-request-resolve-messages messages)))
   (let* ((ende-debugging-enabled (and debug t))
          (ende-debug--session-directory (or (plist-get preparation :directory) ende-debug--session-directory))
          (dedup (and ende-dedup-enabled (not replay) (not (ende-request--auto-truncation-p profile))))
+         (audio-rows nil)
+         (ende-request--observe-tool-audio
+          (lambda (row id)
+            (unless audio-rows (setq audio-rows (make-hash-table :test #'eq)))
+            (puthash row id audio-rows)))
          (body (funcall builder (if dedup (ende-dedup-messages messages) messages) profile))
+         ;; Identify generated rows before finalization copies them.  Neither
+         ;; user-written labels nor matching audio bytes establish provenance.
+         (audio (if replay (plist-get messages :tool-audio)
+                  (when audio-rows
+                    (cl-loop for row in (alist-get :input body) for index from 0
+                             for id = (gethash row audio-rows) when id collect (cons index id)))))
          (prepared (when debug
                      (if replay
                          (cons body preparation)
@@ -127,7 +141,7 @@ Return the outgoing bytes, encoded body, and optional capture record."
                    (ende-debug-record-request data body messages profile
                                               (car debug) (cadr debug) (cdr prepared)))))
     (list (if finalization (list :data data :full-body full-body :debug-preparation (cdr prepared)) data)
-          body record)))
+          body record audio)))
 
 (cl-defstruct ende-request-capture file entries (end 0) error)
 
@@ -178,8 +192,11 @@ If supplied, CAPTURE-FILE receives the original bytes for recording."
   (condition-case failure
       (pcase-let* ((capture (and capture-file (make-ende-request-capture :file capture-file)))
                    (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
-                   (`(,data ,body ,record) (ende-request--encode builder messages profile debug preparation finalization replay))
+                   (`(,data ,body ,record ,audio) (ende-request--encode builder messages profile debug preparation finalization replay))
                    (origin (and finalization (plist-get data :debug-preparation)))
+                   (offset (when (and audio finalization)
+                             (- (length (alist-get :input (plist-get data :full-body)))
+                                (length (alist-get :input body)))))
                    (coding-system-for-write 'no-conversion))
         (when (and finalization full-file)
           (write-region (encode-coding-string (ende-worker--print (plist-get data :full-body)) 'utf-8)
@@ -189,6 +206,7 @@ If supplied, CAPTURE-FILE receives the original bytes for recording."
         (when finalization (setq data (plist-get data :data)))
         (write-region data nil file nil 'silent)
         (list :bytes (length data) :body (list (assq :tools body))
+              :tool-audio audio :input-offset (or offset 0)
               :capture capture :debug-preparation origin :debug-record record))
     ((ende-request-history-unavailable ende-content-input-error ende-artifact-validation-error user-error)
      (list :input-error (error-message-string failure)))))
@@ -299,7 +317,7 @@ carry the already captured bytes, never a path to reopen."
               (setq release-baseline (ende-request-retained-read baseline))
               (pcase-let* ((capture (and receive (make-ende-request-capture)))
                            (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
-                           (`(,data ,body ,record)
+                           (`(,data ,body ,record ,_audio)
                            (ende-request--encode builder messages profile debug preparation finalization replay)))
               (when finalization
                 (unless retained
@@ -368,6 +386,11 @@ carry the already captured bytes, never a path to reopen."
                     (t
                      (condition-case failure
                          (progn
+                           (when-let* ((audio (plist-get result :tool-audio))
+                                       (observe (plist-get callbacks :on-tool-audio)))
+                             (when (and retained (not replay))
+                               (setf (plist-get (ende-request-retained-source retained) :tool-audio) audio))
+                             (funcall observe (unless replay messages) audio (plist-get result :input-offset)))
                            (when (and retained debug (not replay))
                              (setf (ende-request-retained-debug-origin retained)
                                    (list :debug debug :preparation (plist-get result :debug-preparation) :counter counter)))

@@ -1612,11 +1612,12 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
                        (cons :output (if (stringp content) content
                                        (ende-codex--message-content "tool" content profile))))))
           (t
-           (let ((role (ende-codex--message-role (plist-get message :role))))
-             (list (list (cons :role role)
-                         (cons :content
-                               (ende-codex--message-content
-                                role (plist-get message :content) profile))))))))))
+           (let* ((role (ende-codex--message-role (plist-get message :role)))
+                  (row (list (cons :role role) (cons :content (ende-codex--message-content role content profile)))))
+             (when-let* ((id (plist-get message :media-call-id))
+                         (observe ende-request--observe-tool-audio))
+               (funcall observe row id))
+             (list row)))))))
    (ende-content-provider-messages messages nil profile)))
 
 (defun ende-codex--reasoning-summary-key (json)
