@@ -88,6 +88,7 @@
   "Keep one correction for CALLBACKS scoped to the current logical request."
   (let (messages rows offset corrected)
     (cl-list*
+     :http-identity nil
      :on-tool-audio
      (lambda (original positions prefix)
        ;; Refinalization can change the wire prefix, not the original input.
@@ -1458,8 +1459,7 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
          (stream (ende-codex--session-stream session))
          (request (ende-codex--output-slot session ws-request))
          (callbacks (ende-transport-session-callbacks (ende-stream-lifecycle stream))))
-    (if-let* ((ws request)
-              ((equal (plist-get details :code) "string_above_max_length"))
+    (if-let* (((equal (plist-get details :code) "string_above_max_length"))
               ((eql (plist-get details :status) 400))
               ((not (or (ende-codex--session-terminal-event session)
                         (ende-stream-session-generation-start stream)
@@ -1469,10 +1469,12 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
               (param (plist-get details :param))
               ((string-match ende-codex--audio-param param))
               (messages (funcall correct (string-to-number (match-string 1 param)))))
-        (ende-responses-ws-retry-audio
-         ws (if (eq (plist-get (ende-codex--session-profile session) :service) 'openai-codex)
-                #'ende-codex--request-body #'ende-responses--request-body)
-         messages)
+        (if request
+            (ende-responses-ws-retry-audio
+             request (if (eq (plist-get (ende-codex--session-profile session) :service) 'openai-codex)
+                         #'ende-codex--request-body #'ende-responses--request-body)
+             messages)
+          (ende-codex--retry-http-audio session messages))
       (ende-codex--fail session failure))))
 
 (defun ende-codex--http-error (session &optional response-status)
@@ -1488,9 +1490,11 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
 
 (defun ende-codex--handle-sse-events (session events)
   "Decode Codex JSON EVENTS for SESSION, ignoring Chat Completions markers."
-  (dolist (event events)
-    (unless (ende-codex--terminal-p session)
-      (when (eq (plist-get event :type) :json)
+  (let ((stream (ende-codex--session-stream session)))
+    (dolist (event events)
+      (when (and (eq stream (ende-codex--session-stream session))
+                 (not (ende-codex--terminal-p session))
+                 (eq (plist-get event :type) :json))
         (ende-codex--handle-event session (plist-get event :value))))))
 
 (defun ende-codex--filter-error (session error _over-limit)
@@ -1499,13 +1503,14 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
    session (ende-error-create :kind 'protocol
                               :message (error-message-string error))))
 
-(defun ende-codex--filter (session _process chunk)
+(defun ende-codex--filter (session process chunk)
   "Consume curl output CHUNK for SESSION."
-  (ende-stream-filter
-   (ende-codex--session-stream session) chunk
-   (apply-partially #'ende-codex--handle-sse-events session)
-   (apply-partially #'ende-codex--fail session)
-   (apply-partially #'ende-codex--filter-error session)))
+  (unless (process-get process :ende-settled)
+    (ende-stream-filter
+     (ende-codex--session-stream session) chunk
+     (apply-partially #'ende-codex--handle-sse-events session)
+     (apply-partially #'ende-codex--fail session)
+     (apply-partially #'ende-codex--filter-error session))))
 
 (defun ende-codex--process-error (session process event idle-error)
   "Settle SESSION for failed PROCESS with sentinel EVENT or IDLE-ERROR."
@@ -1565,16 +1570,16 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
               (ende-stream-content-type-error content-type 'if-present)))
         (cond
          ((not (ende-stream-http-success-p status))
-          (ende-codex--fail session (ende-codex--http-error session status)))
+          (ende-codex--rejection session (ende-codex--http-error session status)))
          (content-type-error
           (ende-codex--fail session content-type-error))
          (t
-          (ende-stream-dispatch-events
-           (ende-codex--session-stream session)
-           (ende-protocol-sse-flush
-            (ende-stream-session-parser (ende-codex--session-stream session)))
-           (apply-partially #'ende-codex--handle-sse-events session))
-          (ende-codex--complete session))))
+          (let ((stream (ende-codex--session-stream session)))
+            (ende-stream-dispatch-events
+             stream (ende-protocol-sse-flush (ende-stream-session-parser stream))
+             (apply-partially #'ende-codex--handle-sse-events session))
+            (when (eq stream (ende-codex--session-stream session))
+              (ende-codex--complete session))))))
     ((error quit)
      (ende-codex--fail
       session
@@ -1583,11 +1588,12 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
 
 (defun ende-codex--sentinel (session process event)
   "Handle terminal PROCESS EVENT for SESSION."
-  (ende-stream-sentinel
-   (ende-codex--session-stream session) process event
-   (apply-partially #'ende-codex--process-error session)
-   (apply-partially #'ende-codex--finish-response session)
-   (apply-partially #'ende-codex--header-error session)))
+  (unless (process-get process :ende-settled)
+    (ende-stream-sentinel
+     (ende-codex--session-stream session) process event
+     (apply-partially #'ende-codex--process-error session)
+     (apply-partially #'ende-codex--finish-response session)
+     (apply-partially #'ende-codex--header-error session))))
 
 (defun ende-codex--message-content (role content &optional profile)
   "Return CONTENT in the Responses shape required for ROLE."
@@ -1825,12 +1831,7 @@ Send the resulting wire schema, not a second copy of the raw definitions."
            (ende-codex--lifecycle session) :on-start
            (apply-partially #'ende-codex--cancel session))
           (unless (ende-codex--terminal-p session)
-            (if (eq (plist-get profile :transport) 'websocket)
-                (ende-codex--start-websocket session messages nil)
-              (ende-request-prepare
-               (ende-codex--lifecycle session) 'ende-codex #'ende-responses--request-body
-               messages profile (list "openai-responses" (plist-get profile :url))
-               (apply-partially #'ende-responses--start-prepared session)))))
+            (ende-codex--start-generation session messages nil)))
       ((error quit)
        (ende-codex--fail session (ende-error-create
                                   :kind 'startup :message (error-message-string failure)))))
@@ -1933,17 +1934,27 @@ private headers to the returned URL.  Return an auth canceller or nil."
      :sentinel (apply-partially #'ende-codex--sentinel session))))
 
 (defun ende-codex--start-generation (session messages auth)
-  "Prepare the shared OAuth Responses generation for SESSION using AUTH."
-  (if (eq (plist-get (ende-codex--session-profile session) :transport) 'websocket)
-      (ende-codex--start-websocket session messages auth)
-    (ende-request-prepare
-   (ende-codex--lifecycle session) 'ende-codex #'ende-codex--request-body
-   messages (ende-codex--session-profile session)
-   (list "openai-responses" (ende-codex--validated-generation-url (ende-codex--session-profile session))
-         (when (ende-codex-auth--text-p (plist-get auth :registration-id))
-           (let ((print-length nil) (print-level nil))
-             (secure-hash 'sha256 (prin1-to-string (ende-codex--account-binding-state auth))))))
-     (apply-partially #'ende-codex--start-prepared session auth))))
+  "Prepare Responses MESSAGES for SESSION, with AUTH for OAuth connections."
+  (let ((profile (ende-codex--session-profile session))
+        (lifecycle (ende-codex--lifecycle session)))
+    (cond
+     ((eq (plist-get profile :transport) 'websocket)
+      (ende-codex--start-websocket session messages auth))
+     ((not auth)
+      (ende-request-prepare
+       lifecycle 'ende-codex #'ende-responses--request-body messages profile
+       (list "openai-responses" (plist-get profile :url))
+       (apply-partially #'ende-responses--start-prepared session)))
+     (t
+      (let ((identity (ende-codex--account-binding-state auth)))
+        (setf (plist-get (ende-transport-session-callbacks lifecycle) :http-identity) identity)
+        (ende-request-prepare
+         lifecycle 'ende-codex #'ende-codex--request-body messages profile
+         (list "openai-responses" (ende-codex--validated-generation-url profile)
+               (when (ende-codex-auth--text-p (plist-get auth :registration-id))
+                 (let ((print-length nil) (print-level nil))
+                   (secure-hash 'sha256 (prin1-to-string identity)))))
+         (apply-partially #'ende-codex--start-prepared session auth)))))))
 
 (defun ende-codex--websocket-prepared (session body record)
   "Associate actual WebSocket BODY and capture RECORD with SESSION."
@@ -1993,8 +2004,8 @@ private headers to the returned URL.  Return an auth canceller or nil."
                              (ende-error-create :kind 'startup
                                                 :message "Responses credentials could not be revalidated"))))))))
 
-(defun ende-codex--retry-websocket (session identity attempt event continuation)
-  "Preserve SESSION's output and emit EVENT before authenticating ATTEMPT."
+(defun ende-codex--restart-attempt (session event)
+  "Preserve SESSION's output and emit EVENT before starting a fresh attempt."
   (let* ((stream (ende-codex--session-stream session))
          (duration (ende-transport-session-duration (ende-codex--lifecycle session)))
          (partial (when (ende-stream-has-result-p stream (ende-codex--output-slot session replay-items))
@@ -2012,14 +2023,42 @@ private headers to the returned URL.  Return an auth canceller or nil."
       (ende-codex--reset-attempt session)
       (setf (ende-transport-session-started-at (ende-codex--lifecycle session)) nil
             (ende-transport-session-duration-ms (ende-codex--lifecycle session)) nil)
-      (ende-codex--emit session event)
-      (unless (ende-codex--terminal-p session)
-        (let ((ready (apply-partially #'ende-codex--retry-auth-ready session identity attempt continuation)))
-          (if identity
-              (ende-transport-session-add-canceller
-               (ende-codex--lifecycle session)
-               (ende-codex--resolve-inference-auth session ready))
-            (funcall ready nil)))))))
+      (ende-codex--emit session event))))
+
+(defun ende-codex--retry-websocket (session identity attempt event continuation)
+  "Preserve SESSION's output and emit EVENT before authenticating ATTEMPT."
+  (ende-codex--restart-attempt session event)
+  (unless (ende-codex--terminal-p session)
+    (let ((ready (apply-partially #'ende-codex--retry-auth-ready session identity attempt continuation)))
+      (if identity
+          (ende-transport-session-add-canceller
+           (ende-codex--lifecycle session)
+           (ende-codex--resolve-inference-auth session ready))
+        (funcall ready nil)))))
+
+(defun ende-codex--retry-http-audio (session messages)
+  "Retire the rejected HTTP attempt and send corrected MESSAGES in SESSION."
+  (let* ((lifecycle (ende-codex--lifecycle session))
+         (identity (plist-get (ende-transport-session-callbacks lifecycle) :http-identity)))
+    ;; Deleting a live curl process can run its sentinel during SSE dispatch.
+    (when-let* ((process (ende-transport-session-process lifecycle)))
+      (process-put process :ende-settled t))
+    (ende-transport-session-cleanup lifecycle)
+    (ende-transport-session-next-attempt lifecycle 'audio-size)
+    (ende-codex--restart-attempt session (ende-responses-retry-event 'audio-size 1 1 0))
+    (unless (ende-codex--terminal-p session)
+      (condition-case failure
+          (if (not identity)
+              (ende-codex--start-generation session messages nil)
+            (ende-transport-session-add-canceller
+             lifecycle
+             (ende-codex--resolve-inference-auth
+              session (lambda (auth)
+                        (if (or (ende-error-p auth) (equal identity (ende-codex--account-binding-state auth)))
+                            (ende-codex--auth-ready session messages auth)
+                          (ende-codex--fail session (ende-error-create :kind 'auth :message "Codex registration changed")))))))
+        ((error quit)
+         (ende-codex--fail session (ende-error-create :kind 'startup :message (error-message-string failure))))))))
 
 (defun ende-codex--start-websocket (session messages auth)
   "Prepare Responses SESSION over a persistent socket using optional AUTH."

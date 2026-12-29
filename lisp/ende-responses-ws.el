@@ -643,7 +643,7 @@ continuation to call with fresh validated handshake headers."
         (min 60 (* (expt 2 (min 6 retry)) jitter))
       (min 4 (* (expt 2 (min 2 (1- retry))) jitter)))))
 
-(defun ende-responses-ws--retry-event (reason retry limit delay)
+(defun ende-responses-retry-event (reason retry limit delay)
   "Describe RETRY of LIMIT for REASON and its scheduled DELAY in seconds."
   (list :type :response-restarted :reason reason :attempt retry :limit limit :delay delay
         :text (pcase reason
@@ -719,7 +719,7 @@ Return nil to let the provider handle an exhausted overload as usual."
                (delay (if (eq reason 'audio-size) 0 (ende-responses-ws--retry-delay reason retry))))
           (condition-case nil
               (funcall (ende-responses-ws-request-on-retry request) attempt
-                       (ende-responses-ws--retry-event reason retry limit delay)
+                       (ende-responses-retry-event reason retry limit delay)
                        (lambda (headers)
                          (ende-responses-ws--retry-ready request attempt headers delay restart)))
             ((error quit)
