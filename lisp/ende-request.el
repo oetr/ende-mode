@@ -430,7 +430,10 @@ carry the already captured bytes, never a path to reopen."
                     (error (funcall capture-failed err) (setq receive nil))))
                 (when responses
                   (require library)
-                  (setq profile (ende-responses-worker-profile builder profile)
+                  ;; A stored recording can be tens of MiB.  Do not print it
+                  ;; to the worker pipe just to discard it during encoding.
+                  (setq messages (mapcar (lambda (message) (ende-content-preflight-audio message profile)) messages)
+                        profile (ende-responses-worker-profile builder profile)
                         builder #'ende-responses-worker-body))
                 (setq timer (run-at-time limit nil (lambda () (setq expired t) (stop))))
                 (ende-worker-run

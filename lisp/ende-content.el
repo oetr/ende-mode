@@ -252,9 +252,26 @@ Return MESSAGES itself when no sources need resolution."
                                          (format "Image from the preceding assistant response (part %d):"
                                                  (cl-incf index))) part))))))
 
-(defun ende-content-audio-error (reason)
-  "Return a listen_audio tool error explaining REASON without media."
-  (json-serialize (list :ok :false :tool "listen_audio" :error reason)))
+(defun ende-content-audio-error (message reason)
+  "Copy tool MESSAGE with an explanation of REASON instead of the recording."
+  (plist-put (copy-sequence message) :content
+             (json-serialize (list :ok :false :tool "listen_audio" :error reason))))
+
+(defun ende-content-preflight-audio (message profile)
+  "Return MESSAGE for PROFILE without serializing oversized captured audio.
+Only tool results can be replaced.  File sources are checked after resolution."
+  (let ((content (ende-content-body message)))
+    (when (consp content)
+      (pcase (ende-content-role message)
+        ("tool"
+         (when-let* ((part (ende-content-tool-media content))
+                     (reason (ende-content--audio-part-size-error profile part)))
+           (setq message (ende-content-audio-error message reason))))
+        ("user"
+         (dolist (part content)
+           (when-let* ((reason (ende-content--audio-part-size-error profile part)))
+             (signal 'ende-content-input-error (list reason)))))))
+    message))
 
 (defun ende-content-rejected-audio (messages id)
   "Find a unique captured listen_audio result for ID in MESSAGES, or nil."
@@ -277,21 +294,17 @@ With PORTABLE-ONLY, do the same for images instead of native tool outputs.
 Report audio too large for PROFILE as a text result for that call only."
   (let (projected inputs)
     (dolist (message messages)
+      (when profile (setq message (ende-content-preflight-audio message profile)))
       (if (equal (ende-content-role message) "tool")
           (when-let* ((part (ende-content-tool-media (ende-content-body message)))
                       (label (pcase (plist-get part :type)
                                (:audio "Audio") (:image (and portable-only "Image")))))
-            (let ((reason (ende-content--audio-part-size-error profile part)))
-              (unless reason
-                (push (list :role "user" :media-call-id (plist-get message :tool-call-id) :content
-                            (list (list :type :text :text
-                                        (format "%s returned by tool call %s:" label (plist-get message :tool-call-id)))
-                                  part)) inputs))
-              (setq message
-                    (plist-put (copy-sequence message) :content
-                               (if reason
-                                   (ende-content-audio-error reason)
-                                 (format "%s returned in the labelled input following these tool results." label))))))
+            (push (list :role "user" :media-call-id (plist-get message :tool-call-id) :content
+                        (list (list :type :text :text
+                                    (format "%s returned by tool call %s:" label (plist-get message :tool-call-id)))
+                              part)) inputs)
+            (setq message (plist-put (copy-sequence message) :content
+                                     (format "%s returned in the labelled input following these tool results." label))))
         (setq projected (nconc inputs projected) inputs nil))
       (push message projected))
     (nreverse (nconc inputs projected))))

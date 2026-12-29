@@ -741,6 +741,7 @@
           (should-not (string-search ende-artifact-test-mp3 text)))))))
 
 (ert-deftest ende-artifact-audio-oversized-tool-replay-preserves-prefix-and-neighbors ()
+  :tags '(integration)
   (ende-artifact-test-with-files
     (let ((ende-tool-store-file (expand-file-name "tools.sqlite" directory))
           (profile (list :service 'openai-codex :api 'openai-responses :model "music"
@@ -760,7 +761,6 @@
              (index (cl-position "function_call_output" rows :key (lambda (row) (alist-get :type row)) :test #'equal))
              (label (nth (+ index 3) rows))
              (ende-content--responses-audio-url-limit 86)
-             (worker (ende-responses-worker-profile #'ende-codex--request-body profile))
              (read-audio (symbol-function 'ende-artifact-audio-data)))
         (should (equal (alist-get :call_id (nth index rows)) "large"))
         (should (equal (alist-get :audio_url (cadr (alist-get :content label)))
@@ -769,7 +769,7 @@
                    (lambda (part)
                      (should (equal (plist-get part :media-type) "audio/wav"))
                      (funcall read-audio part))))
-          (let* ((body (ende-responses-worker-body messages worker))
+          (let* ((body (ende-codex--request-body messages profile))
                  (output (alist-get :output (nth index (alist-get :input body))))
                  (failure (json-parse-string output :object-type 'alist)))
             (should (eq (alist-get 'ok failure) :false))
@@ -777,8 +777,19 @@
             ;; All other bytes, including the prefix, tools and cache key, must match.
             (setf (alist-get :output (nth index rows)) output
                   (alist-get :input expected) (delq label rows))
-            (should (equal (json-encode body) (json-encode expected)))
-            (should (equal body (ende-codex--request-body messages profile)))))
+            (should (equal (json-encode body) (json-encode expected)))))
+        ;; Only the host sees the reduced limit.  The worker must receive
+        ;; the small error, not the original MP3.
+        (let* (wire failure
+               (lifecycle (ende-transport-session-create nil (lambda (err) (setq failure err)))))
+          (unwind-protect
+              (progn
+                (ende-request-prepare lifecycle 'ende-codex #'ende-codex--request-body messages profile nil
+                                      (lambda (data _body _record) (setq wire (ende-artifact--read-bytes (plist-get data :file)))))
+                (ende-test--wait-for (lambda () (or wire failure)))
+                (should-not failure)
+                (should (equal wire (encode-coding-string (json-encode expected) 'utf-8))))
+            (ende-transport-session-cleanup lifecycle)))
         (should (equal messages (ende-chat-context-at-point)))))))
 
 (ert-deftest ende-artifact-view-image-enforces-grants-and-model ()

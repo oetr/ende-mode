@@ -100,7 +100,7 @@
                    (id (alist-get (+ index offset) rows))
                    (result (ende-content-rejected-audio input id)))
          (let* ((reason "Recording not delivered: the provider rejected its size. Use a shorter recording or a smaller MP3.")
-                (replacement (plist-put (copy-sequence result) :content (ende-content-audio-error reason))))
+                (replacement (ende-content-audio-error result reason)))
            (setq corrected t messages nil)
            (when-let* ((remember (plist-get callbacks :on-audio-rejected)))
              (funcall remember result replacement))
