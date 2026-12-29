@@ -5775,10 +5775,12 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
       (when (or snapshot skills) (ende-chat--checkpoint-transcript job)))
     (setq request (append request (delq nil (list snapshot skills))))
     (let ((instructions (and compact (ende-chat--compact-instructions document question (plist-get instruction :source-fence)))))
-      (ende-chat--with-checked-files
-       job request (lambda ()
-                     (if compact (ende-chat--summarize job request policy instructions)
-                       (ende-chat--dispatch-with-tools job request policy)))))))
+      (ende-swarm-with-recovery
+       job (lambda ()
+             (ende-chat--with-checked-files
+              job request (lambda ()
+                            (if compact (ende-chat--summarize job request policy instructions)
+                              (ende-chat--dispatch-with-tools job request policy)))))))))
 
 (defun ende-chat--run (job &optional reviewed-scope reviewed-rows)
   "Serialize JOB at start, or revalidate REVIEWED-SCOPE and REVIEWED-ROWS."
@@ -5901,9 +5903,10 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                          (ende-chat--new-id "question"))
         :source-fence (ende-chat--context-fence-p document question)))
 
-(defun ende-chat--enqueue (document question profile &optional compact)
+(defun ende-chat--enqueue (document question profile &optional compact recovery)
   "Queue QUESTION using PROFILE.  QUESTION must be a headline from DOCUMENT.
-COMPACT requests a context fence and archives the instruction section."
+COMPACT requests a context fence and archives the instruction section.
+RECOVERY is a user-selected prior swarm run for a fresh chat request."
   (let* ((selected-profile
           (or profile (ende-provider-profile-for-buffer (current-buffer) t)))
          (data (if compact
@@ -5986,6 +5989,7 @@ COMPACT requests a context fence and archives the instruction section."
                              :profile selected-profile
                              :instruction
                              (list :question-id question-id :request-id request-id :reply-only reply-only
+                                   :swarm-recovery recovery
                                    :source-fence source-fence :question-marker question-marker
                                    :response-level response-level)))))))
           (setq committed t)
@@ -6015,6 +6019,25 @@ project tools.  Agent chat requires an interactive, tool-capable transport."
   (let* ((document (ende-chat--conversation-document t))
          (question (ende-chat--headline-at-point document)))
     (ende-chat--enqueue document question profile)))
+
+;;;###autoload
+(defun ende-swarm-resume (&optional profile)
+  "Resume a selected project swarm at the current Org question using PROFILE.
+This explicitly starts a fresh request with the current chat permissions.
+Use the originating document if it configures its own tool database.
+Only tasks backed by a matching Git checkpoint remain committed."
+  (interactive)
+  (let* ((document (ende-chat--conversation-document))
+         (question (ende-chat--headline-at-point document))
+         (policy (plist-get (ende-chat--environment document question) :access-policy))
+         (tick (buffer-chars-modified-tick)))
+    (unless (ende-chat-config-spawn-roles policy)
+      (user-error "Swarm recovery requires an enabled spawn role"))
+    (let ((run (ende-swarm-store-read-run (ende-swarm-store-project policy) "Resume swarm: "))
+          (profile (or profile (ende-provider-profile-for-buffer (current-buffer) t))))
+      (unless (= tick (buffer-chars-modified-tick)) (user-error "Chat changed; select the checkpoint again"))
+      (ende-swarm-check-recovery run)
+      (ende-chat--enqueue document question (ende-plist-merge profile '(:swarm t)) nil run))))
 
 (defun ende-compact (&optional profile)
   "Compact the chat context preceding the current section using PROFILE.

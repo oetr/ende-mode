@@ -167,5 +167,84 @@
         (should (equal "Check" (plist-get (aref items 0) :text)))
         (should (cl-find "Stored answer" items :key (lambda (row) (plist-get row :text)) :test #'equal))))))
 
+(defmacro ende-swarm-test--resume (allowed &rest body)
+  "Start a fresh swarm from disk with ALLOWED host program and run BODY."
+  (declare (indent 1) (debug t))
+  `(progn
+     (ende-test--reset)
+     (let* ((ende-llm-function (ende-test--fake-llm nil t))
+            (profile (ende-test--request-profile '(:name remote :model "fixture")))
+            (root (file-name-as-directory (file-truename temporary-file-directory)))
+            (sha (make-string 40 ?a)) command complete cancelled)
+       (with-temp-buffer
+         (let* ((job (ende--make-job :id 50 :type 'chat :title "Before restart" :access-policy (list :root root)))
+                (board (json-encode `(:version 1 :goal "Check" :criteria ["Tested"]
+                                      :tasks [(:id "T" :title "Test" :state "committed" :attempt 1
+                                                :verification "Passed" :commit ,sha)]))))
+           (setf (ende-job-family job)
+                 (ende--make-job-family :root job :origin (current-buffer) :swarm (make-hash-table)
+                                        :request-id "old" :question-id "q"))
+           (ende-swarm-store-start job)
+           (ende-swarm-store-checkpoint job board sha "running")))
+       (ende-test--with-buffer
+        (concat (ende-test--chat-config-block
+                 `((root ,root) (tools spawn_agent run_host_command) (restrict-host-commands ,,allowed)
+                   (spawn-agent-config worker) (agent-config worker)))
+                "* Conversation\n** Resume\nContinue from the checkpoint.\n")
+        (org-mode)
+        (ende-test--chat-goto "** Resume")
+        (cl-letf (((symbol-function 'completing-read) (lambda (_ choices &rest _) (caar choices)))
+                  ((symbol-function 'ende-tools--run-host-command-process)
+                   (lambda (argv cwd timeout callback register &rest _)
+                     (setq command (list argv cwd timeout) complete callback)
+                     (funcall register (lambda () (setq cancelled t))))))
+          (let ((main (ende-swarm-resume profile)))
+            (unwind-protect
+                (progn
+                  (should-not cancelled)
+                  (if (equal ,allowed "git")
+                      (progn
+                        (should (equal command (list '("git" "rev-parse" "HEAD") root 10)))
+                        (should (functionp complete)))
+                    (should-not command))
+                  ,@body)
+              (when (ende-job-live-p main) (ende-queue-cancel-ids (list (ende-job-id main))))
+              (ende-test--reset))))))))
+
+(ert-deftest ende-swarm-resume-reconciles-before-first-request ()
+  (dolist (matches '(t nil))
+    (ende-swarm-test--resume "git"
+      (should-not ende-test--calls)
+      (should-error (ende-swarm-check-recovery (plist-get (ende-job-instruction main) :swarm-recovery)) :type 'user-error)
+      (with-temp-buffer
+        (funcall complete (list :exit_code 0 :stdout (concat (if matches sha (make-string 40 ?b)) "\n")) nil)
+        (funcall complete nil "duplicate"))
+      (let ((request (ende-swarm-test--request 0)))
+        (should (length= ende-test--calls 1))
+        (should (string-search "swarm_board" (car (ende-swarm-test--results request))))
+        (ende-swarm-test--reply request (ende-swarm-test--call "swarm_board" '(:action "list")))
+        (let* ((out (car (last (ende-swarm-test--results (ende-swarm-test--request 1)))))
+               (board (gethash "result" (json-parse-string out))) (task (aref (gethash "tasks" board) 0)))
+          (should (equal (gethash "state" task) (if matches "committed" "pending")))
+          (should (equal (gethash "commit" task) (and matches sha))))
+        (let ((runs (ende-swarm-store-runs root)))
+          (should (length= runs 2))
+          (should (equal (plist-get (cadr runs) :run-id) "old"))
+          (should (equal (plist-get (car runs) :head) (and matches sha))))))))
+
+(ert-deftest ende-swarm-resume-denied-git-reopens-without-launching ()
+  (ende-swarm-test--resume "make"
+    (ende-swarm-test--request 0)
+    (should (ende-swarm-board-check main "T"))))
+
+(ert-deftest ende-swarm-resume-cancel-ignores-late-checkpoint ()
+  (ende-swarm-test--resume "git"
+    (ende-queue-cancel-ids (list (ende-job-id main)))
+    (should cancelled)
+    (with-temp-buffer (funcall complete (list :exit_code 0 :stdout sha) nil))
+    (should (eq 'cancelled (ende-job-state main)))
+    (should-not (ende-swarm-board-export main))
+    (should-not ende-test--calls)))
+
 (provide 'ende-swarm-test)
 ;;; ende-swarm-test.el ends here

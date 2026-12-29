@@ -78,15 +78,24 @@
                                       "updated=excluded.updated, status=excluded.status, board=excluded.board, head=excluded.head")
                            values)) file))))
 
+(defun ende-swarm-store-project (policy)
+  "Return the canonical project of the current chat under POLICY."
+  (ende-project-normalize-root (or (plist-get policy :root) default-directory)))
+
 (defun ende-swarm-store-start (job)
   "Pin the root JOB's project, request identity and store before dispatch."
   (when-let* ((state (ende-job-swarm job)) (family (ende-job-family job))
               ((eq job (ende-job-family-root family))) ((not (gethash :store-file state))))
     (with-current-buffer (ende-job-family-origin family)
-      (let* ((project (ende-project-normalize-root (or (plist-get (ende-job-access-policy job) :root) default-directory)))
+      (let* ((project (ende-swarm-store-project (ende-job-access-policy job)))
              (file (ende-swarm-store--filename project))
+             (recovery (plist-get (ende-job-instruction job) :swarm-recovery))
              (run (or (ende-job-family-request-id family) (plist-get (ende-job-instruction job) :request-id))))
         (unless (and (stringp run) (not (string-empty-p run))) (error "Missing swarm request ID"))
+        (when (and recovery (not (and (equal project (plist-get recovery :project))
+                                      (equal file (plist-get recovery :store-file))
+                                      (not (equal run (plist-get recovery :run-id))))))
+          (user-error "Swarm recovery target changed; select the checkpoint again"))
         (ende-tool-store--call-with-database t #'ende-swarm-store--initialize file)
         (puthash :project project state)
         (puthash :run-id run state)
@@ -265,16 +274,21 @@ with an :entries vector and, if more, :next-entry and :next-offset."
                                       (goto-char (1- (button-start button)))
                                       (ende-swarm-store--show-page run agent next start)))))))
 
+(defun ende-swarm-store-read-run (root prompt)
+  "Choose one run for project ROOT with PROMPT in the current document."
+  (ende-swarm-store--choose
+   prompt (lambda (before) (ende-swarm-store-runs root before))
+   (lambda (row)
+     (format "%s  %s  %s  %s  %s" (format-time-string "%F %T" (plist-get row :updated))
+             (plist-get row :status) (or (plist-get row :title) "")
+             (or (plist-get row :source-file) "") (plist-get row :run-id)))))
+
 ;;;###autoload
 (defun ende-swarm-history (root)
   "Browse a worker's saved history for project ROOT, including past sessions.
 Run in the originating document when it configures its own tool store."
   (interactive "DSwarm project root: ")
-  (let* ((run (ende-swarm-store--choose
-               "Swarm run: " (lambda (before) (ende-swarm-store-runs root before))
-               (lambda (row)
-                 (format "%s  %s  %s  %s" (format-time-string "%F %T" (plist-get row :updated))
-                         (plist-get row :status) (or (plist-get row :title) "") (plist-get row :run-id)))))
+  (let* ((run (ende-swarm-store-read-run root "Swarm run: "))
          (worker (ende-swarm-store--choose
                   "Worker: " (lambda (after) (ende-swarm-store-agents run (plist-get after :agent)))
                   (lambda (row) (format "#%d  %s  %s" (plist-get row :agent) (or (plist-get row :role) "")
