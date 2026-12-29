@@ -1779,7 +1779,7 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
   content absolute-path expected-exists original-content original-bytes
   raw-digest coding-system file-mode identity prepared-coding-system
   strict-path-policy strict-buffer-policy authorization-tools visiting-buffers
-  recovery-path stage-path committed-identity prepared-raw-digest state)
+  recovery-path stage-path committed-identity prepared-raw-digest state prepared-mode)
 
 (defvar ende-tools--mutation-locks (make-hash-table :test #'equal)
   "Project roots currently locked by an Ende disk mutation.")
@@ -2338,8 +2338,9 @@ the raw hash and the decoded file_info digest."
                         (ende-change-set-coding-system change-set))
                    'utf-8-unix))
               (coding-system-for-write coding-system))
-         (ende-tools--write-new-file (ende-change-set-content change-set)
-                                     path))
+         (if-let* ((mode (ende-change-set-prepared-mode change-set)))
+             (ende-tools--write-raw-exclusive path (ende-change-set-content change-set) mode)
+           (ende-tools--write-new-file (ende-change-set-content change-set) path)))
        (setf (ende-change-set-prepared-raw-digest change-set)
              (ende-tools--file-current-raw-digest path)
              (ende-change-set-committed-identity change-set)
@@ -2355,9 +2356,12 @@ the raw hash and the decoded file_info digest."
        (unless (ende-change-set-stage-path change-set)
          (error "missing staged contents for %s"
                 (ende-change-set-path change-set)))
+       (when-let* ((mode (ende-change-set-prepared-mode change-set)))
+         (set-file-modes (ende-change-set-stage-path change-set) mode 'nofollow))
        (rename-file (ende-change-set-stage-path change-set) path t)
        (setf (ende-change-set-stage-path change-set) nil)
-       (when (ende-change-set-file-mode change-set)
+       (when (and (not (ende-change-set-prepared-mode change-set))
+                  (ende-change-set-file-mode change-set))
          (set-file-modes path (ende-change-set-file-mode change-set)))
        (setf (ende-change-set-state change-set) 'applied)))))
 
@@ -2837,7 +2841,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
      :content (plist-get operation :content)
      :prepared-coding-system (and (eq kind 'add) 'utf-8-unix))))
 
-(defun ende-tools--patch-authorize-targets (change-sets root)
+(defun ende-tools--authorize-change-set-targets (change-sets root)
   "Resolve all CHANGE-SETS targets and authorize every scope before reads."
   (dolist (change-set change-sets)
     (let* ((tools (ende-change-set-authorization-tools change-set))
@@ -2918,7 +2922,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
          (change-sets (mapcar (lambda (operation)
                                 (ende-tools--patch-change-set operation root))
                               (ende-patch-parse patch))))
-    (ende-tools--patch-authorize-targets change-sets root)
+    (ende-tools--authorize-change-set-targets change-sets root)
     (ende-tools--prepare-patch-change-sets change-sets)
     (ende-tools--commit-change-sets change-sets)
     (list :files (vconcat (mapcar #'ende-tools--patch-result-entry change-sets)))))
@@ -3425,6 +3429,85 @@ defaults to the inline character limit for each stream."
         (apply #'ende-tools--run-host-command-process argv directory timeout
                (ende-tools--command-callback dest callback) ende-tools--register-cancellation-function
                (when dest (list (car dest))))))))
+
+(defun ende-tools--promotion-delta (root store id expected)
+  "Check the complete tested input of candidate ID in STORE against ROOT.
+Run the full scan in a worker.  Return only authorized, bounded target refs
+after matching EXPECTED, never the temporary command's writable files."
+  (let* ((candidate (ende-snapshot-load store "candidate" id))
+         (base (plist-get candidate :base))
+         (allowed (ende-tools--sandbox-permission root 'accept_changes)))
+    (unless (plist-get candidate :passed) (error "Candidate command did not succeed"))
+    (unless (equal expected base) (error "Candidate does not match expected_base"))
+    (let* ((before (ende-snapshot-table store base))
+           (after (ende-snapshot-table store (plist-get candidate :tree)))
+           (delta (ende-snapshot-delta before after)))
+      (unless (cl-every (lambda (item) (funcall allowed (car item))) delta)
+        (error "Candidate contains unauthorized changes"))
+      (when (> (length delta) ende-tools-max-mutation-operations)
+        (error "Too many changes to accept in one transaction"))
+      (let* ((files (ende-tools--authorized-project-files 'run_sandbox_command root))
+             (current (ende-snapshot-index store root files)))
+        (unless (equal base (ende-snapshot-tree store current))
+          (error "Stale candidate: host inputs changed; reconcile and test again")))
+      delta)))
+
+(defun ende-tools--promote (root store id delta)
+  "Commit candidate ID's verified DELTA from STORE under ROOT."
+  (let ((sets (cl-loop for (path old new) in delta collect
+                       (ende-change-set--create
+                        :operation (cond ((null old) 'add) ((null new) 'delete) (t 'update))
+                        :source-kind "file" :path path :root root :expected-exists (and old t)
+                        :authorization-tools '(accept_changes run_sandbox_command)
+                        :strict-path-policy t :prepared-coding-system 'no-conversion
+                        :prepared-mode (car new))))
+        (total 0))
+    (ende-tools--authorize-change-set-targets sets root)
+    (cl-loop for set in sets for (path old new) in delta do
+             (unless (equal (ende-change-set-absolute-path set)
+                            (ende-sandbox--join-relative-path root path))
+               (error "Promotion path changed: %s" path))
+             (when old
+               (let ((source (ende-tools--capture-file (ende-change-set-absolute-path set) total)))
+                 (unless (equal old (cons (plist-get source :file-mode) (plist-get source :raw-digest)))
+                   (error "Stale candidate: source changed: %s" path))
+                 (ende-tools--set-snapshot set source)
+                 (cl-incf total (length (plist-get source :bytes)))))
+             (when new
+               (cl-incf total (file-attribute-size (file-attributes (ende-snapshot-blob store new))))
+               (ende-tools--assert-prepared-bytes total)
+               (setf (ende-change-set-content set) (cdr (ende-snapshot-value store new)))))
+    (list :snapshot id :files (vconcat (when sets (ende-tools--commit-change-sets sets))))))
+
+(defun ende-tools--accept-changes (arguments root callback)
+  "Promote the successful candidate named by ARGUMENTS under ROOT, then CALLBACK."
+  (ende-tools--assert-properties arguments '("snapshot" "expected_base") "accept_changes")
+  (ende-sandbox-assert-parent ende-tools--execution-owner)
+  (let* ((id (ende-tools--required-string arguments "snapshot"))
+         (base (ende-tools--required-string arguments "expected_base"))
+         (owner ende-tools--execution-owner) (store (ende-sandbox-store owner root))
+         (bindings (ende-tools--sandbox-worker-bindings))
+         (register ende-tools--register-cancellation-function)
+         (reservation (list nil)))
+    (ende-tools--reserve-mutation-roots (list root) reservation)
+    (condition-case caught
+        (ende-worker-run-prewarmed
+         'ende-tools #'ende-tools--promotion-delta (list root store id base) bindings
+         (lambda (delta failure)
+           (ende-tools--release-mutation-roots reservation)
+           (if failure (funcall callback nil failure)
+             (condition-case error
+                 (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings)
+                   (let ((ende-tools--execution-owner owner) (ende-tools--access-tool 'accept_changes)
+                         (ende-tools--register-cancellation-function register))
+                     (ende-sandbox-assert-parent owner)
+                     (ende-tools--call-sandbox-mutation
+                      (lambda () (ende-tools--promote root store id delta)) callback)))
+               ((error quit) (funcall callback nil error)))))
+         register)
+      ((error quit)
+       (ende-tools--release-mutation-roots reservation)
+       (funcall callback nil caught)))))
 
 (defun ende-tools--copy-from-sandbox (arguments root callback)
   "Copy one sandbox regular file to an independently authorized host path."
@@ -3986,6 +4069,14 @@ defaults to the inline character limit for each stream."
          "program \"make\" with args [\"test\", \"-k\"]. Examples are not permissions.")
  (apply-partially #'ende-tools--capture-parameters ende-tools--run-host-command-schema)
  #'ende-tools--run-host-command '(:resource-kind none :async t))
+
+(ende-tool-register
+ 'accept_changes
+ "Parent only: promote a successful temporary command's exact input snapshot to authorized host files. Pass the returned base as expected_base. Stale host inputs require a new test."
+ '((:type . "object") (:properties . ((:snapshot . ((:type . "string") (:minLength . 1)))
+                                      (:expected_base . ((:type . "string") (:minLength . 1)))))
+   (:required . ("snapshot" "expected_base")) (:additionalProperties . :json-false))
+ #'ende-tools--accept-changes '(:mutates-local t :async t))
 
 (ende-tool-register
  'copy_from_sandbox

@@ -117,6 +117,13 @@
         (ende-job-id parent))
       owner))
 
+(defun ende-sandbox-assert-parent (owner)
+  "Require OWNER to be the live root job of its family."
+  (unless (and (integerp owner) (fboundp 'ende-queue-live-job-by-id)
+               (when-let* ((job (ende-queue-live-job-by-id owner)) (family (ende-job-family job)))
+                 (eq job (ende-job-family-root family))))
+    (error "Only the active parent job can accept changes")))
+
 (defun ende-sandbox-store (owner root)
   "Return OWNER's family store for project ROOT, outside all workspaces."
   (unless (integerp owner) (error "Sandbox collaboration requires an active job"))

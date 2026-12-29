@@ -95,6 +95,7 @@
       ("search_project" (ende-observation--search args))
       ("read_buffer" (field "buffer_id"))
       ("spawn_agent" (field "title"))
+      ("accept_changes" (field "snapshot"))
       ("copy_from_sandbox" (string-join (delq nil (list (field "source") (field "destination"))) " → "))
       ("list_project_files" (when-let* ((glob (field "glob"))) (concat "glob=" glob)))
       ((or "read_evidence" "read_history") (string-join (delq nil (list (field "id") (field "stream") (field "field"))) "/"))
@@ -126,7 +127,7 @@
        ("search_project"
         (let ((count (cl-loop for file across (plist-get value :files) sum (length (plist-get file :matches)))))
           (format "%d hit%s" count (if (= count 1) "" "s"))))
-       ((or "list_project_files" "apply_patch") (format "%d files" (length (plist-get value :files))))
+       ((or "list_project_files" "apply_patch" "accept_changes") (format "%d files" (length (plist-get value :files))))
        ("list_project_buffers" (format "%d buffers" (length (plist-get value :buffers))))
        ("project_info" (when-let* ((n (plist-get value :file_count))) (format "%s files" n))))
      (when (listp value)

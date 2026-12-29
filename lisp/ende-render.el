@@ -57,7 +57,7 @@
     ("search_project" search "files")
     ("edit_file" edit "status") ("create_file" create "status")
     ("delete_file" delete "status") ("copy_from_sandbox" copy "status")
-    ("apply_patch" patch "files")
+    ("apply_patch" patch "files") ("accept_changes" accept "files")
     ("run_host_command" command "exit_code") ("run_sandbox_command" command "exit_code")
     ("web_fetch" web "status") ("generate_image" image "artifacts")
     ("spawn_agent" agent nil) ("about_thinking" activity "accepted")
@@ -319,6 +319,9 @@ Only buffer listings include live buffer identity and modification state."
       ('delete
        (setq summary target
              body (ende-render--fields args '("expected_digest"))))
+      ('accept
+       (setq summary (ende-render--get args "snapshot")
+             body (ende-render--fields args '("expected_base"))))
       ('patch
        (let* ((patch (ende-render--get args "patch"))
               (paths (cl-loop for line in (ende-patch--lines patch)
@@ -332,7 +335,7 @@ Only buffer listings include live buffer identity and modification state."
       ('command
        (let ((command (ende-render--command name args)))
          (setq summary command
-               body (ende-render--fields args '("cwd" "timeout" "destination")))))
+               body (ende-render--fields args '("cwd" "timeout" "changesets" "include_local_changes" "destination")))))
       ('web
        (let* ((selector (or (ende-render--get args "selector") args))
               (query (ende-render--get args "query"))
@@ -437,13 +440,14 @@ Only buffer listings include live buffer identity and modification state."
 
 (defun ende-render--mutation-result (name result args)
   "Present actual file operations in RESULT for NAME and ARGS."
-  (if (equal name "apply_patch")
+  (if (member name '("apply_patch" "accept_changes"))
       (let ((files (ende-render--items (ende-render--get result "files"))))
         (ende-render--presentation
-         (concat (if (and files (cl-every
+         (concat (if (equal name "accept_changes") "Snapshot accepted · "
+                   (if (and files (cl-every
                                 (lambda (file) (equal (ende-render--get file "status") "applied"))
                                 files))
-                     "Patch applied · " "Patch result · ")
+                       "Patch applied · " "Patch result · "))
                  (ende-render--count (length files) "file"))
          (mapconcat (lambda (file)
                       (format "%s · %s · %s" (ende-render--get file "path")
@@ -573,7 +577,7 @@ Only buffer listings include live buffer identity and modification state."
       (ende-render--fields result '("disk_mtime" "source_version" "digest"))))
     ('read (ende-render--read-result name result args))
     ('search (ende-render--search-result result))
-    ((or 'edit 'create 'delete 'copy 'patch)
+    ((or 'edit 'create 'delete 'copy 'patch 'accept)
      (ende-render--mutation-result name result args))
     ('command (ende-render--command-result result))
     ('web (ende-render--web-result result))
