@@ -1657,18 +1657,16 @@
       (define-key ende-selector-mode-map (kbd "d") original-d)
       (define-key ende-selector-mode-map (kbd "k") original-k))))
 
-(ert-deftest ende-test/selector-dashboard-action-closes-and-opens-queue ()
-  (let ((selector-closed nil)
-        (dashboard-opened nil))
+(ert-deftest ende-test/selector-dashboard-actions-close-then-open-the-selected-view ()
+  (dolist (entry '(("d" . queue) ("D" . swarm)))
     (with-temp-buffer
       (ende-selector-mode)
-      (cl-letf (((symbol-function 'ende-selector-close)
-                 (lambda () (setq selector-closed t)))
-                ((symbol-function 'ende-queue-open)
-                 (lambda () (setq dashboard-opened t))))
-        (call-interactively (key-binding (kbd "d")))))
-    (should selector-closed)
-    (should dashboard-opened)))
+      (let (events)
+        (cl-letf (((symbol-function 'ende-selector-close) (lambda () (push 'close events)))
+                  ((symbol-function 'ende-queue-open) (lambda () (push 'queue events)))
+                  ((symbol-function 'ende-swarm-open) (lambda () (push 'swarm events))))
+          (call-interactively (key-binding (kbd (car entry)))))
+        (should (equal (nreverse events) (list 'close (cdr entry))))))))
 
 
 

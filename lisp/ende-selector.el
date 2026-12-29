@@ -607,7 +607,7 @@ Report an unavailable model once for each catalog identity."
                                  (t "unavailable"))))
                  "\n")
        "\n")
-     "a  - ask\nd  - queue dashboard\nR  - reset controls to profile settings\n"
+     "a  - ask\nd  - queue dashboard\nD  - swarm dashboard\nR  - reset controls to profile settings\n"
      "i  - insert\nI  - insert anywhere\nk  - compact chat context\n"
      "m  - select/search model\nr  - rubber duck\nw  - write anywhere\n\n"
      "C-c C-c   - approve all LLM changes\nC-c C-k   - reject all LLM changes\n"
@@ -1625,6 +1625,12 @@ OTHER-CONTROLS contains (STATE . PROFILE) pairs for dirty, noncurrent controls."
   (ende-selector-close)
   (ende-queue-open))
 
+(defun ende-selector-swarm-dashboard ()
+  "Close the selector and open the Ende swarm dashboard."
+  (interactive)
+  (ende-selector-close)
+  (ende-swarm-open))
+
 (defun ende-selector-compact ()
   "Compact the current chat context using the selector choice."
   (interactive)
@@ -1683,6 +1689,7 @@ OTHER-CONTROLS contains (STATE . PROFILE) pairs for dirty, noncurrent controls."
   (define-key ende-selector-mode-map (kbd "i") #'ende-selector-insert)
   (define-key ende-selector-mode-map (kbd "a") #'ende-selector-ask)
   (define-key ende-selector-mode-map (kbd "d") #'ende-selector-dashboard)
+  (define-key ende-selector-mode-map (kbd "D") #'ende-selector-swarm-dashboard)
   (define-key ende-selector-mode-map (kbd "k") #'ende-selector-compact)
   (define-key ende-selector-mode-map (kbd "w") #'ende-selector-write-anywhere)
   (define-key ende-selector-mode-map (kbd "I") #'ende-selector-insert-anywhere)

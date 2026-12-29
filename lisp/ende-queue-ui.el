@@ -48,13 +48,17 @@
   "Face for marked live jobs." :group 'ende)
 
 (defconst ende-queue-ui-buffer-name "*ende-queue*")
+(defconst ende-queue-ui-swarm-buffer-name "*ende-swarm*")
 (defconst ende-queue-ui--status-width 20
   "Fixed display width for scheduler statuses and tool names.")
 (defvar ende-queue-ui--buffer nil)
+(defvar ende-queue-ui--swarm-buffer nil)
 (defvar-local ende-queue-ui--owned-buffer nil)
+(defvar-local ende-queue-ui--owned-swarm nil)
 (defvar ende-queue-ui--marked-ids (make-hash-table :test #'eql))
 (defvar ende-queue-ui--folds (make-hash-table :test #'eql)
   "Explicit folding choices keyed by stable job ID: expanded or collapsed.")
+(defvar ende-queue-ui--swarm-folds (make-hash-table :test #'eql))
 (defvar-local ende-queue-ui--refresh-timer nil)
 (defvar-local ende-queue-ui--clock-timer nil)
 (defvar-local ende-queue-ui--rendering nil)
@@ -63,12 +67,17 @@
   "Return live scheduler jobs for actionable commands."
   (ende-all-live-jobs))
 
+(defun ende-queue-ui--buffers ()
+  "Return the live dashboards."
+  (cl-remove-if-not #'buffer-live-p (list ende-queue-ui--buffer ende-queue-ui--swarm-buffer)))
+
 (defun ende-queue-ui--queue-event (event)
   "Forget evicted IDs and coalesce a refresh for EVENT."
   (when (eq (plist-get event :type) :evicted)
     (dolist (id (plist-get event :ids))
       (remhash id ende-queue-ui--marked-ids)
-      (remhash id ende-queue-ui--folds)))
+      (remhash id ende-queue-ui--folds)
+      (remhash id ende-queue-ui--swarm-folds)))
   (ende-queue-ui--schedule-refresh))
 
 (defun ende-queue-ui--job-event (job event)
@@ -76,16 +85,19 @@
   (when (eq (plist-get event :type) :settled)
     (remhash (ende-job-id job) ende-queue-ui--marked-ids))
   (unless (eq (plist-get event :type) :delta)
-    (ende-queue-ui--schedule-refresh)))
+    (ende-queue-ui--schedule-refresh job)))
 
-(defun ende-queue-ui--schedule-refresh ()
-  "Schedule one refresh without retaining any job objects."
-  (when (buffer-live-p ende-queue-ui--buffer)
-    (with-current-buffer ende-queue-ui--buffer
-      (unless (or ende-queue-ui--rendering (timerp ende-queue-ui--refresh-timer))
-        (setq ende-queue-ui--refresh-timer
-              (run-at-time 0.08 nil #'ende-queue-ui--refresh-callback
-                           (current-buffer)))))))
+(defun ende-queue-ui--schedule-refresh (&optional job)
+  "Coalesce refreshes of dashboards tracking JOB, or all if omitted."
+  (dolist (buffer (ende-queue-ui--buffers))
+    (when (or (not job) (eq buffer ende-queue-ui--buffer) (ende-job-swarm job))
+      (with-current-buffer buffer (ende-queue-ui--request-refresh)))))
+
+(defun ende-queue-ui--request-refresh ()
+  "Schedule one refresh of this dashboard without retaining any jobs."
+  (unless (or ende-queue-ui--rendering (timerp ende-queue-ui--refresh-timer))
+    (setq ende-queue-ui--refresh-timer
+          (run-at-time 0.08 nil #'ende-queue-ui--refresh-callback (current-buffer)))))
 
 (defun ende-queue-ui--refresh-callback (buffer)
   "Refresh visible dashboard BUFFER."
@@ -112,11 +124,11 @@
 
 (defun ende-queue-ui--window-buffer-changed (frame)
   "Restart refreshes when the dashboard becomes visible on FRAME."
-  (when (and (buffer-live-p ende-queue-ui--buffer)
-             (get-buffer-window ende-queue-ui--buffer frame))
-    (with-current-buffer ende-queue-ui--buffer
-      (ende-queue-ui--start-clock)
-      (ende-queue-ui--schedule-refresh))))
+  (dolist (buffer (ende-queue-ui--buffers))
+    (when (get-buffer-window buffer frame)
+      (with-current-buffer buffer
+        (ende-queue-ui--start-clock)
+        (ende-queue-ui--request-refresh)))))
 
 (add-hook 'ende-job-event-functions #'ende-queue-ui--job-event)
 (add-hook 'ende-queue-event-functions #'ende-queue-ui--queue-event)
@@ -128,7 +140,9 @@
     (when (timerp timer) (cancel-timer timer)))
   (setq ende-queue-ui--refresh-timer nil ende-queue-ui--clock-timer nil)
   (when (eq ende-queue-ui--buffer (current-buffer))
-    (setq ende-queue-ui--buffer nil)))
+    (setq ende-queue-ui--buffer nil))
+  (when (eq ende-queue-ui--swarm-buffer (current-buffer))
+    (setq ende-queue-ui--swarm-buffer nil)))
 
 (defun ende-queue-ui--line (text &optional id face)
   "Insert TEXT on one line with optional stable job ID and FACE."
@@ -231,9 +245,13 @@
                                      (or (= index 1) (>= index 4))))
                cells "  ")))
 
+(defun ende-queue-ui--fold-table ()
+  "Return this dashboard's independent folding choices."
+  (if (derived-mode-p 'ende-swarm-ui-mode) ende-queue-ui--swarm-folds ende-queue-ui--folds))
+
 (defun ende-queue-ui--expanded-p (job)
   "Return JOB's explicit folding choice or its section default."
-  (eq (gethash (ende-job-id job) ende-queue-ui--folds
+  (eq (gethash (ende-job-id job) (ende-queue-ui--fold-table)
                (if (ende-job-family-archived-p (ende-job-family job))
                    'collapsed 'expanded))
       'expanded))
@@ -299,8 +317,32 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
         (set-window-start window (point) t)
         (set-window-hscroll window hscroll)))))
 
+(defun ende-queue-ui--roots (families swarm)
+  "Return roots in FAMILIES, restricting to swarm families if SWARM."
+  (cl-loop for family in families
+           when (or (not swarm) (ende-job-family-swarm family))
+           collect (ende-job-family-root family)))
+
+(defun ende-queue-ui--header (swarm now)
+  "Insert the global or SWARM dashboard header at NOW."
+  (if swarm
+      (progn
+        (ende-queue-ui--line
+         (concat "Swarms" (when ende-queue-paused "  QUEUE PAUSED")
+                 "  P/R: pause/resume new assignments  q: quit  ?: help")
+         nil 'ende-queue-ui-heading-face)
+        (ende-queue-ui--line "w: work  i: guidance  v/V: voice guidance  k/K: cancel job/swarm"))
+    (ende-queue-ui--line
+     (format "Queue [Jobs]  %s  %s  q: quit  ?: help"
+             (if ende-queue-paused "PAUSED" "ACTIVE")
+             (if ende-queue-paused "R: resume" "P: pause")) nil 'ende-queue-ui-heading-face)
+    (ende-queue-ui--line
+     "c: policy  w: work  i: guidance  v/V: voice guidance  k/K: cancel selected/all"))
+  (insert "\n")
+  (unless swarm (ende-queue-ui--recorder now)))
+
 (defun ende-queue-ui--render ()
-  "Render the global tree, keeping each reader on the same job and column."
+  "Render this tree, keeping each reader on the same job and column."
   (interactive)
   (unless ende-queue-ui--rendering
     (let* ((ende-queue-ui--rendering t)
@@ -309,8 +351,9 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
            (windows (mapcar (lambda (window)
                               (ende-queue-ui--remember-window window old-positions))
                             (get-buffer-window-list (current-buffer) nil t)))
-           (active (mapcar #'ende-job-family-root (ende-queue-family-markers)))
-           (finished (mapcar #'ende-job-family-root ende--finished-families))
+           (swarm (derived-mode-p 'ende-swarm-ui-mode))
+           (active (ende-queue-ui--roots (ende-queue-family-markers) swarm))
+           (finished (ende-queue-ui--roots ende--finished-families swarm))
            (roots (append active finished))
            (children (make-hash-table :test #'eql))
            (cells (make-hash-table :test #'eql))
@@ -335,14 +378,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                                           (ende-job-schedule-path b)))) children)) children)
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (ende-queue-ui--line
-         (format "Queue [Jobs]  %s  %s  q: quit  ?: help"
-                 (if ende-queue-paused "PAUSED" "ACTIVE")
-                 (if ende-queue-paused "R: resume" "P: pause")) nil 'ende-queue-ui-heading-face)
-        (ende-queue-ui--line
-         "c: policy  w: work  i: guidance  v/V: voice guidance  k/K: cancel selected/all")
-        (insert "\n")
-        (ende-queue-ui--recorder now)
+        (ende-queue-ui--header swarm now)
         (ende-queue-ui--line (concat (ende-queue-ui--columns-text headers widths) "  Task"))
         (cl-labels
             ((tree (job prefix branch)
@@ -358,7 +394,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                            "[[:cntrl:]]" " "
                            (if (string-blank-p (or (ende-job-title job) ""))
                                "tbd." (ende-job-title job))))
-                  id (and (gethash id ende-queue-ui--marked-ids) 'ende-queue-ui-mark-face))
+                  id (and (not swarm) (gethash id ende-queue-ui--marked-ids) 'ende-queue-ui-mark-face))
                  (when expanded
                    (let ((remaining descendants))
                      (dolist (child descendants)
@@ -368,7 +404,10 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
           (dolist (section (list (cons "Active" active) (cons "Finished" finished)))
             (ende-queue-ui--line (format "%s (%d)" (car section) (length (cdr section)))
                                  nil 'ende-queue-ui-heading-face)
-            (dolist (root (cdr section)) (tree root "" "")))))
+            (dolist (root (cdr section))
+              (when (and swarm (gethash :paused (ende-job-swarm root)))
+                (ende-queue-ui--line "Assignments: PAUSED" nil 'ende-render-warning-face))
+              (tree root "" "")))))
       (let ((positions (ende-queue-ui--entry-positions)))
         (ende-queue-ui--restore-position saved-point positions)
         (dolist (state windows)
@@ -398,12 +437,39 @@ By default, ask about the number of selected jobs."
       (ende-queue-cancel-ids ids))))
 
 (defun ende-queue-ui-cancel ()
-  "Confirm the selection, then cancel its remaining live jobs and descendants."
+  "Cancel the selected jobs and descendants after confirmation.
+Only the global dashboard uses marks; the swarm view acts on the current row."
   (interactive)
   (ende-queue-ui-confirm-cancellation
-   (if (> (hash-table-count ende-queue-ui--marked-ids) 0)
+   (if (and (not (derived-mode-p 'ende-swarm-ui-mode))
+            (> (hash-table-count ende-queue-ui--marked-ids) 0))
        (hash-table-keys ende-queue-ui--marked-ids)
      (list (ende-job-id (ende-queue-ui--current-job))))))
+
+(defun ende-queue-ui--swarm-root ()
+  "Return the live swarm root for the current row."
+  (let ((root (ende-job-family-root (ende-job-family (ende-queue-ui--current-job)))))
+    (unless (and (ende-job-swarm root) (ende-job-live-p root))
+      (user-error "Select a job in an active swarm"))
+    root))
+
+(defun ende-queue-ui-cancel-swarm ()
+  "Cancel this swarm's root and all descendants after confirmation."
+  (interactive)
+  (let ((id (ende-job-id (ende-queue-ui--swarm-root))))
+    (ende-queue-ui-confirm-cancellation (list id) (format "Cancel swarm #%d and all descendants? " id))))
+
+(defun ende-queue-ui-pause-swarm ()
+  "Pause new assignments for the selected swarm without stopping live jobs."
+  (interactive)
+  (puthash :paused t (ende-job-swarm (ende-queue-ui--swarm-root)))
+  (ende-queue-ui--render))
+
+(defun ende-queue-ui-resume-swarm ()
+  "Allow new assignments again for the selected swarm."
+  (interactive)
+  (puthash :paused nil (ende-job-swarm (ende-queue-ui--swarm-root)))
+  (ende-queue-ui--render))
 
 (defun ende-queue-ui-cancel-all ()
   "Cancel all live work without clearing retained history."
@@ -462,7 +528,7 @@ By default, ask about the number of selected jobs."
     (when (cl-some (lambda (member) (eq (ende-job-parent member) job))
                     (ende-job-family-members (ende-job-family job)))
       (puthash (ende-job-id job) (if (ende-queue-ui--expanded-p job) 'collapsed 'expanded)
-               ende-queue-ui--folds)
+               (ende-queue-ui--fold-table))
       (ende-queue-ui--render))))
 
 (defun ende-queue-ui-visit-source ()
@@ -503,60 +569,96 @@ By default, ask about the number of selected jobs."
 (defun ende-queue-ui-help ()
   "Show available dashboard commands."
   (interactive)
-  (with-help-window "*ende-queue help*"
-    (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\nw Inspect work   d Diagnostics   P/R Pause/resume   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\ni Type guidance   v/V Voice guidance   M-<up/down> Reorder queued roots\nr Retry recorder writes now   g Refresh   q Quit\n")))
+  (let ((swarm (derived-mode-p 'ende-swarm-ui-mode)))
+    (with-help-window "*ende-queue help*"
+      (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\n")
+      (princ "w Inspect work   d Diagnostics   i Type guidance   v/V Voice guidance\n")
+      (if swarm
+          (princ "P/R Pause/resume new assignments for this swarm\nk Cancel job and descendants   K Cancel entire swarm\n")
+        (princ "P/R Pause/resume queue   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\nM-<up/down> Reorder queued roots   r Retry recorder writes now\n"))
+      (princ "g Refresh   q Quit\n"))))
+
 (defun ende-queue-ui-quit ()
   "Quit without cancelling jobs or clearing retained history."
   (interactive) (quit-window))
 
+(defun ende-queue-ui--keymap (bindings)
+  "Build a dashboard map with shared commands and view-specific BINDINGS."
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (dolist (entry (append '(("n" . ende-queue-ui-next-job) ("p" . ende-queue-ui-previous-job)
+                             ("TAB" . ende-queue-ui-toggle-entry) ("q" . ende-queue-ui-quit)
+                             ("j" . ende-queue-ui-visit-source) ("RET" . ende-queue-ui-visit-source)
+                             ("w" . ende-queue-ui-visit-agent-work) ("i" . ende-queue-ui-inject-guidance)
+                             ("v" . ende-queue-ui-voice-guidance) ("V" . ende-queue-ui-voice-guidance)
+                             ("d" . ende-queue-ui-diagnostics) ("k" . ende-queue-ui-cancel)
+                             ("g" . ende-queue-ui--render) ("?" . ende-queue-ui-help))
+                           bindings))
+      (define-key map (kbd (car entry)) (cdr entry)))
+    map))
+
 (defvar ende-queue-ui-mode-map)
 (setq ende-queue-ui-mode-map
-      (let ((map (make-sparse-keymap)))
-        (set-keymap-parent map special-mode-map)
-        (dolist (entry '(("n" . ende-queue-ui-next-job) ("p" . ende-queue-ui-previous-job)
-                         ("TAB" . ende-queue-ui-toggle-entry) ("q" . ende-queue-ui-quit)
-                         ("j" . ende-queue-ui-visit-source) ("RET" . ende-queue-ui-visit-source)
-                         ("w" . ende-queue-ui-visit-agent-work) ("i" . ende-queue-ui-inject-guidance)
-                         ("v" . ende-queue-ui-voice-guidance) ("V" . ende-queue-ui-voice-guidance)
-                         ("d" . ende-queue-ui-diagnostics)
-                         ("P" . ende-queue-pause) ("R" . ende-queue-resume)
-                         ("r" . ende-queue-ui-retry-recorder)
-                         ("k" . ende-queue-ui-cancel) ("K" . ende-queue-ui-cancel-all)
-                         ("c" . ende-queue-ui-change-policy) ("m" . ende-queue-ui-mark)
-                         ("u" . ende-queue-ui-unmark) ("g" . ende-queue-ui--render)
-                         ("?" . ende-queue-ui-help) ("M-<up>" . ende-queue-ui-move-up)
-                         ("M-<down>" . ende-queue-ui-move-down)))
-          (define-key map (kbd (car entry)) (cdr entry)))
-        map))
+      (ende-queue-ui--keymap
+       '(("P" . ende-queue-pause) ("R" . ende-queue-resume)
+         ("r" . ende-queue-ui-retry-recorder) ("K" . ende-queue-ui-cancel-all)
+         ("c" . ende-queue-ui-change-policy) ("m" . ende-queue-ui-mark) ("u" . ende-queue-ui-unmark)
+         ("M-<up>" . ende-queue-ui-move-up) ("M-<down>" . ende-queue-ui-move-down))))
+
+(defvar ende-swarm-ui-mode-map)
+(setq ende-swarm-ui-mode-map
+      (ende-queue-ui--keymap
+       '(("P" . ende-queue-ui-pause-swarm) ("R" . ende-queue-ui-resume-swarm)
+         ("K" . ende-queue-ui-cancel-swarm))))
+
+(defun ende-queue-ui--setup ()
+  "Configure this dashboard and attach timer cleanup."
+  (setq-local truncate-lines t)
+  (buffer-disable-undo)
+  (add-hook 'kill-buffer-hook #'ende-queue-ui--cleanup nil t))
 
 (define-derived-mode ende-queue-ui-mode special-mode "ende-queue"
   "Inspect active and retained task families in one global tree.
 Use i to type guidance or v/V to dictate and edit it for the job at point.
 Use ? to list dashboard commands."
-  (setq-local truncate-lines t)
-  (buffer-disable-undo)
   (setq ende-queue-ui--buffer (current-buffer))
-  (add-hook 'kill-buffer-hook #'ende-queue-ui--cleanup nil t))
+  (ende-queue-ui--setup))
 
-(when (buffer-live-p ende-queue-ui--buffer)
-  (with-current-buffer ende-queue-ui--buffer
-    (use-local-map ende-queue-ui-mode-map)
-    (ende-queue-ui--schedule-refresh)))
+(define-derived-mode ende-swarm-ui-mode special-mode "ende-swarm"
+  "Inspect active and retained swarm families.
+Use P/R to pause or resume new assignments in the swarm at point.
+Use ? to list dashboard commands."
+  (setq ende-queue-ui--swarm-buffer (current-buffer))
+  (ende-queue-ui--setup))
+
+(dolist (buffer (ende-queue-ui--buffers))
+  (with-current-buffer buffer
+    (use-local-map (if (derived-mode-p 'ende-swarm-ui-mode) ende-swarm-ui-mode-map ende-queue-ui-mode-map))
+    (ende-queue-ui--request-refresh)))
+
+(defun ende-queue-ui--open (current name owner mode)
+  "Open dashboard CURRENT with NAME, ownership marker OWNER and MODE."
+  (let ((buffer (ende-owned-buffer current name owner mode)))
+    (with-current-buffer buffer
+      (unless (derived-mode-p mode) (funcall mode))
+      (ende-queue-ui--render)
+      (ende-queue-ui--start-clock))
+    (pop-to-buffer buffer)
+    buffer))
 
 ;;;###autoload
 (defun ende-queue-open ()
   "Open the global task dashboard."
   (interactive)
-  (let ((buffer (ende-owned-buffer ende-queue-ui--buffer
-                                   ende-queue-ui-buffer-name
-                                   'ende-queue-ui--owned-buffer
-                                   #'ende-queue-ui-mode)))
-    (with-current-buffer buffer
-      (unless (derived-mode-p 'ende-queue-ui-mode) (ende-queue-ui-mode))
-      (ende-queue-ui--render)
-      (ende-queue-ui--start-clock))
-    (pop-to-buffer buffer)
-    buffer))
+  (ende-queue-ui--open ende-queue-ui--buffer ende-queue-ui-buffer-name
+                       'ende-queue-ui--owned-buffer #'ende-queue-ui-mode))
+
+;;;###autoload
+(defun ende-swarm-open ()
+  "Open the swarm-only task dashboard."
+  (interactive)
+  (ende-queue-ui--open ende-queue-ui--swarm-buffer ende-queue-ui-swarm-buffer-name
+                       'ende-queue-ui--owned-swarm #'ende-swarm-ui-mode))
 
 (provide 'ende-queue-ui)
 ;;; ende-queue-ui.el ends here
