@@ -1,0 +1,144 @@
+;;; ende-swarm-test.el --- Swarm chat continuations -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Code:
+
+(require 'ert)
+(require 'ende)
+(require 'ende-test-helpers)
+(require 'ende-chat-test-helpers)
+
+(defun ende-swarm-test--call (name args)
+  "Make a provider request for NAME with ARGS."
+  (list :id (concat "call-" name) :name name :arguments (json-encode args)))
+
+(defun ende-swarm-test--reply (call &rest tools)
+  "Complete CALL with TOOLS or an early final."
+  (ende-test--callback call :on-done (list :content (if tools "" "Early answer") :tool-calls tools)))
+
+(defun ende-swarm-test--request (index)
+  "Await and return fake provider request INDEX."
+  (ende-test--wait-for (lambda () (nth index ende-test--calls)) :timeout 3)
+  (nth index ende-test--calls))
+
+(defun ende-swarm-test--results (call)
+  "Return tool outputs in CALL."
+  (cl-loop for message in (plist-get call :messages)
+           when (equal (ende-content-role message) "tool") collect (plist-get message :content)))
+
+(defmacro ende-swarm-test--chat (slots &rest body)
+  "Run BODY in a real swarm chat with SLOTS and a pending background worker."
+  (declare (indent 1) (debug t))
+  `(progn
+     (ende-test--reset)
+     (let ((ende-llm-function (ende-test--fake-llm nil t)))
+       (ende-test--with-buffer
+        (concat (ende-test--chat-config-block
+                 '((tools spawn_agent) (spawn-agent-config worker) (agent-config worker)))
+                "* Conversation\n** Question\nDelegate.\n")
+        (org-mode)
+        (ende-test--chat-goto "** Question")
+        (let* ((main (ende-ask (ende-test--request-profile
+                                (list :name 'remote :model "fixture" :swarm t
+                                      :parallel t :max-concurrency ,slots))))
+               (initial (ende-swarm-test--request 0)))
+          (unwind-protect
+              (progn
+                (ende-swarm-test--reply
+                 initial (ende-swarm-test--call "spawn_agent" '(:title "Inspector" :task "Check" :mode "background")))
+                (ende-swarm-test--request (min ,slots 2))
+                (let* ((next (cl-find-if #'ende-swarm-test--results (cdr ende-test--calls)))
+                       (child (car (ende-job-children main))))
+                  (should (ende-job-current-p main))
+                  (should child)
+                  (should (= (ende-job-id child)
+                             (gethash "agent_id" (gethash "result" (json-parse-string (car (ende-swarm-test--results next)))))))
+                  ,@body))
+            (ende-test--reset)))))))
+
+(ert-deftest ende-swarm-wait-releases-only-slot-and-preserves-prefix ()
+  (ende-swarm-test--chat 1
+    (should (eq (ende-job-state child) 'queued))
+    (ende-swarm-test--reply next (ende-swarm-test--call "wait_agents" '(:until "any")))
+    (let ((work (ende-swarm-test--request 2)))
+      (should (eq (ende-job-state main) 'suspended))
+      (should (ende-job-current-p child))
+      (with-temp-buffer
+        (ende-test--callback work :on-done '(:content "Private report"))
+        (ende-test--callback work :on-done '(:content "Duplicate"))))
+    (let* ((resumed (ende-swarm-test--request 3)) (before (plist-get next :messages))
+           (outputs (ende-swarm-test--results resumed)))
+      (should (ende-job-current-p main))
+      (should (equal before (seq-take (plist-get resumed :messages) (length before))))
+      (should (equal (json-encode (plist-get (plist-get initial :options) :tool-definitions))
+                     (json-encode (plist-get (plist-get resumed :options) :tool-definitions))))
+      (should (= (length outputs) 3))
+      (should (eq t (gethash "ok" (json-parse-string (nth 1 outputs)))))
+      (should (string-match-p "E1 .*completed" (nth 2 outputs)))
+      (should-not (string-search "Private report" (nth 2 outputs)))
+      (ende-swarm-test--reply resumed (ende-swarm-test--call "agent_result" (list :agent_id (ende-job-id child))))
+      (let ((read (ende-swarm-test--request 4)))
+        (should (string-search "Private report" (car (last (ende-swarm-test--results read)))))
+        (ende-test--callback read :on-done '(:content "Done"))
+        (should (eq 'completed (ende-job-state main)))
+        (should (= (length ende-test--calls) 5))))))
+
+(ert-deftest ende-swarm-early-final-waits-for-owned-worker ()
+  (ende-swarm-test--chat 2
+    (let ((work (car (remq next (cdr ende-test--calls)))))
+      (should (ende-job-current-p child))
+      (ende-swarm-test--reply next)
+      (should (eq 'suspended (ende-job-state main)))
+      (ende-test--callback work :on-done '(:content "Delivered"))
+      (let ((resumed (ende-swarm-test--request 3)))
+        (should (string-search "completed" (car (last (ende-swarm-test--results resumed)))))
+        (ende-test--callback resumed :on-done '(:content "Integrated"))
+        (should (eq 'completed (ende-job-state main)))))))
+
+(ert-deftest ende-swarm-cancel-suspended-owner-ignores-late-delivery ()
+  (ende-swarm-test--chat 1
+    (ende-swarm-test--reply next (ende-swarm-test--call "wait_agents" '(:until "all")))
+    (let ((work (ende-swarm-test--request 2)))
+      (should (eq 'suspended (ende-job-state main)))
+      (ende-queue-cancel-ids (list (ende-job-id main)))
+      (ende-test--callback work :on-done '(:content "Late"))
+      (should (eq 'cancelled (ende-job-state main)))
+      (should (eq 'cancelled (ende-job-state child)))
+      (should-not (ende-job-resume-function main))
+      (should (= (length ende-test--calls) 3)))))
+
+(ert-deftest ende-swarm-message-interrupts-wait-and-foreign-handles-fail ()
+  (ende-swarm-test--chat 2
+    (let ((work (car (remq next (cdr ende-test--calls)))))
+      (ende-swarm-test--reply next (ende-swarm-test--call "wait_agents" '(:until "all")))
+      (should (eq 'suspended (ende-job-state main)))
+      (ende-swarm-test--reply work (ende-swarm-test--call "send_agent_message" '(:message "Need a decision")))
+      (ende-swarm-test--request 4)
+      (let ((resume (cl-find-if (lambda (item) (string-search "Need a decision" (or (car (last (ende-swarm-test--results item))) "")))
+                                (nthcdr 3 ende-test--calls))))
+        (should resume)
+        (should (ende-job-current-p main))
+        (should (ende-job-current-p child))
+        (ende-swarm-test--reply resume (ende-swarm-test--call "wait_agents" (list :agent_ids (vector (ende-job-id main)))))
+        (should (string-search "unowned" (car (last (ende-swarm-test--results (ende-swarm-test--request 5))))))
+        (should (ende-job-current-p main))))))
+
+(ert-deftest ende-swarm-guidance-wakes-only-a-swarm-wait ()
+  (ende-swarm-test--chat 2
+    (ende-swarm-test--reply next (ende-swarm-test--call "wait_agents" '(:until "any")))
+    (should (eq 'suspended (ende-job-state main)))
+    (ende-queue-add-guidance main "Change course")
+    (let ((resume (ende-swarm-test--request 3)))
+      (should (member "Change course" (ende-swarm-test--results resume)))
+      (should (ende-job-current-p child))
+      (ende-swarm-test--reply resume (ende-swarm-test--call "cancel_agent" (list :agent_id (ende-job-id child))))
+      (let ((delivery (ende-swarm-test--request 4)))
+        (should (eq 'cancelled (ende-job-state child)))
+        (should (string-match-p "E1 .*cancelled" (car (last (ende-swarm-test--results delivery)))))
+        (ende-test--callback delivery :on-done '(:content "Stopped"))
+        (should (eq (ende-job-state main) 'completed))))))
+
+(provide 'ende-swarm-test)
+;;; ende-swarm-test.el ends here

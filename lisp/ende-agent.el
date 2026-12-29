@@ -41,6 +41,7 @@
 (require 'ende-evidence)
 (require 'ende-recall)
 (require 'ende-compact)
+(require 'ende-swarm)
 (require 'subr-x)
 
 (defvar ende-agent--project-caches (make-hash-table :test #'eq :weakness 'key)
@@ -195,8 +196,8 @@ Apply an explicit effort only to the resolved child model, before freezing."
                (json-serialize args)))))
    calls))
 
-(defun ende-agent--decode-spawn (arguments api)
-  "Decode ARGUMENTS from API as (TITLE TASK ROLE MODEL EVIDENCE-IDS CALLS)."
+(defun ende-agent--decode-spawn (arguments api &optional swarm)
+  "Decode ARGUMENTS from API, allowing assignment options only in SWARM."
   (let* ((object (if (hash-table-p arguments)
                      arguments
                    (and (stringp arguments)
@@ -205,7 +206,9 @@ Apply an explicit effort only to the resolved child model, before freezing."
          (model (and (hash-table-p object) (gethash "model" object :absent)))
          (ids (and (hash-table-p object) (gethash "evidence_ids" object [])))
          title task)
-    (ende-tools--assert-properties object '("title" "task" "role" "model" "evidence_ids" "startup_calls") "spawn_agent")
+    (ende-tools--assert-properties
+     object (append '("title" "task" "role" "model" "evidence_ids" "startup_calls")
+                    (when swarm '("mode" "task_id" "changesets"))) "spawn_agent")
     (unless (and (hash-table-p object)
                  (cl-every (lambda (id) (or (eq id :absent) (and (stringp id) (not (string-blank-p id)))))
                            (list role model))
@@ -219,12 +222,17 @@ Apply an explicit effort only to the resolved child model, before freezing."
       (setq title (or (ende-bounded-single-line title ende-agent--spawn-title-max-length t) "...")))
     (unless (and (vectorp ids) (<= (length ids) ende-evidence-max-attachments))
       (error "evidence_ids must be an array of up to %d IDs" ende-evidence-max-attachments))
+    (unless (and (member (gethash "mode" object "sync") '("sync" "background"))
+                 (stringp (gethash "task_id" object ""))
+                 (vectorp (gethash "changesets" object [])))
+      (error "Expected sync or background mode, string task_id and changesets array"))
     (list title task (unless (eq role :absent) role) (unless (eq model :absent) model) (append ids nil)
-          (ende-agent--decode-startup-calls (gethash "startup_calls" object []) api))))
+          (ende-agent--decode-startup-calls (gethash "startup_calls" object []) api)
+          (equal (gethash "mode" object) "background") (gethash "task_id" object) (gethash "changesets" object))))
 
 (defun ende-agent--spawn-tool (arguments _root callback)
   "Publish the delegated child specified by ARGUMENTS.
-CALLBACK receives the child's final answer and no transcript."
+CALLBACK receives a background handle or the synchronous final answer."
   (unless (and (functionp callback) ende-tools--execution-owner)
     (error "spawn_agent requires an active Ende tool execution"))
   (let* ((owner ende-tools--execution-owner)
@@ -234,15 +242,31 @@ CALLBACK receives the child's final answer and no transcript."
     (unless (and parent (= owner (ende-job-id parent))
                  (ende-job-execution-current-p parent generation))
       (error "spawn_agent requires a current live chat or agent"))
-    (pcase-let ((`(,title ,task ,role ,model ,ids ,calls)
-                 (ende-agent--decode-spawn arguments (plist-get (ende-job-profile parent) :api))))
-      (ende-agent--make-child
-       parent title task role model ids calls
-       (lambda (child)
-         (when (ende-job-live-p parent)
-           (ende-image--handoff child entry)
-           (funcall callback (ende-agent--terminal-answer
-                              (ende-agent--child-terminal-event child)) nil)))))
+    (when (and (ende-job-swarm parent) (gethash :paused (ende-job-swarm parent)))
+      (error "New assignments paused in the swarm dashboard"))
+    (pcase-let ((`(,title ,task ,role ,model ,ids ,calls ,background ,task-id ,changesets)
+                 (ende-agent--decode-spawn arguments (plist-get (ende-job-profile parent) :api)
+                                           (ende-job-swarm parent))))
+      (when task-id (ende-swarm-board-check parent task-id))
+      ;; A :queued observer can settle the child before publication returns.
+      (let (published early)
+        (cl-labels ((settle (child)
+                      (cond
+                       ((not published) (setq early child))
+                       ((ende-job-live-p parent)
+                        (when task-id (ende-swarm-board-settle parent task-id child))
+                        (ende-image--handoff child entry)
+                        (if background
+                            (ende-swarm-post
+                             parent (format "#%d %s: %s. Retrieve with agent_result."
+                                            (ende-job-id child) (ende-job-state child) title))
+                          (funcall callback (ende-agent--terminal-answer
+                                             (ende-agent--child-terminal-event child)) nil))))))
+          (setq published (ende-agent--make-child parent title task role model ids calls #'settle changesets))
+          (when (ende-job-live-p parent)
+            (when task-id (ende-swarm-board-assign parent task-id published))
+            (when early (settle early))
+            (when background (funcall callback (ende-swarm-handle published) nil))))))
     nil))
 
 (defun ende-agent--startup-call-schema (api)
@@ -256,8 +280,8 @@ CALLBACK receives the child's final answer and no transcript."
      `((:name . ((:type . "string") (:minLength . 1) (:maxLength . 64) (:pattern . "^[A-Za-z0-9_-]+$")))
        (:arguments . ,arguments)))))
 
-(defun ende-agent--spawn-parameters (_configuration api)
-  "Return the spawn schema for API, including its startup argument encoding."
+(defun ende-agent--spawn-parameters (configuration api)
+  "Return the spawn schema for CONFIGURATION and API."
   `((:type . "object")
    (:properties . ((:title . ((:type . "string")
                               (:description . "Concise, human-readable title for the delegated task.")
@@ -272,6 +296,14 @@ CALLBACK receives the child's final answer and no transcript."
                    (:model . ((:type . "string")
                               (:description . "Model ID from the selected role's models list. Required if that role offers several choices; omit for fixed or inherited models.")
                               (:minLength . 1)))
+                   ,@(when (memq 'wait_agents (plist-get configuration :swarm-tools))
+                       '((:mode . ((:type . "string") (:enum . ["sync" "background"])
+                                   (:description . "Default sync. Prefer background for independent work: returns agent_id immediately. Continue working, then wait_agents when necessary.")))
+                         (:changesets . ((:type . "array") (:minItems . 1) (:maxItems . 50)
+                                         (:items . ((:type . "string") (:minLength . 1)))
+                                         (:description . "Assign these published IDs as the tester's fixed verification candidate.")))))
+                   ,@(when (memq 'swarm_board (plist-get configuration :swarm-tools))
+                       '((:task_id . ((:type . "string") (:description . "Bind a ready swarm_board task to this assignment.")))))
                    (:evidence_ids . ((:type . "array") (:items . ((:type . "string") (:minLength . 1)))
                                      (:maxItems . ,ende-evidence-max-attachments)
                                      (:description . "Distinct short IDs from your own list_evidence. Grants read-only access to these frozen text items, not their sources.")))
@@ -288,10 +320,11 @@ CALLBACK receives the child's final answer and no transcript."
  #'ende-agent--spawn-tool
  '(:resource-kind none :requires-root nil :requires-resources nil :async t))
 
-(defun ende-agent--make-child (parent title task &optional role model ids startup-calls settlement)
+(defun ende-agent--make-child (parent title task &optional role model ids startup-calls settlement changesets)
   "Publish PARENT's child with TITLE, TASK, ROLE, MODEL, and SETTLEMENT.
 Resolve evidence IDS before allocating a child or reserving its path.
-The child executes validated STARTUP-CALLS only after scheduler admission."
+The child executes validated STARTUP-CALLS only after scheduler admission.
+Resolve the tester's CHANGESETS under its own policy before publication."
   (unless (and (ende-job-current-p parent)
                (memq (ende-job-type parent) '(chat agent))
                (stringp title) (not (string-blank-p title))
@@ -299,7 +332,8 @@ The child executes validated STARTUP-CALLS only after scheduler admission."
     (error "spawn_agent requires a live chat or agent and nonblank title and task"))
   (let* ((family (ende-job-family parent))
          (entry (ende-agent--selected-role parent role))
-         (policy (copy-sequence (cdr entry)))
+         (policy (ende-swarm-policy parent (copy-sequence (cdr entry)) t))
+         (assigned (and changesets (ende-tools-swarm-changesets parent policy changesets)))
          (choice (ende-agent--selected-model policy model))
          (items (ende-evidence-resolve parent ids)))
     (when items
@@ -316,8 +350,9 @@ The child executes validated STARTUP-CALLS only after scheduler admission."
            (list :profile (ende-agent-profile-for-policy family (or choice policy))
                  :title (substring-no-properties title)
                  :access-policy (ende-provider-config-copy policy)
-                 :instruction (list :role (car entry) :task (substring-no-properties task) :assigned-evidence items
-                                    :startup-calls startup-calls)
+                 :instruction (append (list :role (car entry) :task (substring-no-properties task) :assigned-evidence items
+                                            :startup-calls startup-calls)
+                                      (when assigned (list :changesets assigned)))
                  :delegated-settlement settlement :parent-call ende-tools--recording-execution
                  :prepare #'ende-agent-private-target))
      (ende-job-next-child-path parent))))
@@ -462,6 +497,9 @@ clarification; do not proceed with the disputed change.\n\n"
          (handoff (lambda (ranges)
                     (concat (when role (concat "Role: " (symbol-name role) "\n"
                                                (when purpose (concat "Purpose: " purpose "\n")) "\n"))
+                            (when-let* ((ids (plist-get instruction :changesets)))
+                              (format "Verify candidate %s with run_sandbox_command. Its inputs are fixed.\n\n"
+                                      (json-encode (vconcat ids))))
                             (ende-evidence-catalog items ranges) (when role "Task: ") task)))
          ;; Finalize this private message once, before the first send.  The
          ;; transcript and subsequent compactions retain the same task object.
@@ -484,6 +522,7 @@ clarification; do not proceed with the disputed change.\n\n"
            :assistant-message #'ende-agent--assistant-message
            :tool-result-message #'ende-agent--tool-result-message
            :after-tool-round #'ende-agent--consume-user-guidance
+           :swarm-exchange #'ende-agent--record-inbox
            :before-final
            (lambda (child result messages)
              (if (ende-job-pending-guidance-p child)
@@ -565,20 +604,23 @@ SYNTHETIC records a separate exchange without changing the provider response."
 (defun ende-agent--consume-user-guidance (job &optional result)
   "Consume JOB's pending guidance, preserving an optional assistant RESULT."
   (when (ende-job-pending-guidance-p job)
-    (let* ((transcript (ende-job-ensure-transcript job))
-           (guidance (ende-job-take-pending-guidance job))
-           (calls
-            (mapcar (lambda (_text)
-                      (list :id (format "user-guidance-%s-%s" (ende-job-id job)
-                                        (cl-incf (ende-transcript-next-id transcript)))
-                            :name "user_guidance" :arguments "{}"))
-                    guidance))
-           (assistant (ende-agent--assistant-message
-                       job (or result '(:content "")) calls (null result))))
-      (cons (plist-get assistant :message)
-            (cl-mapcar (lambda (call text)
-                         (ende-agent--tool-result-message job call text))
-                       (plist-get assistant :calls) guidance)))))
+    (ende-agent--record-inbox job (ende-job-take-pending-guidance job) result "user_guidance")))
+
+(defun ende-agent--record-inbox (job guidance result name)
+  "Record GUIDANCE in JOB after RESULT under synthetic tool NAME."
+  (let* ((transcript (ende-job-ensure-transcript job))
+         (prefix (if (equal name "user_guidance") "user-guidance" name))
+         (calls (mapcar (lambda (_text)
+                          (list :id (format "%s-%s-%s" prefix (ende-job-id job)
+                                            (cl-incf (ende-transcript-next-id transcript)))
+                                :name name :arguments "{}"))
+                        guidance))
+         (assistant (ende-agent--assistant-message
+                     job (or result '(:content "")) calls (null result))))
+    (cons (plist-get assistant :message)
+          (cl-mapcar (lambda (call text)
+                       (ende-agent--tool-result-message job call text))
+                     (plist-get assistant :calls) guidance))))
 
 (cl-defstruct (ende-agent-spawn-batch
                (:constructor ende-agent--make-spawn-batch))
@@ -954,6 +996,9 @@ Keep the snapshot beside its source without changing the stored messages."
     (job messages configuration callbacks rounds base-messages)
   "Actually send MESSAGES once, without reentering the compaction gate."
   (unless (eq (ende-job-request-phase job) 'title)
+    (when-let* ((events (ende-swarm-events job)))
+      (setq messages (append messages (ende-agent--invoke callbacks :swarm-exchange
+                                                          job (list events) nil "swarm_events"))))
     (ende-transcript-begin-response (ende-job-ensure-transcript job)))
   (let* ((input (if (and (eq (ende-job-request-phase job) 'work)
                          (ende-tools-history-configured-p configuration))
@@ -988,16 +1033,12 @@ Keep the snapshot beside its source without changing the stored messages."
   (if (eq (ende-job-request-phase job) 'title)
       (ende-agent--handle-title
        job result messages configuration callbacks rounds base-messages)
+    (when-let* ((swarm (ende-job-swarm job)))
+      (puthash (ende-job-id job) (float-time)
+               (or (gethash :last-response swarm) (puthash :last-response (make-hash-table :test #'eql) swarm))))
     (let ((calls (ende-agent--invoke callbacks :tool-calls result)))
       (if (null calls)
-          (let ((next (if (plist-member callbacks :before-final)
-                          (ende-agent--invoke callbacks :before-final
-                                              job result messages)
-                        :finish)))
-            (if (and (listp next) (not (eq next :finish)))
-                (ende-agent--send
-                 job next configuration callbacks rounds base-messages)
-              (ende-agent--invoke callbacks :on-final job result messages)))
+          (ende-agent--finish-or-continue job result messages configuration callbacks rounds base-messages)
         (let ((definitions (plist-get (ende-job-profile job) :tool-definitions))
               (maximum ende-agent-max-tool-rounds))
           (unless definitions
@@ -1018,6 +1059,22 @@ Keep the snapshot beside its source without changing the stored messages."
                    (ende-agent--send job next configuration callbacks
                                      (1+ rounds) base-messages))))
              messages assistant input)))))))
+
+(defun ende-agent--finish-or-continue (job result messages configuration callbacks rounds base-messages)
+  "Settle JOB's RESULT or continue MESSAGES after guidance or an owned wait.
+Preserve CONFIGURATION, CALLBACKS, ROUNDS and BASE-MESSAGES across suspension."
+  (unless (ende-swarm-wait-before-final
+           job (apply-partially #'ende-agent--finish-or-continue
+                                job result messages configuration callbacks rounds base-messages))
+    (let* ((events (unless (ende-job-pending-guidance-p job) (ende-swarm-events job t)))
+           (next (cond (events (append messages (ende-agent--invoke callbacks :swarm-exchange
+                                                                    job (list events) result "swarm_events")))
+                       ((plist-member callbacks :before-final)
+                        (ende-agent--invoke callbacks :before-final job result messages))
+                       (t :finish))))
+      (if (listp next)
+          (ende-agent--send job next configuration callbacks rounds base-messages)
+        (ende-agent--invoke callbacks :on-final job result messages)))))
 
 (defconst ende-agent--title-control
   "Ende temporary title phase. Call generate_title exactly once for the original
@@ -1199,7 +1256,9 @@ INPUT is the work request before that turn, including temporary capabilities."
                    (let ((complete
                           (lambda (content)
                             (when (and (not completed)
-                                       (ende-job-execution-current-p job generation))
+                                       (or (ende-job-execution-current-p job generation)
+                                           (and (eq job ende-swarm-resuming) (equal name "wait_agents")
+                                                (ende-job-execution-current-p job (1+ generation)))))
                               (setq completed t)
                               (ende--call-with-job-error
                                job

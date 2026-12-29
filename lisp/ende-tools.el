@@ -326,6 +326,10 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
 (defconst ende-tools-history-names '(list_history search_history read_history)
   "Opt-in tools whose schemas also require a selected, committed fence.")
 
+(defconst ende-tools-swarm-names
+  '(list_agents agent_result wait_agents cancel_agent send_agent_message swarm_board)
+  "Family operations enabled only by a captured swarm policy.")
+
 (defun ende-tools-bookkeeping-p (name)
   "Whether NAME tracks progress rather than providing evidence."
   (member name '("about_thinking" "updated_memory")))
@@ -345,6 +349,8 @@ opt-in; opted-in history schemas additionally require FENCED."
   (cl-loop for (_ . tool) in (append local-tools ende-tools--registry)
            for name = (ende-tool-name tool)
            unless (or (and omit-internal (ende-tool-internal-only tool))
+                      (and (memq name ende-tools-swarm-names)
+                           (not (memq name (plist-get access-config :swarm-tools))))
                       (and (eq name 'updated_memory) (not (memq name (plist-get access-config :active-tools))))
                       (and (memq name ende-tools-history-names)
                            (not (and fenced (memq name (plist-get access-config :active-tools))))))
@@ -364,6 +370,9 @@ opt-in; opted-in history schemas additionally require FENCED."
          (root-required (ende-tool-requires-root tool))
          (assigned (cdr (assq tool-name
                               (plist-get access-config :tool-resources)))))
+    (when (and (memq tool-name ende-tools-swarm-names)
+               (not (memq tool-name (plist-get access-config :swarm-tools))))
+      (error "Not enabled for this swarm: %s" tool-name))
     (unless (ende-tools-phase-allows-p tool-name ende-tools--request-phase)
       (if (eq tool-name 'generate_title)
           (error "title generation was not requested")
@@ -387,6 +396,7 @@ opt-in; opted-in history schemas additionally require FENCED."
            (unless (or (ende-tool-always-available tool)
                        (ende-tool-internal-only tool)
                        (eq tool-name 'updated_memory)
+                       (memq tool-name ende-tools-swarm-names)
                        (memq (ende-tool-resource-kind tool) '(job-evidence mcp))
                        (memq tool-name ende-tools-history-names))
              (or root

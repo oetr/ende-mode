@@ -10,12 +10,13 @@
 ;;; Code:
 
 (require 'ende-test-helpers)
-(require 'ende-swarm-board)
+(require 'ende-swarm)
 
 (defun ende-swarm-board-test--call (action &rest fields)
   "Dispatch ACTION and FIELDS as JSON.  Raise an error on tool failure."
   (let* ((args (json-parse-string (json-encode (append (list :action action) fields))))
-         (reply (ende-tool-call 'swarm_board args nil '(:active-tools (swarm_board)))))
+         (job (ende-queue-live-job-by-id ende-tools--execution-owner))
+         (reply (ende-tool-call 'swarm_board args nil (ende-job-access-policy job))))
     (unless (plist-get reply :ok) (error "%s" (plist-get reply :error)))
     (plist-get reply :result)))
 
@@ -46,7 +47,9 @@
            (let* ((profile '(:name local :model "test" :swarm t :parallel t :max-concurrency 4))
                   (main (ende-enqueue (cons 'chat (cdr (ende-test--dashboard-request profile)))))
                   (ende-tools--execution-owner (ende-job-id main)))
-             (setf (ende-job-request-phase main) 'work (ende-job-access-policy main) '(:active-tools (swarm_board)))
+             (setf (ende-job-request-phase main) 'work
+                   (ende-job-access-policy main)
+                   (ende-swarm-policy main '(:active-tools (spawn_agent) :spawn-roles (worker))))
              ,@body))
        (ende-test--reset))))
 

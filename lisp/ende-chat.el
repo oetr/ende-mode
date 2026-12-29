@@ -3195,6 +3195,7 @@ write.  The selected complete tool batch is retained verbatim."
           (setf (ende-chat--prefetch-fence build) fence
                 (ende-chat--prefetch-stamp build) committed)
         (ende-chat--drop-prefetch job))
+      (when-let* ((pending (ende-swarm-board-pending job))) (ende-swarm-post job pending))
       candidate)))
 
 (defun ende-chat--live-input (job messages &optional bind-input)
@@ -5556,16 +5557,16 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
   (when (ende-job-pending-guidance-p job)
     (ende-chat--record-user-guidance job (ende-job-take-pending-guidance job) assistant-result)))
 
-(defun ende-chat--record-user-guidance (job guidance &optional assistant-result)
-  "Record GUIDANCE and optional ASSISTANT-RESULT as a complete exchange."
+(defun ende-chat--record-user-guidance (job guidance &optional assistant-result tool)
+  "Record GUIDANCE and optional ASSISTANT-RESULT as a complete TOOL exchange."
   (let* ((instruction (ende-job-instruction job))
          (level (1+ (plist-get instruction :response-level)))
          (prepared (ende-chat--prepare-response job (or assistant-result '(:content "")) level))
          (calls
           (mapcar (lambda (_text)
                     (ende-chat--prepare-tool-call
-                     (list :id (ende-chat--new-id "user-guidance")
-                           :name "user_guidance" :arguments "{}")
+                     (list :id (ende-chat--new-id (or tool "user-guidance"))
+                           :name (or tool "user_guidance") :arguments "{}")
                      (plist-get instruction :tool-store-file)))
                   guidance))
          (assistant
@@ -5622,6 +5623,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
         :tool-name (lambda (call) (ende-tools-call-value call :name))
         :execute-tool #'ende-tools-call-async
         :execute-spawn-batch #'ende-agent--spawn-batch
+        :swarm-exchange #'ende-chat--record-user-guidance
         :assistant-message
         (lambda (job result calls)
           (let* ((title-phase (eq (ende-job-request-phase job) 'title))
@@ -5754,8 +5756,9 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
   "Dispatch JOB after resolving injection consent in QUESTION's MESSAGES."
   (let* ((compact (eq (ende-job-type job) 'chat-compact))
          (instruction (ende-job-instruction job))
-         (environment (ende-chat--environment document question))
-         (policy (plist-get environment :access-policy))
+         (source (ende-chat--environment document question))
+         (policy (ende-swarm-policy job (plist-get source :access-policy)))
+         (environment (plist-put (copy-sequence source) :access-policy policy))
          (skills (unless compact (ende-chat--capture-skills document question policy messages)))
          (request (cons (cons "system" (ende-chat--system-prompt document)) messages))
          (snapshot (ende-chat--capability-update request environment document (unless compact question))))

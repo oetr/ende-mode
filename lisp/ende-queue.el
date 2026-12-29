@@ -329,6 +329,7 @@ When EXPECTED is non-nil, update only if it is still JOB's cancellation."
     (user-error "Injected prompt must not be empty"))
   (setf (ende-job-pending-guidance job)
         (nconc (ende-job-pending-guidance job) (list text)))
+  (when (ende-job-swarm job) (ende-job-emit-event job '(:type :guidance-pending)))
   text)
 
 (defun ende-job-take-pending-guidance (job)
