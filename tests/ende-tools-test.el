@@ -4077,6 +4077,15 @@
       (should (plist-get (ende-tool-call 'create_directory '(:path "existing/child") root config) :ok))
       (should (file-directory-p (expand-file-name "existing/child" root))))))
 
+(ert-deftest ende-test/project-tools-create-directory-counts-only-missing-directories ()
+  (ende-test--with-project (root)
+    (let ((ende-tools-max-mutation-operations 2))
+      (make-directory (expand-file-name "src" root))
+      (should-not (plist-get (ende-tool-call 'create_directory '(:path "src/a/b/c") root) :ok))
+      (should-not (file-exists-p (expand-file-name "src/a" root)))
+      (ende-test--tool-result 'create_directory '(:path "src/a/b") root)
+      (should (file-directory-p (expand-file-name "src/a/b" root))))))
+
 (ert-deftest ende-test/project-tools-create-directory-requires-authorized-absolute-paths ()
   (ende-test--with-project (root)
     (ende-test--with-project (external)

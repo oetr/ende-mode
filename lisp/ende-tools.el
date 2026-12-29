@@ -124,7 +124,7 @@ the shared option in new setups."
   :group 'ende)
 
 (defcustom ende-tools-max-mutation-operations 50
-  "Maximum file operations accepted by one batch mutation tool call."
+  "Maximum file or directory operations in one batch or recursive mutation."
   :type 'integer
   :group 'ende)
 
@@ -2731,7 +2731,9 @@ Resolve the existing prefix and list missing directories parent first."
           (error "absolute paths require an explicit file resource grant"))
         (ende-tools--strict-absolute-path path))
     (ende-tools--strict-relative-path (directory-file-name path)))
-  (let ((directory (directory-file-name (expand-file-name path root))) names missing)
+  (let ((directory (directory-file-name (expand-file-name path root)))
+        (remaining ende-tools-max-mutation-operations)
+        names missing)
     (when (file-remote-p directory)
       (error "remote mutation paths are not supported"))
     (when (file-symlink-p directory)
@@ -2739,6 +2741,8 @@ Resolve the existing prefix and list missing directories parent first."
     (while (not (file-directory-p directory))
       (when (or (file-exists-p directory) (file-symlink-p directory))
         (error "not a directory: %s" directory))
+      (when (< (cl-decf remaining) 0)
+        (error "too many directories to create (maximum %d)" ende-tools-max-mutation-operations))
       (push (file-name-nondirectory directory) names)
       (setq directory (directory-file-name
                        (or (file-name-parent-directory directory)
