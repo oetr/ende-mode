@@ -84,6 +84,9 @@ Use a worklist so a long chain does not consume the Lisp stack."
              (when (gethash id index) (error "Duplicate task: %s" id))
              (puthash id task index))
     (cl-loop for task across tasks for id = (plist-get task :id) for deps = (plist-get task :deps) do
+             (when-let* ((replacement (plist-get task :replacement)))
+               (unless (and (gethash replacement index) (not (equal id replacement)))
+                 (error "Invalid replacement for %s" id)))
              (puthash id (length deps) counts)
              (when (zerop (length deps)) (push id ready))
              (cl-loop for dep across deps do
@@ -317,6 +320,57 @@ Use a worklist so a long chain does not consume the Lisp stack."
   "Count one premature final by JOB; report three without board progress."
   (when (ende-swarm-board-pending job)
     (>= (cl-incf (gethash :board-stalls (ende-job-swarm job) 0)) 3)))
+
+(defconst ende-swarm-board--durable-fields
+  '(:id :title :deps :write_paths :attempt :state :verification :reason :replacement :commit)
+  "Portable task metadata.  Job, transcript and sandbox identities are run-local.")
+
+(defun ende-swarm-board-export (job)
+  "Return JOB's family board as checkpoint JSON, or nil before initialization."
+  (when-let* ((swarm (ende-job-swarm job)) (board (gethash :board swarm)))
+    (let ((tasks (cl-loop for task across (plist-get board :tasks) collect
+                          (cl-loop for key in ende-swarm-board--durable-fields
+                                   for value = (plist-get task key) when value append (list key value)))))
+      (ende-tools--browse-json (ende-plist-merge board (list :version 1 :tasks (vconcat tasks)))))))
+
+(defun ende-swarm-board--restore-task (item same-head-p)
+  "Reconstruct a task from ITEM, trusting prior commits only if SAME-HEAD-P."
+  (let* ((spec (ende-swarm-board--spec item))
+         (attempt (ende-tools--bounded-integer item "attempt" nil ende-swarm-board--max-attempts 0))
+         (state (ende-tools--required-string item "state"))
+         (base (append spec (list :attempt attempt))))
+    (when (and (zerop attempt) (member state '("running" "delivered" "failed" "verified" "accepted" "committed")))
+      (error "Task state requires an assignment"))
+    (append
+     base
+     (cond
+      ((member state ende-swarm-board--removed)
+       (append (list :state state :reason (ende-tools--activity-text item "reason" 320 t))
+               (when (equal state "superseded")
+                 (list :replacement (ende-swarm-board--id (ende-tools--argument item "replacement"))))))
+      ((and (equal state "committed") same-head-p)
+       (list :state state :commit (ende-swarm-board--commit-id item)
+             :verification (ende-tools--activity-text item "verification" 320 t)))
+      ((member state '("pending" "running" "failed" "blocked" "delivered" "verified" "accepted" "committed"))
+       (cond ((>= attempt ende-swarm-board--max-attempts)
+              '(:state "blocked" :reason "Interrupted with no attempts left; supersede or report the blocker"))
+             ((zerop attempt) '(:state "pending"))
+             (t '(:state "pending" :reason "Reassign and verify against the current project"))))
+      (t (error "Invalid task state in swarm checkpoint"))))))
+
+(defun ende-swarm-board-restore (job json same-head-p)
+  "Reopen JSON on fresh swarm Main JOB for a new assessment of the goal.
+SAME-HEAD-P means the host confirmed the checkpoint's Git HEAD.  No live
+assignment or previous candidate can satisfy a new run's obligations."
+  (let ((swarm (ende-swarm-board--root job)))
+    (unless (and swarm (not (gethash :board swarm)) (not (gethash :candidate swarm)) (not (ende-job-children job)))
+      (error "Restore requires a fresh swarm Main"))
+    (let* ((saved (json-parse-string json)) (items (gethash "tasks" saved)))
+      (unless (and (eql (gethash "version" saved) 1) (vectorp items) (length> items 0))
+        (error "Invalid swarm checkpoint"))
+      (let ((board (ende-swarm-board--goal saved))
+            (tasks (vconcat (mapcar (lambda (item) (ende-swarm-board--restore-task item same-head-p)) items))))
+        (ende-swarm-board--publish job (plist-put board :tasks (ende-swarm-board--validate tasks)))))))
 
 (defun ende-swarm-board--row (board task)
   "Return a bounded public row for TASK on BOARD."
