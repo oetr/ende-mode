@@ -103,11 +103,11 @@
            "auto")))
 
 (defvar ende-request--observe-tool-audio nil
-  "When preparing Responses input, associate a generated audio row with its call ID.")
+  "Function called with a generated Responses audio row and its tool call ID.")
 
 (defun ende-request--encode (builder messages profile debug preparation &optional finalization replay)
   "Build MESSAGES for PROFILE with immutable debug PREPARATION.
-Return the outgoing bytes, encoded body, optional record and tool audio positions."
+Return wire bytes, body, optional debug record and tool audio positions."
   (unless replay
     (setq messages (ende-request-resolve-messages messages)))
   (let* ((ende-debugging-enabled (and debug t))
