@@ -2456,7 +2456,11 @@ the raw hash and the decoded file_info digest."
                 operation sets
                 (lambda (value error)
                   (ende-sandbox--complete-operation operation value error))))))))
-    (funcall callback (funcall transaction) nil)))
+    ;; Deliver failures before unwinding the caller's tool and policy bindings.
+    (condition-case result
+        (funcall transaction)
+      ((error quit) (funcall callback nil result))
+      (:success (funcall callback result nil)))))
 
 (defun ende-tools--sync-change-sets-to-sandbox (operation change-sets callback)
   "Mirror committed CHANGE-SETS under OPERATION, then call CALLBACK."
