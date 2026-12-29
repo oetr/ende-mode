@@ -405,10 +405,12 @@ calling FUNCTION, which must eventually finish its operation."
     (condition-case caught
         (progn
           (when register-cancellation
-            (funcall register-cancellation
-                     (lambda ()
-                       (when (ende-sandbox--operation-current-p operation)
-                         (ende-sandbox-invalidate sandbox)))))
+            (funcall
+             register-cancellation
+             (ende-worker-main-callback
+              (lambda ()
+                (when (ende-sandbox--operation-current-p operation)
+                  (ende-sandbox-invalidate sandbox))))))
           (when (ende-sandbox--operation-current-p operation)
             (funcall function operation)))
       ((error quit)

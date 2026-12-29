@@ -1791,40 +1791,64 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
 
 (cl-defstruct (ende-tools--reservation (:constructor ende-tools--reservation-create))
   "One operation's shared read or exclusive write reservation."
-  shared roots)
+  shared roots resume)
 
 (defvar ende-tools--mutation-locks (make-hash-table :test #'equal)
-  "Map canonical roots to lists of active reservations.
-Each root has either one exclusive writer or any number of shared readers.")
+  "Editor-owned FIFO of reservations per canonical root.
+Only the first writer or the leading group of readers may run.")
 
 (defvar ende-tools--mutation-reservation nil
   "Scope reservation retained by an asynchronous sandbox operation.")
 
 (defun ende-tools--mutation-roots-available-p (roots reservation)
-  "Return non-nil if all canonical ROOTS can be held by RESERVATION."
-  (cl-every (lambda (root)
-              (let ((holder (car (gethash root ende-tools--mutation-locks))))
-                (or (null holder) (eq holder reservation)
-                    (and (ende-tools--reservation-shared reservation)
-                         (ende-tools--reservation-shared holder)))))
-            roots))
+  "Whether RESERVATION has no earlier incompatible request on any of ROOTS."
+  (cl-every
+   (lambda (root)
+     (let ((queue (gethash root ende-tools--mutation-locks)))
+       (or (null queue) (eq (car queue) reservation)
+           (and (ende-tools--reservation-shared reservation)
+                (cl-loop for earlier in queue until (eq earlier reservation)
+                         always (ende-tools--reservation-shared earlier))))))
+   roots))
 
-(defun ende-tools--reserve-mutation-roots (roots reservation)
-  "Add all canonical ROOTS to RESERVATION or signal before taking any."
-  (unless (ende-tools--mutation-roots-available-p roots reservation)
-    (error "another Ende operation is using a target scope"))
-  (dolist (root roots)
-    (unless (member root (ende-tools--reservation-roots reservation))
-      (push root (ende-tools--reservation-roots reservation))
-      (push reservation (gethash root ende-tools--mutation-locks)))))
+(defun ende-tools--reserve-mutation-roots (roots reservation &optional resume)
+  "Reserve canonical ROOTS together and call RESUME when admitted.
+Without RESUME, a synchronous caller must fail rather than block Emacs."
+  (let ((ready (ende-tools--mutation-roots-available-p roots reservation)))
+    (unless (or ready resume) (error "another Ende operation is using a target scope"))
+    ;; Enqueue on every root in the same turn, before calling any user code.
+    (dolist (root roots)
+      (unless (member root (ende-tools--reservation-roots reservation))
+        (push root (ende-tools--reservation-roots reservation))
+        (puthash root (nconc (gethash root ende-tools--mutation-locks) (list reservation))
+                 ende-tools--mutation-locks)))
+    (when resume
+      (if ready (funcall resume)
+        (setf (ende-tools--reservation-resume reservation) resume)))))
+
+(defun ende-tools--wake-reservations (queue)
+  "Schedule newly eligible requests at the front of QUEUE."
+  (while queue
+    (let* ((next (pop queue)) (resume (ende-tools--reservation-resume next)))
+      (unless (ende-tools--reservation-shared next) (setq queue nil))
+      (when (and resume (ende-tools--mutation-roots-available-p
+                         (ende-tools--reservation-roots next) next))
+        ;; Do not reenter the releasing job's transaction or cancellation hook.
+        (setf (ende-tools--reservation-resume next) nil)
+        (run-at-time 0 nil (lambda ()
+                             ;; Cancellation may win after admission but before this turn.
+                             (when (ende-tools--reservation-roots next) (funcall resume))))))))
 
 (defun ende-tools--release-mutation-roots (reservation)
-  "Release only the scopes still owned by RESERVATION."
-  (dolist (root (ende-tools--reservation-roots reservation))
-    (let ((remaining (delq reservation (gethash root ende-tools--mutation-locks))))
-      (if remaining (puthash root remaining ende-tools--mutation-locks)
-        (remhash root ende-tools--mutation-locks))))
-  (setf (ende-tools--reservation-roots reservation) nil))
+  "Release or withdraw RESERVATION and wake any newly eligible requests."
+  (let ((roots (ende-tools--reservation-roots reservation)))
+    (setf (ende-tools--reservation-roots reservation) nil
+          (ende-tools--reservation-resume reservation) nil)
+    (dolist (root roots)
+      (let ((remaining (delq reservation (gethash root ende-tools--mutation-locks))))
+        (if (null remaining) (remhash root ende-tools--mutation-locks)
+          (puthash root remaining ende-tools--mutation-locks)
+          (ende-tools--wake-reservations remaining))))))
 
 (defun ende-tools--with-mutation-roots (roots function)
   "Validate and reserve ROOTS for FUNCTION and any pending sandbox sync."
@@ -2433,6 +2457,22 @@ the raw hash and the decoded file_info digest."
   "Snapshot authorized files from ROOT into WORKSPACE via STORE in a worker."
   (ende-snapshot-prepare store root (ende-tools--authorized-project-files 'run_sandbox_command root)
                          workspace))
+
+(defun ende-tools--run-snapshot-worker (operation root reservation function arguments bindings done)
+  "Run FUNCTION with ARGUMENTS and BINDINGS when ROOT is readable.
+OPERATION owns cancellation, including withdrawal of RESERVATION while
+queued.  Release before DONE can start the command or resume the container."
+  (ende-tools--reserve-mutation-roots
+   (list root) reservation
+   (lambda ()
+     (condition-case caught
+         (ende-sandbox--run-worker
+          operation 'ende-tools function arguments bindings
+          (lambda (value error)
+            (ende-tools--release-mutation-roots reservation)
+            (funcall done value error)))
+       ;; A queued launch no longer has the initiating call's error handler.
+       ((error quit) (funcall done nil (error-message-string caught)))))))
 
 (defun ende-tools--sync-sandbox-workspace (workspace syncs)
   "Apply authorized file SYNCS to paused WORKSPACE in a worker."
@@ -3206,7 +3246,7 @@ Report rejected inputs as values so the container can safely resume."
                       (ende-tools--sandbox-selection arguments (if merge "changesets" "paths"))))
          (store (ende-sandbox-store owner root))
          (bindings (ende-tools--sandbox-worker-bindings))
-         (reservation (ende-tools--reservation-create :shared t)))
+         (reservation (and refresh (ende-tools--reservation-create :shared t))))
     (unless (and sandbox (equal root (ende-sandbox-root sandbox)))
       (error "%s requires an existing project sandbox" tool))
     (ende-tools--assert-properties arguments (cond (refresh '("paths" "strategy"))
@@ -3217,13 +3257,14 @@ Report rejected inputs as values so the container can safely resume."
     (ende-sandbox-with-quiesced-workspace
      sandbox
      (lambda (operation done)
-       (when refresh (ende-tools--reserve-mutation-roots (list root) reservation))
-       (ende-sandbox--run-worker
-        operation 'ende-tools #'ende-tools--workspace-worker
-        (list tool root (ende-sandbox-workspace sandbox) store selection)
-        bindings done))
+       (let ((args (list tool root (ende-sandbox-workspace sandbox) store selection)))
+         (if refresh
+             (ende-tools--run-snapshot-worker
+              operation root reservation #'ende-tools--workspace-worker args bindings done)
+           (ende-sandbox--run-worker operation 'ende-tools #'ende-tools--workspace-worker
+                                     args bindings done))))
      (lambda (result error)
-       (ende-tools--release-mutation-roots reservation)
+       (when reservation (ende-tools--release-mutation-roots reservation))
        (when-let* ((_ (not error)) (id (plist-get result :changeset)))
          (cl-pushnew (cons id owner) (gethash store ende-sandbox--publications) :test #'equal))
        (funcall callback result (or error (plist-get result :rejected))))
@@ -3258,12 +3299,10 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
          (reservation (ende-tools--reservation-create :shared t)) temporary candidate local-id)
     (cl-labels
         ((prepare (operation done)
-           (ende-tools--reserve-mutation-roots (list root) reservation)
-           (ende-sandbox--run-worker
-            operation 'ende-tools #'ende-tools--prepare-candidate
+           (ende-tools--run-snapshot-worker
+            operation root reservation #'ende-tools--prepare-candidate
             (list root (ende-sandbox-workspace temporary) store ids published local-id) bindings
             (lambda (value error)
-              (ende-tools--release-mutation-roots reservation)
               (if (plist-get value :conflicts)
                   (ende-sandbox--finish-operation operation value nil)
                 (setq candidate value)
@@ -3309,7 +3348,7 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
          (include (ende-tools--enum arguments "include_local_changes" '(t :false :json-false)))
          (deliver (ende-tools--command-callback dest callback))
          (sandbox (and owner (ende-sandbox-for-owner owner)))
-         (reservation (ende-tools--reservation-create :shared t))
+         (reservation nil)
          (prepare nil))
     (unless owner
       (error "run_sandbox_command requires an active Ende job"))
@@ -3322,19 +3361,17 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
               (podman-args (plist-get ende-tools--access-config :podman-args))
               (bindings (ende-tools--sandbox-worker-bindings)))
           (setq sandbox (ende-sandbox-create owner root image podman-args)
+                reservation (ende-tools--reservation-create :shared t)
                 prepare
                 (lambda (operation done)
-                  (ende-tools--reserve-mutation-roots (list root) reservation)
-                  (ende-sandbox--run-worker
-                   operation 'ende-tools #'ende-tools--prepare-sandbox
-                   (list root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root)) bindings
-                   (lambda (value error)
-                     (ende-tools--release-mutation-roots reservation)
-                     (funcall done value error)))))))
+                  (ende-tools--run-snapshot-worker
+                   operation root reservation #'ende-tools--prepare-sandbox
+                   (list root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root))
+                   bindings done)))))
       (apply #'ende-sandbox-run-command
        sandbox command cwd timeout
        (lambda (value error)
-         (ende-tools--release-mutation-roots reservation)
+         (when reservation (ende-tools--release-mutation-roots reservation))
          (funcall deliver value error))
        ende-tools--register-cancellation-function prepare (when dest (list (car dest)))))))
 
