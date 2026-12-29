@@ -120,6 +120,23 @@
     (should (string-search "e7.2" (plist-get buffer :summary)))
     (should (string-search "content: 70 characters (complete)" (plist-get buffer :body)))))
 
+(ert-deftest ende-render-composed-command-preserves-promotion-ids-and-outcome ()
+  (dolist (output '((:stdout "built")
+                    (:evidence (:id "e7.3" :label "Build" :streams [(:name "stdout" :length 5)]))))
+    (let* ((result (append '(:exit_code 0 :process_ok t :snapshot "candidate-x" :base "tree-y"
+                             :changesets ["cs-z"]) output))
+           (view (ende-render-tool-response "run_sandbox_command" (list :ok t :result result)))
+           (body (plist-get view :body)))
+      (should (eq (plist-get view :state) 'success))
+      (should (string-search "exit 0" (plist-get view :summary)))
+      (dolist (text '("candidate-x" "tree-y" "cs-z")) (should (string-search text body)))
+      (should (string-search (if (plist-get output :stdout) "built" "5 characters") body))))
+  (let ((view (ende-render-tool-response
+               "run_sandbox_command" '(:ok t :result (:conflicts [(:path "a.txt" :conflict "overlap")])))))
+    (should (eq (plist-get view :state) 'warning))
+    (should (string-search "not run" (plist-get view :summary)))
+    (should (string-search "a.txt" (plist-get view :body)))))
+
 (ert-deftest ende-render-stored-search-locations-distinguish-display-columns ()
   (let* ((stored "{\"ok\":true,\"result\":{\"files\":[{\"path\":\"old.txt\",\"matches\":[{\"line\":1,\"char_offset\":0,\"column\":8,\"match\":\"new\"},{\"line\":2,\"column\":12,\"match\":\"old\"},{\"line\":3,\"match\":\"unknown\"}]}]}}")
          (body (plist-get (ende-render-tool-response "search_project" stored) :body)))

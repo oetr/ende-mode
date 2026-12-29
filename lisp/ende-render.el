@@ -628,6 +628,12 @@ Only buffer listings include live buffer identity and modification state."
                   (ende-render--join
                    (ende-render--readable (ende-render--get value "error"))
                    (when recovery (concat "Recovery:\n" (ende-render--readable recovery)))) 'error))
+                ((and (member name '("run_sandbox_command" "merge_changes" "refresh_sandbox"))
+                      (> (length (ende-render--get result "conflicts")) 0))
+                 (ende-render--presentation
+                  (concat (when (equal name "run_sandbox_command") "Command not run · ")
+                          (ende-render--count (length (ende-render--get result "conflicts")) "conflict"))
+                  (ende-render--readable result) 'warning))
                 ((and (member name '("run_host_command" "run_sandbox_command" "read_buffer"))
                       (ende-render--has result "evidence"))
                  (ende-render--capture-result result))
@@ -635,6 +641,11 @@ Only buffer listings include live buffer identity and modification state."
                  (ende-render--response name result args))
                 (t (ende-render--presentation "Response returned"
                                               (ende-render--readable result))))))
+          (when (and (equal name "run_sandbox_command") (ende-render--has result "snapshot"))
+            (setf (plist-get presentation :body)
+                  (ende-render--join
+                   (ende-render--fields result '("snapshot" "base" "changesets"))
+                   (plist-get presentation :body))))
           (when (and (eq (plist-get presentation :state) 'neutral)
                      (not (equal name "spawn_agent"))
                      envelope (eq (ende-render--get value "ok") t))
