@@ -36,7 +36,7 @@
 (require 'ende-queue-ui)
 
 (defun ende-test-work--refresh (buffer &optional hidden)
-  "Cancel BUFFER's timer and refresh deterministically, displaying unless HIDDEN."
+  "Cancel BUFFER's timer and run one refresh, displaying unless HIDDEN."
   (with-current-buffer buffer
     (when (timerp ende-work-buffer--refresh-timer)
       (cancel-timer ende-work-buffer--refresh-timer)))
@@ -44,6 +44,16 @@
     (save-window-excursion
       (set-window-buffer (selected-window) buffer)
       (ende-work-buffer--refresh buffer))))
+
+(defun ende-test-work--drain (buffer)
+  "Drive BUFFER's refreshes until its history is complete."
+  (with-current-buffer buffer
+    ;; Even at one entry per slice, allow a restore and a cache-miss
+    ;; replacement per entry, plus a refresh for a task with no entries.
+    (cl-loop repeat (1+ (* 2 (length (ende-transcript-entries ende-work-buffer--transcript))))
+             while (ende-work-buffer--pending-p)
+             do (ende-test-work--refresh buffer))
+    (should-not (ende-work-buffer--pending-p))))
 
 (defun ende-test-work--section (entry)
   "Return canonical ENTRY's section in the current viewer."
@@ -98,7 +108,11 @@
                          (when (eq function #'ende-work-buffer--refresh)
                            (push (list delay repeat) schedules))
                          (apply schedule delay repeat function arguments))))
-              (cl-labels ((drive () (ende-test-work--refresh buffer t))
+              (cl-labels ((drive (expected-renders)
+                            ;; Count this callback, not later history continuations.
+                            (let ((before renders))
+                              (ende-test-work--refresh buffer t)
+                              (should (= (- renders before) expected-renders))))
                           (show ()
                             (set-window-buffer window buffer)
                             (with-current-buffer buffer
@@ -123,8 +137,7 @@
                 (dotimes (_ 8) (ende-transcript-event transcript '(:type :delta :channel :content :text ".")))
                 (cl-letf (((symbol-function 'ende-transcript-entry-content)
                            (lambda (_) (ert-fail "Read a hidden payload"))))
-                  (drive))
-                (should (= renders 0))
+                  (drive 0))
                 (should-not schedules)
                 (pending (list (cons response 'replace) (cons text 'replace) (cons summary 'replace)))
                 (show)
@@ -136,8 +149,9 @@
                     (should (eq timer (buffer-local-value 'ende-work-buffer--refresh-timer buffer))))
                   (should (= (length schedules) 1))
                   (should (= renders 0)))
-                (drive)
+                (drive 1)
                 (pending nil)
+                (ende-test-work--drain buffer)
                 ;; Replacement dominates append without changing observation order.
                 (ende-transcript-event transcript '(:type :reasoning-summary :item "plan" :text "Rewritten" :replace t))
                 (let ((timer (buffer-local-value 'ende-work-buffer--refresh-timer buffer)))
@@ -155,14 +169,14 @@
                                    (setq injected t)
                                    (ende-transcript-event transcript
                                                           '(:type :reasoning-summary :item "plan" :text " during refresh")))))))
-                    (drive))
+                    (drive 1))
                   (should injected))
-                (should (= renders 2))
                 (pending (list (cons summary 'append)))
                 (should (timerp (buffer-local-value 'ende-work-buffer--refresh-timer buffer)))
                 (should-not (string-match-p "during refresh" (with-current-buffer buffer (buffer-string))))
-                (drive)
+                (drive 1)
                 (pending nil)
+                (ende-test-work--drain buffer)
                 (should-not (string-match-p "Rewritten plus during refresh" (with-current-buffer buffer (buffer-string))))
                 ;; Hidden terminal changes catch up through the ordinary window hook.
                 (set-window-buffer window hidden)
@@ -170,19 +184,18 @@
                   (ende-transcript-accept transcript '(:content "Final answer") nil nil t)
                   (ende-transcript-finish transcript 'completed)
                   (should-not (buffer-local-value 'ende-work-buffer--refresh-timer buffer))
-                  (drive)
-                  (should (= renders 3))
+                  (drive 0)
                   (should (equal before (with-current-buffer buffer (buffer-string)))))
                 (show)
-                (drive)
-                (should (= renders 4))
+                (drive 1)
+                (ende-test-work--drain buffer)
                 (with-current-buffer buffer
                   (should (string-match-p "Final answer" (buffer-string)))
                   (should (string-match-p "Status: completed" (buffer-string))))
                 ;; Disposal releases resources; old callbacks cannot affect a new viewer.
                 (dolist (dispose '(kill-buffer fundamental-mode))
                   (show)
-                  (drive)
+                  (ende-test-work--drain buffer)
                   (ende-transcript-append transcript 'progress "Late" '(:title "Activity"))
                   (let* ((count renders)
                          (timer (buffer-local-value 'ende-work-buffer--refresh-timer buffer))
@@ -241,8 +254,7 @@
                                                      (buffer-string))))
               (ende-transcript-accept transcript '(:content "Final") nil '(:metadata (:model "last")) t)
               (ende-transcript-finish transcript 'completed)
-              (cl-loop repeat 8 while (ende-work-buffer--pending-p) do (ende-test-work--refresh viewer))
-              (should-not (ende-work-buffer--pending-p))
+              (ende-test-work--drain viewer)
               (should-not ende-work-buffer--refresh-timer)
               (should (string-search "Final" (buffer-string)))
               (should-not (string-search "Draft" (buffer-string)))
@@ -272,8 +284,7 @@
             (setq viewer (ende-work-buffer-open job))
             (set-window-buffer (selected-window) viewer)
             (with-current-buffer viewer
-              (cl-loop repeat 6 while (ende-work-buffer--pending-p) do (ende-test-work--refresh viewer))
-              (should-not (ende-work-buffer--pending-p))
+              (ende-test-work--drain viewer)
               (should (equal (org-map-entries
                               (lambda () (ende-test-work--payload
                                           (get-text-property (point) 'ende-work-buffer-section))))
@@ -291,7 +302,7 @@
             (ende-transcript-event transcript '(:type :reasoning-summary :item "plan" :text "Summary"))
             (setq buffer (ende-work-buffer-open job))
             (set-window-buffer (selected-window) buffer)
-            (ende-test-work--refresh buffer)
+            (ende-test-work--drain buffer)
             (with-current-buffer buffer
               (run-hooks 'post-command-hook)
               (let* ((entries (ende-transcript-entries transcript))
@@ -313,11 +324,11 @@
                   (let ((expected (folds)))
                     (ende-transcript-event transcript
                                            '(:type :metadata :metadata (:source :response :model "updated")))
-                    (ende-test-work--refresh buffer)
+                    (ende-test-work--drain buffer)
                     (run-hooks 'post-command-hook)
                     (should (equal (folds) expected))
                     (ende-transcript-accept transcript '(:content "Completed reply") nil nil t)
-                    (ende-test-work--refresh buffer)
+                    (ende-test-work--drain buffer)
                     (run-hooks 'post-command-hook)
                     (should (equal (folds) expected))
                     (org-fold-show-all '(headings))
@@ -388,9 +399,10 @@
                     ((symbol-function 'ende-tool-store-put)
                      (lambda (&rest _) (ert-fail "Wrote storage")))
                     ((symbol-function 'pop-to-buffer) #'identity))
-            (cl-labels ((refresh ()
+            (cl-labels ((refresh (&optional once)
                           (let ((before (prin1-to-string transcript)))
-                            (ende-test-work--refresh buffer)
+                            (if once (ende-test-work--refresh buffer)
+                              (ende-test-work--drain buffer))
                             (should (equal before (prin1-to-string transcript)))))
                         (expect-renders (expected)
                           (should (= renders expected))
@@ -478,7 +490,8 @@
                 (ende-transcript-append transcript 'text "Arrived while closed" nil 'complete)
                 (setq buffer (ende-work-buffer-open job))
                 (set-window-buffer (selected-window) buffer)
-                (refresh)
+                ;; Inspect the first slice before a cache miss can be replaced.
+                (refresh t)
                 (with-current-buffer buffer
                   (should (eq cache ende-work-buffer--render-cache))
                   (expect-renders 0)
@@ -495,7 +508,7 @@
                       (child (ende--make-job :id 802 :parent job :transcript (copy-ende-transcript transcript))))
                   (should-not (ende-job-work-buffer child))
                   (setq child-buffer (ende-work-buffer-open child))
-                  (ende-test-work--refresh child-buffer)
+                  (ende-test-work--drain child-buffer)
                   (should (equal rendered (with-current-buffer child-buffer (buffer-string))))))
               ;; Cached faces and hidden escape/boundary bytes survive refontification.
               (with-current-buffer buffer
@@ -573,7 +586,8 @@
 (ert-deftest ende-test/work-live-pane-is-independent-and-disposable ()
   (save-window-excursion
     (delete-other-windows)
-    (let* ((job (ende--make-job :id 803 :state 'running :instruction '(:task "Observe stream")))
+    (let* ((ende-work-buffer--batch-size 1)
+           (job (ende--make-job :id 803 :state 'running :instruction '(:task "Observe stream")))
            (transcript (ende-job-ensure-transcript job))
            (buffer (ende-work-buffer-open job))
            (ende-queue-ui--buffer (generate-new-buffer " *test work queue*")) live text)
@@ -584,7 +598,7 @@
             (ende-transcript-event transcript '(:type :delta :channel :content :text "first\n* plain"))
             (setq text (gethash '(text . :content) (ende-transcript-sources transcript)))
             (ende-transcript-event transcript '(:type :reasoning-summary :item "plan" :text "Live reasoning"))
-            (ende-test-work--refresh buffer)
+            (ende-test-work--drain buffer)
             (with-current-buffer buffer
               (call-interactively (key-binding (kbd "s")))
               (setq live ende-work-buffer--stream-buffer)
@@ -610,7 +624,7 @@
                              (funcall append-function entry start end))))
                   (ende-transcript-event transcript '(:type :delta :channel :content :text " appended"))
                   (ende-transcript-event transcript '(:type :reasoning-summary :item "plan" :text " grows"))
-                  (ende-test-work--refresh buffer))
+                  (ende-test-work--drain buffer))
                 (should (equal before (buffer-string)))
                 (should (eq section (ende-test-work--section text)))
                 (should (= (point) (point-min)))
@@ -620,7 +634,7 @@
                   (should (< (window-start (get-buffer-window live)) (point-max)))
                   (should (= (window-point (get-buffer-window live)) (point-max)))))
               (ende-transcript-accept transcript '(:content "first\n* plain appended") nil nil t)
-              (ende-test-work--refresh buffer)
+              (ende-test-work--drain buffer)
               (should (string-search "plain appended" (ende-test-work--payload (ende-test-work--section text))))
               (should (string-search "Live reasoning grows" (buffer-string)))
               (ende-transcript-tool-result transcript '(:name "example") "tool output")
@@ -667,7 +681,7 @@
             (should-not (ende-job-work-buffer job))
             (should (eq (window-buffer) ende-queue-ui--buffer))
             (setq buffer (ende-work-buffer-open job))
-            (ende-test-work--refresh buffer)
+            (ende-test-work--drain buffer)
             (should (string-search "next reply" (with-current-buffer buffer (buffer-string))))
             (should (eq (ende-job-state job) 'running))
             (should (eq (ende-job-transcript job) transcript))
