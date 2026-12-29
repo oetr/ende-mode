@@ -3381,7 +3381,9 @@ Delegated settlement can deliver this before the queue emits :settled."
   (pcase (plist-get event :type)
     (:queued
      (when-let* ((swarm (ende-job-swarm job)) (ids (plist-get (ende-job-instruction job) :changesets)))
-       (ende-tools--new-candidate swarm (ende-job-id job) ids)))
+       (ende-tools--new-candidate swarm (ende-job-id job) ids)
+       ;; An earlier observer may already have emitted :settled.
+       (when (ende-job-terminal-p job) (ende-tools-swarm-delivery job))))
     (:settled (ende-tools-swarm-delivery job))))
 
 (add-hook 'ende-job-event-functions #'ende-tools--candidate-job-event)

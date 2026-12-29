@@ -151,10 +151,14 @@
                       (setq interrupted job)
                       (ende-job-skip job "Publication interrupted")))
                   ende-job-event-functions)))
-      (ende-swarm-test--reply next (ende-swarm-test--call "spawn_agent"
-                                                         '(:mode "background" :title "Check" :task "Skip me")))
+      (cl-letf (((symbol-function 'ende-tools-swarm-changesets)
+                 (lambda (_parent _policy ids) (append ids nil))))
+        (ende-swarm-test--reply next (ende-swarm-test--call "spawn_agent"
+                                                           '(:mode "background" :title "Check" :task "Skip me"
+                                                             :changesets ["published"]))))
       (let ((results (ende-swarm-test--results (ende-swarm-test--request 3))))
         (should (eq (ende-job-state interrupted) 'skipped))
+        (should (equal (plist-get (gethash :candidate (ende-job-swarm main)) :status) "skipped"))
         (should-not (gethash (ende-job-transcript interrupted) ende-swarm-store--writers))
         (should (equal (ende-job-children main) (list child)))
         (should (length= results 3))
