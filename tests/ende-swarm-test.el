@@ -87,6 +87,46 @@
         (should (eq 'completed (ende-job-state main)))
         (should (= (length ende-test--calls) 5))))))
 
+(ert-deftest ende-swarm-delivers-completions-after-compaction ()
+  (let ((ende-auto-compact '(:tokens 10000)))
+    (ende-swarm-test--chat 3
+      (let ((first (car (remq next (cdr ende-test--calls)))))
+        (ende-test--callback
+         next :on-done
+         (list :usage '(:prompt_tokens 10001) :tool-calls
+               (list (ende-swarm-test--call "swarm_board" '(:action "init" :goal "Check" :criteria ["Correct"]
+                                                             :tasks [(:id "T" :title "Test")]))
+                     (ende-swarm-test--call "spawn_agent" '(:mode "background" :task_id "T" :title "Test" :task "Test")))))
+        (ende-swarm-test--request 4)
+        (let* ((calls (nthcdr 3 ende-test--calls))
+               (compact (cl-find-if (lambda (item) (eq (plist-get (plist-get item :options) :request-phase) 'compact))
+                                    calls))
+               (second (car (remq compact calls)))
+               (tester (cadr (ende-job-children main))))
+          (should compact)
+          (should (ende-job-current-p tester))
+          (with-temp-buffer
+            (ende-test--callback second :on-done '(:content "Test report"))
+            (ende-test--callback first :on-done '(:content "Inspection report")))
+          (should-not (ende-job-children main))
+          (should (length= ende-test--calls 5))
+          (ende-test--callback compact :on-done '(:content "Both assignments started."))
+          (let* ((resume (ende-swarm-test--request 5))
+                 (events (car (last (ende-swarm-test--results resume)))))
+            (dolist (job (list tester child))
+              (should (= 1 (cl-count (format "#%d completed" (ende-job-id job)) (split-string events "\n")
+                                     :test #'string-search))))
+            (should (string-search "1 delivered" events))
+            (cl-loop for args in '((:action "verify" :task_id "T" :pass t :verification "Checks passed")
+                                   (:action "accept" :task_id "T") (:action "complete" :evidence ["Checked"]))
+                     for index from 6 do
+                     (ende-swarm-test--reply resume (ende-swarm-test--call "swarm_board" args))
+                     (setq resume (ende-swarm-test--request index))
+                     (should (eq t (gethash "ok" (json-parse-string (car (last (ende-swarm-test--results resume))))))))
+            (ende-test--callback resume :on-done '(:content "Done"))
+            (should (eq 'completed (ende-job-state main)))
+            (should (length= ende-test--calls 9))))))))
+
 (ert-deftest ende-swarm-early-final-waits-for-owned-worker ()
   (ende-swarm-test--chat 2
     (let ((work (car (remq next (cdr ende-test--calls)))))
