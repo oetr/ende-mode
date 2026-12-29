@@ -1047,8 +1047,7 @@ Only this writer advances JOB's offset and UTF-8 state.  The editor owns
 both queues and all callbacks.  Give it the socket back for controls."
   (let ((process (ende-websocket--connection-process connection))
         (role (ende-websocket--connection-role connection))
-        (size (ende-websocket--output-length job))
-        (timer-list nil) (timer-idle-list nil) masks)
+        (size (ende-websocket--output-length job)) masks)
     (while (and (< (ende-websocket--output-offset job) size)
                 (eq job (car (ende-websocket--connection-output connection)))
                 (not (ende-websocket--connection-controls connection)))

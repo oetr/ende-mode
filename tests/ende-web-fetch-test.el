@@ -1090,9 +1090,8 @@
           (lambda (sentinel process event)
             (ende-worker-start-writer
              (lambda ()
-               (let ((timer-list nil) (timer-idle-list nil))
-                 (push (current-thread) exits)
-                 (funcall sentinel process event)))
+               (push (current-thread) exits)
+               (funcall sentinel process event))
              "web-fetch-test-writer"))))
     (unwind-protect
         (cl-letf (((symbol-function 'make-process)

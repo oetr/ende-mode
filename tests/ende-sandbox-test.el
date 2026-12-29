@@ -1367,9 +1367,8 @@
            (lambda (proc event)
              (ende-worker-start-writer
               (lambda ()
-                (let ((timer-list nil) (timer-idle-list nil))
-                  (setq writer (current-thread))
-                  (funcall sentinel proc event)))
+                (setq writer (current-thread))
+                (funcall sentinel proc event))
               "sandbox-test-writer")))
           (process-send-eof process)
           (ende-test--wait-for (lambda () calls) :timeout 3 :description "sandbox completion")

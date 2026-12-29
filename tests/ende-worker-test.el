@@ -86,6 +86,22 @@
           (should interrupted))
       (when cancel (funcall cancel)))))
 
+(ert-deftest ende-worker/writer-wait-leaves-due-timers-for-the-editor ()
+  :tags '(integration)
+  (let* (fired
+         (timer (run-at-time 0 nil (lambda () (setq fired (current-thread)))))
+         (writer (ende-worker-start-writer (lambda () (accept-process-output nil 0.01))
+                                           "test-waiting-writer"))
+         (end (+ (float-time) 3)))
+    (unwind-protect
+        (progn
+          ;; Yield without pumping events on main until the writer has had its turn.
+          (while (and (thread-live-p writer) (< (float-time) end)) (thread-yield))
+          (should-not (thread-live-p writer))
+          (ende-test--wait-for (lambda () fired) :timeout 3 :description "editor timer")
+          (should (eq fired main-thread)))
+      (cancel-timer timer))))
+
 (ert-deftest ende-worker/nested-sentinel-delivers-timers-on-main-while-writing ()
   :tags '(integration)
   ;; Force the ordering that normally depends on two subprocesses racing:
@@ -133,13 +149,11 @@
            (push (list source (current-thread)) calls)
            (setq timer (run-at-time 0 nil (lambda () (setq fired (current-thread))))))
          (write-child ()
-           ;; Any poll installed on the parent's private timer list is gone.
-           (let ((timer-list nil) (timer-idle-list nil))
-             (ende-test--wait-for (lambda () (and parent (not (thread-live-p parent)))) :timeout 3)
-             (funcall (ende-worker-main-callback #'resume) (current-thread))))
+           ;; Post only once the parent's private timer list is gone.
+           (ende-test--wait-for (lambda () (and parent (not (thread-live-p parent)))) :timeout 3)
+           (funcall (ende-worker-main-callback #'resume) (current-thread)))
          (write-parent ()
-           (let ((timer-list nil) (timer-idle-list nil))
-             (setq child (ende-worker-start-writer #'write-child "test-child-writer")))))
+           (setq child (ende-worker-start-writer #'write-child "test-child-writer"))))
       (unwind-protect
           (progn
             (setq parent (ende-worker-start-writer #'write-parent "test-parent-writer"))
@@ -183,17 +197,20 @@
 (ert-deftest ende-worker/reports-exit-and-pipe-failures-without-payloads ()
   :tags '(integration)
   (dolist (case '(exit pipe))
-    (let ((send (symbol-function 'ende-worker-send)) failure cancel)
+    (let ((send (symbol-function 'ende-worker-send)) failure cancel calls)
       (unwind-protect
           (cl-letf (((symbol-function 'ende-worker-send)
                      (lambda (process text eof)
-                       (if (eq case 'pipe)
-                           (ende-worker--drain-pipe process (list (list text)))
-                         (funcall send process text eof)))))
+                       ;; Fail inside the real writer, not during dispatch.
+                       (funcall send process (if (eq case 'pipe) (list text) text) eof))))
             (setq cancel (ende-worker-run
                           'cl-lib 'eval '((progn (message "private payload") (kill-emacs 17))) nil
-                          (lambda (_result error) (setq failure error))))
+                          (lambda (_result error)
+                            (push (current-thread) calls)
+                            (setq failure error))))
             (ende-test--wait-for (lambda () failure))
+            (funcall cancel)
+            (should (equal calls (list main-thread)))
             (should (string-search (if (eq case 'pipe) "write to worker pipe" "status 17") failure))
             (should-not (string-search "private payload" failure)))
         (when cancel (funcall cancel))))))

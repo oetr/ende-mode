@@ -71,7 +71,7 @@ explicit freshness mismatches.  Forced cold workers are not misses."
   "On a writer, a shared cell holding callbacks for the editor thread.")
 
 (defun ende-worker-main-callback (callback)
-  "Return a process callback that never runs CALLBACK on a writer thread.
+  "Wrap CALLBACK to defer calls from writers to the editor thread.
 Even for processes owned by the main thread, `process-send-string' can
 dispatch unrelated sentinels while waiting for pipe space.  Scheduling a
 timer there would put it on the writer's temporary timer list."
@@ -91,12 +91,13 @@ timer there would put it on the writer's temporary timer list."
 
 (defun ende-worker-start-writer (function name)
   "Run FUNCTION on a thread called NAME and return that thread.
-Forward `ende-worker-main-callback' events even during blocked or nested writes.
-FUNCTION must isolate editor timers around I/O and handle its own errors."
+Isolate editor timers even during blocked or nested writes.  FUNCTION must
+handle its own errors and use `ende-worker-main-callback' for editor work."
   (let* ((events (list nil))
          (writer (make-thread (lambda ()
-                                ;; A blocked send can consume the editor's shared quit flag.
+                                ;; A blocked send can run timers and consume the shared quit flag.
                                 (let ((inhibit-quit t)
+                                      (timer-list nil) (timer-idle-list nil)
                                       (ende-worker--writer-events events))
                                   (funcall function)))
                               name)))
@@ -108,19 +109,18 @@ FUNCTION must isolate editor timers around I/O and handle its own errors."
     writer))
 
 (defun ende-worker--drain-pipe (process queue)
-  "Write QUEUE to PROCESS without running editor timers on the writer."
+  "Write QUEUE to PROCESS in order, reporting failures via its sentinel."
   (condition-case failure
-      (let ((timer-list nil) (timer-idle-list nil))
-        (while queue
-          (if (eq (car queue) :eof)
-              (process-send-eof process)
-            (process-send-string process (car queue)))
-          (setq queue (cdr queue))))
+      (while queue
+        (if (eq (car queue) :eof)
+            (process-send-eof process)
+          (process-send-string process (car queue)))
+        (setq queue (cdr queue)))
     ((error quit)
      (when (process-live-p process)
        ;; The condition data can include the entire string being sent.
        (process-put process :ende-write-error (car failure))
-       (run-at-time 0 nil #'delete-process process))))
+       (funcall (ende-worker-main-callback #'delete-process) process))))
   (process-put process :ende-write-tail nil))
 
 (defun ende-worker-send (process text &optional eof)
