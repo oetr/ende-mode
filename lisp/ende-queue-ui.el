@@ -346,7 +346,8 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
 (defun ende-queue-ui--roots (families swarm)
   "Return roots in FAMILIES, restricting to swarm families if SWARM."
   (cl-loop for family in families
-           when (or (not swarm) (ende-job-family-swarm family))
+           ;; `ende-reload' retains completed families that may lack this slot.
+           when (or (not swarm) (ignore-error args-out-of-range (ende-job-family-swarm family)))
            collect (ende-job-family-root family)))
 
 (defun ende-queue-ui--swarm-summary (root)
@@ -495,7 +496,7 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
 (defun ende-queue-ui--swarm-root ()
   "Return the live swarm root for the current row."
   (let ((root (ende-job-family-root (ende-job-family (ende-queue-ui--current-job)))))
-    (unless (and (ende-job-swarm root) (ende-job-live-p root))
+    (unless (and (ende-job-live-p root) (ende-job-swarm root))
       (user-error "Select a job in an active swarm"))
     root))
 
