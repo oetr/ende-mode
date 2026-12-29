@@ -538,10 +538,13 @@ SELECTION must contain a provider symbol and a nonempty model string."
           (when (and (plist-member selection :parallel)
                      (not (memq parallel '(nil t))))
             (error "Provider parallel setting must be boolean"))
+          (unless (memq (plist-get selection :swarm) '(nil t))
+            (error "Swarm setting must be boolean"))
           (append (list :provider provider :model model)
                   (ende-model-selection-connection selection)
                   (when (plist-member selection :parallel)
                     (list :parallel parallel))
+                  (when (plist-get selection :swarm) '(:swarm t))
                   (when preferences-present
                     (list :control-preferences preferences))))))))
 
@@ -789,6 +792,8 @@ An unset buffer follows the current configured provider defaults."
          (profile (ende-provider-profile-with-control-preferences base-profile preferences)))
     (when (and matching-selection-p (plist-member selection :parallel))
       (setq profile (plist-put profile :parallel (plist-get selection :parallel))))
+    (when (and matching-selection-p (plist-get selection :swarm))
+      (setq profile (plist-put profile :swarm t)))
     (let ((provenance (gethash (ende-model-selection--provenance-key selection)
                                ende-model-selection--provenance)))
       (when (and provenance (not (equal provenance (ende-provider-selection-provenance profile))))

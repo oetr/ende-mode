@@ -231,7 +231,8 @@
       (setq profile (plist-put profile :max-concurrency
                                (plist-get runtime :max-concurrency))
             profile (plist-put profile :parallel
-                               (plist-get runtime :parallel))))
+                               (plist-get runtime :parallel))
+            profile (plist-put profile :swarm (plist-get runtime :swarm))))
     profile))
 
 (defun ende-selector--model-name ()
@@ -277,7 +278,8 @@
            (selection
             (append (list :provider provider :model (ende-selector--model-name))
                     (ende-model-selection-connection profile)
-                    (list :parallel (plist-get profile :parallel)))))
+                    (list :parallel (plist-get profile :parallel))
+                    (when (plist-get profile :swarm) '(:swarm t)))))
       (unless (hash-table-p ende-selector--draft-selections)
         (setq ende-selector--draft-selections (make-hash-table :test #'eq)))
       (puthash provider selection ende-selector--draft-selections))))
@@ -450,9 +452,9 @@ Report an unavailable model once for each catalog identity."
                  (parallel (if (and selection (plist-member selection :parallel))
                                (plist-get selection :parallel)
                              (ende-provider-parallel-enabled-p profile)))
-                 (state (list :max-concurrency concurrency :parallel parallel
-                              :initial (list :max-concurrency concurrency
-                                             :parallel parallel))))
+                 (initial (list :max-concurrency concurrency :parallel parallel
+                                :swarm (plist-get selection :swarm)))
+                 (state (cons :initial (cons initial (copy-sequence initial)))))
             (puthash provider state ende-selector--draft-runtime)
             state)))))
 
@@ -585,6 +587,7 @@ Report an unavailable model once for each catalog identity."
      (ende-selector--row nil "Transport:" (ende-selector--transport-label (plist-get profile :transport)))
      (ende-selector--row "c/C" "Concurrency:" (plist-get profile :max-concurrency))
      (ende-selector--row "P" "Parallel:" (if (plist-get profile :parallel) "on" "off"))
+     (ende-selector--row "s/S" "Swarm:" (if (plist-get profile :swarm) "on" "off"))
      "\n"
      (ende-selector--row "C-n/C-p" "Model:" (ende-selector--model-display))
      (if ende-selector--model-error
@@ -606,7 +609,7 @@ Report an unavailable model once for each catalog identity."
        "\n")
      "a  - ask\nd  - queue dashboard\nR  - reset controls to profile settings\n"
      "i  - insert\nI  - insert anywhere\nk  - compact chat context\n"
-     "m  - select/search model\nr  - rubber duck\ns  - summarize\nw  - write anywhere\n\n"
+     "m  - select/search model\nr  - rubber duck\nw  - write anywhere\n\n"
      "C-c C-c   - approve all LLM changes\nC-c C-k   - reject all LLM changes\n"
      "RET       - commit selection and close\nq/ESC     - close without changing active selection\n")
     (goto-char (point-min))))
@@ -1403,6 +1406,7 @@ performed locally so typing a search term never starts another network request."
               (ende-model-selection-save
                (append (list :provider provider :model model
                              :parallel (plist-get runtime :parallel))
+                       (when (plist-get runtime :swarm) '(:swarm t))
                        (ende-model-selection-connection profile)
                        (when include-preferences
                          (list :control-preferences (copy-tree preferences))))
@@ -1440,9 +1444,9 @@ OTHER-CONTROLS contains (STATE . PROFILE) pairs for dirty, noncurrent controls."
               (unless (and (integerp (plist-get state key))
                            (> (plist-get state key) 0))
                 (user-error "Provider concurrency must be a positive integer")))
-             (:parallel
+             ((or :parallel :swarm)
               (unless (memq (plist-get state key) '(nil t))
-                (user-error "Provider parallel setting must be boolean")))
+                (user-error "Provider %s setting must be boolean" key)))
              (_ (user-error "Unsupported provider runtime setting: %s" key)))))
        ende-selector--draft-runtime))
     (cons profile (nreverse controls))))
@@ -1477,7 +1481,8 @@ OTHER-CONTROLS contains (STATE . PROFILE) pairs for dirty, noncurrent controls."
        (setq state (plist-put state :changed nil)
              state (plist-put state :initial
                               (list :max-concurrency (plist-get state :max-concurrency)
-                                    :parallel (plist-get state :parallel))))
+                                    :parallel (plist-get state :parallel)
+                                    :swarm (plist-get state :swarm))))
        (puthash provider state ende-selector--draft-runtime))
      ende-selector--draft-runtime)))
 
@@ -1645,10 +1650,12 @@ OTHER-CONTROLS contains (STATE . PROFILE) pairs for dirty, noncurrent controls."
   (ende-selector--run
    'improve (read-string "How should the text be improved? ")))
 
-(defun ende-selector-summarize ()
-  "Run summarize using the current selector choice."
+(defun ende-selector-toggle-swarm ()
+  "Toggle swarm delegation for new chats using this selection."
   (interactive)
-  (ende-selector--run 'summarize))
+  (ende-selector--set-draft-runtime
+   :swarm (not (plist-get (ende-selector--draft-runtime-state) :swarm)))
+  (ende-selector--render))
 
 (defun ende-selector-rubber-duck ()
   "Capture an explanation exercise using the current selector choice."
@@ -1686,7 +1693,8 @@ OTHER-CONTROLS contains (STATE . PROFILE) pairs for dirty, noncurrent controls."
   (define-key ende-selector-mode-map (kbd "e") #'ende-selector-select-effort)
   (define-key ende-selector-mode-map (kbd "E") nil)
   (define-key ende-selector-mode-map (kbd "R") #'ende-selector-reset-controls)
-  (define-key ende-selector-mode-map (kbd "s") #'ende-selector-summarize)
+  (define-key ende-selector-mode-map (kbd "s") #'ende-selector-toggle-swarm)
+  (define-key ende-selector-mode-map (kbd "S") #'ende-selector-toggle-swarm)
   (define-key ende-selector-mode-map (kbd "r") #'ende-selector-rubber-duck)
   (define-key ende-selector-mode-map (kbd "RET") #'ende-selector-confirm)
   (define-key ende-selector-mode-map (kbd "C-c C-c")

@@ -51,7 +51,7 @@
   "A top-level job and its contiguous scheduler region."
   root parallel max-concurrency policy-frozen-p inference-template registry origin
   queue-marker queue-tail members archived-p origin-name source-marker source-file
-  source-line question-id request-id)
+  source-line question-id request-id swarm)
 
 (cl-defstruct (ende-job (:constructor ende--make-job))
   "A queued LLM operation and its asynchronous lifecycle state."
@@ -64,6 +64,10 @@
   resume-function execution-generation access-policy active-spawn-batch
   scheduling-overrides owned-buffer owned-buffer-hook delegated-settlement
   title work-buffer request-phase title-attempts title-generated-p transcript recording recording-turn)
+
+(defun ende-job-swarm (job)
+  "Return JOB's shared swarm state, or nil for ordinary jobs."
+  (and job (ende-job-family job) (ende-job-family-swarm (ende-job-family job))))
 
 (defun ende-job-ensure-recording (job &optional parent-call)
   "Return JOB's private archive identity, optionally spawned by PARENT-CALL."
@@ -945,6 +949,9 @@ Return the newly created `ende-job'."
   (let* ((job (ende--job-from-request request))
          (family (ende--make-job-family
                   :root job
+                  :swarm (and (eq (ende-job-type job) 'chat)
+                              (eq t (plist-get (ende-job-profile job) :swarm))
+                              (make-hash-table :test #'eq))
                   :inference-template (ende-job-inference-template job)
                   :origin (ende-target-buffer (ende-job-target job))
                   :queue-marker nil :queue-tail nil))

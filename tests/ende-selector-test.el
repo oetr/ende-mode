@@ -1048,12 +1048,14 @@
             (with-current-buffer selector
               (ende-selector-next-model)
               (ende-selector-toggle-parallel)
+              (call-interactively (key-binding (kbd "s")))
               (ende-selector--set-provider 1)
               (ende-selector-next-model)
               (ende-selector-confirm)))
           (let ((saved (ende-model-selection-provider-for-buffer 'alpha source)))
             (should (equal (plist-get saved :model) "alpha-choice"))
             (should (equal (plist-get saved :account) "work"))
+            (should (plist-get saved :swarm))
             (should (eq (plist-get saved :parallel) t)))
           (with-current-buffer source
             (let* ((job (ende--make-job
@@ -1513,6 +1515,13 @@
       (should-not (ende-selector--provider-parallel-p))
       (ende-selector-toggle-parallel)
       (should (ende-selector--provider-parallel-p))
+      (should-not (plist-get (ende-selector--resolved-profile) :swarm))
+      (call-interactively (key-binding (kbd "S")))
+      (should (plist-get (ende-selector--resolved-profile) :swarm))
+      (should (string-match-p "^s/S      - Swarm: +on$" (buffer-string)))
+      (call-interactively (key-binding (kbd "s")))
+      (should (string-match-p "^s/S      - Swarm: +off$" (buffer-string)))
+      (should-not (string-match-p "summarize" (buffer-string)))
       (ende-selector--render)
       (dolist (key '("Provider:" "Model:" "Concurrency:" "Parallel:"
                      "Temperature:" "Account:" "Auth:" "API:"
@@ -1522,7 +1531,6 @@
                      "w  - write anywhere"
                      "m  - select/search model"
                      "R  - reset controls to profile settings"
-                     "s  - summarize"
                      "r  - rubber duck"
                      "RET       - commit selection and close"
                      "C-c C-c   - approve all LLM changes"
@@ -2237,7 +2245,8 @@
                   "           API:               openai-responses\n"
                   "           Transport:         HTTP/SSE\n"
                   "c/C      - Concurrency:       4\n"
-                  "P        - Parallel:          off\n\n"
+                  "P        - Parallel:          off\n"
+                  "s/S      - Swarm:             off\n\n"
                   "C-n/C-p  - Model:             gpt-6.1-sol\n"
                   "e        - Reasoning effort:  Provider default (omitted)\n\n"
                   "Quota: loading...\n\n")
