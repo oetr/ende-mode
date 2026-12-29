@@ -51,6 +51,12 @@
 (require 'ende-web)
 (require 'ende-sandbox)
 (require 'ende-snapshot)
+(declare-function ende-queue-live-job-by-id "ende-queue" (id))
+(declare-function ende-queue-retained-job-by-id "ende-queue" (id))
+(declare-function ende-job-swarm "ende-queue" (job))
+(declare-function ende-job-id "ende-queue" (job))
+(declare-function ende-job-state "ende-queue" (job))
+(declare-function ende-job-instruction "ende-queue" (job))
 (declare-function ende-stream-capture-create "ende-stream" (limit))
 (declare-function ende-stream-capture-clipped "ende-stream" (capture))
 (declare-function ende-stream-capture-append "ende-stream" (capture chunk))
@@ -3311,6 +3317,93 @@ Report rejected inputs as values so the container can safely resume."
        (funcall callback result (or error (plist-get result :rejected))))
      ende-tools--register-cancellation-function)))
 
+(defun ende-tools-swarm-changesets (parent policy ids)
+  "Resolve IDS for PARENT's tester under POLICY before publishing the child.
+Only check publication here.  The snapshot worker checks every affected
+path against the tester's actual command grants, without implicit filtering."
+  (unless (ende-job-swarm parent) (error "Assigning changesets requires swarm mode"))
+  (unless policy (error "Missing tester policy"))
+  (let* ((selection (ende-tools--sandbox-selection (list :changesets ids) "changesets"))
+         (root (ende-tool--call-root (ende-tool--find 'run_sandbox_command) nil policy))
+         (store (ende-sandbox-store (ende-job-id parent) root))
+         (publications (gethash store ende-sandbox--publications)))
+    (dolist (id selection)
+      (unless (assoc id publications) (error "Expected a published family changeset ID")))
+    (mapcar #'substring-no-properties selection)))
+
+(defun ende-tools--candidate-status (swarm revision status)
+  "Set STATUS on REVISION without displacing a newer SWARM candidate."
+  (when (eq revision (gethash :candidate swarm))
+    (setf (plist-get revision :status) status)
+    (puthash :integration (format "v%d %s (#%d)" (plist-get revision :version) status
+                                  (plist-get revision :tester)) swarm)))
+
+(defun ende-tools--new-candidate (swarm owner ids)
+  "Issue a new SWARM candidate for OWNER and frozen changeset IDS."
+  (let* ((previous (gethash :candidate swarm))
+         (deliveries (or (gethash :candidate-deliveries swarm)
+                         (puthash :candidate-deliveries (make-hash-table :test #'eql) swarm)))
+         (revision (list :version (1+ (or (plist-get previous :version) 0))
+                         :tester owner :changesets (vconcat ids) :status "assigned")))
+    (when (member (plist-get previous :status) '("assigned" "testing" "verified" "promoting"))
+      (setf (plist-get previous :status) "superseded"))
+    (puthash owner revision deliveries)
+    (puthash :candidate revision swarm)
+    (ende-tools--candidate-status swarm revision "assigned")
+    revision))
+
+(defun ende-tools-swarm-delivery (job)
+  "Return JOB's last verification receipt, accounting for terminal state.
+Delegated settlement can deliver this before the queue emits :settled."
+  (when-let* ((swarm (ende-job-swarm job)) (deliveries (gethash :candidate-deliveries swarm))
+              (revision (gethash (ende-job-id job) deliveries)))
+    (unless (equal (plist-get revision :status) "accepted")
+      (pcase (ende-job-state job)
+        ((or 'cancelled 'failed 'skipped)
+         (ende-tools--candidate-status swarm revision (symbol-name (ende-job-state job))))
+        ('completed
+         (when (member (plist-get revision :status) '("assigned" "testing"))
+           (ende-tools--candidate-status swarm revision "untested")))))
+    (copy-tree revision t)))
+
+(defun ende-tools--candidate-job-event (job event)
+  "Use JOB's publication EVENT, not dispatch order, to version assignments."
+  (pcase (plist-get event :type)
+    (:queued
+     (when-let* ((swarm (ende-job-swarm job)) (ids (plist-get (ende-job-instruction job) :changesets)))
+       (ende-tools--new-candidate swarm (ende-job-id job) ids)))
+    (:settled (ende-tools-swarm-delivery job))))
+
+(add-hook 'ende-job-event-functions #'ende-tools--candidate-job-event)
+
+(defun ende-tools--verify-candidate (swarm owner assigned ids)
+  "Start OWNER's verification of IDS in SWARM, respecting ASSIGNED inputs."
+  (let ((revision (gethash :candidate swarm)))
+    (when (and assigned revision (not (and (eql (plist-get revision :tester) owner)
+                                          (equal (plist-get revision :changesets) (vconcat assigned)))))
+      (error "Candidate assignment superseded"))
+    ;; Re-testing identical bytes must also invalidate the old promotion ID.
+    (unless (and assigned (equal (plist-get revision :status) "assigned"))
+      (setq revision (ende-tools--new-candidate swarm owner ids)))
+    (ende-tools--candidate-status swarm revision "testing")
+    revision))
+
+(defun ende-tools--candidate-callback (swarm revision callback)
+  "Bind the SWARM verification receipt to REVISION before invoking CALLBACK."
+  (lambda (value error)
+    (when (equal (plist-get revision :status) "testing")
+      (when (plist-get value :snapshot)
+        (setf (plist-get revision :changesets) (plist-get value :changesets))
+        (nconc revision (list :snapshot (plist-get value :snapshot) :base (plist-get value :base)
+                              :exit_code (plist-get value :exit_code))))
+      (ende-tools--candidate-status
+       swarm revision (cond ((plist-get value :conflicts) "conflict")
+                            ((or error (not (plist-get value :snapshot))
+                                 (not (eq (plist-get value :exit_code) 0))) "failed")
+                            (t "verified"))))
+    (funcall callback (when value (append value (list :version (plist-get revision :version)
+                                                     :verification (plist-get revision :status)))) error)))
+
 (defun ende-tools--prepare-candidate (root workspace store ids published local)
   "Build temporary WORKSPACE from ROOT, frozen IDS and optional LOCAL changes.
 Filter implicit PUBLISHED selection in STORE against the caller's grants."
@@ -3320,24 +3413,35 @@ Filter implicit PUBLISHED selection in STORE against the caller's grants."
     (ende-snapshot-candidate store workspace (ende-snapshot-index store root files)
                              sets local ende-tools-max-prepared-bytes)))
 
-(defun ende-tools--candidate-command (arguments root command cwd timeout dest callback)
+(defun ende-tools--candidate-command (arguments root command cwd timeout dest callback swarm assigned)
   "Run COMMAND at CWD with TIMEOUT on a frozen composition under ROOT.
-ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
+ARGUMENTS select inputs within any ASSIGNED changesets in SWARM.
+Preserve metadata for DEST and notify CALLBACK."
   (let* ((owner ende-tools--execution-owner) (store (ende-sandbox-store owner root))
          (selection (ende-tools--argument arguments "changesets"))
-         (published (equal selection "published"))
+         (explicit (when (and selection (not (equal selection "published")))
+                     (ende-tools--sandbox-selection arguments "changesets")))
+         (published (and (not assigned) (equal selection "published")))
          (include (eq (ende-tools--argument arguments "include_local_changes") t))
          ;; Select before quiescing, scheduling workers or yielding to other jobs.
-         (ids (cond (published
+         (ids (cond (assigned
+                     (when (or include (and explicit (not (equal assigned explicit))))
+                       (error "Test only the assigned changesets, without local changes"))
+                     assigned)
+                    (published
                      (sort (delete-dups
                             (cl-loop for (id . publisher) in (gethash store ende-sandbox--publications)
                                      unless (and include (eql owner publisher)) collect id)) #'string<))
-                    (selection (ende-tools--sandbox-selection arguments "changesets"))))
+                    (t explicit)))
          (image (plist-get ende-tools--access-config :podman-image))
          (args (plist-get ende-tools--access-config :podman-args))
          (bindings (ende-tools--sandbox-worker-bindings))
          (register ende-tools--register-cancellation-function)
-         (reservation (ende-tools--reservation-create :shared t)) temporary candidate local-id)
+         (revision (and swarm (or assigned (eql owner (ende-sandbox-family-owner owner)))
+                        (ende-tools--verify-candidate swarm owner assigned ids)))
+         (callback (if revision (ende-tools--candidate-callback swarm revision callback) callback))
+         ;; Serialize integration and promotion, not the private command run.
+         (reservation (ende-tools--reservation-create :shared (not revision))) temporary candidate local-id)
     (cl-labels
         ((prepare (operation done)
            (ende-tools--run-snapshot-worker
@@ -3355,8 +3459,11 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
              (condition-case caught
                  (let ((id (ende-snapshot-save
                             store "candidate"
-                            (list :base (plist-get candidate :base) :tree (plist-get candidate :tree)
-                                  :passed (eq (plist-get result :exit_code) 0)))))
+                            (append (list :base (plist-get candidate :base) :tree (plist-get candidate :tree)
+                                          :passed (eq (plist-get result :exit_code) 0))
+                                    (when revision
+                                      (list :version (plist-get revision :version) :tester owner
+                                            :changesets (plist-get candidate :changesets)))))))
                    (funcall (ende-tools--command-callback
                              dest (lambda (output failure)
                                     (funcall callback (append output (list :snapshot id) candidate) failure)))
@@ -3373,7 +3480,9 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
                ((error quit)
                 (when temporary (ende-sandbox-invalidate temporary))
                 (funcall callback nil caught))))))
-      (if include (ende-tools--workspace-action nil root #'start) (start nil nil)))))
+      (if (not include) (start nil nil)
+        (condition-case caught (ende-tools--workspace-action nil root #'start)
+          ((error quit) (funcall callback nil caught)))))))
 
 (defun ende-tools--run-sandbox-command (arguments root callback)
   "Execute an authorized command asynchronously in the current job sandbox."
@@ -3381,6 +3490,9 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
    arguments '("command" "cwd" "timeout" "destination" "changesets" "include_local_changes")
    "run_sandbox_command")
   (let* ((owner ende-tools--execution-owner)
+         (job (and (fboundp 'ende-queue-live-job-by-id) (ende-queue-live-job-by-id owner)))
+         (swarm (and job (ende-job-swarm job)))
+         (assigned (and swarm (plist-get (ende-job-instruction job) :changesets)))
          (command (ende-tools--required-string arguments "command"))
          (cwd (or (ende-tools--argument arguments "cwd") "."))
          (timeout (ende-tools--bounded-integer
@@ -3395,8 +3507,8 @@ ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
       (error "run_sandbox_command requires an active Ende job"))
     (when (string-match-p (string 0) command)
       (error "command must be a string without NUL characters"))
-    (if (or (ende-tools--argument arguments "changesets") (eq include t))
-        (ende-tools--candidate-command arguments root command cwd timeout dest callback)
+    (if (or assigned (ende-tools--argument arguments "changesets") (eq include t))
+        (ende-tools--candidate-command arguments root command cwd timeout dest callback swarm assigned)
       (unless sandbox
         (let ((image (plist-get ende-tools--access-config :podman-image))
               (podman-args (plist-get ende-tools--access-config :podman-args))
@@ -3656,6 +3768,18 @@ can be their first matching write grant."
     (if (null sets) (list :snapshot id :files [])
       (ende-tools--apply-batch sets (lambda (entries) (list :snapshot id :files (vconcat entries)))))))
 
+(defun ende-tools-swarm-verified (parent snapshot)
+  "Return PARENT's verified candidate for SNAPSHOT, or nil.
+Only a completed tester or the parent itself may supply verification.
+The returned record belongs to the family and must not be modified."
+  (when-let* ((swarm (ende-job-swarm parent)) (revision (gethash :candidate swarm))
+              ((equal (plist-get revision :status) "verified"))
+              ((equal snapshot (plist-get revision :snapshot)))
+              (tester (ende-queue-retained-job-by-id (plist-get revision :tester))))
+    (and (eq (ende-job-swarm tester) swarm)
+         (or (eq parent tester) (eq (ende-job-state tester) 'completed))
+         revision)))
+
 (defun ende-tools--accept-changes (arguments root callback)
   "Promote the successful candidate named by ARGUMENTS under ROOT, then CALLBACK."
   (ende-tools--assert-properties arguments '("snapshot" "expected_base") "accept_changes")
@@ -3665,24 +3789,37 @@ can be their first matching write grant."
          (owner ende-tools--execution-owner) (store (ende-sandbox-store owner root))
          (bindings (ende-tools--sandbox-worker-bindings))
          (register ende-tools--register-cancellation-function)
+         (parent (ende-queue-live-job-by-id owner)) (swarm (ende-job-swarm parent))
+         (revision (and swarm (ende-tools-swarm-verified parent id)))
          (reservation (ende-tools--reservation-create)))
+    (when swarm
+      (unless revision (error "Expected the latest verified candidate from a completed tester"))
+      (unless (equal base (plist-get revision :base)) (error "Candidate does not match expected_base"))
+      (ende-tools--candidate-status swarm revision "promoting"))
     (cl-labels
-        ((fail (error)
+        ((current ()
+           (ende-sandbox-assert-parent owner)
+           (when (and revision (not (eq revision (gethash :candidate swarm))))
+             (error "Candidate superseded; verify the new revision")))
+         (finish (value error)
+           (when revision (ende-tools--candidate-status swarm revision (if error "rejected" "accepted")))
+           (funcall callback value error))
+         (fail (error)
            (ende-tools--release-mutation-roots reservation)
-           (funcall callback nil error))
+           (finish nil error))
          (promote (delta failure)
            (if failure (fail failure)
              (condition-case caught
                  (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings)
                    (let ((ende-tools--execution-owner owner) (ende-tools--access-tool 'accept_changes)
                          (ende-tools--register-cancellation-function register))
-                     (ende-sandbox-assert-parent owner)
+                     (current)
                      (ende-tools--call-sandbox-mutation
                       (lambda (_op commit) (funcall commit (ende-tools--promote root store id delta)))
-                      callback reservation)))
+                      #'finish reservation)))
                ((error quit) (fail caught)))))
          (validate ()
-           (ende-sandbox-assert-parent owner)
+           (current)
            (ende-worker-run-prewarmed
             'ende-tools #'ende-tools--promotion-delta (list root store id base) bindings #'promote
             (when register
