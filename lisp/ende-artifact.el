@@ -42,7 +42,8 @@
 (defgroup ende-artifact nil "Conversation media." :group 'ende)
 
 (defcustom ende-audio-input-byte-limit (* 50 1024 1024)
-  "Maximum bytes per MP3 or WAV input before base64 encoding."
+  "Local maximum bytes per MP3 or WAV input before base64 encoding.
+Providers can impose a smaller limit on the encoded recording."
   :type 'natnum
   :group 'ende-artifact)
 

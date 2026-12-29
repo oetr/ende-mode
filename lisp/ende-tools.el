@@ -1514,7 +1514,10 @@ Check LIMIT and provider limits before running CAPTURE with BINDINGS."
                              ende-artifact-snapshot-byte-limit (list (cons 'exec-path exec-path))))
 
 (defun ende-tools--listen-audio (arguments root callback)
-  "Return captured audio from authorized ARGUMENTS under ROOT to CALLBACK."
+  "Return captured audio from authorized ARGUMENTS under ROOT to CALLBACK.
+Check both `ende-audio-input-byte-limit' and the provider's encoded URL
+limit before capture.  OpenAI and Codex Responses fit up to 39,321,582
+bytes of WAV or MP3 audio."
   (ende-content-check-audio-input ende-tools--model-profile (plist-get ende-tools--model-profile :api))
   (ende-tools--assert-properties arguments '("path") "listen_audio")
   (ende-tools--inspect-media arguments root callback #'ende-artifact-capture-audio
@@ -4023,7 +4026,7 @@ after matching EXPECTED, never the temporary command's writable files."
 
 (ende-tool-register
  'listen_audio
- "Listen to an authorized local MP3 or WAV with an audio-capable model. Sends the entire recording, not a transcript. Default file limit: 50 MiB. OpenAI and Codex Responses allow up to 39,321,582 bytes per file after accounting for base64."
+ "Listen to an authorized local MP3 or WAV with an audio-capable model. Sends the entire recording as audio, not a transcript. The default limit is 50 MiB per file."
  ende-tools--path-schema #'ende-tools--listen-audio '(:async t))
 
 (ende-tool-register
