@@ -105,12 +105,6 @@
   "Maximum completed top-level job trees retained in this Emacs session."
   :type 'natnum :group 'ende)
 
-(defcustom ende-swarm-role-limits '((worker . 4) (gpu-tester . 1) (sound . 1))
-  "Maximum concurrent swarm agents by role across families and providers.
-Only running swarm assignments use role slots.  Provider limits still
-apply to all jobs, including roles not listed here.  Zero means one."
-  :type '(alist :key-type symbol :value-type natnum) :group 'ende)
-
 (defcustom ende-agent-compaction-limit 4
   "Maximum concurrent automatic agent compactions across all providers.
 Provider limits still apply.  Waiting agents release their provider slots.
@@ -774,21 +768,6 @@ HANDLER receives one `ende-job' object."
   (let ((policy (ende--family-scheduling-policy job)))
     (if (eq (plist-get policy :parallel) t) (plist-get policy :max-concurrency) 1)))
 
-(defun ende--job-swarm-role (job)
-  "Return the role charged to JOB, or nil outside a swarm assignment."
-  (and (ende-job-parent job) (ende-job-swarm job)
-       (plist-get (ende-job-instruction job) :role)))
-
-(defun ende--job-role-blocker (job)
-  "Return JOB's saturated role and its current holders, if any."
-  (when-let* ((role (ende--job-swarm-role job))
-              (configured (alist-get role ende-swarm-role-limits))
-              (limit (max 1 configured))
-              (active (cl-remove-if-not (lambda (other) (eq role (ende--job-swarm-role other)))
-                                        ende--active-jobs)))
-    (when (>= (length active) limit)
-      (list :kind 'role :role role :limit limit :jobs active))))
-
 (defun ende--swarm-arrival-ordered-p (entry)
   "Return non-nil for a swarm assignment or continuation in ENTRY."
   (and (ende-job-p entry) (or (ende-job-parent entry) (ende-job-started-at entry))
@@ -823,8 +802,8 @@ merge them by arrival while preserving the relative order of all other jobs."
 With RESUMING, test a suspended job as if queued at its current position.
 
 The result plist contains `:ready' and ordered `:blockers'.  A blocker is a
-plist whose `:kind' is `suspended', `fence', `behind', `buffer', `provider'
-or `role'.  Global pause is intentionally excluded: readiness describes
+plist whose `:kind' is `suspended', `fence', `behind', `buffer' or
+`provider'.  Global pause is intentionally excluded: readiness describes
 whether JOB could start if user pause were ignored."
   (ende--job-explanation job (ende--queue-admission-order) resuming))
 
@@ -845,8 +824,7 @@ whether JOB could start if user pause were ignored."
                  (push (list :kind 'fence :fence entry) blockers))
                 ((and (not earlier-provider) (ende-job-p entry)
                       (eq (ende-job-state entry) 'queued)
-                      (equal provider (ende--job-provider-key entry))
-                      (not (ende--job-role-blocker entry)))
+                      (equal provider (ende--job-provider-key entry)))
                  (setq earlier-provider entry))))
       (when earlier-provider
         (push (list :kind 'behind :job earlier-provider) blockers))
@@ -863,20 +841,18 @@ whether JOB could start if user pause were ignored."
             (push (list :kind 'buffer :jobs writers) blockers))))
       (let ((active (ende--active-provider-jobs job)))
         (when (>= (length active) (ende--job-provider-limit job))
-          (push (list :kind 'provider :jobs active) blockers)))
-      (when-let* ((role (ende--job-role-blocker job)))
-        (push role blockers)))
+          (push (list :kind 'provider :jobs active) blockers))))
     (setq blockers (nreverse blockers))
     (list :ready (null blockers) :blockers blockers)))
 
 (defun ende--next-admissible-cell ()
   "Return the physical cell of the first admissible job.
-Only the oldest job with role capacity contends for each provider."
+Only the first queued job in admission order contends for each provider."
   (let ((order (ende--queue-admission-order)) seen-providers)
     (cl-loop for job in order
              when (and (ende-job-p job) (eq (ende-job-state job) 'queued)) do
              (let ((provider (ende--job-provider-key job)))
-               (unless (or (member provider seen-providers) (ende--job-role-blocker job))
+               (unless (member provider seen-providers)
                  (push provider seen-providers)
                  (when (plist-get (ende--job-explanation job order) :ready)
                    (cl-return (memq job ende-queue))))))))
@@ -1360,7 +1336,6 @@ When RESULT is non-nil, retain it for job inspection."
             (cl-incf (gethash (ende--job-provider-key active) loads 0)))
           (cl-find-if (lambda (job)
                         (and (< (gethash (ende--job-provider-key job) loads 0) (ende--job-provider-limit job))
-                             (not (ende--job-role-blocker job))
                              (plist-get (ende--job-explanation job order t) :ready)))
                       ende--compaction-waiters)))))
 
