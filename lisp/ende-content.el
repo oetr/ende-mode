@@ -252,6 +252,25 @@ Return MESSAGES itself when no sources need resolution."
                                          (format "Image from the preceding assistant response (part %d):"
                                                  (cl-incf index))) part))))))
 
+(defun ende-content-audio-error (reason)
+  "Return a listen_audio tool error explaining REASON without media."
+  (json-serialize (list :ok :false :tool "listen_audio" :error reason)))
+
+(defun ende-content-rejected-audio (messages id)
+  "Find a unique captured listen_audio result for ID in MESSAGES, or nil."
+  (when (and (stringp id) (not (string-empty-p id)))
+    (let ((match (ende-content-tool-matcher)) seen result)
+      (catch 'ambiguous
+        (dolist (message messages result)
+          (let ((name (funcall match message)))
+            (when (and (equal (ende-content-role message) "tool")
+                       (equal id (plist-get message :tool-call-id)))
+              (when seen (throw 'ambiguous nil))
+              (setq seen t)
+              (when (and (equal name "listen_audio")
+                         (eq (plist-get (ende-content-tool-media (ende-content-body message)) :type) :audio))
+                (setq result message)))))))))
+
 (defun ende-content--lower-tool-media (messages portable-only profile)
   "Move captured audio in MESSAGES to labelled inputs after each tool group.
 With PORTABLE-ONLY, do the same for images instead of native tool outputs.
@@ -271,7 +290,7 @@ Report audio too large for PROFILE as a text result for that call only."
               (setq message
                     (plist-put (copy-sequence message) :content
                                (if reason
-                                   (json-serialize (list :ok :false :tool "listen_audio" :error reason))
+                                   (ende-content-audio-error reason)
                                  (format "%s returned in the labelled input following these tool results." label))))))
         (setq projected (nconc inputs projected) inputs nil))
       (push message projected))

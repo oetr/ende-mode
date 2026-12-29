@@ -84,6 +84,28 @@
       `(aref ,s (if (eq (ende-codex--session-replay-items ,s) t)
                     ,(1+ index) ,index)))))
 
+(defun ende-codex--audio-callbacks (callbacks)
+  "Keep one correction for CALLBACKS scoped to the current logical request."
+  (let (messages rows offset corrected)
+    (cl-list*
+     :on-tool-audio
+     (lambda (original positions prefix)
+       ;; Refinalization can change the wire prefix, not the original input.
+       (unless corrected
+         (setq messages (or original messages) rows positions offset prefix)))
+     :correct-tool-audio
+     (lambda (index)
+       (when-let* ((input messages)
+                   (id (alist-get (+ index offset) rows))
+                   (result (ende-content-rejected-audio input id)))
+         (let* ((reason "Recording not delivered: the provider rejected its size. Use a shorter recording or a smaller MP3.")
+                (replacement (plist-put (copy-sequence result) :content (ende-content-audio-error reason))))
+           (setq corrected t messages nil)
+           (when-let* ((remember (plist-get callbacks :on-audio-rejected)))
+             (funcall remember result replacement))
+           (cl-substitute replacement result input :test #'eq :count 1))))
+     callbacks)))
+
 (defun ende-codex--make-session (&rest arguments)
   "Create a Codex protocol session from ARGUMENTS.
 The :callbacks argument initializes the composed transport lifecycle."
@@ -98,7 +120,7 @@ The :callbacks argument initializes the composed transport lifecycle."
             (ende-provider-config-copy (ende-codex--session-profile session))))
     (let ((lifecycle
            (ende-transport-session-create
-            callbacks (apply-partially #'ende-codex--fail session)
+            (ende-codex--audio-callbacks callbacks) (apply-partially #'ende-codex--fail session)
             (ende-codex--session-profile session))))
       (setf (ende-codex--session-stream session)
             (ende-stream-create lifecycle (ende-protocol-make-sse)))
@@ -1353,7 +1375,7 @@ When APPEND is non-nil, append the argument delta to the stored value."
       (setf (ende-codex--session-terminal-event session) json))
      ((member type '("response.failed" "error"))
       (pcase-let ((`(,error . ,status) (ende-protocol-responses-error json)))
-        (ende-codex--fail session (ende-codex--provider-error 'provider error status)))))))
+        (ende-codex--rejection session (ende-codex--provider-error 'provider error status)))))))
 
 (defconst ende-codex--error-hints
   '(("invalid_api_key" . "API key is invalid; check the selected connection's credentials")
@@ -1429,6 +1451,29 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
      :details (append (when hint (list :code (car hint)))
                       (when param (list :param param))
                       (when status (list :status status))))))
+
+(defun ende-codex--rejection (session failure)
+  "Settle FAILURE unless SESSION can correct one rejected audio tool result."
+  (let* ((details (ende-error-details failure))
+         (stream (ende-codex--session-stream session))
+         (request (ende-codex--output-slot session ws-request))
+         (callbacks (ende-transport-session-callbacks (ende-stream-lifecycle stream))))
+    (if-let* ((ws request)
+              ((equal (plist-get details :code) "string_above_max_length"))
+              ((eql (plist-get details :status) 400))
+              ((not (or (ende-codex--session-terminal-event session)
+                        (ende-stream-session-generation-start stream)
+                        (> (ende-stream-session-output-offset stream) 0)
+                        (ende-stream-has-result-p stream (ende-codex--output-slot session replay-items)))))
+              (correct (plist-get callbacks :correct-tool-audio))
+              (param (plist-get details :param))
+              ((string-match ende-codex--audio-param param))
+              (messages (funcall correct (string-to-number (match-string 1 param)))))
+        (ende-responses-ws-retry-audio
+         ws (if (eq (plist-get (ende-codex--session-profile session) :service) 'openai-codex)
+                #'ende-codex--request-body #'ende-responses--request-body)
+         messages)
+      (ende-codex--fail session failure))))
 
 (defun ende-codex--http-error (session &optional response-status)
   "Return a structured, token-free HTTP error for SESSION."

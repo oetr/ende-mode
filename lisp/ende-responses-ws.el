@@ -74,7 +74,8 @@ Delays start near two seconds and double with jitter up to sixty seconds."
   payload (delivery 'unsent) (attempt 0) prepared-generation
   profile debug connect-timeout idle-timeout request-timeout byte-limit event-limit
   reused last-event response-id items-by-index item-indices
-  (received-bytes 0) (messages 0))
+  (received-bytes 0) (messages 0)
+  (audio (make-ende-responses-ws-budget :limit 1)))
 
 (defvar ende-responses-ws--connections (make-hash-table :test #'equal)
   "Private live connections, including ownerless ephemeral requests.")
@@ -228,9 +229,10 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
 
 (defun ende-responses-ws--retry-budget (request)
   "Return REQUEST's budget for the current retry reason."
-  (if (eq (ende-responses-ws-request-retry-reason request) 'overload)
-      (ende-responses-ws-request-overload request)
-    (ende-responses-ws-request-recovery request)))
+  (pcase (ende-responses-ws-request-retry-reason request)
+    ('overload (ende-responses-ws-request-overload request))
+    ('audio-size (ende-responses-ws-request-audio request))
+    (_ (ende-responses-ws-request-recovery request))))
 
 (defun ende-responses-ws--details (request)
   "Return allowlisted diagnostics for REQUEST, never dependency error data."
@@ -645,6 +647,7 @@ continuation to call with fresh validated handshake headers."
   "Describe RETRY of LIMIT for REASON and its scheduled DELAY in seconds."
   (list :type :response-restarted :reason reason :attempt retry :limit limit :delay delay
         :text (pcase reason
+                ('audio-size "Audio exceeded the provider limit; retrying with a tool error.")
                 ('overload (format "Server overloaded; retrying in %.1f seconds — attempt %d of %d."
                                    delay retry limit))
                 ('preparation (format "Request preparation failed; retrying automatically — attempt %d of %d."
@@ -652,9 +655,17 @@ continuation to call with fresh validated handshake headers."
                 (_ (format "Connection interrupted; reconnecting automatically — attempt %d of %d."
                            retry limit)))))
 
+(defun ende-responses-ws-retry-audio (request builder messages)
+  "Replace REQUEST's rejected logical input using BUILDER and corrected MESSAGES."
+  (ende-request-retained-release (ende-responses-ws-request-logical-request request)
+                                 (ende-responses-ws-request-lifecycle request))
+  (setf (ende-responses-ws-request-logical-request request) nil)
+  (ende-responses-ws--retry request 'audio-size nil
+                            (apply-partially #'ende-responses-ws-prepare request builder messages)))
+
 (cl-defun ende-responses-ws--retry (request reason &optional rejection restart)
   "Retry REQUEST for REASON, reporting provider or worker REJECTION on exhaustion.
-RESTART rebuilds initial input only if no logical request was prepared.
+RESTART prepares input when there is no reusable logical request.
 Return nil to let the provider handle an exhausted overload as usual."
   (unless (ende-responses-ws--live-p request) (cl-return-from ende-responses-ws--retry t))
   (setf (ende-responses-ws-request-retry-reason request) reason)
@@ -674,7 +685,7 @@ Return nil to let the provider handle an exhausted overload as usual."
          (or (ende-transport-error-message rejection)
              "Responses automatic reconnection exhausted; completed work was preserved"))
        (when (eq reason 'connect-timeout) 'connect)))
-     ((memq reason '(preparation connect-timeout missing-response connection-limit
+     ((memq reason '(audio-size preparation connect-timeout missing-response connection-limit
                      unsent-replacement connection-lost overload))
       (let ((connection (ende-responses-ws-request-connection request)))
         (unless (or (eq reason 'preparation) (ende-responses-ws-connection-close-info connection))
@@ -705,7 +716,7 @@ Return nil to let the provider handle an exhausted overload as usual."
         (let* ((attempt (ende-responses-ws-request-attempt request))
                (retry (ende-responses-ws-budget-retries budget))
                (limit (ende-responses-ws-budget-limit budget))
-               (delay (ende-responses-ws--retry-delay reason retry)))
+               (delay (if (eq reason 'audio-size) 0 (ende-responses-ws--retry-delay reason retry))))
           (condition-case nil
               (funcall (ende-responses-ws-request-on-retry request) attempt
                        (ende-responses-ws--retry-event reason retry limit delay)
