@@ -181,6 +181,59 @@ The caller discards TABLE on conflict."
               (ende-snapshot-set table path (ende-snapshot--freeze store (plist-get result :value)))))))))
     (nreverse conflicts)))
 
+(defun ende-snapshot-summary (delta)
+  "Describe DELTA without sending any file contents through the protocol."
+  (let (added modified deleted)
+    (pcase-dolist (`(,path ,old ,new) delta)
+      (cond ((null old) (push path added))
+            ((null new) (push path deleted))
+            (t (push path modified))))
+    (list :added (vconcat (nreverse added)) :modified (vconcat (nreverse modified))
+          :deleted (vconcat (nreverse deleted)))))
+
+(defun ende-snapshot-publish (store base workspace paths limit)
+  "Publish immutable changes from BASE for WORKSPACE PATHS in STORE.
+Reject changed files larger than LIMIT."
+  (let ((table (ende-snapshot-table store base)) delta)
+    (dolist (path paths)
+      (let ((old (gethash path table))
+            (new (ende-snapshot-capture store workspace path limit)))
+        (unless (equal old new) (push (list path old new) delta))))
+    (setq delta (nreverse delta))
+    (append (list :changeset (ende-snapshot-save store "cs" (cons base delta)) :base base)
+            (ende-snapshot-summary delta))))
+
+(defun ende-snapshot-refresh-plan (store base workspace root paths)
+  "Compare ROOT and WORKSPACE to BASE in STORE for authorized PATHS.
+Do not advance the baseline on conflict: the local version still derives
+from the previous input, including when that input was absent."
+  (let ((table (ende-snapshot-table store base)) changes conflicts)
+    (dolist (path paths)
+      (let ((old (gethash path table)) (host (ende-snapshot-capture store root path)))
+        (unless (equal old host)
+          (let ((here (ende-snapshot-capture store workspace path)))
+            (cond
+             ((equal here host) (ende-snapshot-set table path host))
+             ((equal here old)
+              (push (list path here host) changes)
+              (ende-snapshot-set table path host))
+             (t (push (list :path path :conflict "host and workspace both changed") conflicts)))))))
+    (list :baseline table :changes (nreverse changes)
+          :conflicts (vconcat (nreverse conflicts)))))
+
+(defun ende-snapshot-apply (store workspace plan)
+  "Apply a validated PLAN from STORE to the exclusively held WORKSPACE.
+An I/O error here must retire the workspace, never resume a partial edit."
+  (let ((sandbox (ende-sandbox--create :workspace workspace))
+        (changes (plist-get plan :changes)) (table (plist-get plan :baseline)))
+    (pcase-dolist (`(,path ,_ ,new) changes)
+      (if new
+          (ende-sandbox-sync-file sandbox (ende-snapshot-blob store new) path)
+        (ende-sandbox-delete-file sandbox path)))
+    (append (when table (list :base (ende-snapshot-record workspace store table)))
+            (ende-snapshot-summary changes)
+            (list :conflicts (plist-get plan :conflicts)))))
+
 (provide 'ende-snapshot)
 
 ;;; ende-snapshot.el ends here

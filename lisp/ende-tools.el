@@ -2398,7 +2398,7 @@ the raw hash and the decoded file_info digest."
   "Capture the current sandbox's file policy and existing prepared-data limit."
   (mapcar (lambda (variable) (cons variable (symbol-value variable)))
           '(ende-tools--access-config ende-project-excluded-path-patterns
-            case-fold-search ende-tools-max-prepared-bytes)))
+            case-fold-search ende-tools-max-prepared-bytes ende-tools-max-mutation-operations)))
 
 (defun ende-tools--prepare-sandbox (root workspace store)
   "Snapshot authorized files from ROOT into WORKSPACE via STORE in a worker."
@@ -3054,6 +3054,83 @@ Return trimmed plain text without text properties."
       (error "about_thinking requires an active agent session"))
     (list :accepted t)))
 
+(defun ende-tools--sandbox-permission (root tool)
+  "Return a predicate intersecting TOOL's project paths with sandbox access."
+  (let ((contexts (mapcar (lambda (name) (ende-tools--prepare-path-context name root t))
+                          (delete-dups (list 'run_sandbox_command tool)))))
+    (lambda (path)
+      (let ((absolute (ende-sandbox--join-relative-path root path)))
+        (cl-every (lambda (context) (ende-tools--matching-path-scopes context absolute t))
+                  contexts)))))
+
+(defun ende-tools--refresh-paths (root store base paths allowed)
+  "Select current and former authorized files under ROOT matching PATHS.
+STORE and BASE identify the previous names.  ALLOWED checks both grants."
+  (let (files prefixes)
+    (dolist (path paths)
+      (cond ((equal path ".") (push "" prefixes))
+            ((directory-name-p path)
+             (ende-tools--strict-relative-path (directory-file-name path))
+             (push path prefixes))
+            (t (ende-tools--strict-relative-path path)
+               (unless (funcall allowed path) (error "Unauthorized refresh path: %s" path))
+               (push path files))))
+    (when prefixes
+      (dolist (path (append (hash-table-keys (ende-snapshot-table store base))
+                            (mapcar (lambda (file) (file-relative-name file root))
+                                    (ende-project-files root))))
+        (when (and (cl-some (lambda (prefix) (string-prefix-p prefix path)) prefixes)
+                   (funcall allowed path))
+          (push path files))))
+    (sort (delete-dups files) #'string<)))
+
+(defun ende-tools--workspace-worker (tool root workspace store selection)
+  "Plan TOOL for SELECTION against paused WORKSPACE under ROOT using STORE.
+Report rejected inputs as values so the container can safely resume."
+  (let ((plan
+         (condition-case caught
+             (let* ((baseline (ende-snapshot-baseline workspace)) (base (cdr baseline))
+                    (allowed (ende-tools--sandbox-permission root tool)))
+               (unless (equal (car baseline) store) (error "Wrong sandbox baseline"))
+               (pcase tool
+                 ('refresh_sandbox
+                  (ende-snapshot-refresh-plan
+                   store base workspace root
+                   (ende-tools--refresh-paths root store base selection allowed)))
+                 ('publish_changes
+                  (dolist (path selection)
+                    (ende-tools--strict-relative-path path)
+                    (unless (funcall allowed path) (error "Unauthorized publication path: %s" path)))
+                  (ende-snapshot-publish store base workspace selection ende-tools-max-prepared-bytes))))
+           (error (list :rejected (error-message-string caught))))))
+    (if (plist-member plan :changes) (ende-snapshot-apply store workspace plan) plan)))
+
+(defun ende-tools--workspace-action (arguments root callback)
+  "Run a collaboration operation for ARGUMENTS under ROOT and notify CALLBACK."
+  (let* ((tool ende-tools--access-tool) (owner ende-tools--execution-owner)
+         (sandbox (ende-sandbox-for-owner owner)) (refresh (eq tool 'refresh_sandbox))
+         (selection (ende-tools--sequence (ende-tools--argument arguments "paths")))
+         (bindings (ende-tools--sandbox-worker-bindings)) (reservation (list nil)))
+    (unless (and sandbox (equal root (ende-sandbox-root sandbox)))
+      (error "%s requires an existing project sandbox" tool))
+    (ende-tools--assert-properties arguments (if refresh '("paths" "strategy") '("paths")) tool)
+    (when refresh (ende-tools--enum arguments "strategy" '("preserve-local")))
+    (unless (and selection (<= (length selection) ende-tools-max-mutation-operations)
+                 (cl-every #'stringp selection))
+      (error "Expected 1 to %d paths" ende-tools-max-mutation-operations))
+    (ende-sandbox-with-quiesced-workspace
+     sandbox
+     (lambda (operation done)
+       (when refresh (ende-tools--reserve-mutation-roots (list root) reservation))
+       (ende-sandbox--run-worker
+        operation 'ende-tools #'ende-tools--workspace-worker
+        (list tool root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root)
+              (sort (delete-dups (copy-sequence selection)) #'string<)) bindings done))
+     (lambda (result error)
+       (ende-tools--release-mutation-roots reservation)
+       (funcall callback result (or error (plist-get result :rejected))))
+     ende-tools--register-cancellation-function)))
+
 (defun ende-tools--run-sandbox-command (arguments root callback)
   "Execute an authorized command asynchronously in the current job sandbox."
   (ende-tools--assert-properties
@@ -3452,6 +3529,10 @@ defaults to the inline character limit for each stream."
             (assq-delete-all :destination (alist-get :properties inline)))
       inline)))
 
+(defconst ende-tools--sandbox-selection-schema
+  `((:type . "array") (:minItems . 1) (:maxItems . ,ende-tools-max-mutation-operations)
+    (:items . ((:type . "string") (:minLength . 1)))))
+
 (defconst ende-tools--run-sandbox-command-schema
   `((:type . "object")
     (:properties
@@ -3772,6 +3853,21 @@ defaults to the inline character limit for each stream."
  #'ende-tools--web-parameters
  #'ende-tools--web-fetch
  '(:resource-kind url :requires-root nil :async t))
+
+(ende-tool-register
+ 'refresh_sandbox
+ "Refresh authorized host paths in the current sandbox. Use file names, directory prefixes ending in / or . for all. Preserve local changes and report conflicts."
+ `((:type . "object") (:properties . ((:paths . ,ende-tools--sandbox-selection-schema)
+                                      (:strategy . ((:type . "string") (:enum . ("preserve-local"))))))
+   (:required . ("paths")) (:additionalProperties . :json-false))
+ #'ende-tools--workspace-action '(:async t))
+
+(ende-tool-register
+ 'publish_changes
+ "Freeze selected sandbox-relative files, mode changes and deletions against the synchronized baseline. Return a family-scoped changeset ID without editing the host."
+ `((:type . "object") (:properties . ((:paths . ,ende-tools--sandbox-selection-schema)))
+   (:required . ("paths")) (:additionalProperties . :json-false))
+ #'ende-tools--workspace-action '(:async t))
 
 (ende-tool-register
  'run_sandbox_command
