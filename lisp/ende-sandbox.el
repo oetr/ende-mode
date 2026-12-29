@@ -172,6 +172,115 @@ PODMAN-ARGS is a list of literal options for each container start."
               "CONTAINERS_MOUNTS_CONF=/dev/null"
               "LC_ALL=C")))
 
+(defun ende-sandbox--overlay-program (workspace entries)
+  "Return the rootless overlay helper if WORKSPACE and ENTRIES permit it."
+  (and entries (not (zerop (user-uid)))
+       ;; Only use generated paths, literal in both mount options and mountinfo.
+       (string-match-p "\\`/[-._a-zA-Z0-9/]+/workspace\\'" workspace)
+       (file-readable-p "/proc/self/mountinfo")
+       (file-readable-p "/dev/fuse") (file-writable-p "/dev/fuse")
+       (executable-find "fusermount3")
+       ;; Whiteout names have special meaning even in a lower layer.
+       (not (cl-some (lambda (entry)
+                       (string-match-p "\\(?:\\`\\|/\\)\\.wh\\." (car entry)))
+                     entries))
+       (executable-find "fuse-overlayfs")))
+
+(defun ende-sandbox--mounted-p (workspace)
+  "Check WORKSPACE in the mount table without accessing a possibly dead FUSE."
+  (with-temp-buffer
+    (insert-file-contents-literally "/proc/self/mountinfo")
+    (goto-char (point-min))
+    (let ((case-fold-search nil))
+      (re-search-forward (concat "^[^ ]+ [^ ]+ [^ ]+ [^ ]+ "
+                                 (regexp-quote workspace) " ") nil t))))
+
+(defun ende-sandbox--release-overlay (workspace)
+  "Unmount WORKSPACE and remove only its empty underlying directory."
+  (when (ende-sandbox--mounted-p workspace)
+    (let ((program (executable-find "fusermount3"))
+          (process-environment (ende-sandbox--environment)))
+      (unless (and program
+                   (equal 0 (call-process program nil nil nil "-u" "--" workspace))
+                   (not (ende-sandbox--mounted-p workspace)))
+        (error "Could not unmount sandbox workspace: %s" workspace))))
+  ;; A worker can be killed while its mount helper is starting.  Nonrecursive
+  ;; rmdir either prevents a late mount or fails busy, leaving cleanup retryable.
+  (condition-case nil (delete-directory workspace) (file-missing nil)))
+
+(defun ende-sandbox--cleanup (base)
+  "Release any overlay under stopped sandbox BASE before deleting its files."
+  ;; The lower directory exists before launching the helper, independently of
+  ;; whether the preparation worker lived long enough to return its result.
+  (when (file-directory-p (expand-file-name "lower" base))
+    (ende-sandbox--release-overlay (expand-file-name "workspace" base)))
+  (ende-sandbox--delete-tree base))
+
+(defun ende-sandbox--populate (directory entries lower)
+  "Populate fresh DIRECTORY from ENTRIES, linking only in a private LOWER."
+  (let ((linked (and lower (make-hash-table :test #'eql))))
+    (pcase-dolist (`(,relative ,source ,mode) entries)
+      (let* ((target (ende-sandbox--join-relative-path directory relative))
+             (attributes (file-attributes source 'integer))
+             (inode (file-attribute-inode-number attributes)))
+        (unless (and (equal target (expand-file-name target))
+                     (not (directory-name-p target))
+                     attributes (eq ?- (aref (file-attribute-modes attributes) 0))
+                     (<= 0 mode #o777) (equal (file-modes source) mode))
+          (error "Invalid sandbox snapshot entry: %s" relative))
+        (make-directory (file-name-directory target) t)
+        ;; FUSE preserves hardlink identity within a view.  Two filenames
+        ;; deduplicated to one blob must still be independently editable.
+        (if (and linked (not (gethash inode linked)))
+            (progn (add-name-to-file source target) (puthash inode t linked))
+          (copy-file source target nil t)
+          (set-file-modes target mode 'nofollow))))))
+
+(defun ende-sandbox--try-overlay (workspace entries program)
+  "Try PROGRAM with a private lower, upper and work tree for WORKSPACE.
+Link immutable ENTRIES only into the lower tree, never the exposed mountpoint."
+  (let* ((base (file-name-directory workspace))
+         (lower (expand-file-name "lower" base))
+         (upper (expand-file-name "upper" base))
+         (work (expand-file-name "work" base))
+         (layers (list lower upper work))
+         (process-environment (ende-sandbox--environment)))
+    (dolist (layer layers)
+      (make-directory layer)
+      (set-file-modes layer #o700))
+    (if (condition-case nil
+            (progn
+              (ende-sandbox--populate lower entries t)
+              ;; Cached FUSE lookups can expose a lower file again after an
+              ;; atomic replacement followed immediately by an unlink.
+              (let* ((options (format "lowerdir=%s,upperdir=%s,workdir=%s,timeout=0"
+                                      lower upper work))
+                     (status (call-process program nil nil nil "-o" options workspace)))
+                ;; A signaled helper may still have a mount in flight.  Retire
+                ;; the workspace instead of recreating its mountpoint for copies.
+                (unless (integerp status)
+                  (error "Sandbox mount interrupted: %s" status))
+                (and (zerop status) (ende-sandbox--mounted-p workspace)
+                     (file-directory-p workspace))))
+          (file-error nil))
+        'overlay
+      ;; Even a failed helper may have left a live or disconnected mount.
+      (ende-sandbox--release-overlay workspace)
+      (mapc #'ende-sandbox--delete-tree layers)
+      (make-directory workspace)
+      (set-file-modes workspace #o700)
+      nil)))
+
+(defun ende-sandbox-materialize (workspace entries)
+  "Populate empty registered WORKSPACE once in a preparation worker.
+ENTRIES are (RELATIVE IMMUTABLE-SOURCE-PATH MODE) triples from the private
+family store.  Return `overlay' for copy-on-write or `copy' for private files."
+  (unless (and (not (file-symlink-p workspace)) (directory-empty-p workspace))
+    (error "Expected an empty private sandbox workspace"))
+  (or (when-let* ((program (ende-sandbox--overlay-program workspace entries)))
+        (ende-sandbox--try-overlay workspace entries program))
+      (progn (ende-sandbox--populate workspace entries nil) 'copy)))
+
 (defun ende-sandbox--podman-prefix (sandbox)
   "Return fixed Podman global arguments for SANDBOX."
   (when (zerop (user-uid))
@@ -493,7 +602,7 @@ defaults to the inline character limit for each stream."
     (when (eq sandbox (ende-sandbox-for-owner (ende-sandbox-owner sandbox)))
       (remhash (ende-sandbox-owner sandbox) ende-sandbox--by-owner))
     (ende-worker-run
-     'ende-sandbox #'ende-sandbox--delete-tree
+     'ende-sandbox #'ende-sandbox--cleanup
      (list (ende-sandbox-base sandbox)) nil
      (lambda (_value error)
        (setf (ende-sandbox-cleanup-pending sandbox) nil)
