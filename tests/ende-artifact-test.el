@@ -175,6 +175,24 @@
         (should-error (ende-messages--request-body messages '(:model "test" :audio-input t :output-tokens 64))
                       :type 'ende-content-input-error)))))
 
+(ert-deftest ende-artifact-audio-oversized-user-input ()
+  (ende-artifact-test-with-files
+    (let ((path (expand-file-name "song.mp3" directory))
+          (profile '(:service openai :api openai-responses :model "music"))
+          (ende-content--responses-audio-url-limit 594))
+      (ende-file-write-new path ende-artifact-test-mp3 'no-conversion)
+      (dolist (part (list (ende-artifact-file-part path) (ende-artifact-capture-audio path)))
+        (let ((messages (list (cons "user" (list part)))))
+          (cl-letf (((symbol-function 'ende-artifact-audio-data)
+                     (lambda (_) (ert-fail "Read oversized audio for encoding"))))
+            (let ((failure (should-error (ende-responses--request-body messages profile)
+                                         :type 'ende-content-input-error)))
+              (should (string-search "595" (error-message-string failure)))
+              (should (string-search "shorter" (error-message-string failure)))))
+          (dolist (body (list (ende-responses--request-body messages '(:api openai-responses))
+                              (ende-llm--request-body messages '(:service openai :api openai-chat-completions))))
+            (should (string-search (base64-encode-string ende-artifact-test-mp3 t) (json-encode body)))))))))
+
 (ert-deftest ende-artifact-audio-worker ()
   :tags '(integration)
   (ende-artifact-test-with-files
@@ -444,6 +462,47 @@
         (dolist (text (list (buffer-string) preview))
           (should-not (string-search (base64-encode-string ende-artifact-test-mp3 t) text))
           (should-not (string-search ende-artifact-test-mp3 text)))))))
+
+(ert-deftest ende-artifact-audio-oversized-tool-replay-preserves-prefix-and-neighbors ()
+  (ende-artifact-test-with-files
+    (let ((ende-tool-store-file (expand-file-name "tools.sqlite" directory))
+          (profile (list :service 'openai-codex :api 'openai-responses :model "music"
+                         :codex-session-id "cache-key" :tool-definitions (ende-tool-definitions nil t 'openai-responses))))
+      (insert "* Topic\n** Question\nCompare.\n")
+      (ende-test--stored-tool-history
+       (list (cons '(:id "large" :name "listen_audio" :arguments "{}")
+                   (list (ende-artifact-audio-part "song.mp3" "audio/mpeg" ende-artifact-test-mp3)))
+             (cons '(:id "stat" :name "file_info" :arguments "{}") "ordinary")
+             (cons '(:id "small" :name "listen_audio" :arguments "{}")
+                   (list (ende-artifact-audio-part "beat.wav" "audio/wav" ende-artifact-test-wav)))))
+      (insert "** Next\nContinue.\n")
+      (ende-test--chat-goto "** Next")
+      (let* ((messages (ende-chat-context-at-point))
+             (expected (ende-codex--request-body messages profile))
+             (rows (alist-get :input expected))
+             (index (cl-position "function_call_output" rows :key (lambda (row) (alist-get :type row)) :test #'equal))
+             (label (nth (+ index 3) rows))
+             (ende-content--responses-audio-url-limit 86)
+             (worker (ende-responses-worker-profile #'ende-codex--request-body profile))
+             (read-audio (symbol-function 'ende-artifact-audio-data)))
+        (should (equal (alist-get :call_id (nth index rows)) "large"))
+        (should (equal (alist-get :audio_url (cadr (alist-get :content label)))
+                       (concat "data:audio/mpeg;base64," (base64-encode-string ende-artifact-test-mp3 t))))
+        (cl-letf (((symbol-function 'ende-artifact-audio-data)
+                   (lambda (part)
+                     (should (equal (plist-get part :media-type) "audio/wav"))
+                     (funcall read-audio part))))
+          (let* ((body (ende-responses-worker-body messages worker))
+                 (output (alist-get :output (nth index (alist-get :input body))))
+                 (failure (json-parse-string output :object-type 'alist)))
+            (should (eq (alist-get 'ok failure) :false))
+            (should (string-search "shorter" (alist-get 'error failure)))
+            ;; All other bytes, including the prefix, tools and cache key, must match.
+            (setf (alist-get :output (nth index rows)) output
+                  (alist-get :input expected) (delq label rows))
+            (should (equal (json-encode body) (json-encode expected)))
+            (should (equal body (ende-codex--request-body messages profile)))))
+        (should (equal messages (ende-chat-context-at-point)))))))
 
 (ert-deftest ende-artifact-view-image-enforces-grants-and-model ()
   (ende-artifact-test-with-files

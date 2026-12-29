@@ -1592,7 +1592,7 @@ When APPEND is non-nil, append the argument delta to the stored value."
                          (cons :content
                                (ende-codex--message-content
                                 role (plist-get message :content) profile))))))))))
-   (ende-content-provider-messages messages)))
+   (ende-content-provider-messages messages nil profile)))
 
 (defun ende-codex--reasoning-summary-key (json)
   "Return the identity of a reasoning-summary part in JSON."

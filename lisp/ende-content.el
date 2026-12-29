@@ -226,6 +226,14 @@ Return MESSAGES itself when no sources need resolution."
                         "Use a shorter recording or a smaller MP3 (at most %d bytes).")
                 bytes size limit (* 3 (/ (- limit prefix) 4)))))))
 
+(defun ende-content--audio-part-size-error (profile part)
+  "Check PART against PROFILE without reading or encoding the recording."
+  (when (eq (plist-get part :type) :audio)
+    (ende-content-audio-size-error profile (plist-get part :media-type)
+                                   (if-let* ((data (plist-get part :data)))
+                                       (length data)
+                                     (nth 1 (plist-get part :signature))))))
+
 (defun ende-content-data-url (part)
   "Encode PART only at the provider boundary."
   (let ((data (if (eq (plist-get part :type) :audio)
@@ -244,28 +252,35 @@ Return MESSAGES itself when no sources need resolution."
                                          (format "Image from the preceding assistant response (part %d):"
                                                  (cl-incf index))) part))))))
 
-(defun ende-content--lower-tool-media (messages portable-only)
+(defun ende-content--lower-tool-media (messages portable-only profile)
   "Move captured audio in MESSAGES to labelled inputs after each tool group.
-With PORTABLE-ONLY, do the same for images instead of native tool outputs."
+With PORTABLE-ONLY, do the same for images instead of native tool outputs.
+Report audio too large for PROFILE as a text result for that call only."
   (let (projected inputs)
     (dolist (message messages)
       (if (equal (ende-content-role message) "tool")
           (when-let* ((part (ende-content-tool-media (ende-content-body message)))
                       (label (pcase (plist-get part :type)
                                (:audio "Audio") (:image (and portable-only "Image")))))
-            (push (list :role "user" :content
-                        (list (list :type :text :text
-                                    (format "%s returned by tool call %s:" label (plist-get message :tool-call-id)))
-                              part)) inputs)
-            (setq message (plist-put (copy-sequence message) :content
-                                     (format "%s returned in the labelled input following these tool results." label))))
+            (let ((reason (ende-content--audio-part-size-error profile part)))
+              (unless reason
+                (push (list :role "user" :content
+                            (list (list :type :text :text
+                                        (format "%s returned by tool call %s:" label (plist-get message :tool-call-id)))
+                                  part)) inputs))
+              (setq message
+                    (plist-put (copy-sequence message) :content
+                               (if reason
+                                   (json-serialize (list :ok :false :tool "listen_audio" :error reason))
+                                 (format "%s returned in the labelled input following these tool results." label))))))
         (setq projected (nconc inputs projected) inputs nil))
       (push message projected))
     (nreverse (nconc inputs projected))))
 
-(defun ende-content-provider-messages (messages &optional portable-only)
+(defun ende-content-provider-messages (messages &optional portable-only profile)
   "Place media in explicitly identified, valid input positions in MESSAGES.
 When PORTABLE-ONLY is nil, keep native protocol items and tool images.
+Apply PROFILE's audio URL limit before creating labelled tool inputs.
 Tool calls remain after their assistant content and before their results."
   (cl-mapcan
    (lambda (message)
@@ -299,7 +314,7 @@ Tool calls remain after their assistant content and before their results."
                          ((eq part carrier) (plist-put (copy-sequence message) :content (plist-get part :text)))
                          (t (cons "assistant" (plist-get part :text)))) result))
            (when calls (push (plist-put (copy-sequence message) :content "") result))
-           (nreverse result)))))) (ende-content--lower-tool-media messages portable-only)))
+           (nreverse result)))))) (ende-content--lower-tool-media messages portable-only profile)))
 
 (define-error 'ende-content-input-error "Unsupported request input")
 
@@ -341,6 +356,8 @@ Tool calls remain after their assistant content and before their results."
                 `((:type . "input_audio")
                   (:input_audio . ((:format . ,format)
                                    (:data . ,(base64-encode-string (ende-artifact-audio-data part) t)))))
+              (when-let* ((reason (ende-content--audio-part-size-error profile part)))
+                (signal 'ende-content-input-error (list reason)))
               `((:type . "input_audio") (:audio_url . ,(ende-content-data-url part))))))
          (:image (ende-content-check-image-input profile)
                  (let ((url (ende-content-data-url part)))
