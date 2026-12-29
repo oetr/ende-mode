@@ -6024,7 +6024,8 @@ project tools.  Agent chat requires an interactive, tool-capable transport."
 (defun ende-swarm-resume (&optional profile)
   "Resume a selected project swarm at the current Org question using PROFILE.
 This explicitly starts a fresh request with the current chat permissions.
-Use the originating document if it configures its own tool database.
+Main can page through the selected run's saved worker histories.  Use the
+originating document if it configures its own tool database.
 Only tasks backed by a matching Git checkpoint remain committed."
   (interactive)
   (let* ((document (ende-chat--conversation-document))
@@ -6033,7 +6034,7 @@ Only tasks backed by a matching Git checkpoint remain committed."
          (tick (buffer-chars-modified-tick)))
     (unless (ende-chat-config-spawn-roles policy)
       (user-error "Swarm recovery requires an enabled spawn role"))
-    (let ((run (ende-swarm-store-read-run (ende-swarm-store-project policy) "Resume swarm: "))
+    (let ((run (ende-swarm-store-read-run (ende-swarm-store-project policy) "Resume and share worker history with Main: "))
           (profile (or profile (ende-provider-profile-for-buffer (current-buffer) t))))
       (unless (= tick (buffer-chars-modified-tick)) (user-error "Chat changed; select the checkpoint again"))
       (ende-swarm-check-recovery run)

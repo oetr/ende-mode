@@ -185,6 +185,11 @@
                  (ende--make-job-family :root job :origin (current-buffer) :swarm (make-hash-table)
                                         :request-id "old" :question-id "q"))
            (ende-swarm-store-start job)
+           (let ((worker (ende--make-job :id 51 :type 'agent :parent job :family (ende-job-family job)
+                                         :instruction '(:role worker :task "Earlier check"))))
+             (ende-swarm-store-record
+              worker (ende-transcript-tool-result (ende-job-ensure-transcript worker) '(:name "inspect") "Saved result")
+              'replace))
            (ende-swarm-store-checkpoint job board sha "running")))
        (ende-test--with-buffer
         (concat (ende-test--chat-config-block
@@ -245,6 +250,30 @@
     (should (eq 'cancelled (ende-job-state main)))
     (should-not (ende-swarm-board-export main))
     (should-not ende-test--calls)))
+
+(ert-deftest ende-swarm-resume-pages-selected-workers-only-on-request ()
+  (ende-swarm-test--resume "make"
+    (let* ((first (ende-swarm-test--request 0))
+           (schemas (json-encode (plist-get (plist-get first :options) :tool-definitions))))
+      (should (string-search "swarm_history" schemas))
+      (should-not (string-search "Saved result" (prin1-to-string (plist-get first :messages))))
+      (should-not (memq 'swarm_history (plist-get (ende-swarm-policy main '(:active-tools (spawn_agent)
+                                                                           :spawn-roles (worker)) t) :active-tools)))
+      (cl-labels ((read-page (index args)
+                    (ende-swarm-test--reply (ende-swarm-test--request index) (ende-swarm-test--call "swarm_history" args))
+                    (let ((next (ende-swarm-test--request (1+ index))))
+                      (should (equal schemas (json-encode (plist-get (plist-get next :options) :tool-definitions))))
+                      (json-parse-string (car (last (ende-swarm-test--results next)))))))
+        (let* ((workers (gethash "agents" (gethash "result" (read-page 0 '(:after 1)))))
+               (id (gethash "agent" (aref workers 0)))
+               (part (gethash "result" (read-page 1 (list :agent_id id :count 3))))
+               (rest (gethash "result" (read-page 2 (list :agent_id id :entry (gethash "next_entry" part)
+                                                         :offset (gethash "next_offset" part))))))
+          (should (= id 51))
+          (should (equal "Ear" (gethash "text" (aref (gethash "entries" part) 0))))
+          (should (equal '("lier check" "Saved result")
+                         (mapcar (lambda (entry) (gethash "text" entry)) (gethash "entries" rest))))
+          (should (eq :false (gethash "ok" (read-page 3 '(:agent_id 51 :run "another"))))))))))
 
 (provide 'ende-swarm-test)
 ;;; ende-swarm-test.el ends here

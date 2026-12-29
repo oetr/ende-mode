@@ -327,7 +327,7 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
   "Opt-in tools whose schemas also require a selected, committed fence.")
 
 (defconst ende-tools-swarm-names
-  '(list_agents agent_result wait_agents cancel_agent send_agent_message swarm_board)
+  '(list_agents agent_result wait_agents cancel_agent send_agent_message swarm_board swarm_history)
   "Family operations enabled only by a captured swarm policy.")
 
 (defun ende-tools-bookkeeping-p (name)
