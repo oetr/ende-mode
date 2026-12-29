@@ -91,7 +91,7 @@ timer there would put it on the writer's temporary timer list."
 
 (defun ende-worker-start-writer (function name)
   "Run FUNCTION on a thread called NAME and return that thread.
-Forward `ende-worker-main-callback' events even during blocked writes.
+Forward `ende-worker-main-callback' events even during blocked or nested writes.
 FUNCTION must isolate editor timers around I/O and handle its own errors."
   (let* ((events (list nil))
          (writer (make-thread (lambda ()
@@ -102,7 +102,9 @@ FUNCTION must isolate editor timers around I/O and handle its own errors."
                               name)))
     (when (fboundp 'thread-set-buffer-disposition)
       (thread-set-buffer-disposition writer 'silently))
-    (ende-worker--collect-events writer events)
+    ;; A sentinel can start this writer inside another write.  Its first
+    ;; poll must not disappear with the outer writer's temporary timers.
+    (funcall (ende-worker-main-callback #'ende-worker--collect-events) writer events)
     writer))
 
 (defun ende-worker--drain-pipe (process queue)

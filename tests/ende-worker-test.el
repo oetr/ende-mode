@@ -125,6 +125,33 @@
       (when timer (cancel-timer timer))
       (when writer (ende-test--wait-for (lambda () (not (thread-live-p writer))))))))
 
+(ert-deftest ende-worker/nested-writer-delivers-after-parent-exits ()
+  :tags '(integration)
+  (let (parent child calls timer fired)
+    (cl-labels
+        ((resume (source)
+           (push (list source (current-thread)) calls)
+           (setq timer (run-at-time 0 nil (lambda () (setq fired (current-thread))))))
+         (write-child ()
+           ;; Any poll installed on the parent's private timer list is gone.
+           (let ((timer-list nil) (timer-idle-list nil))
+             (ende-test--wait-for (lambda () (and parent (not (thread-live-p parent)))) :timeout 3)
+             (funcall (ende-worker-main-callback #'resume) (current-thread))))
+         (write-parent ()
+           (let ((timer-list nil) (timer-idle-list nil))
+             (setq child (ende-worker-start-writer #'write-child "test-child-writer")))))
+      (unwind-protect
+          (progn
+            (setq parent (ende-worker-start-writer #'write-parent "test-parent-writer"))
+            (ende-test--wait-for (lambda () (and child (not (thread-live-p child))))
+                                 :timeout 3 :description "nested writer exit")
+            (should-not (eq parent main-thread))
+            (should-not (memq child (list parent main-thread)))
+            (ende-test--wait-for (lambda () fired) :timeout 3 :description "nested writer continuation")
+            (should (equal calls (list (list child main-thread))))
+            (should (eq fired main-thread)))
+        (when timer (cancel-timer timer))))))
+
 (ert-deftest ende-worker/errors-and-cancellation-settle-once ()
   :tags '(integration)
   (dolist (cancel-p '(nil t))
