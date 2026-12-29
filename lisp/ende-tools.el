@@ -3093,6 +3093,8 @@ Report rejected inputs as values so the container can safely resume."
                     (allowed (ende-tools--sandbox-permission root tool)))
                (unless (equal (car baseline) store) (error "Wrong sandbox baseline"))
                (pcase tool
+                 ('run_sandbox_command
+                  (list :local (ende-snapshot-local store base workspace allowed)))
                  ('merge_changes
                   (ende-snapshot-merge-plan
                    store workspace (ende-snapshot-changesets store selection allowed)
@@ -3122,7 +3124,9 @@ Report rejected inputs as values so the container can safely resume."
   (let* ((tool ende-tools--access-tool) (owner ende-tools--execution-owner)
          (sandbox (ende-sandbox-for-owner owner)) (refresh (eq tool 'refresh_sandbox))
          (merge (eq tool 'merge_changes))
-         (selection (ende-tools--sandbox-selection arguments (if merge "changesets" "paths")))
+         (selection (unless (eq tool 'run_sandbox_command)
+                      (ende-tools--sandbox-selection arguments (if merge "changesets" "paths"))))
+         (store (ende-sandbox-store owner root))
          (bindings (ende-tools--sandbox-worker-bindings)) (reservation (list nil)))
     (unless (and sandbox (equal root (ende-sandbox-root sandbox)))
       (error "%s requires an existing project sandbox" tool))
@@ -3137,23 +3141,93 @@ Report rejected inputs as values so the container can safely resume."
        (when refresh (ende-tools--reserve-mutation-roots (list root) reservation))
        (ende-sandbox--run-worker
         operation 'ende-tools #'ende-tools--workspace-worker
-        (list tool root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root) selection)
+        (list tool root (ende-sandbox-workspace sandbox) store selection)
         bindings done))
      (lambda (result error)
        (ende-tools--release-mutation-roots reservation)
+       (when-let* ((_ (not error)) (id (plist-get result :changeset)))
+         (cl-pushnew (cons id owner) (gethash store ende-sandbox--publications) :test #'equal))
        (funcall callback result (or error (plist-get result :rejected))))
      ende-tools--register-cancellation-function)))
+
+(defun ende-tools--prepare-candidate (root workspace store ids published local)
+  "Build temporary WORKSPACE from ROOT, frozen IDS and optional LOCAL changes.
+Filter implicit PUBLISHED selection in STORE against the caller's grants."
+  (let* ((allowed (ende-tools--sandbox-permission root 'run_sandbox_command))
+         (sets (ende-snapshot-changesets store ids allowed published))
+         (files (ende-tools--authorized-project-files 'run_sandbox_command root)))
+    (ende-snapshot-candidate store workspace (ende-snapshot-index store root files)
+                             sets local ende-tools-max-prepared-bytes)))
+
+(defun ende-tools--candidate-command (arguments root command cwd timeout dest callback)
+  "Run COMMAND at CWD with TIMEOUT on a frozen composition under ROOT.
+ARGUMENTS select inputs.  Preserve metadata for DEST and notify CALLBACK."
+  (let* ((owner ende-tools--execution-owner) (store (ende-sandbox-store owner root))
+         (selection (ende-tools--argument arguments "changesets"))
+         (published (equal selection "published"))
+         (include (eq (ende-tools--argument arguments "include_local_changes") t))
+         ;; Select before quiescing, scheduling workers or yielding to other jobs.
+         (ids (cond (published
+                     (sort (delete-dups
+                            (cl-loop for (id . publisher) in (gethash store ende-sandbox--publications)
+                                     unless (and include (eql owner publisher)) collect id)) #'string<))
+                    (selection (ende-tools--sandbox-selection arguments "changesets"))))
+         (image (plist-get ende-tools--access-config :podman-image))
+         (args (plist-get ende-tools--access-config :podman-args))
+         (bindings (ende-tools--sandbox-worker-bindings))
+         (register ende-tools--register-cancellation-function)
+         (reservation (list nil)) temporary candidate local-id)
+    (cl-labels
+        ((prepare (operation done)
+           (ende-tools--reserve-mutation-roots (list root) reservation)
+           (ende-sandbox--run-worker
+            operation 'ende-tools #'ende-tools--prepare-candidate
+            (list root (ende-sandbox-workspace temporary) store ids published local-id) bindings
+            (lambda (value error)
+              (ende-tools--release-mutation-roots reservation)
+              (if (plist-get value :conflicts)
+                  (ende-sandbox--finish-operation operation value nil)
+                (setq candidate value)
+                (funcall done value error)))))
+         (finish (result error)
+           (ende-tools--release-mutation-roots reservation)
+           (unless (ende-sandbox-closing temporary) (ende-sandbox-invalidate temporary))
+           (if (or error (not candidate)) (funcall callback result error)
+             (condition-case caught
+                 (let ((id (ende-snapshot-save
+                            store "candidate"
+                            (list :base (plist-get candidate :base) :tree (plist-get candidate :tree)
+                                  :passed (eq (plist-get result :exit_code) 0)))))
+                   (funcall (ende-tools--command-callback
+                             dest (lambda (output failure)
+                                    (funcall callback (append output (list :snapshot id) candidate) failure)))
+                            result nil))
+               (error (funcall callback nil caught)))))
+         (start (local error)
+           (if error (funcall callback nil error)
+             (condition-case caught
+                 (progn
+                   (setq local-id (plist-get local :local)
+                         temporary (ende-sandbox-create owner root image args t))
+                   (ende-sandbox-run-command temporary command cwd timeout #'finish register
+                                             #'prepare (car dest)))
+               ((error quit)
+                (when temporary (ende-sandbox-invalidate temporary))
+                (funcall callback nil caught))))))
+      (if include (ende-tools--workspace-action nil root #'start) (start nil nil)))))
 
 (defun ende-tools--run-sandbox-command (arguments root callback)
   "Execute an authorized command asynchronously in the current job sandbox."
   (ende-tools--assert-properties
-   arguments '("command" "cwd" "timeout" "destination") "run_sandbox_command")
+   arguments '("command" "cwd" "timeout" "destination" "changesets" "include_local_changes")
+   "run_sandbox_command")
   (let* ((owner ende-tools--execution-owner)
          (command (ende-tools--required-string arguments "command"))
          (cwd (or (ende-tools--argument arguments "cwd") "."))
          (timeout (ende-tools--bounded-integer
                    arguments "timeout" 300 3600))
          (dest (ende-tools--capture-destination arguments))
+         (include (ende-tools--enum arguments "include_local_changes" '(t :false :json-false)))
          (deliver (ende-tools--command-callback dest callback))
          (sandbox (and owner (ende-sandbox-for-owner owner)))
          (reservation (list nil))
@@ -3162,26 +3236,28 @@ Report rejected inputs as values so the container can safely resume."
       (error "run_sandbox_command requires an active Ende job"))
     (when (string-match-p (string 0) command)
       (error "command must be a string without NUL characters"))
-    (unless sandbox
-      (let ((image (plist-get ende-tools--access-config :podman-image))
-            (podman-args (plist-get ende-tools--access-config :podman-args))
-            (bindings (ende-tools--sandbox-worker-bindings)))
-        (setq sandbox (ende-sandbox-create owner root image podman-args)
-              prepare
-              (lambda (operation done)
-                (ende-tools--reserve-mutation-roots (list root) reservation)
-                (ende-sandbox--run-worker
-                 operation 'ende-tools #'ende-tools--prepare-sandbox
-                 (list root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root)) bindings
-                 (lambda (value error)
-                   (ende-tools--release-mutation-roots reservation)
-                   (funcall done value error)))))))
-    (apply #'ende-sandbox-run-command
-     sandbox command cwd timeout
-     (lambda (value error)
-       (ende-tools--release-mutation-roots reservation)
-       (funcall deliver value error))
-     ende-tools--register-cancellation-function prepare (when dest (list (car dest))))))
+    (if (or (ende-tools--argument arguments "changesets") (eq include t))
+        (ende-tools--candidate-command arguments root command cwd timeout dest callback)
+      (unless sandbox
+        (let ((image (plist-get ende-tools--access-config :podman-image))
+              (podman-args (plist-get ende-tools--access-config :podman-args))
+              (bindings (ende-tools--sandbox-worker-bindings)))
+          (setq sandbox (ende-sandbox-create owner root image podman-args)
+                prepare
+                (lambda (operation done)
+                  (ende-tools--reserve-mutation-roots (list root) reservation)
+                  (ende-sandbox--run-worker
+                   operation 'ende-tools #'ende-tools--prepare-sandbox
+                   (list root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root)) bindings
+                   (lambda (value error)
+                     (ende-tools--release-mutation-roots reservation)
+                     (funcall done value error)))))))
+      (apply #'ende-sandbox-run-command
+       sandbox command cwd timeout
+       (lambda (value error)
+         (ende-tools--release-mutation-roots reservation)
+         (funcall deliver value error))
+       ende-tools--register-cancellation-function prepare (when dest (list (car dest)))))))
 
 (defconst ende-tools--host-command-output-limit 65536
   "Maximum characters returned inline per host command output stream.")
@@ -3552,6 +3628,11 @@ defaults to the inline character limit for each stream."
      . ((:command . ((:type . "string") (:minLength . 1)))
         (:cwd . ((:type . "string") (:minLength . 1)
                  (:description . "Optional workspace-relative working directory constrained to the current private workspace; defaults to \".\".")))
+        (:changesets . ((:anyOf . [,ende-tools--sandbox-selection-schema
+                                   ((:type . "string") (:enum . ["published"]))])
+                        (:description . "Test a temporary composition over current authorized host files. IDs or published (all compatible family publications at invocation). Returns snapshot and base IDs; conflicts skip execution.")))
+        (:include_local_changes . ((:type . "boolean")
+                                   (:description . "Include authorized local edits and new files from your existing workspace in a temporary test. With published, select other workers only.")))
         (:timeout . ((:type . "integer") (:minimum . 1) (:maximum . 3600)))
         ,ende-tools--capture-property))
     (:required . ("command"))

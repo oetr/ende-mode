@@ -271,6 +271,36 @@ Return a conflict vector.  A conflicted table must never be materialized."
       (list :conflicts conflicts
             :changes (when (zerop (length conflicts)) (ende-snapshot-delta before after))))))
 
+(defun ende-snapshot-local (store base workspace allowed)
+  "Freeze authorized local changes from BASE in WORKSPACE without publishing.
+Only ALLOWED paths may enter the private delta in STORE."
+  (let* ((original (ende-snapshot-table store base)) (local (copy-hash-table original))
+         (paths (hash-table-keys original))
+         (prefix (file-name-as-directory workspace)))
+    (dolist (file (directory-files-recursively workspace "" nil
+                                              (lambda (dir)
+                                                (not (ende-project--excluded-p
+                                                      (substring dir (length prefix)))))))
+      (push (substring file (length prefix)) paths))
+    (dolist (path (delete-dups paths))
+      (when (funcall allowed path)
+        (ende-snapshot-set local path (ende-snapshot-capture store workspace path))))
+    (ende-snapshot-save store "local" (ende-snapshot-delta original local))))
+
+(defun ende-snapshot-candidate (store workspace host sets local limit)
+  "Compose SETS and optional LOCAL delta over HOST into temporary WORKSPACE.
+Freeze both sides of the test in STORE before any command runs.  LIMIT
+bounds divergent merges."
+  (let* ((table (copy-hash-table host))
+         (inputs (if local (cons (cons "local" (ende-snapshot-load store "local" local)) sets) sets))
+         (conflicts (ende-snapshot-compose store table inputs limit)))
+    (if (> (length conflicts) 0)
+        (list :conflicts conflicts)
+      (let ((base (ende-snapshot-tree store host)) (tree (ende-snapshot-tree store table)))
+        (ende-snapshot-materialize store table workspace)
+        (append (list :base base :tree tree :changesets (vconcat (mapcar #'car sets)))
+                (ende-snapshot-summary (ende-snapshot-delta host table)))))))
+
 (provide 'ende-snapshot)
 
 ;;; ende-snapshot.el ends here

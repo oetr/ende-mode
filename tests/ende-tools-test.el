@@ -704,7 +704,12 @@
           (should-not (ende-tool-requires-resources tool)))))
     (should (equal (gethash "required" sandbox-schema) ["command"]))
     (should (equal (sort (hash-table-keys (gethash "properties" sandbox-schema)) #'string<)
-                   '("command" "cwd" "destination" "timeout")))
+                   '("changesets" "command" "cwd" "destination" "include_local_changes" "timeout")))
+    (should (equal (gethash "type" (ende-test--schema-property sandbox-schema "include_local_changes"))
+                   "boolean"))
+    (let ((choices (gethash "anyOf" (ende-test--schema-property sandbox-schema "changesets"))))
+      (should (equal (gethash "type" (aref choices 0)) "array"))
+      (should (equal (gethash "enum" (aref choices 1)) ["published"])))
     (ende-test--description-mentions sandbox "private development workspace" "normal tool" "builds" "tests"
                                      "linters" "repository inspection" "temporary diagnostics"
                                      "dedicated project mutation tools")

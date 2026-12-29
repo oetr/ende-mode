@@ -57,6 +57,10 @@
 (defvar ende-sandbox--by-owner (make-hash-table :test #'eql))
 (defvar ende-sandbox--stores (make-hash-table :test #'equal)
   "Private storage keyed by (family root job ID . project root).")
+(defvar ende-sandbox--publications (make-hash-table :test #'equal)
+  "Completed (changeset . publisher) pairs per family store.")
+(defvar ende-sandbox--temporary nil
+  "Active disposable command workspaces, never returned as persistent ones.")
 (defvar ende-sandbox--retired nil)
 (defvar ende-sandbox--operations (make-hash-table :test #'eq))
 
@@ -124,9 +128,10 @@
           (puthash key (make-temp-file (expand-file-name "ende-store-" ende-sandbox--root) t)
                    ende-sandbox--stores)))))
 
-(defun ende-sandbox-create (owner root image podman-args)
+(defun ende-sandbox-create (owner root image podman-args &optional temporary)
   "Reserve OWNER's empty tmpfs workspace below ROOT for pinned IMAGE.
-PODMAN-ARGS is a list of literal options for each container start."
+PODMAN-ARGS is a list of literal options for each container start.
+A TEMPORARY command workspace cannot replace the persistent workspace."
   (unless (and (integerp owner) (>= owner 0))
     (error "run_sandbox_command requires an active Ende job"))
   (unless (and (stringp image)
@@ -138,7 +143,7 @@ PODMAN-ARGS is a list of literal options for each container start."
     (error "Podman sandbox requires a non-root Ende process"))
   (unless (executable-find "podman")
     (error "Podman is not installed"))
-  (when (ende-sandbox-for-owner owner)
+  (when (and (not temporary) (ende-sandbox-for-owner owner))
     (error "sandbox already exists for this job"))
   (let* ((root (ende-project-normalize-root root))
          (prefix (expand-file-name (format "ende-sandbox-%d-" owner)
@@ -163,7 +168,8 @@ PODMAN-ARGS is a list of literal options for each container start."
                   (ende-sandbox--create
                    :owner owner :root root :base base :workspace workspace
                    :hooks hooks :image image :podman-args podman-args))
-            (puthash owner sandbox ende-sandbox--by-owner)))
+            (if temporary (push sandbox ende-sandbox--temporary)
+              (puthash owner sandbox ende-sandbox--by-owner))))
       (unless sandbox
         (dolist (path (list (expand-file-name "workspace" base)
                             (expand-file-name "hooks" base) base))
@@ -339,13 +345,18 @@ family store.  Return `overlay' for copy-on-write or `copy' for private files."
   (ende-sandbox--podman-call
    sandbox (list action (ende-sandbox-container sandbox)) callback))
 
+(defun ende-sandbox--registered-p (sandbox)
+  "Whether SANDBOX is still registered to run operations."
+  (or (eq sandbox (ende-sandbox-for-owner (ende-sandbox-owner sandbox)))
+      (memq sandbox ende-sandbox--temporary)))
+
 (defun ende-sandbox--operation-current-p (operation)
   "Return non-nil while OPERATION exclusively owns its active sandbox."
   (let ((sandbox (ende-sandbox--operation-sandbox operation)))
     (and (not (ende-sandbox--operation-finished operation))
          (not (ende-sandbox-closing sandbox))
          (eq operation (gethash sandbox ende-sandbox--operations))
-         (eq sandbox (ende-sandbox-for-owner (ende-sandbox-owner sandbox))))))
+         (ende-sandbox--registered-p sandbox))))
 
 (defun ende-sandbox--finish-operation (operation value error)
   "Release OPERATION and deliver VALUE and ERROR exactly once."
@@ -376,7 +387,7 @@ CALLBACK receives the final value and error.  Register cancellation before
 calling FUNCTION, which must eventually finish its operation."
   (when (ende-sandbox-closing sandbox)
     (error "the current job's sandbox is closing"))
-  (unless (eq sandbox (ende-sandbox-for-owner (ende-sandbox-owner sandbox)))
+  (unless (ende-sandbox--registered-p sandbox)
     (error "the current job's sandbox was replaced"))
   (when (gethash sandbox ende-sandbox--operations)
     (error "another operation already owns the current job's sandbox"))
@@ -628,6 +639,7 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
              (eq sandbox (ende-sandbox-for-owner (ende-sandbox-owner sandbox))))
     (remhash (ende-sandbox-owner sandbox) ende-sandbox--by-owner))
   (when (and sandbox (not (ende-sandbox-cleanup-pending sandbox)))
+    (setq ende-sandbox--temporary (delq sandbox ende-sandbox--temporary))
     (cl-pushnew sandbox ende-sandbox--retired :test #'eq)
     (setf (ende-sandbox-closing sandbox) t
           (ende-sandbox-cleanup-pending sandbox) t)
@@ -663,7 +675,7 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
                     (cons (ende-sandbox-for-owner owner)
                           (cl-remove-if-not
                            (lambda (sandbox) (= owner (ende-sandbox-owner sandbox)))
-                           ende-sandbox--retired))))
+                           (append ende-sandbox--temporary ende-sandbox--retired)))))
     (ende-sandbox--close sandbox nil))
   ;; Child settlement retires only its workspace.  Unlinking the store on
   ;; root settlement does not disturb hard links in retiring lower layers.
@@ -671,6 +683,7 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
     (when (eql owner (car key))
       (let ((store (gethash key ende-sandbox--stores)))
         (remhash key ende-sandbox--stores)
+        (remhash store ende-sandbox--publications)
         (ende-worker-run 'ende-sandbox #'ende-sandbox--delete-tree (list store) nil
                          (lambda (_value error)
                            (when error (message "Ende snapshot cleanup failed: %s" error))))))))
