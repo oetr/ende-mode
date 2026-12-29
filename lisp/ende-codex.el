@@ -1388,10 +1388,35 @@ When APPEND is non-nil, append the argument delta to the stored value."
                                    param)))
       param)))
 
+(defconst ende-codex--audio-param
+  (rx "input[" (group (repeat 1 6 (any "0-9"))) "].content[1].audio_url")
+  "Responses field occupied by audio following a tool label.")
+
+(defun ende-codex--audio-rejection (error status)
+  "Return the validated audio parameter of a size rejection in ERROR at STATUS.
+Some Responses endpoints put the validation fields in a tagged header
+instead of returning separate JSON fields.  Never search arbitrary prose."
+  (when (eql status 400)
+    (let* ((case-fold-search nil)
+           (code (ende-protocol-json-get "code" error))
+           (param (ende-protocol-json-get "param" error))
+           (text (or (ende-protocol-json-get "message" error) (ende-protocol-json-get "detail" error) error))
+           (tag (when (and (stringp text)
+                           (string-match (concat "\\`\\[_AudioUrlParam] \\[\\(" ende-codex--audio-param
+                                                 "\\)] \\[string_above_max_length]\\(?: \\|\\'\\)") text))
+                  (match-string 1 text))))
+      (cond
+       (tag (and (or (null code) (equal code "string_above_max_length"))
+                 (or (null param) (equal param tag)) tag))
+       ((and (equal code "string_above_max_length") (stringp param)
+             (string-match-p (concat "\\`" ende-codex--audio-param "\\'") param)) param)))))
+
 (defun ende-codex--provider-error (kind error &optional status)
   "Build a public error of KIND from untrusted ERROR and optional STATUS."
-  (let* ((hint (assoc (ende-protocol-json-get "code" error) ende-codex--error-hints))
-         (param (ende-codex--error-param (ende-protocol-json-get "param" error)))
+  (let* ((audio (ende-codex--audio-rejection error status))
+         (hint (if audio '("string_above_max_length" . "Audio exceeds the provider limit; use a shorter recording or a smaller MP3")
+                 (assoc (ende-protocol-json-get "code" error) ende-codex--error-hints)))
+         (param (or audio (ende-codex--error-param (ende-protocol-json-get "param" error))))
          (status (and (integerp status) (<= 100 status 599) status)))
     (ende-error-create
      :kind kind
@@ -1399,7 +1424,7 @@ When APPEND is non-nil, append the argument delta to the stored value."
                             (status (format "Status %d: " status)))
                       (when hint (concat (car hint) " "))
                       (when param (format "[%s] " param))
-                      (or (ende-transport-error-message error)
+                      (or (unless audio (ende-transport-error-message error))
                           (cdr hint) "OpenAI Responses request failed"))
      :details (append (when hint (list :code (car hint)))
                       (when param (list :param param))
