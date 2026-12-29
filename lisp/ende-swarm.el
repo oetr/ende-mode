@@ -104,7 +104,10 @@
     (:guidance-pending
      (when (ende-job-swarm job) (ende-swarm--wake job (ende-swarm--box job) t)))
     (:settled
-     (when-let* ((state (ende-job-swarm job))) (remhash (ende-job-id job) state)))))
+     (when-let* ((state (ende-job-swarm job)))
+       (remhash (ende-job-id job) state)
+       (unless (ende-job-parent job)
+         (ende-swarm-board-checkpoint job (symbol-name (ende-job-state job))))))))
 
 (add-hook 'ende-job-event-functions #'ende-swarm--job-event)
 

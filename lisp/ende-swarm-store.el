@@ -146,6 +146,32 @@ Use the acceptance boundary, not the stream of mutable response facets."
                (_ (ende-swarm-store--write-entry db key entry))))) file)
       (puthash id t agents))))
 
+(defvar ende-swarm-store--writers (make-hash-table :test #'eq)
+  "Live worker transcripts mapped to the job that owns their frozen store.")
+
+(defun ende-swarm-store--change (transcript entry change)
+  "Persist accepted changes to ENTRY under TRANSCRIPT's owner on CHANGE."
+  (when-let* (((not (eq change 'append))) (job (gethash transcript ende-swarm-store--writers)))
+    (ende-swarm-store-record job entry change)))
+
+(defun ende-swarm-store--job-event (job event)
+  "Track a worker JOB from publication through its terminal EVENT."
+  (pcase (plist-get event :type)
+    (:queued
+     (when-let* (((ende-job-parent job)) (state (ende-job-swarm job)) (file (gethash :store-file state))
+                 (id (ende-job-id job)) (task (plist-get (ende-job-instruction job) :task)))
+       (puthash (ende-job-ensure-transcript job) job ende-swarm-store--writers)
+       ;; An assignment can be interrupted before its first provider request.
+       (ende-tool-store--call-with-database
+        t (lambda (db)
+            (ende-swarm-store--insert db (list (gethash :project state) (gethash :run-id state) id)
+                                      0 "user" task nil nil job)) file)
+       (puthash id t (gethash :stored-agents state))))
+    (:settled (remhash (ende-job-transcript job) ende-swarm-store--writers))))
+
+(add-hook 'ende-transcript-change-functions #'ende-swarm-store--change)
+(add-hook 'ende-job-event-functions #'ende-swarm-store--job-event)
+
 (defconst ende-swarm-store--page-size 32)
 
 (defun ende-swarm-store-runs (root &optional before)

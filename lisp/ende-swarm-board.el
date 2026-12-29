@@ -13,6 +13,7 @@
 (require 'cl-lib)
 (require 'ende-queue)
 (require 'ende-tools)
+(require 'ende-swarm-store)
 
 (defconst ende-swarm-board--max-attempts 3 "First assignment plus two retries.")
 (defconst ende-swarm-board--removed '("cancelled" "superseded"))
@@ -139,7 +140,8 @@ Use a worklist so a long chain does not consume the Lisp stack."
     (unless (equal board (gethash :board swarm)) (puthash :board-stalls 0 swarm))
     (puthash :board board swarm)
     (puthash :summary (format "Swarm %s: %d/%d resolved, %d running, %d delivered, %d blocked"
-                              (plist-get board :state) resolved (length tasks) running delivered blocked) swarm)))
+                              (plist-get board :state) resolved (length tasks) running delivered blocked) swarm)
+    (ende-swarm-board-checkpoint job "running")))
 
 (defun ende-swarm-board--replace (job board task fields)
   "Publish TASK with updated FIELDS on JOB's BOARD."
@@ -261,6 +263,7 @@ Use a worklist so a long chain does not consume the Lisp stack."
           (setq head (and (eql (gethash "exit_code" result) 0) (string-trim (gethash "stdout" result "")))))))
     (unless (equal head commit)
       (error "Confirm commit with inline git rev-parse HEAD on Main at project root after acceptance"))
+    (puthash :head head (ende-job-swarm job))
     (ende-swarm-board--replace job board task (list :state "committed" :commit commit))))
 
 (defun ende-swarm-board--retire (job board task action args)
@@ -332,6 +335,13 @@ Use a worklist so a long chain does not consume the Lisp stack."
                           (cl-loop for key in ende-swarm-board--durable-fields
                                    for value = (plist-get task key) when value append (list key value)))))
       (ende-tools--browse-json (ende-plist-merge board (list :version 1 :tasks (vconcat tasks)))))))
+
+(defun ende-swarm-board-checkpoint (job status)
+  "Save JOB's portable board and last confirmed Git HEAD with STATUS."
+  (when-let* ((swarm (ende-swarm-board--root job)) ((gethash :store-file swarm)))
+    (condition-case err
+        (ende-swarm-store-checkpoint job (ende-swarm-board-export job) (gethash :head swarm) status)
+      (error (display-warning 'ende (format "Swarm checkpoint failed: %s" (error-message-string err)))))))
 
 (defun ende-swarm-board--restore-task (item same-head-p)
   "Reconstruct a task from ITEM, trusting prior commits only if SAME-HEAD-P."

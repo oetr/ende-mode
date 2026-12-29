@@ -56,6 +56,8 @@
                   (should (= (ende-job-id child)
                              (gethash "agent_id" (gethash "result" (json-parse-string (car (ende-swarm-test--results next)))))))
                   ,@body))
+            ;; Finish checkpoint writes before reset deletes the test store.
+            (when (ende-job-live-p main) (ende-queue-cancel-ids (list (ende-job-id main))))
             (ende-test--reset)))))))
 
 (ert-deftest ende-swarm-wait-releases-only-slot-and-preserves-prefix ()
@@ -139,6 +141,31 @@
         (should (string-match-p "E1 .*cancelled" (car (last (ende-swarm-test--results delivery)))))
         (ende-test--callback delivery :on-done '(:content "Stopped"))
         (should (eq (ende-job-state main) 'completed))))))
+
+(ert-deftest ende-swarm-job-persists-worker-and-interrupted-board ()
+  (ende-swarm-test--chat 2
+    (let* ((state (ende-job-swarm main)) (project (gethash :project state))
+           (work (car (remq next (cdr ende-test--calls))))
+           (run (car (ende-swarm-store-runs project))))
+      (should (equal (plist-get run :run-id) (plist-get (ende-job-instruction main) :request-id)))
+      (should (equal (plist-get run :store-file) (ende-tool-store--filename)))
+      (should (equal (plist-get (car (ende-swarm-store-agents run)) :agent) (ende-job-id child)))
+      (ende-swarm-test--reply
+       next (ende-swarm-test--call "swarm_board"
+                                   '(:action "init" :goal "Check" :criteria ["Correct"]
+                                     :tasks [(:id "T" :title "Test")]))
+       (ende-swarm-test--call "spawn_agent"
+                              '(:title "Test" :task "Test it" :task_id "T" :mode "background")))
+      (ende-swarm-test--request 3)
+      (let ((board (json-parse-string (plist-get (car (ende-swarm-store-runs project)) :board))))
+        (should (equal "running" (gethash "state" (aref (gethash "tasks" board) 0)))))
+      (with-temp-buffer (ende-test--callback work :on-done '(:content "Stored answer")))
+      (ende-queue-cancel-ids (list (ende-job-id main)))
+      (should-not (gethash (ende-job-transcript child) ende-swarm-store--writers))
+      (should (equal "cancelled" (plist-get (car (ende-swarm-store-runs project)) :status)))
+      (let ((items (plist-get (ende-swarm-store-history run (ende-job-id child)) :entries)))
+        (should (equal "Check" (plist-get (aref items 0) :text)))
+        (should (cl-find "Stored answer" items :key (lambda (row) (plist-get row :text)) :test #'equal))))))
 
 (provide 'ende-swarm-test)
 ;;; ende-swarm-test.el ends here

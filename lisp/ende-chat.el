@@ -5769,6 +5769,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
             (ende-job-access-policy job) policy
             (ende-job-family-registry (ende-job-family job))
             (ende-agent-freeze-registry (ende-job-family job) (plist-get environment :registry)))
+      (when (ende-job-swarm job) (ende-swarm-store-start job))
       (when snapshot (ende-transcript-record-capabilities job (ende-content-body snapshot)))
       (when skills (ende-transcript-record-skills job (ende-content-body skills)))
       (when (or snapshot skills) (ende-chat--checkpoint-transcript job)))
