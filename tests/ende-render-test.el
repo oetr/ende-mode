@@ -34,6 +34,16 @@
         (should (equal body "{}"))
         (should (= calls 1))))))
 
+(ert-deftest ende-render-directory-creation-distinguishes-existing-directories ()
+  (let ((name "create_directory") (args '(:path "src/generated")))
+    (should (equal (plist-get (ende-render-tool-request name args) :summary) "src/generated"))
+    (pcase-dolist (`(,status ,action) '(("applied" "Created") ("already_exists" "Already exists")))
+      (let* ((response `(:ok t :result (:path "src/generated" :status ,status)))
+             (view (ende-render-tool-response name response)))
+        (should (eq (plist-get view :state) 'success))
+        (should (string-prefix-p action (plist-get view :summary)))
+        (should (string-search "src/generated" (plist-get view :summary)))))))
+
 (ert-deftest ende-render-outcomes-and-fallbacks ()
   (let* ((presentation (ende-render-tool-response
                         "run_host_command"

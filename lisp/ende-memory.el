@@ -164,7 +164,8 @@ estimate is advisory and never causes eviction."
                      (ende-tools--json-boolean-value (>= (* 10 tokens) (* 9 ende-memory-target-tokens)))))))
 
 (defconst ende-memory--reads '("read_file" "file_info" "list_project_files" "search_project"))
-(defconst ende-memory--writes '("create_file" "edit_file" "delete_file" "apply_patch" "copy_from_sandbox" "accept_changes"))
+(defconst ende-memory--writes '("create_file" "create_directory" "edit_file" "delete_file"
+                              "apply_patch" "copy_from_sandbox" "accept_changes"))
 
 (defun ende-memory--result (state call content)
   "Fold a paired CALL and its result CONTENT into STATE."

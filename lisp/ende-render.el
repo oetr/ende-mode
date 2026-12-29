@@ -56,6 +56,7 @@
     ("read_file" read "content") ("read_buffer" read "content")
     ("search_project" search "files")
     ("edit_file" edit "status") ("create_file" create "status")
+    ("create_directory" directory "status")
     ("delete_file" delete "status") ("copy_from_sandbox" copy "status")
     ("apply_patch" patch "files") ("accept_changes" accept "files")
     ("run_host_command" command "exit_code") ("run_sandbox_command" command "exit_code")
@@ -316,6 +317,7 @@ Only buffer listings include live buffer identity and modification state."
          (setq summary (format "%s · %s" target
                                (ende-render--count (string-bytes content) "byte"))
                body (ende-render--diff-lines content "+ " 'ende-render-success-face))))
+      ('directory (setq summary target))
       ('delete
        (setq summary target
              body (ende-render--fields args '("expected_digest"))))
@@ -439,7 +441,7 @@ Only buffer listings include live buffer identity and modification state."
        files "\n\n")))))
 
 (defun ende-render--mutation-result (name result args)
-  "Present actual file operations in RESULT for NAME and ARGS."
+  "Present actual filesystem operations in RESULT for NAME and ARGS."
   (if (member name '("apply_patch" "accept_changes"))
       (let ((files (ende-render--items (ende-render--get result "files"))))
         (ende-render--presentation
@@ -454,11 +456,13 @@ Only buffer listings include live buffer identity and modification state."
                               (ende-render--get file "operation")
                               (ende-render--get file "status")))
                     files "\n")))
-    (let* ((applied (equal (ende-render--get result "status") "applied"))
-           (action (if applied
-                       (pcase name ("edit_file" "Edited") ("create_file" "Created")
-                              ("delete_file" "Deleted") (_ "Copied to"))
-                     "File result")))
+    (let ((action (pcase (ende-render--get result "status")
+                    ("applied" (pcase name
+                                 ("edit_file" "Edited") ("create_file" "Created")
+                                 ("create_directory" "Created directory")
+                                 ("delete_file" "Deleted") (_ "Copied to")))
+                    ("already_exists" "Already exists:")
+                    (_ "File result"))))
       (ende-render--presentation
        (concat action " " (ende-render--target result args)
                (if (and (equal name "edit_file") (ende-render--has result "edit_count"))
@@ -577,7 +581,7 @@ Only buffer listings include live buffer identity and modification state."
       (ende-render--fields result '("disk_mtime" "source_version" "digest"))))
     ('read (ende-render--read-result name result args))
     ('search (ende-render--search-result result))
-    ((or 'edit 'create 'delete 'copy 'patch 'accept)
+    ((or 'edit 'create 'directory 'delete 'copy 'patch 'accept)
      (ende-render--mutation-result name result args))
     ('command (ende-render--command-result result))
     ('web (ende-render--web-result result))
