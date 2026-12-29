@@ -2576,7 +2576,7 @@ queued.  Release before DONE can start the command or resume the container."
                  (append ende-tools--sandbox-change-sets change-sets))))))))
 
 (defun ende-tools--commit-change-sets (change-sets)
-  "Commit fully validated CHANGE-SETS with best-effort reverse rollback."
+  "Validate and commit reserved CHANGE-SETS with best-effort reverse rollback."
   (unless change-sets
     (error "mutation batch must contain at least one operation"))
   (ende-tools--assert-change-set-limits change-sets)
@@ -2584,25 +2584,27 @@ queued.  Release before DONE can start the command or resume the container."
   (ende-tools--validate-change-sets change-sets)
   (dolist (change-set change-sets)
     (ende-tools--validate-elisp-change-set change-set))
+  (let ((ende-tools--mutation-retained-recovery nil))
+    (unwind-protect
+        (progn
+          (ende-tools--prepare-change-set-resources change-sets)
+          (ende-tools--validate-change-sets change-sets)
+          (condition-case caught
+              (progn
+                (dolist (change-set change-sets)
+                  (ende-tools--commit-change-set change-set))
+                (mapcar (lambda (change-set)
+                          (ende-tools--change-set-result-entry change-set "applied"))
+                        change-sets))
+            ((error quit)
+             (ende-tools--signal-mutation-commit-failure change-sets caught))))
+      (ende-tools--cleanup-change-set-resources
+       change-sets ende-tools--mutation-retained-recovery))))
+
+(defun ende-tools--apply-batch (change-sets result)
+  "Reserve CHANGE-SETS and pass committed entries to RESULT."
   (ende-tools--with-mutation
-   change-sets
-   (lambda ()
-     (let ((ende-tools--mutation-retained-recovery nil))
-       (unwind-protect
-           (progn
-             (ende-tools--prepare-change-set-resources change-sets)
-             (ende-tools--validate-change-sets change-sets)
-             (condition-case caught
-                 (progn
-                   (dolist (change-set change-sets)
-                     (ende-tools--commit-change-set change-set))
-                   (mapcar (lambda (change-set)
-                             (ende-tools--change-set-result-entry change-set "applied"))
-                           change-sets))
-               ((error quit)
-                (ende-tools--signal-mutation-commit-failure change-sets caught))))
-         (ende-tools--cleanup-change-set-resources
-          change-sets ende-tools--mutation-retained-recovery))))))
+   change-sets (lambda () (funcall result (ende-tools--commit-change-sets change-sets)))))
 
 (defun ende-tools--sequence (value)
   "Return VALUE as a list when it is a JSON array or Lisp sequence."
@@ -2831,17 +2833,18 @@ Resolve the existing prefix and list missing directories parent first."
       (unless scope
         (error "path is not authorized for create_directory by this chat's resources: %s" directory))
       (cl-pushnew (plist-get scope :root) roots :test #'equal))
-    (when missing
-      (ende-tools--with-mutation-roots
-       roots
-       (lambda ()
-         ;; A recursive mkdir could create an unplanned parent or follow a replaced one.
-         (dolist (directory missing)
-           (unless (equal directory (file-truename directory))
-             (error "directory resolved differently since preparation: %s" directory))
-           (make-directory directory)))))
-    (list :operation "create" :status (if missing "applied" "already_exists")
-          :source_kind "directory" :path (plist-get scope :public-path))))
+    (let ((result (list :operation "create" :status (if missing "applied" "already_exists")
+                        :source_kind "directory" :path (plist-get scope :public-path))))
+      (if (not missing) result
+        (ende-tools--with-mutation-roots
+         roots
+         (lambda ()
+           ;; A recursive mkdir could create an unplanned parent or follow a replaced one.
+           (dolist (directory missing)
+             (unless (equal directory (file-truename directory))
+               (error "directory resolved differently since preparation: %s" directory))
+             (make-directory directory))
+           result))))))
 
 (defun ende-tools--apply-edits-in-buffer (edits)
   "Apply normalized EDITS in the current buffer.
@@ -2872,8 +2875,8 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
     (setf (ende-change-set-absolute-path change-set) path
           (ende-change-set-path change-set) (plist-get target :public-path)
           (ende-change-set-expected-exists change-set) nil)
-    (ende-tools--commit-change-sets (list change-set))
-    (ende-tools--change-set-result change-set)))
+    (ende-tools--apply-batch (list change-set)
+                             (lambda (_) (ende-tools--change-set-result change-set)))))
 
 (defun ende-tools--apply-change-set-object (change-set)
   "Apply CHANGE-SET through its operation-specific validation path."
@@ -2884,7 +2887,11 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
 (defun ende-tools--apply-edit-change-set-object (change-set)
   "Commit prepared disk-file CHANGE-SET after revalidating its source."
   (setf (ende-change-set-expected-exists change-set) t)
-  (ende-tools--commit-change-sets (list change-set))
+  (ende-tools--apply-batch (list change-set)
+                           (lambda (_) (ende-tools--edit-result change-set))))
+
+(defun ende-tools--edit-result (change-set)
+  "Report CHANGE-SET and any visiting buffer left stale by the commit."
   (let* ((visitor (ende-tools--first-visiting-buffer (ende-change-set-absolute-path change-set)))
          (modified (and visitor (buffer-modified-p visitor))))
     (append (ende-tools--change-set-result change-set)
@@ -2941,16 +2948,18 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
         (ende-tools--set-snapshot change-set snapshot)
         ;; A single Trash move needs no staging or batch rollback copy.
         (ende-tools--with-mutation
-         (list change-set) (lambda () (ende-tools--commit-change-set change-set)))
-        (let* ((buffers (ende-change-set-visiting-buffers change-set))
-               (present (and buffers t)))
-          (list :operation "delete" :path public-path :status "applied"
-                :visiting_buffer present
-                :visiting_buffer_count (length buffers)
-                :visiting_buffer_warning
-                (and present
-                     (concat "Clean visiting buffers were left unchanged. "
-                             "Saving one later could recreate the deleted file."))))))))
+         (list change-set)
+         (lambda ()
+           (ende-tools--commit-change-set change-set)
+           (let* ((buffers (ende-change-set-visiting-buffers change-set))
+                  (present (and buffers t)))
+             (list :operation "delete" :path public-path :status "applied"
+                   :visiting_buffer present
+                   :visiting_buffer_count (length buffers)
+                   :visiting_buffer_warning
+                   (and present
+                        (concat "Clean visiting buffers were left unchanged. "
+                                "Saving one later could recreate the deleted file."))))))))))
 
 (defun ende-tools--patch-change-set (operation root)
   "Create an unprepared change set for parsed patch OPERATION in ROOT."
@@ -3048,8 +3057,8 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
                               (ende-patch-parse patch))))
     (ende-tools--authorize-change-set-targets change-sets root)
     (ende-tools--prepare-patch-change-sets change-sets)
-    (ende-tools--commit-change-sets change-sets)
-    (list :files (vconcat (mapcar #'ende-tools--patch-result-entry change-sets)))))
+    (ende-tools--apply-batch
+     change-sets (lambda (_) (list :files (vconcat (mapcar #'ende-tools--patch-result-entry change-sets)))))))
 
 (defun ende-tools--web-byte-limit (arguments)
   "Return the complete serialized budget for web ARGUMENTS in this round."
@@ -3599,7 +3608,8 @@ after matching EXPECTED, never the temporary command's writable files."
                (cl-incf total (file-attribute-size (file-attributes (ende-snapshot-blob store new))))
                (ende-tools--assert-prepared-bytes total)
                (setf (ende-change-set-content set) (cdr (ende-snapshot-value store new)))))
-    (list :snapshot id :files (vconcat (when sets (ende-tools--commit-change-sets sets))))))
+    (if (null sets) (list :snapshot id :files [])
+      (ende-tools--apply-batch sets (lambda (entries) (list :snapshot id :files (vconcat entries)))))))
 
 (defun ende-tools--accept-changes (arguments root callback)
   "Promote the successful candidate named by ARGUMENTS under ROOT, then CALLBACK."
@@ -3692,8 +3702,9 @@ after matching EXPECTED, never the temporary command's writable files."
                                  (ende-tools--mutation-reservation reservation)
                                  (ende-tools--sandbox-change-sets nil))
                              (setf (ende-change-set-content change-set) bytes)
-                             (ende-tools--commit-change-sets (list change-set))
-                             (setq host-result (ende-tools--change-set-result change-set))
+                             (setq host-result (ende-tools--apply-batch
+                                                (list change-set)
+                                                (lambda (_) (ende-tools--change-set-result change-set))))
                              ende-tools--sandbox-change-sets)))
                       (ende-tools--sync-change-sets-to-sandbox
                        operation change-sets
