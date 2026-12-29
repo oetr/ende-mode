@@ -1805,6 +1805,14 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
       (remhash root ende-tools--mutation-locks)))
   (setcar reservation nil))
 
+(defun ende-tools--with-mutation-roots (roots function)
+  "Validate and reserve ROOTS for FUNCTION and any pending sandbox sync."
+  (let ((reservation (or ende-tools--mutation-reservation (list nil))))
+    (ende-tools--reserve-mutation-roots (mapcar #'ende-project-normalize-root roots) reservation)
+    (unwind-protect (funcall function)
+      (unless ende-tools--mutation-reservation
+        (ende-tools--release-mutation-roots reservation)))))
+
 (defun ende-tools--file-identity (attributes)
   "Return stable identity and mutable preconditions from file ATTRIBUTES."
   (list (file-attribute-file-identifier attributes)
@@ -2493,27 +2501,18 @@ the raw hash and the decoded file_info digest."
 
 (defun ende-tools--with-mutation (change-sets function)
   "Reserve the roots of CHANGE-SETS for FUNCTION and queue sync on success."
-  (let* ((roots
-          (delete-dups
-           (apply #'append
-                  (mapcar
-                   (lambda (change-set)
-                     (delq nil
-                           (mapcar
-                            (lambda (root)
-                              (and root (ende-project-normalize-root root)))
-                            (list (ende-change-set-project-root change-set)
-                                  (ende-change-set-root change-set)))))
-                   change-sets))))
-         (reservation (or ende-tools--mutation-reservation (list nil))))
-    (ende-tools--reserve-mutation-roots roots reservation)
-    (unwind-protect
-        (prog1 (funcall function)
-          (when ende-tools--defer-sandbox-sync
-            (setq ende-tools--sandbox-change-sets
-                  (append ende-tools--sandbox-change-sets change-sets))))
-      (unless ende-tools--mutation-reservation
-        (ende-tools--release-mutation-roots reservation)))))
+  (let (roots)
+    (dolist (change-set change-sets)
+      (dolist (root (list (ende-change-set-project-root change-set)
+                          (ende-change-set-root change-set)))
+        (when root (cl-pushnew root roots :test #'equal))))
+    (ende-tools--with-mutation-roots
+     roots
+     (lambda ()
+       (prog1 (funcall function)
+         (when ende-tools--defer-sandbox-sync
+           (setq ende-tools--sandbox-change-sets
+                 (append ende-tools--sandbox-change-sets change-sets))))))))
 
 (defun ende-tools--commit-change-sets (change-sets)
   "Commit fully validated CHANGE-SETS with best-effort reverse rollback."
@@ -2722,6 +2721,62 @@ the raw hash and the decoded file_info digest."
         :absolute-path canonical :strict-path-policy t
         :authorization-tools '(create_file)
         :content content)))))
+
+(defun ende-tools--directory-plan (path root)
+  "Return (TARGET . MISSING) for creating directory PATH from ROOT.
+Resolve the existing prefix and list missing directories parent first."
+  (if (file-name-absolute-p path)
+      (progn
+        (unless ende-tools--access-config
+          (error "absolute paths require an explicit file resource grant"))
+        (ende-tools--strict-absolute-path path))
+    (ende-tools--strict-relative-path (directory-file-name path)))
+  (let ((directory (directory-file-name (expand-file-name path root))) names missing)
+    (when (file-remote-p directory)
+      (error "remote mutation paths are not supported"))
+    (when (file-symlink-p directory)
+      (error "final-component symlinks are not allowed: %s" path))
+    (while (not (file-directory-p directory))
+      (when (or (file-exists-p directory) (file-symlink-p directory))
+        (error "not a directory: %s" directory))
+      (push (file-name-nondirectory directory) names)
+      (setq directory (directory-file-name
+                       (or (file-name-parent-directory directory)
+                           (error "no existing directory for %s" path)))))
+    (setq directory (directory-file-name (file-truename directory)))
+    (dolist (name names)
+      (setq directory (file-name-concat directory name))
+      (push directory missing))
+    (cons directory (nreverse missing))))
+
+(defun ende-tools--create-directory (arguments root)
+  "Create an authorized directory and all missing parents from ROOT."
+  (ende-tools--assert-properties arguments '("path") "create_directory")
+  (pcase-let* ((path (ende-tools--required-string arguments "path"))
+               (`(,target . ,missing) (ende-tools--directory-plan path root))
+               (context (ende-tools--prepare-path-context 'create_directory root))
+               (roots (list root))
+               (scope nil))
+    (dolist (directory (or missing (list target)))
+      (unless (or (file-name-absolute-p path)
+                  (and (ende-project--contains-p directory root (plist-get context :ignore-case))
+                       (not (ende-project--excluded-p (ende-project--relative-name directory root)))))
+        (error "relative path is outside or excluded from the project: %s" path))
+      (setq scope (car (ende-tools--matching-path-scopes context directory t t)))
+      (unless scope
+        (error "path is not authorized for create_directory by this chat's resources: %s" directory))
+      (cl-pushnew (plist-get scope :root) roots :test #'equal))
+    (when missing
+      (ende-tools--with-mutation-roots
+       roots
+       (lambda ()
+         ;; A recursive mkdir could create an unplanned parent or follow a replaced one.
+         (dolist (directory missing)
+           (unless (equal directory (file-truename directory))
+             (error "directory resolved differently since preparation: %s" directory))
+           (make-directory directory)))))
+    (list :operation "create" :status (if missing "applied" "already_exists")
+          :source_kind "directory" :path (plist-get scope :public-path))))
 
 (defun ende-tools--apply-edits-in-buffer (edits)
   "Apply normalized EDITS in the current buffer.
@@ -3947,7 +4002,7 @@ after matching EXPECTED, never the temporary command's writable files."
    (:additionalProperties . :json-false))
  #'ende-tools--read-file)
 
-(defconst ende-tools--media-path-schema
+(defconst ende-tools--path-schema
   (ende-tools--schema-object
    '((:path . ((:type . "string") (:minLength . 1)
                (:description . "Project-relative path or explicitly authorized absolute path"))))))
@@ -3955,12 +4010,12 @@ after matching EXPECTED, never the temporary command's writable files."
 (ende-tool-register
  'view_image
  "Inspect an authorized local PNG, JPEG, or static SVG with an image-capable model. SVG requires a local rasterizer. Source and raster are limited to 4 MiB, 8192 pixels per side, and 16 Mi pixels."
- ende-tools--media-path-schema #'ende-tools--view-image '(:async t))
+ ende-tools--path-schema #'ende-tools--view-image '(:async t))
 
 (ende-tool-register
  'listen_audio
  "Listen to an authorized local MP3 or WAV with an audio-capable model. Sends the entire recording as audio, not a transcript. The default limit is 50 MiB per file."
- ende-tools--media-path-schema #'ende-tools--listen-audio '(:async t))
+ ende-tools--path-schema #'ende-tools--listen-audio '(:async t))
 
 (ende-tool-register
  'list_project_buffers
@@ -3999,6 +4054,12 @@ after matching EXPECTED, never the temporary command's writable files."
  "Create a new authorized file; fail if it exists."
  ende-tools--create-file-schema
  #'ende-tools--create-file '(:mutates-local t))
+
+(ende-tool-register
+ 'create_directory
+ "Create a directory recursively. The target and every missing parent must be authorized. An existing directory is unchanged."
+ ende-tools--path-schema
+ #'ende-tools--create-directory '(:mutates-local t))
 
 (ende-tool-register
  'delete_file
@@ -4065,7 +4126,7 @@ after matching EXPECTED, never the temporary command's writable files."
          "permissions and environment of the Emacs process, bypassing the "
          "private development workspace. Use only when host execution is "
          "specifically required; do not use instead of edit_file, create_file, "
-         "delete_file, or apply_patch when modifying project source, unless the "
+         "create_directory, delete_file, or apply_patch when modifying project source, unless the "
          "user specifically asks you to. command.program is only the executable; "
          "command.args excludes the executable and contains literal arguments, "
          "with no implicit shell interpretation. Use the latest capability "
