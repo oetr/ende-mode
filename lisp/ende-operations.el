@@ -269,8 +269,8 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
       (ende-job-latest-user-set job latest-user))
     (ende-content-prepend-source-metadata messages block)))
 
-(defun ende--send-llm (job messages on-done on-error no-begin)
-  "Send prepared MESSAGES for JOB through the configured LLM function."
+(defun ende--send-llm (job messages on-done on-error no-begin on-audio-rejected)
+  "Send prepared MESSAGES for JOB, reporting corrections to ON-AUDIO-REJECTED."
   (let ((check (unless (eq (ende-job-request-phase job) 'title) (plist-get (ende-job-instruction job) :check-input)))
         (profile (ende-provider-config-copy (ende-job-profile job))))
     (unless no-begin
@@ -278,7 +278,10 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
     (ende--handle-llm-event job '(:type :status :status "Thinking"))
     (setq profile (plist-put profile :request-phase
                              (or (ende-job-request-phase job) 'work)))
-    (ende--invoke-model job ende-llm-function messages (ende--llm-callbacks job on-done on-error nil check) profile)))
+    (let ((callbacks (ende--llm-callbacks job on-done on-error nil check)))
+      (when on-audio-rejected
+        (setq callbacks (plist-put callbacks :on-audio-rejected on-audio-rejected)))
+      (ende--invoke-model job ende-llm-function messages callbacks profile))))
 
 (defun ende--invoke-model (job function messages callbacks profile)
   "Invoke FUNCTION with recorded MESSAGES, CALLBACKS and PROFILE for JOB."
@@ -291,15 +294,16 @@ CHECK-INPUT signals if a deferred or retried submission is no longer valid."
       ((error quit) (ende-recorder-settle turn nil err) (signal (car err) (cdr err))))))
 
 (defun ende--dispatch-llm
-    (job messages &optional on-done on-error no-begin messages-prepared)
+    (job messages &optional on-done on-error no-begin messages-prepared on-audio-rejected)
   "Add source metadata, validate MESSAGES, and invoke the configured LLM.
 MESSAGES-PREPARED means source metadata has already been added by a
-multi-turn operation."
+multi-turn operation.  ON-AUDIO-REJECTED receives the original tool message
+and its replacement for subsequent requests in that operation."
   (let ((messages (if messages-prepared
                       messages
                     (ende-operations--add-source-metadata job messages))))
     (ende--validate-messages messages)
-    (ende--send-llm job messages on-done on-error no-begin)))
+    (ende--send-llm job messages on-done on-error no-begin on-audio-rejected)))
 
 (defun ende--request-char-error (messages)
   "Return a diagnostic if MESSAGES exceed `ende-max-request-chars', else nil.

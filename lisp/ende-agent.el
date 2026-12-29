@@ -975,7 +975,12 @@ Keep the snapshot beside its source without changing the stored messages."
                                         (ende-transcript-usage (ende-job-transcript job)))))
             (ende-agent--handle-result
              job result messages configuration callbacks rounds base-messages input)))))
-     nil nil t)))
+     nil nil t
+     (lambda (original replacement)
+       ;; Continue the accepted prefix, not the rejected one.  The transcript
+       ;; and tool store still own the original recording.
+       (setq messages (cl-substitute replacement original messages :test #'eq :count 1)
+             input (cl-substitute replacement original input :test #'eq :count 1))))))
 
 (defun ende-agent--handle-result
     (job result messages configuration callbacks rounds base-messages input)

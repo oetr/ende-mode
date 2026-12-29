@@ -55,6 +55,8 @@
   "Function used to dispatch requests to the LLM.
 Called with (MESSAGES CALLBACKS &optional OPTIONS).
 CALLBACKS is a plist with keys :on-start, :on-event, :on-done, and :on-error.
+For a corrected audio retry, optional :on-audio-rejected receives the
+original tool result message and its replacement, without changing MESSAGES.
 Before deferred submission or replay, call its optional :check-input function;
 if it signals, report the error without submitting the prepared input.
 OPTIONS may include :tool-definitions; successful results may then include

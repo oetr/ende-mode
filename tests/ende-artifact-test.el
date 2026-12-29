@@ -334,6 +334,62 @@
               (should-not wires)
               (should (equal (cdr messages) (ende-artifact-test-audio-round))))))))))
 
+(ert-deftest ende-artifact-audio-chat-continues-from-corrected-prefix ()
+  :tags '(integration)
+  (ende-test--reset)
+  (unwind-protect
+      (ende-responses-ws-test--with-server
+        (ende-artifact-test-with-files
+          (ende-file-write-new (expand-file-name "sound.wav" directory) ende-artifact-test-wav 'no-conversion)
+          (insert (ende-test--chat-config-block
+                   `((root ,directory) (resource music (include "*.wav")) (tools listen_audio file_info)
+                     (set-tool-resources listen_audio file_info :resources music)))
+                  "* Listen\nCheck the recording.\n")
+          (ende-test--chat-goto "* Listen")
+          (let ((ende-llm-function #'ende-llm-default)
+                (execute (symbol-function 'ende-tools-call-async)) calls job)
+            (cl-letf (((symbol-function 'ende-credentials--resolve) (lambda (_) '(mock . "fixture")))
+                      ((symbol-function 'ende-tools-call-async)
+                       (lambda (call &rest args)
+                         (push (plist-get call :id) calls)
+                         (apply execute call args))))
+              (cl-labels ((next ()
+                            (ende-test--wait-for (lambda () (or wires (ende-job-terminal-p job))))
+                            (should-not (ende-job-error job))
+                            (should wires)
+                            (cdr (pop wires)))
+                          (call (name id)
+                            (list :type "function_call" :name name :id (concat "fc_" id) :call_id id
+                                  :arguments "{\"path\":\"sound.wav\"}" :status "completed")))
+                (setq job (ende-ask (ende-responses-ws-test--profile 1)))
+                (next)
+                (ende-responses-ws-test--complete
+                 (car sockets) "first" (json-encode (vector (call "listen_audio" "ear") (call "file_info" "info"))))
+                (let ((request (next)))
+                  (should (equal (gethash "previous_response_id" request) "first"))
+                  (should (= (length (gethash "input" request)) 3)))
+                (ende-responses-ws-test--event
+                 (car sockets) "{\"type\":\"error\",\"status\":400,\"error\":{\"code\":\"string_above_max_length\",\"param\":\"input[2].content[1].audio_url\"}}")
+                (let ((retry (next)))
+                  (should-not (string-search "data:audio" (json-encode retry)))
+                  (should (string-search "Recording not delivered" (json-encode retry))))
+                (ende-responses-ws-test--complete (car sockets) "accepted" (json-encode (vector (call "file_info" "next"))))
+                (let ((follow-up (next)))
+                  (should (equal (gethash "previous_response_id" follow-up) "accepted"))
+                  (should (equal (mapcar (lambda (row) (gethash "call_id" row)) (gethash "input" follow-up)) '("next"))))
+                (dolist (event '((:type "response.created" :response (:id "done"))
+                                 (:type "response.output_item.added" :output_index 0
+                                  :item (:id "msg" :type "message" :role "assistant" :content []))
+                                 (:type "response.output_text.delta" :item_id "msg" :output_index 0 :delta "Done.")
+                                 (:type "response.completed" :response
+                                  (:id "done" :output [(:id "msg" :type "message" :role "assistant"
+                                                       :content [(:type "output_text" :text "Done.")])]))))
+                  (ende-responses-ws-test--event (car sockets) (json-encode event)))
+                (ende-test--wait-for (lambda () (ende-job-terminal-p job)))
+                (should (eq (ende-job-state job) 'completed))
+                (should (equal (nreverse calls) '("ear" "info" "next"))))))))
+    (ende-test--reset)))
+
 (ert-deftest ende-artifact-audio-http-recovery ()
   :tags '(integration)
   (dolist (mode '(http live-sse flush-sse account-change))
