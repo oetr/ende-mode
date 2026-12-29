@@ -185,8 +185,9 @@ the shared option in new setups."
 (defvar ende-tools--diagnostics-context nil
   "Frozen diagnostic context of the job dispatching a tool call.")
 
-(defvar ende-tools--defer-sandbox-sync nil)
-(defvar ende-tools--sandbox-change-sets nil)
+(cl-defstruct (ende-tools--mutation (:constructor ende-tools--mutation-create))
+  "Prepared host write with its original preconditions and result builder."
+  roots changes commit)
 
 (defvar ende-tools--request-phase 'work
   "Host-owned phase of the tool batch currently being executed.")
@@ -630,8 +631,11 @@ Pass captured media or a JSON result string to CALLBACK."
   "Run authorized synchronous TOOL with ARGUMENTS under canonical ROOT."
   ;; Return failures before unwinding the dispatch callback's access bindings.
   (condition-case caught
-      (ende-tool--success-result (ende-tool-name tool)
-                                 (funcall (ende-tool-handler tool) arguments root))
+      (let ((result (funcall (ende-tool-handler tool) arguments root)))
+        (ende-tool--success-result (ende-tool-name tool)
+                                   (if (ende-tools--mutation-p result)
+                                       (ende-tools--commit-synchronously result)
+                                     result)))
     ((ende-tool-mutation-failure error quit)
      (ende-tool--failure-result tool caught))))
 
@@ -649,7 +653,6 @@ Pass captured media or a JSON result string to CALLBACK."
             (when (ende-tool-async tool)
               (error "tool %s requires asynchronous dispatch" tool-name))
             (when (and (ende-tool-mutates-local tool)
-                       (not ende-tools--defer-sandbox-sync)
                        ende-tools--execution-owner
                        (ende-sandbox-for-owner ende-tools--execution-owner))
               (error "tool %s requires asynchronous dispatch with a sandbox"
@@ -686,7 +689,9 @@ Pass captured media or a JSON result string to CALLBACK."
                   (funcall (ende-tool-handler tool) arguments call-root #'finish))
                  ((ende-tool-mutates-local tool)
                   (ende-tools--call-sandbox-mutation
-                   (lambda () (funcall (ende-tool-handler tool) arguments call-root)) #'finish))
+                   (lambda (_operation commit)
+                     (funcall commit (funcall (ende-tool-handler tool) arguments call-root)))
+                   #'finish))
                  (t (deliver (ende-tool--invoke-sync tool arguments call-root)))))
             ((ende-tool-mutation-failure error quit)
              (deliver (ende-tool--failure-result tool caught)))))))))
@@ -1797,9 +1802,6 @@ Account for both snippet forms and both representations of BEFORE/AFTER."
   "Editor-owned FIFO of reservations per canonical root.
 Only the first writer or the leading group of readers may run.")
 
-(defvar ende-tools--mutation-reservation nil
-  "Scope reservation retained by an asynchronous sandbox operation.")
-
 (defun ende-tools--mutation-roots-available-p (roots reservation)
   "Whether RESERVATION has no earlier incompatible request on any of ROOTS."
   (cl-every
@@ -1850,13 +1852,12 @@ Without RESUME, a synchronous caller must fail rather than block Emacs."
           (puthash root remaining ende-tools--mutation-locks)
           (ende-tools--wake-reservations remaining))))))
 
-(defun ende-tools--with-mutation-roots (roots function)
-  "Validate and reserve ROOTS for FUNCTION and any pending sandbox sync."
-  (let ((reservation (or ende-tools--mutation-reservation (ende-tools--reservation-create))))
-    (ende-tools--reserve-mutation-roots (mapcar #'ende-project-normalize-root roots) reservation)
-    (unwind-protect (funcall function)
-      (unless ende-tools--mutation-reservation
-        (ende-tools--release-mutation-roots reservation)))))
+(defun ende-tools--commit-synchronously (mutation)
+  "Commit MUTATION immediately or fail without waiting for a busy root."
+  (let ((reservation (ende-tools--reservation-create)))
+    (ende-tools--reserve-mutation-roots (ende-tools--mutation-roots mutation) reservation)
+    (unwind-protect (funcall (ende-tools--mutation-commit mutation))
+      (ende-tools--release-mutation-roots reservation))))
 
 (defun ende-tools--file-identity (attributes)
   "Return stable identity and mutable preconditions from file ATTRIBUTES."
@@ -2499,37 +2500,68 @@ queued.  Release before DONE can start the command or resume the container."
       (ende-tools--assert-prepared-bytes (+ retained-bytes (string-bytes bytes)))
       bytes)))
 
-(defun ende-tools--call-sandbox-mutation (transaction callback)
-  "Run authorized host TRANSACTION, awaiting optional sandbox sync before CALLBACK."
-  (if-let* ((owner ende-tools--execution-owner) (sandbox (ende-sandbox-for-owner owner)))
-      (let ((reservation (ende-tools--reservation-create)) host-result committed)
-        (ende-sandbox--operate
-         sandbox
-         (lambda (_value error)
+(defun ende-tools--await-write (roots reservation start fail register)
+  "Call START with ROOTS reserved or report an error to FAIL.
+REGISTER owns cancellation only while waiting outside a sandbox operation."
+  (let (waiting bindings)
+    (cl-labels
+        ((resume ()
+           (condition-case caught
+               (if (not waiting) (funcall start)
+                 (setq waiting nil)
+                 (when register (funcall register nil))
+                 (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings) (funcall start)))
+             ((error quit) (funcall fail caught))))
+         (cancel ()
+           (when waiting
+             (setq waiting nil)
+             (ignore-errors (funcall register nil))
+             (funcall fail "Host mutation cancelled"))))
+      (ende-tools--reserve-mutation-roots roots reservation #'resume)
+      (when (ende-tools--reservation-resume reservation)
+        (setq waiting t
+              bindings (append (ende-tools--sandbox-worker-bindings)
+                               (mapcar (lambda (var) (cons var (symbol-value var)))
+                                       '(ende-tools--access-tool ende-tools--execution-owner
+                                         ende-project-max-file-bytes default-directory))))
+        (when register (funcall register (ende-worker-main-callback #'cancel)))))))
+
+(defun ende-tools--call-sandbox-mutation (prepare callback &optional reservation)
+  "Call PREPARE with the optional sandbox operation and a commit continuation.
+Hold RESERVATION through host revalidation, commit and workspace sync, then
+deliver the host result to CALLBACK even if only the sync failed."
+  (let* ((owner ende-tools--execution-owner) (sandbox (and owner (ende-sandbox-for-owner owner)))
+         (register ende-tools--register-cancellation-function)
+         (reservation (or reservation (ende-tools--reservation-create)))
+         operation host-result committed)
+    (cl-labels
+        ((finish (_value error)
            (ende-tools--release-mutation-roots reservation)
            (if committed
                (funcall callback (ende-tools--sandbox-sync-warning host-result error) nil)
              (funcall callback nil error)))
-         ende-tools--register-cancellation-function
-         (lambda (operation)
-           (let (sets)
-             (condition-case caught
-                 (let ((ende-tools--defer-sandbox-sync t)
-                       (ende-tools--mutation-reservation reservation)
-                       (ende-tools--sandbox-change-sets nil))
-                   (setq host-result (funcall transaction)
-                         sets ende-tools--sandbox-change-sets committed t))
-               ((error quit) (ende-sandbox--finish-operation operation nil caught)))
-             (when committed
-               (ende-tools--sync-change-sets-to-sandbox
-                operation sets
-                (lambda (value error)
-                  (ende-sandbox--complete-operation operation value error))))))))
-    ;; Deliver failures before unwinding the caller's tool and policy bindings.
-    (condition-case result
-        (funcall transaction)
-      ((error quit) (funcall callback nil result))
-      (:success (funcall callback result nil)))))
+         (fail (error)
+           (if operation (ende-sandbox--finish-operation operation nil error)
+             (finish nil error)))
+         (commit (plan)
+           (if (not (ende-tools--mutation-p plan))
+               ;; No disk change, e.g. an existing directory.
+               (progn (setq host-result plan committed t) (fail nil))
+             (ende-tools--await-write
+              (ende-tools--mutation-roots plan) reservation
+              (lambda ()
+                (setq host-result (funcall (ende-tools--mutation-commit plan)) committed t)
+                (if (not operation) (finish nil nil)
+                  (ende-tools--sync-change-sets-to-sandbox
+                   operation (ende-tools--mutation-changes plan)
+                   (lambda (value error) (ende-sandbox--complete-operation operation value error)))))
+              #'fail (unless operation register))))
+         (start (op)
+           (setq operation op)
+           (condition-case caught (funcall prepare op #'commit)
+             ((error quit) (fail caught)))))
+      (if sandbox (ende-sandbox--operate sandbox #'finish register #'start)
+        (start nil)))))
 
 (defun ende-tools--sync-change-sets-to-sandbox (operation change-sets callback)
   "Mirror committed CHANGE-SETS under OPERATION, then call CALLBACK."
@@ -2560,20 +2592,15 @@ queued.  Release before DONE can start the command or resume the container."
            callback)))
     ((error quit) (funcall callback nil (error-message-string caught)))))
 
-(defun ende-tools--with-mutation (change-sets function)
-  "Reserve the roots of CHANGE-SETS for FUNCTION and queue sync on success."
+(defun ende-tools--plan-mutation (change-sets commit)
+  "Collect all target scopes before scheduling COMMIT of CHANGE-SETS."
   (let (roots)
     (dolist (change-set change-sets)
       (dolist (root (list (ende-change-set-project-root change-set)
                           (ende-change-set-root change-set)))
         (when root (cl-pushnew root roots :test #'equal))))
-    (ende-tools--with-mutation-roots
-     roots
-     (lambda ()
-       (prog1 (funcall function)
-         (when ende-tools--defer-sandbox-sync
-           (setq ende-tools--sandbox-change-sets
-                 (append ende-tools--sandbox-change-sets change-sets))))))))
+    (ende-tools--mutation-create :roots (mapcar #'ende-project-normalize-root roots)
+                                 :changes change-sets :commit commit)))
 
 (defun ende-tools--commit-change-sets (change-sets)
   "Validate and commit reserved CHANGE-SETS with best-effort reverse rollback."
@@ -2602,8 +2629,8 @@ queued.  Release before DONE can start the command or resume the container."
        change-sets ende-tools--mutation-retained-recovery))))
 
 (defun ende-tools--apply-batch (change-sets result)
-  "Reserve CHANGE-SETS and pass committed entries to RESULT."
-  (ende-tools--with-mutation
+  "Plan a batch of CHANGE-SETS and pass committed entries to RESULT."
+  (ende-tools--plan-mutation
    change-sets (lambda () (funcall result (ende-tools--commit-change-sets change-sets)))))
 
 (defun ende-tools--sequence (value)
@@ -2747,7 +2774,7 @@ queued.  Release before DONE can start the command or resume the container."
     (ende-tools--set-snapshot change-set snapshot)))
 
 (defun ende-tools--edit-file (arguments root)
-  "Apply validated anchor edits directly to an authorized file on disk."
+  "Plan validated anchor edits to an authorized file on disk."
   (ende-tools--apply-change-set-object
    (ende-tools--prepare-edit-file arguments root)))
 
@@ -2763,7 +2790,7 @@ queued.  Release before DONE can start the command or resume the container."
   (ende-file-write-new path content (or coding-system coding-system-for-write)))
 
 (defun ende-tools--create-file (arguments root)
-  "Create a new authorized file immediately when the chat permits it."
+  "Plan a new authorized file when the chat permits it."
   (ende-tools--assert-properties arguments '("path" "content") "create_file")
   (let* ((path (ende-tools--required-string arguments "path"))
          (content (ende-tools--argument arguments "content")))
@@ -2817,7 +2844,7 @@ Resolve the existing prefix and list missing directories parent first."
     (cons directory (nreverse missing))))
 
 (defun ende-tools--create-directory (arguments root)
-  "Create an authorized directory and all missing parents from ROOT."
+  "Plan creation of an authorized directory and all missing parents from ROOT."
   (ende-tools--assert-properties arguments '("path") "create_directory")
   (pcase-let* ((path (ende-tools--required-string arguments "path"))
                (`(,target . ,missing) (ende-tools--directory-plan path root))
@@ -2836,8 +2863,8 @@ Resolve the existing prefix and list missing directories parent first."
     (let ((result (list :operation "create" :status (if missing "applied" "already_exists")
                         :source_kind "directory" :path (plist-get scope :public-path))))
       (if (not missing) result
-        (ende-tools--with-mutation-roots
-         roots
+        (ende-tools--mutation-create
+         :roots (mapcar #'ende-project-normalize-root roots) :commit
          (lambda ()
            ;; A recursive mkdir could create an unplanned parent or follow a replaced one.
            (dolist (directory missing)
@@ -2864,7 +2891,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
   t)
 
 (defun ende-tools--apply-create-change-set-object (change-set)
-  "Apply new-file CHANGE-SET without replacing an existing filesystem entry."
+  "Plan new-file CHANGE-SET without replacing an existing filesystem entry."
   (let* ((root (ende-change-set-root change-set))
          (project-root (or (ende-change-set-project-root change-set) root))
          (target (ende-tools--authorized-mutation-target
@@ -2879,13 +2906,13 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
                              (lambda (_) (ende-tools--change-set-result change-set)))))
 
 (defun ende-tools--apply-change-set-object (change-set)
-  "Apply CHANGE-SET through its operation-specific validation path."
+  "Plan CHANGE-SET through its operation-specific validation path."
   (if (eq (ende-change-set-operation change-set) 'create)
       (ende-tools--apply-create-change-set-object change-set)
     (ende-tools--apply-edit-change-set-object change-set)))
 
 (defun ende-tools--apply-edit-change-set-object (change-set)
-  "Commit prepared disk-file CHANGE-SET after revalidating its source."
+  "Plan a disk-file CHANGE-SET that revalidates its source upon commit."
   (setf (ende-change-set-expected-exists change-set) t)
   (ende-tools--apply-batch (list change-set)
                            (lambda (_) (ende-tools--edit-result change-set))))
@@ -2909,7 +2936,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
                                  "may not reflect this disk edit.")))))))
 
 (defun ende-tools--delete-file (arguments root)
-  "Move one authorized regular file to Trash without touching visiting buffers."
+  "Plan a Trash move for an authorized file without touching visiting buffers."
   (ende-tools--assert-properties
    arguments '("path" "expected_digest") "delete_file")
   (let* ((path (ende-tools--required-string arguments "path"))
@@ -2947,7 +2974,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
           (error "expected_digest does not match the current file: %s" public-path))
         (ende-tools--set-snapshot change-set snapshot)
         ;; A single Trash move needs no staging or batch rollback copy.
-        (ende-tools--with-mutation
+        (ende-tools--plan-mutation
          (list change-set)
          (lambda ()
            (ende-tools--commit-change-set change-set)
@@ -3048,7 +3075,7 @@ EDITS must be in application order from `ende-tools--normalize-anchor-edits'."
                   :visiting_buffer_warning warning))))
 
 (defun ende-tools--apply-patch (arguments root)
-  "Apply one fully parsed, authorized patch as a single mutation batch."
+  "Plan one fully parsed, authorized patch as a single mutation batch."
   (ende-tools--assert-properties arguments '("patch") "apply_patch")
   (let* ((patch (ende-tools--required-string arguments "patch"))
          ;; Parsing the complete language precedes all path and filesystem work.
@@ -3634,7 +3661,8 @@ after matching EXPECTED, never the temporary command's writable files."
                          (ende-tools--register-cancellation-function register))
                      (ende-sandbox-assert-parent owner)
                      (ende-tools--call-sandbox-mutation
-                      (lambda () (ende-tools--promote root store id delta)) callback)))
+                      (lambda (_op commit) (funcall commit (ende-tools--promote root store id delta)))
+                      callback)))
                ((error quit) (funcall callback nil error)))))
          register)
       ((error quit)
@@ -3649,9 +3677,7 @@ after matching EXPECTED, never the temporary command's writable files."
          (sandbox (and owner (ende-sandbox-for-owner owner)))
          (source (ende-tools--required-string arguments "source"))
          (destination (ende-tools--required-string arguments "destination"))
-         (bindings (ende-tools--sandbox-worker-bindings))
-         (reservation (ende-tools--reservation-create))
-         (host-result nil))
+         (bindings (ende-tools--sandbox-worker-bindings)))
     (unless (and owner sandbox (not (ende-sandbox-closing sandbox)))
       (error "copy_from_sandbox requires an active Ende job"))
     (ende-tools--strict-relative-path destination)
@@ -3672,16 +3698,8 @@ after matching EXPECTED, never the temporary command's writable files."
        'copy_from_sandbox path root t)
       (when (and exists (not (file-regular-p path)))
         (error "copy destination must be a regular file: %s" relative))
-      (ende-sandbox--operate
-       sandbox
-       (lambda (value error)
-         (ende-tools--release-mutation-roots reservation)
-         (if host-result
-             (funcall callback
-                      (ende-tools--sandbox-sync-warning host-result error) nil)
-           (funcall callback value error)))
-       ende-tools--register-cancellation-function
-       (lambda (operation)
+      (ende-tools--call-sandbox-mutation
+       (lambda (operation commit)
          (when exists
            (ende-tools--set-snapshot change-set (ende-tools--capture-file path)))
          (ende-sandbox--quiesce
@@ -3696,22 +3714,15 @@ after matching EXPECTED, never the temporary command's writable files."
                 (ende-sandbox--complete-operation operation nil error)
               (condition-case caught
                   (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings)
-                    (let ((change-sets
-                           (let ((ende-tools--access-tool 'copy_from_sandbox)
-                                 (ende-tools--defer-sandbox-sync t)
-                                 (ende-tools--mutation-reservation reservation)
-                                 (ende-tools--sandbox-change-sets nil))
-                             (setf (ende-change-set-content change-set) bytes)
-                             (setq host-result (ende-tools--apply-batch
-                                                (list change-set)
-                                                (lambda (_) (ende-tools--change-set-result change-set))))
-                             ende-tools--sandbox-change-sets)))
-                      (ende-tools--sync-change-sets-to-sandbox
-                       operation change-sets
-                       (lambda (value sync-error)
-                         (ende-sandbox--complete-operation operation value sync-error)))))
+                    (let ((ende-tools--access-tool 'copy_from_sandbox)
+                          (ende-tools--execution-owner owner))
+                      (setf (ende-change-set-content change-set) bytes)
+                      (funcall commit
+                               (ende-tools--apply-batch
+                                (list change-set) (lambda (_) (ende-tools--change-set-result change-set))))))
                 ((error quit)
-                 (ende-sandbox--finish-operation operation nil caught)))))))))))
+                 (ende-sandbox--finish-operation operation nil caught)))))))
+       callback))))
 
 ;;;; Tool schemas and registrations
 

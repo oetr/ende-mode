@@ -4603,6 +4603,46 @@
           (should (equal (buffer-string) "before\nold\n"))
           (should-not (buffer-modified-p)))))))
 
+(ert-deftest ende-test/file-tools-waiting-writes-cancel-and-revalidate-across-roots ()
+  (let* ((root (make-temp-file "ende-tools-wait-" t))
+         (external (make-temp-file "ende-tools-external-" t))
+         (path (expand-file-name "target" external))
+         (config (ende-test--tool-access-config
+                  root `((resource external :root ,external (include "**"))
+                         (tools edit_file)
+                         (set-tool-resources edit_file :resources external))))
+         (reader (ende-tools--reservation-create :shared t))
+         cancel replies)
+    (unwind-protect
+        (progn
+          (with-temp-file path (insert "anchor"))
+          (ende-tools--reserve-mutation-roots (list (ende-project-normalize-root external)) reader)
+          (dolist (name '(cancel first stale))
+            (let* ((id name)
+                   (ende-tools--register-cancellation-function
+                    (and (eq id 'cancel) (lambda (fn) (setq cancel fn)))))
+              (ende-tool-call-async
+               'edit_file (list :path path :edits (list (ende-test--anchor-edit
+                                                        "anchor" "after" (symbol-name id))))
+               root config (lambda (reply) (push (cons id reply) replies)))))
+          (should-not replies)
+          ;; The project queue cannot bypass a writer waiting on the other root.
+          (should-not (plist-get (ende-tool-call 'create_file '(:path "file" :content "") root) :ok))
+          (ende-tools--release-mutation-roots reader)
+          ;; Cancel after admission but before the scheduled commit runs.
+          (funcall cancel)
+          (should-not cancel)
+          (ende-test--wait-for (lambda () (= (length replies) 3)) :timeout 2)
+          (should (string-match-p "cancelled" (plist-get (alist-get 'cancel replies) :error)))
+          (should (plist-get (alist-get 'first replies) :ok))
+          (should (string-match-p "source changed" (plist-get (alist-get 'stale replies) :error)))
+          (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "anchorfirst"))
+          (dolist (dir (list root external))
+            (should-not (gethash (ende-project-normalize-root dir) ende-tools--mutation-locks))))
+      (ende-tools--release-mutation-roots reader)
+      (delete-directory root t)
+      (delete-directory external t))))
+
 (ert-deftest ende-test/file-tools-apply-patch-mixes-project-and-external-targets ()
   (let* ((root (make-temp-file "ende-tools-patch-project-root-" t))
          (external-root (make-temp-file "ende-tools-patch-external-root-" t))
