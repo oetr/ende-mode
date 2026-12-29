@@ -142,6 +142,26 @@
         (ende-test--callback delivery :on-done '(:content "Stopped"))
         (should (eq (ende-job-state main) 'completed))))))
 
+(ert-deftest ende-swarm-skip-during-publication-delivers-once-and-releases-writer ()
+  (ende-swarm-test--chat 2
+    (let* (interrupted
+           (ende-job-event-functions
+            (cons (lambda (job event)
+                    (when (and (eq (ende-job-parent job) main) (eq (plist-get event :type) :queued))
+                      (setq interrupted job)
+                      (ende-job-skip job "Publication interrupted")))
+                  ende-job-event-functions)))
+      (ende-swarm-test--reply next (ende-swarm-test--call "spawn_agent"
+                                                         '(:mode "background" :title "Check" :task "Skip me")))
+      (let ((results (ende-swarm-test--results (ende-swarm-test--request 3))))
+        (should (eq (ende-job-state interrupted) 'skipped))
+        (should-not (gethash (ende-job-transcript interrupted) ende-swarm-store--writers))
+        (should (equal (ende-job-children main) (list child)))
+        (should (length= results 3))
+        (should (string-search (format "E1 #%d skipped" (ende-job-id interrupted)) (nth 2 results)))
+        (should-not (string-search "E2" (nth 2 results)))
+        (should (ende-job-current-p main))))))
+
 (ert-deftest ende-swarm-job-persists-worker-and-interrupted-board ()
   (ende-swarm-test--chat 2
     (let* ((state (ende-job-swarm main)) (project (gethash :project state))

@@ -169,7 +169,9 @@ Use the acceptance boundary, not the stream of mutable response facets."
     (:queued
      (when-let* (((ende-job-parent job)) (state (ende-job-swarm job)) (file (gethash :store-file state))
                  (id (ende-job-id job)) (task (plist-get (ende-job-instruction job) :task)))
-       (puthash (ende-job-ensure-transcript job) job ende-swarm-store--writers)
+       ;; An earlier :queued observer can already have emitted :settled.
+       (when (ende-job-live-p job)
+         (puthash (ende-job-ensure-transcript job) job ende-swarm-store--writers))
        ;; An assignment can be interrupted before its first provider request.
        (ende-tool-store--call-with-database
         t (lambda (db)
