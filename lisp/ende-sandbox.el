@@ -33,6 +33,9 @@
 (require 'ende-project)
 (require 'ende-worker)
 (declare-function ende-job-id "ende-queue" (job))
+(declare-function ende-job-family "ende-queue" (job))
+(declare-function ende-job-family-root "ende-queue" (family))
+(declare-function ende-queue-live-job-by-id "ende-queue" (id))
 (declare-function ende-stream-capture-create "ende-stream" (limit))
 (declare-function ende-stream-capture-clipped "ende-stream" (capture))
 (declare-function ende-stream-capture-append "ende-stream" (capture chunk))
@@ -52,6 +55,8 @@
 (defconst ende-sandbox--cleanup-timeout 30)
 
 (defvar ende-sandbox--by-owner (make-hash-table :test #'eql))
+(defvar ende-sandbox--stores (make-hash-table :test #'equal)
+  "Private storage keyed by (family root job ID . project root).")
 (defvar ende-sandbox--retired nil)
 (defvar ende-sandbox--operations (make-hash-table :test #'eq))
 
@@ -99,19 +104,25 @@
           (delete-directory path))
       (delete-file path))))
 
-(defun ende-sandbox--copy-snapshot (files root workspace)
-  "Copy authorized FILES below ROOT into WORKSPACE."
-  (dolist (source files)
-    (unless (and (not (file-symlink-p source))
-                 (file-regular-p source)
-                 (file-in-directory-p source root))
-      (error "authorized project file changed during sandbox creation"))
-    (let* ((relative (file-relative-name source root))
-           (destination (ende-sandbox--join-relative-path workspace relative))
-           (directory (file-name-directory destination)))
-      (make-directory directory t)
-      (copy-file source destination nil t nil)))
-  workspace)
+(defun ende-sandbox-family-owner (owner)
+  "Return the root job ID for OWNER, or OWNER for a standalone sandbox."
+  (or (when-let* ((_ (fboundp 'ende-queue-live-job-by-id))
+                  (job (ende-queue-live-job-by-id owner))
+                  (family (ende-job-family job))
+                  (parent (ende-job-family-root family)))
+        (ende-job-id parent))
+      owner))
+
+(defun ende-sandbox-store (owner root)
+  "Return OWNER's family store for project ROOT, outside all workspaces."
+  (unless (integerp owner) (error "Sandbox collaboration requires an active job"))
+  (let ((key (cons (ende-sandbox-family-owner owner) (ende-project-normalize-root root))))
+    (or (gethash key ende-sandbox--stores)
+        (progn
+          (unless (ende-sandbox--tmpfs-p (file-truename ende-sandbox--root))
+            (error "Sandbox snapshots require tmpfs"))
+          (puthash key (make-temp-file (expand-file-name "ende-store-" ende-sandbox--root) t)
+                   ende-sandbox--stores)))))
 
 (defun ende-sandbox-create (owner root image podman-args)
   "Reserve OWNER's empty tmpfs workspace below ROOT for pinned IMAGE.
@@ -653,7 +664,16 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
                           (cl-remove-if-not
                            (lambda (sandbox) (= owner (ende-sandbox-owner sandbox)))
                            ende-sandbox--retired))))
-    (ende-sandbox--close sandbox nil)))
+    (ende-sandbox--close sandbox nil))
+  ;; Child settlement retires only its workspace.  Unlinking the store on
+  ;; root settlement does not disturb hard links in retiring lower layers.
+  (dolist (key (hash-table-keys ende-sandbox--stores))
+    (when (eql owner (car key))
+      (let ((store (gethash key ende-sandbox--stores)))
+        (remhash key ende-sandbox--stores)
+        (ende-worker-run 'ende-sandbox #'ende-sandbox--delete-tree (list store) nil
+                         (lambda (_value error)
+                           (when error (message "Ende snapshot cleanup failed: %s" error))))))))
 
 (defun ende-sandbox-invalidate (sandbox)
   "Retire SANDBOX so its owner cannot reuse a stale workspace."

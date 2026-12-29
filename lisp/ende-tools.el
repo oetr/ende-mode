@@ -50,6 +50,7 @@
 (require 'ende-web-fetch)
 (require 'ende-web)
 (require 'ende-sandbox)
+(require 'ende-snapshot)
 (declare-function ende-stream-capture-create "ende-stream" (limit))
 (declare-function ende-stream-capture-clipped "ende-stream" (capture))
 (declare-function ende-stream-capture-append "ende-stream" (capture chunk))
@@ -2399,19 +2400,24 @@ the raw hash and the decoded file_info digest."
           '(ende-tools--access-config ende-project-excluded-path-patterns
             case-fold-search ende-tools-max-prepared-bytes)))
 
-(defun ende-tools--prepare-sandbox (root workspace)
-  "Snapshot authorized project files from ROOT into WORKSPACE in a worker."
-  (ende-sandbox--copy-snapshot
-   (ende-tools--authorized-project-files 'run_sandbox_command root) root workspace)
-  t)
+(defun ende-tools--prepare-sandbox (root workspace store)
+  "Snapshot authorized files from ROOT into WORKSPACE via STORE in a worker."
+  (ende-snapshot-prepare store root (ende-tools--authorized-project-files 'run_sandbox_command root)
+                         workspace))
 
 (defun ende-tools--sync-sandbox-workspace (workspace syncs)
   "Apply authorized file SYNCS to paused WORKSPACE in a worker."
-  (let ((sandbox (ende-sandbox--create :workspace workspace)))
+  (let* ((sandbox (ende-sandbox--create :workspace workspace))
+         (baseline (ende-snapshot-baseline workspace))
+         (store (car baseline))
+         (table (and store (ende-snapshot-table store (cdr baseline)))))
     (pcase-dolist (`(,operation ,source ,relative) syncs)
       (if (eq operation 'delete)
           (ende-sandbox-delete-file sandbox relative)
-        (ende-sandbox-sync-file sandbox source relative))))
+        (ende-sandbox-sync-file sandbox source relative))
+      (when table
+        (ende-snapshot-set table relative (ende-snapshot-capture store workspace relative))))
+    (when table (ende-snapshot-record workspace store table)))
   t)
 
 (defun ende-tools--sandbox-source-bytes (workspace relative retained-bytes)
@@ -3076,7 +3082,7 @@ Return trimmed plain text without text properties."
                 (ende-tools--reserve-mutation-roots (list root) reservation)
                 (ende-sandbox--run-worker
                  operation 'ende-tools #'ende-tools--prepare-sandbox
-                 (list root (ende-sandbox-workspace sandbox)) bindings
+                 (list root (ende-sandbox-workspace sandbox) (ende-sandbox-store owner root)) bindings
                  (lambda (value error)
                    (ende-tools--release-mutation-roots reservation)
                    (funcall done value error)))))))

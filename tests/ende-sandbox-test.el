@@ -100,8 +100,8 @@
      sandbox
      (lambda (operation callback)
        (ende-sandbox--run-worker
-        operation 'ende-sandbox #'ende-sandbox--copy-snapshot
-        (list files root (ende-sandbox-workspace sandbox)) nil callback))
+        operation 'ende-snapshot #'ende-snapshot-prepare
+        (list (ende-sandbox-store owner root) root files (ende-sandbox-workspace sandbox)) nil callback))
      (lambda (_value error) (setq done t failure error)))
     (ende-test--wait-for (lambda () done))
     (should-not failure)

@@ -145,6 +145,12 @@ Return nil for absence.  LIMIT, if given, bounds file size in bytes."
   "Record REF at PATH in TABLE, including deletion."
   (if ref (puthash path ref table) (remhash path table)))
 
+(defun ende-snapshot-prepare (store root files workspace)
+  "Start WORKSPACE from authorized FILES under ROOT frozen into STORE."
+  (let ((table (ende-snapshot-index store root files)))
+    (ende-snapshot-materialize store table workspace)
+    (ende-snapshot-record workspace store table)))
+
 (defun ende-snapshot-delta (before after)
   "Return the ordered list of (PATH OLD NEW) differences from BEFORE to AFTER."
   (cl-loop for path in (sort (delete-dups (append (hash-table-keys before)
