@@ -38,9 +38,13 @@
 (require 'sqlite)
 (require 'subr-x)
 
-(defcustom ende-tool-store-file
-  (expand-file-name "ende/tool-payloads.sqlite3" user-emacs-directory)
-  "SQLite database holding exact tool request and result payloads."
+(defconst ende-tool-store--default-file
+  (expand-file-name "ende/tool-payloads.sqlite3" user-emacs-directory))
+
+(defcustom ende-tool-store-file ende-tool-store--default-file
+  "SQLite database holding exact tool request and result payloads.
+Swarm checkpoints and worker histories use a project-local database
+unless this option or the document's ENDE_TOOL_STORE_FILE overrides it."
   :type 'file
   :group 'ende)
 
@@ -805,8 +809,9 @@ Refuse an unknown chat destination rather than risk purging an active store."
                    filename))
       (when (cl-some
              (lambda (job)
-               (when-let* ((file (ende-tool-store--job-file job)))
-                 (or (equal filename file) (file-equal-p filename file))))
+               (cl-loop for file in (list (ende-tool-store--job-file job)
+                                          (when-let* ((state (ende-job-swarm job))) (gethash :store-file state)))
+                        thereis (and file (or (equal filename file) (file-equal-p filename file)))))
              (ende-job-family-roots))
         (user-error "An active Ende job is using tool payload database %s" filename))
       (ende-file-protect-sqlite filename)
