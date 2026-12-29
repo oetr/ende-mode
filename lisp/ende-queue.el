@@ -63,7 +63,8 @@
   pending-guidance family parent children schedule-path next-child-index
   resume-function execution-generation access-policy active-spawn-batch
   scheduling-overrides owned-buffer owned-buffer-hook delegated-settlement
-  title work-buffer request-phase title-attempts title-generated-p transcript recording recording-turn)
+  title work-buffer request-phase title-attempts title-generated-p transcript recording recording-turn
+  queue-order)
 
 (defun ende-job-swarm (job)
   "Return JOB's shared swarm state, or nil for ordinary jobs."
@@ -103,6 +104,12 @@
 (defcustom ende-queue-finished-limit 30
   "Maximum completed top-level job trees retained in this Emacs session."
   :type 'natnum :group 'ende)
+
+(defcustom ende-swarm-role-limits '((worker . 4) (gpu-tester . 1) (sound . 1))
+  "Maximum concurrent swarm agents by role across families and providers.
+Only running swarm assignments use role slots.  Provider limits still
+apply to all jobs, including roles not listed here.  Zero means one."
+  :type '(alist :key-type symbol :value-type natnum) :group 'ende)
 
 (defcustom ende-agent-compaction-limit 4
   "Maximum concurrent automatic agent compactions across all providers.
@@ -234,6 +241,9 @@ Keep the slot until the checkpoint can be applied in its original execution.")
 
 (defvar ende--next-dispatch-order 0
   "Next scheduler dispatch sequence assigned to a running job.")
+
+(defvar ende--next-queue-order 0
+  "Sequence of arrivals in the queue, including suspended swarm jobs.")
 
 (defvar ende--active-jobs nil
   "Active jobs, in reverse dispatch order.")
@@ -617,6 +627,8 @@ HANDLER receives one `ende-job' object."
          (path (ende-job-schedule-path job)))
     (unless marker
       (error "job family marker is not present"))
+    (when (or (not (ende-job-queue-order job)) (ende-job-swarm job))
+      (setf (ende-job-queue-order job) (cl-incf ende--next-queue-order)))
     (setf (ende-job-family-queue-marker family) marker)
     (if (and tail (ende-job-p (car tail))
              (not (ende--schedule-path-before-p
@@ -761,14 +773,62 @@ HANDLER receives one `ende-job' object."
   (let ((policy (ende--family-scheduling-policy job)))
     (if (eq (plist-get policy :parallel) t) (plist-get policy :max-concurrency) 1)))
 
+(defun ende--job-swarm-role (job)
+  "Return the role charged to JOB, or nil outside a swarm assignment."
+  (and (ende-job-parent job) (ende-job-swarm job)
+       (plist-get (ende-job-instruction job) :role)))
+
+(defun ende--job-role-blocker (job)
+  "Return JOB's saturated role and its current holders, if any."
+  (when-let* ((role (ende--job-swarm-role job))
+              (configured (alist-get role ende-swarm-role-limits))
+              (limit (max 1 configured))
+              (active (cl-remove-if-not (lambda (other) (eq role (ende--job-swarm-role other)))
+                                        ende--active-jobs)))
+    (when (>= (length active) limit)
+      (list :kind 'role :role role :limit limit :jobs active))))
+
+(defun ende--swarm-arrival-ordered-p (entry)
+  "Return non-nil for a swarm assignment or continuation in ENTRY."
+  (and (ende-job-p entry) (or (ende-job-parent entry) (ende-job-started-at entry))
+       (ende-job-swarm entry)))
+
+(defun ende--queue-admission-order ()
+  "Return dispatch order without moving family markers or physical jobs.
+New swarm assignments and continuations must not keep jumping older work
+just because their family or parent sorts first.  Within each fence segment,
+merge them by arrival while preserving the relative order of all other jobs."
+  (if (not (cl-some #'ende--swarm-arrival-ordered-p ende-queue))
+      ende-queue
+    (let ((rank 0) segment order)
+      (cl-labels ((flush ()
+                    (dolist (item (sort (nreverse segment) :key #'car :in-place t))
+                      (push (cdr item) order))
+                    (setq segment nil rank 0)))
+        (dolist (entry ende-queue)
+          (cond
+           ((ende-queue-fence-p entry) (flush) (push entry order))
+           ((ende-job-p entry)
+            (let ((arrival (ende-job-queue-order entry)))
+              (unless (ende--swarm-arrival-ordered-p entry)
+                ;; A manual move or ordinary family path takes priority over age.
+                (setq rank (max rank arrival) arrival rank))
+              (push (cons arrival entry) segment)))))
+        (flush)
+        (nreverse order)))))
+
 (defun ende-job-explanation (job &optional resuming)
   "Return a pure readiness explanation for queued JOB.
 With RESUMING, test a suspended job as if queued at its current position.
 
 The result plist contains `:ready' and ordered `:blockers'.  A blocker is a
-plist whose `:kind' is `suspended', `fence', `behind', `buffer', or
-`provider'.  Global pause is intentionally excluded: readiness describes
+plist whose `:kind' is `suspended', `fence', `behind', `buffer', `provider'
+or `role'.  Global pause is intentionally excluded: readiness describes
 whether JOB could start if user pause were ignored."
+  (ende--job-explanation job (ende--queue-admission-order) resuming))
+
+(defun ende--job-explanation (job order &optional resuming)
+  "Explain JOB's readiness in admission ORDER, optionally RESUMING."
   (let ((blockers nil)
         (provider (ende--job-provider-key job))
         earlier-provider)
@@ -776,7 +836,7 @@ whether JOB could start if user pause were ignored."
       (push (list :kind 'suspended) blockers))
     (when (or (eq (ende-job-state job) 'queued)
               (and resuming (eq (ende-job-state job) 'suspended)))
-      (cl-loop for entry in ende-queue until (eq entry job) do
+      (cl-loop for entry in order until (eq entry job) do
                (cond
                 ((and (ende-queue-fence-p entry)
                       (ende--fence-applies-p entry job)
@@ -784,7 +844,8 @@ whether JOB could start if user pause were ignored."
                  (push (list :kind 'fence :fence entry) blockers))
                 ((and (not earlier-provider) (ende-job-p entry)
                       (eq (ende-job-state entry) 'queued)
-                      (equal provider (ende--job-provider-key entry)))
+                      (equal provider (ende--job-provider-key entry))
+                      (not (ende--job-role-blocker entry)))
                  (setq earlier-provider entry))))
       (when earlier-provider
         (push (list :kind 'behind :job earlier-provider) blockers))
@@ -801,39 +862,23 @@ whether JOB could start if user pause were ignored."
             (push (list :kind 'buffer :jobs writers) blockers))))
       (let ((active (ende--active-provider-jobs job)))
         (when (>= (length active) (ende--job-provider-limit job))
-          (push (list :kind 'provider :jobs active) blockers))))
+          (push (list :kind 'provider :jobs active) blockers)))
+      (when-let* ((role (ende--job-role-blocker job)))
+        (push role blockers)))
     (setq blockers (nreverse blockers))
     (list :ready (null blockers) :blockers blockers)))
 
-
-
-
-
-
-
-(defun ende--job-admissible-p (job)
-  "Return non-nil when JOB may start under all scheduler constraints."
-  (plist-get (ende-job-explanation job) :ready))
-
-
-
 (defun ende--next-admissible-cell ()
-  "Return the first scheduler entry whose provider can accept its job.
-
-Only the oldest queued job for each provider is considered, so it cannot be
-bypassed by a later same-provider job."
-  (let ((seen-providers nil))
-    (catch 'found
-      (cl-loop for cell on ende-queue do
-               (let ((job (car cell)))
-                 (when (and (ende-job-p job)
-                            (eq (ende-job-state job) 'queued))
-                   (let ((provider (ende--job-provider-key job)))
-                     (unless (cl-member provider seen-providers :test #'equal)
-                       (push provider seen-providers)
-                       (when (ende--job-admissible-p job)
-                         (throw 'found cell)))))))
-      nil)))
+  "Return the physical cell of the first admissible job.
+Only the oldest job with role capacity contends for each provider."
+  (let ((order (ende--queue-admission-order)) seen-providers)
+    (cl-loop for job in order
+             when (and (ende-job-p job) (eq (ende-job-state job) 'queued)) do
+             (let ((provider (ende--job-provider-key job)))
+               (unless (or (member provider seen-providers) (ende--job-role-blocker job))
+                 (push provider seen-providers)
+                 (when (plist-get (ende--job-explanation job order) :ready)
+                   (cl-return (memq job ende-queue))))))))
 
 (defun ende--job-from-request (request)
   "Create a queued job from REQUEST, a (TYPE . PLIST) value."
@@ -1308,12 +1353,14 @@ When RESULT is non-nil, retain it for job inspection."
       (when (and ende--compaction-waiters (< (length ende--compactions) (max 1 ende-agent-compaction-limit)))
         ;; A saturated provider can have dozens of waiters.  Share the load
         ;; count, not the limit: each family has its own frozen policy.
-        (let ((loads (make-hash-table :test #'equal)))
+        (let ((loads (make-hash-table :test #'equal))
+              (order (ende--queue-admission-order)))
           (dolist (active ende--active-jobs)
             (cl-incf (gethash (ende--job-provider-key active) loads 0)))
           (cl-find-if (lambda (job)
                         (and (< (gethash (ende--job-provider-key job) loads 0) (ende--job-provider-limit job))
-                             (plist-get (ende-job-explanation job t) :ready)))
+                             (not (ende--job-role-blocker job))
+                             (plist-get (ende--job-explanation job order t) :ready)))
                       ende--compaction-waiters)))))
 
 (defun ende--advance-compaction (job)
