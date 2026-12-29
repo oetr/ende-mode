@@ -493,6 +493,62 @@
       (ende-test--sandbox-cleanup-owner other)
       (delete-directory root t))))
 
+(ert-deftest ende-test/sandbox-accept-keeps-its-turn-from-validation-through-sync ()
+  (let* ((root (make-temp-file "ende-promote-wait-" t))
+         (src (expand-file-name "src" root))
+         (owner (cl-incf ende-test--sandbox-owner))
+         (parent (ende--make-job :id owner :state 'running))
+         (ende--retained-jobs (make-hash-table :test #'eql))
+         (reader (ende-tools--reservation-create :shared t))
+         cancel replies)
+    (setf (ende-job-family parent) (ende--make-job-family :root parent))
+    (puthash owner parent ende--retained-jobs)
+    (unwind-protect
+        (progn
+          (make-directory src)
+          (let* ((config (ende-test--sandbox-config-forms
+                          root `((resource project (include "**"))
+                                 (resource nested :root ,src (include "**"))
+                                 (tools run_sandbox_command accept_changes)
+                                 (set-tool-resources run_sandbox_command :resources project)
+                                 (set-tool-resources accept_changes :resources nested project))
+                          ende-test--sandbox-pin))
+                 (sandbox (ende-test--sandbox-fixture owner root nil))
+                 (store (ende-sandbox-store owner root))
+                 (table (ende-snapshot-index store root nil))
+                 (base (ende-snapshot-tree store table)))
+            (puthash "src/accepted" (ende-snapshot--freeze store (cons #o644 "tested")) table)
+            (ende-tools--reserve-mutation-roots (list (ende-project-normalize-root src)) reader)
+            (let ((id (ende-snapshot-save store "candidate"
+                                          (list :base base :tree (ende-snapshot-tree store table) :passed t)))
+                  (ende-tools--execution-owner owner)
+                  (ende-tools--register-cancellation-function (lambda (fn) (setq cancel fn))))
+              (ende-tool-call-async
+               'accept_changes (list :snapshot id :expected_base base) root config
+               (lambda (reply) (push (list 'accept (current-thread) reply) replies))))
+            ;; Releasing the project after the worker scan would let this writer
+            ;; change a tested input before the promotion commits.
+            (ende-tool-call-async 'create_file '(:path "other" :content "later") root nil
+                                  (lambda (reply) (push (list 'write (current-thread) reply) replies)))
+            (should cancel)
+            (should-not replies)
+            (ende-tools--release-mutation-roots reader)
+            (ende-test--wait-for (lambda () (= (length replies) 2)) :timeout 10)
+            (should (equal (mapcar #'car replies) '(write accept)))
+            (dolist (reply replies)
+              (should (eq main-thread (cadr reply)))
+              (should (plist-get (caddr reply) :ok)))
+            (should-not cancel)
+            (should (equal (ende-snapshot--bytes (expand-file-name "accepted" src)) "tested"))
+            (should (equal (ende-snapshot--bytes (ende-test--sandbox-workspace sandbox "src/accepted"))
+                           "tested"))
+            (dolist (dir (list root src))
+              (should-not (gethash (ende-project-normalize-root dir) ende-tools--mutation-locks)))))
+      (when cancel (funcall cancel))
+      (ende-tools--release-mutation-roots reader)
+      (ende-test--sandbox-cleanup-owner owner)
+      (delete-directory root t))))
+
 (ert-deftest ende-test/sandbox-candidate-freezes-before-worker-and-cancels ()
   (skip-unless (ende-test--sandbox-workspace-ready-p))
   (let* ((root (make-temp-file "ende-compose-freeze-" t)) (owner (cl-incf ende-test--sandbox-owner))

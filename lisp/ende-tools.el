@@ -1816,6 +1816,11 @@ Only the first writer or the leading group of readers may run.")
 (defun ende-tools--reserve-mutation-roots (roots reservation &optional resume)
   "Reserve canonical ROOTS together and call RESUME when admitted.
 Without RESUME, a synchronous caller must fail rather than block Emacs."
+  ;; A validated promotion reuses its reservation.  Never wait for another
+  ;; scope while holding one: a writer ahead of us could need both.
+  (when (and (ende-tools--reservation-roots reservation)
+             (not (cl-subsetp roots (ende-tools--reservation-roots reservation) :test #'equal)))
+    (error "Mutation scopes changed after reservation"))
   (let ((ready (ende-tools--mutation-roots-available-p roots reservation)))
     (unless (or ready resume) (error "another Ende operation is using a target scope"))
     ;; Enqueue on every root in the same turn, before calling any user code.
@@ -3610,8 +3615,21 @@ after matching EXPECTED, never the temporary command's writable files."
           (error "Stale candidate: host inputs changed; reconcile and test again")))
       delta)))
 
+(defun ende-tools--promotion-roots (root)
+  "Return every possible commit scope before validating a candidate for ROOT.
+Only project paths are promotable, but a fixed resource overlapping ROOT
+can be their first matching write grant."
+  (let ((context (ende-tools--prepare-path-context 'accept_changes root))
+        (roots (list root)))
+    (dolist (scope (plist-get context :scopes))
+      (when-let* ((fixed (plist-get scope :fixed-root))
+                  (_ (or (ende-project--contains-p fixed root (plist-get context :ignore-case))
+                         (ende-project--contains-p root fixed (plist-get scope :ignore-case)))))
+        (cl-pushnew (plist-get scope :root) roots :test #'equal)))
+    roots))
+
 (defun ende-tools--promote (root store id delta)
-  "Commit candidate ID's verified DELTA from STORE under ROOT."
+  "Plan promotion of candidate ID's verified DELTA from STORE under ROOT."
   (let ((sets (cl-loop for (path old new) in delta collect
                        (ende-change-set--create
                         :operation (cond ((null old) 'add) ((null new) 'delete) (t 'update))
@@ -3648,26 +3666,30 @@ after matching EXPECTED, never the temporary command's writable files."
          (bindings (ende-tools--sandbox-worker-bindings))
          (register ende-tools--register-cancellation-function)
          (reservation (ende-tools--reservation-create)))
-    (ende-tools--reserve-mutation-roots (list root) reservation)
-    (condition-case caught
-        (ende-worker-run-prewarmed
-         'ende-tools #'ende-tools--promotion-delta (list root store id base) bindings
-         (lambda (delta failure)
+    (cl-labels
+        ((fail (error)
            (ende-tools--release-mutation-roots reservation)
-           (if failure (funcall callback nil failure)
-             (condition-case error
+           (funcall callback nil error))
+         (promote (delta failure)
+           (if failure (fail failure)
+             (condition-case caught
                  (cl-progv (mapcar #'car bindings) (mapcar #'cdr bindings)
                    (let ((ende-tools--execution-owner owner) (ende-tools--access-tool 'accept_changes)
                          (ende-tools--register-cancellation-function register))
                      (ende-sandbox-assert-parent owner)
                      (ende-tools--call-sandbox-mutation
                       (lambda (_op commit) (funcall commit (ende-tools--promote root store id delta)))
-                      callback)))
-               ((error quit) (funcall callback nil error)))))
-         register)
-      ((error quit)
-       (ende-tools--release-mutation-roots reservation)
-       (funcall callback nil caught)))))
+                      callback reservation)))
+               ((error quit) (fail caught)))))
+         (validate ()
+           (ende-sandbox-assert-parent owner)
+           (ende-worker-run-prewarmed
+            'ende-tools #'ende-tools--promotion-delta (list root store id base) bindings #'promote
+            (when register
+              (lambda (cancel) (funcall register (when cancel (ende-worker-main-callback cancel))))))))
+      (condition-case caught
+          (ende-tools--await-write (ende-tools--promotion-roots root) reservation #'validate #'fail register)
+        ((error quit) (fail caught))))))
 
 (defun ende-tools--copy-from-sandbox (arguments root callback)
   "Copy one sandbox regular file to an independently authorized host path."
