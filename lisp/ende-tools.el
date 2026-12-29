@@ -668,7 +668,13 @@ Pass captured media or a JSON result string to CALLBACK."
         (cl-labels ((deliver (result)
                      (unless settled
                        (setq settled t)
-                       (funcall callback result))))
+                       (funcall callback result)))
+                    (finish (value error)
+                      (deliver
+                       (if error
+                           (ende-tool--failure-result
+                            tool (if (consp error) error (list 'error (format "%s" error))))
+                         (ende-tool--success-result (ende-tool-name tool) value)))))
           (condition-case caught
               (let* ((tool-name (ende-tool-name tool))
                      (call-root (ende-tool--call-root
@@ -677,20 +683,10 @@ Pass captured media or a JSON result string to CALLBACK."
                      (ende-tools--access-tool tool-name))
                 (cond
                  ((ende-tool-async tool)
-                  (funcall
-                   (ende-tool-handler tool) arguments call-root
-                   (lambda (value error)
-                     (deliver
-                      (if error
-                          (ende-tool--failure-result
-                           tool (if (consp error) error
-                                  (list 'error (format "%s" error))))
-                        (ende-tool--success-result tool-name value))))))
-                 ((and (ende-tool-mutates-local tool)
-                       ende-tools--execution-owner
-                       (ende-sandbox-for-owner ende-tools--execution-owner))
+                  (funcall (ende-tool-handler tool) arguments call-root #'finish))
+                 ((ende-tool-mutates-local tool)
                   (ende-tools--call-sandbox-mutation
-                   tool arguments call-root access-config #'deliver))
+                   (lambda () (funcall (ende-tool-handler tool) arguments call-root)) #'finish))
                  (t (deliver (ende-tool--invoke-sync tool arguments call-root)))))
             ((ende-tool-mutation-failure error quit)
              (deliver (ende-tool--failure-result tool caught)))))))))
@@ -2430,39 +2426,33 @@ the raw hash and the decoded file_info digest."
       (ende-tools--assert-prepared-bytes (+ retained-bytes (string-bytes bytes)))
       bytes)))
 
-(defun ende-tools--call-sandbox-mutation
-    (tool arguments root access-config callback)
-  "Run TOOL's host transaction, then await its owned sandbox synchronization."
-  (let ((sandbox (ende-sandbox-for-owner ende-tools--execution-owner))
-        (reservation (list nil))
-        (host-result nil))
-    (ende-sandbox--operate
-     sandbox
-     (lambda (_value error)
-       (ende-tools--release-mutation-roots reservation)
-       (funcall callback
-                (if host-result
-                    (if (plist-get host-result :ok)
-                        (plist-put host-result :result
-                                   (ende-tools--sandbox-sync-warning
-                                    (plist-get host-result :result) error))
-                      host-result)
-                  (ende-tool--failure-result tool (list 'error error)))))
-     ende-tools--register-cancellation-function
-     (lambda (operation)
-       (let ((change-sets
-              (let ((ende-tools--defer-sandbox-sync t)
-                    (ende-tools--mutation-reservation reservation)
-                    (ende-tools--sandbox-change-sets nil))
-                (setq host-result
-                      (ende-tool-call (ende-tool-name tool) arguments root access-config))
-                ende-tools--sandbox-change-sets)))
-         (if (not (plist-get host-result :ok))
-             (ende-sandbox--finish-operation operation nil nil)
-           (ende-tools--sync-change-sets-to-sandbox
-            operation change-sets
-            (lambda (value error)
-              (ende-sandbox--complete-operation operation value error)))))))))
+(defun ende-tools--call-sandbox-mutation (transaction callback)
+  "Run authorized host TRANSACTION, awaiting optional sandbox sync before CALLBACK."
+  (if-let* ((owner ende-tools--execution-owner) (sandbox (ende-sandbox-for-owner owner)))
+      (let ((reservation (list nil)) host-result committed)
+        (ende-sandbox--operate
+         sandbox
+         (lambda (_value error)
+           (ende-tools--release-mutation-roots reservation)
+           (if committed
+               (funcall callback (ende-tools--sandbox-sync-warning host-result error) nil)
+             (funcall callback nil error)))
+         ende-tools--register-cancellation-function
+         (lambda (operation)
+           (let (sets)
+             (condition-case caught
+                 (let ((ende-tools--defer-sandbox-sync t)
+                       (ende-tools--mutation-reservation reservation)
+                       (ende-tools--sandbox-change-sets nil))
+                   (setq host-result (funcall transaction)
+                         sets ende-tools--sandbox-change-sets committed t))
+               ((error quit) (ende-sandbox--finish-operation operation nil caught)))
+             (when committed
+               (ende-tools--sync-change-sets-to-sandbox
+                operation sets
+                (lambda (value error)
+                  (ende-sandbox--complete-operation operation value error))))))))
+    (funcall callback (funcall transaction) nil)))
 
 (defun ende-tools--sync-change-sets-to-sandbox (operation change-sets callback)
   "Mirror committed CHANGE-SETS under OPERATION, then call CALLBACK."
