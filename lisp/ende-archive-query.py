@@ -1,4 +1,4 @@
-"""SQLite authorizer for the activity-plot Emacs helper. SQL arrives on stdin."""
+"""Read-only Ende archive queries. SQL and bindings arrive on stdin."""
 
 # Copyright (C) 2026 Peter Samarin
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -21,7 +21,7 @@ SQLITE_INNOCUOUS = 0x200000  # sqlite3.h: safe even in untrusted schema objects
 
 def decoder(db, version):
     """Enable only the checkout's decoder and return its verified logical views."""
-    directory = Path(__file__).resolve().parents[3] / "lisp"
+    directory = Path(__file__).resolve().parent
     views = {"blobs": "storage"}
     if version == 3:
         views["messages"] = "messages"
@@ -207,11 +207,10 @@ if __name__ == "__main__":
         if sys.version_info < (3, 8) or sqlite3.sqlite_version_info < (3, 31):
             raise ValueError(f"need Python 3.8+ with SQLite 3.31+; found "
                              f"{sys.version.split()[0]} / {sqlite3.sqlite_version}")
-        sql = sys.stdin.buffer.read(MAX_SQL + 1)
-        if len(sql) > MAX_SQL:
+        sql, params = json.load(sys.stdin)
+        if len(sql.encode("utf-8")) > MAX_SQL:
             raise ValueError(f"SQL exceeds {MAX_SQL} bytes")
-        sys.stdout.buffer.write(query(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]),
-                                      sql.decode("utf-8"), json.loads(sys.argv[4])))
+        sys.stdout.buffer.write(query(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sql, params))
     except MemoryError:
         sys.exit("SQLite memory budget exceeded")
     except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError, OSError) as err:

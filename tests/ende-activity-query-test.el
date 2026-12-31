@@ -1,4 +1,4 @@
-;;; ende-activity-query-test.el --- Skill-local activity query tests -*- lexical-binding: t; -*-
+;;; ende-activity-query-test.el --- Activity SQL and batch command tests -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Peter Samarin
 ;; SPDX-License-Identifier: AGPL-3.0-only
@@ -11,8 +11,8 @@
 (require 'ende-activity-query)
 
 (defun ende-activity-query-test--sql (sql &optional params)
-  "Run SQL and JSON PARAMS on the current fixture; decode the whole result."
-  (json-parse-string (ende-activity-query--sql ende-dev-database-file sql params)
+  "Run SQL with bound PARAMS on the current fixture; decode the whole result."
+  (json-parse-string (ende-archive-query ende-dev-database-file sql params)
                      :object-type 'plist :null-object nil))
 
 (defun ende-activity-query-test--batch (expected &rest args)
@@ -76,9 +76,9 @@ Fail unless the process exits with EXPECTED."
                                JOIN attempts a ON t.attempt=a.id JOIN requests q ON a.request=q.id
                                JOIN runs r ON q.run=r.id)
                              SELECT directory,count(*) AS n FROM calls WHERE name=? GROUP BY 1 ORDER BY 1"
-                            "[\"read_file\"]")
+                            ["read_file"])
                            '(:columns ["directory" "n"] :rows [["/café/" 9] ["/elsewhere/" 1]])))
-            (should (equal (ende-activity-query-test--sql "SELECT ? AS s, NULL AS missing" "[\"α;β'\"]")
+            (should (equal (ende-activity-query-test--sql "SELECT ? AS s, NULL AS missing" ["α;β'"])
                            '(:columns ["s" "missing"] :rows [["α;β'" nil]])))
             (should (equal (ende-activity-query-test--sql "SELECT id FROM tools WHERE 0")
                            '(:columns ["id"] :rows []))))
@@ -166,17 +166,17 @@ Fail unless the process exits with EXPECTED."
       (should (equal (ende-activity-query-test--sql
                       "SELECT count(*), max(LeNgTh(b.\"bytes\")) AS n, 'length(bytes)' AS label
                          FROM requests q JOIN main.blobs b ON q.settings=b.hash
-                        WHERE length(/* bytes */ b.bytes)>?" "[32]")
+                        WHERE length(/* bytes */ b.bytes)>?" [32])
                      '(:columns ["count(*)" "n" "label"] :rows [[1 10485760 "length(bytes)"]])))
       (should (equal (ende-activity-query-test--sql
                       "WITH blobs(bytes) AS (VALUES('abc')) SELECT length(bytes) FROM blobs")
                      '(:columns ["length(bytes)"] :rows [[3]])))
       (should (equal (ende-activity-query-test--sql
                       "SELECT length(bytes) AS n,(SELECT length(bytes) FROM (SELECT 'xx' AS bytes)) AS other
-                         FROM blobs WHERE hash=?" (json-serialize (vector (secure-hash 'sha256 "abc"))))
+                         FROM blobs WHERE hash=?" (vector (secure-hash 'sha256 "abc")))
                      '(:columns ["n" "other"] :rows [[3 2]])))
       (should-error (ende-activity-query-test--sql "SELECT length(bytes),bytes FROM blobs") :type 'user-error)
-      (should-error (ende-activity-query-test--sql "SELECT length(bytes),load_extension(?) FROM blobs" "[\"x\"]")
+      (should-error (ende-activity-query-test--sql "SELECT length(bytes),load_extension(?) FROM blobs" ["x"])
                     :type 'user-error))))
 
 (provide 'ende-activity-query-test)
