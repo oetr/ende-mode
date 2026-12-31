@@ -94,6 +94,8 @@ project and Org tool store.  Relative paths are resolved against
               (sqlite-execute db (if (= version 1) sql
                                    (string-replace "REFERENCES blobs" "REFERENCES manifests(hash)" sql))))
             (when (= version 3)
+              (sqlite-execute db "CREATE TABLE run_context (run TEXT PRIMARY KEY REFERENCES runs, conversation TEXT,
+                                  question TEXT, org_request TEXT, role TEXT, project TEXT) WITHOUT ROWID")
               (sqlite-execute-batch db (with-temp-buffer
                                          (insert-file-contents (expand-file-name "ende-archive-messages.sql" ende-archive-directory))
                                          (buffer-string))))
@@ -577,16 +579,35 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
           ((not ende-recorder--receive-timer)
            (setq ende-recorder--receive-timer (run-at-time 0.1 nil #'ende-recorder--drain))))))
 
-(defun ende-recorder-start-run (job kind source directory &optional parent-call)
-  "If recording is enabled, start a run for JOB of KIND in SOURCE and DIRECTORY."
+(defun ende-recorder-start-run (job kind source directory &optional parent-call instruction)
+  "Record JOB of KIND in SOURCE and DIRECTORY, linked to PARENT-CALL.
+Retain only Org identifiers and agent role from INSTRUCTION, never job state."
   (when ende-dev-recording-enabled
     (let ((run (if parent-call (ende-recorder--run :file (ende-recorder-run-file (car parent-call)))
-                 (ende-recorder--run))) (now (float-time)))
+                 (ende-recorder--run)))
+          (now (float-time))
+          (conversation (plist-get instruction :conversation-id))
+          (question (plist-get instruction :question-id))
+          (request (plist-get instruction :request-id))
+          (role (plist-get instruction :role)))
       (ende-recorder--write
        run (lambda (db)
              (ende-recorder--execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
-                             (vector (ende-recorder-run-id run) job (symbol-name kind) source directory (cdr parent-call) now))))
+                                     (vector (ende-recorder-run-id run) job (symbol-name kind) source directory (cdr parent-call) now))
+             (when (and (eq ende-recorder--transaction-version 3) (or conversation question request role))
+               (ende-recorder--execute db "INSERT INTO run_context(run,conversation,question,org_request,role) VALUES(?,?,?,?,?)"
+                                       (vector (ende-recorder-run-id run) conversation question request
+                                               (and role (format "%s" role)))))))
       run)))
+
+(defun ende-recorder-project (run root)
+  "Record the resolved policy ROOT for RUN without doing project discovery."
+  (when (and run root)
+    (ende-recorder--write
+     run (lambda (db)
+           (when (eq ende-recorder--transaction-version 3)
+             (ende-recorder--execute db "UPDATE run_context SET project=? WHERE run=?"
+                                     (vector root (ende-recorder-run-id run))))))))
 
 (defun ende-recorder-finish-run (run status)
   "Close RUN with scheduler STATUS, unless recording is incomplete."

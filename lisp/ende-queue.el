@@ -78,7 +78,9 @@
         (setf (ende-job-recording job)
               (with-current-buffer (if (buffer-live-p origin) origin (current-buffer))
                 (ende-recorder-start-run (ende-job-id job) (ende-job-type job)
-                                         buffer-file-name default-directory parent-call))))))
+                                         buffer-file-name default-directory parent-call
+                                         (when (memq (ende-job-type job) '(chat chat-compact agent))
+                                           (ende-job-instruction job))))))))
 
 (cl-defstruct (ende-queue-fence (:constructor ende--make-fence))
   "An ordered queue barrier with an explicit set of unfinished predecessors."

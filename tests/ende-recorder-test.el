@@ -491,6 +491,9 @@
                        JOIN messages ON request=r.id JOIN blobs ON hash=content WHERE direction='output' ORDER BY r.rowid")
                      '(("chat" "title" "Title-only prose") ("chat" "work" "Chat answer")
                        ("chat-compact" "compact" "Summary") ("insert" "work" "Insertion"))))
+      (should (equal (ende-recorder-test--rows
+                      "SELECT count(*),count(DISTINCT conversation),count(DISTINCT question),count(DISTINCT org_request)
+                         FROM run_context") '((2 1 2 2))))
       (should-not (ende-recorder-test--rows
                    "SELECT request FROM messages JOIN requests r ON request=r.id JOIN blobs ON hash=payload
                     WHERE direction='input' AND r.phase='work' AND instr(bytes,'Title-only prose')")))))
@@ -577,8 +580,9 @@
                   (ende-test--callback follow :on-done '(:content "Parent answer")))
                 (should (eq (ende-job-state job) 'completed))
                 (should (equal (ende-recorder-test--rows
-                                "SELECT provider_id,r.job FROM runs r JOIN tools t ON r.parent_call=t.id ORDER BY t.finished")
-                               (list (list "B" (ende-job-id b)) (list "A" (ende-job-id a)))))
+                                "SELECT provider_id,r.job,c.role FROM runs r JOIN tools t ON r.parent_call=t.id
+                                  JOIN run_context c ON c.run=r.id ORDER BY t.finished")
+                               (list (list "B" (ende-job-id b) "worker") (list "A" (ende-job-id a) "worker"))))
                 (should (equal (ende-recorder-test--rows
                                 "SELECT r.job,q.ordinal,t.provider_id,t.status,t.finished>=t.started,CAST(o.bytes AS TEXT)
                                  FROM tools t JOIN attempts a ON t.attempt=a.id JOIN requests q ON q.id=a.request

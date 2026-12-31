@@ -5763,6 +5763,7 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
          (request (cons (cons "system" (ende-chat--system-prompt document)) messages))
          (snapshot (ende-chat--capability-update request environment document (unless compact question))))
     (unless messages (error "Chat question has no eligible content"))
+    (ende-recorder-project (ende-job-recording job) (plist-get policy :root))
     (unless compact
       (setf (plist-get (ende-job-instruction job) :generated-title-function)
             (apply-partially #'ende-chat--set-question-generated-title job)
@@ -5988,7 +5989,8 @@ RECOVERY is a user-selected prior swarm run for a fresh chat request."
                        (list type :target target :overlay overlay
                              :profile selected-profile
                              :instruction
-                             (list :question-id question-id :request-id request-id :reply-only reply-only
+                             (list :question-id question-id :conversation-id conversation-id
+                                   :request-id request-id :reply-only reply-only
                                    :swarm-recovery recovery
                                    :source-fence source-fence :question-marker question-marker
                                    :response-level response-level)))))))
