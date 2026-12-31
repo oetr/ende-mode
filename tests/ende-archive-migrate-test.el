@@ -95,6 +95,27 @@
                          db '(:population 40 :sample 20 :data 5) 100 10 12))))
       (sqlite-close db))))
 
+(ert-deftest ende-archive-migrate/progress-uses-only-new-work-after-resume ()
+  (let ((now 100.0) lines)
+    (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) lines))))
+      (let ((report (ende-archive-migrate--progress "copy payloads" 1000 500)))
+        (should (string-search "500/1000 (50.0%)" (car lines)))
+        (setq now 101.0)
+        (funcall report 510)
+        (should (= (length lines) 1))
+        (setq now 105.0)
+        (funcall report 550)
+        ;; Only 50 rows took 5 seconds; 450 more should take about 45.
+        (should (string-search "550/1000 (55.0%)" (car lines)))
+        (should (string-search "phase ETA +45s" (car lines)))
+        (funcall report 1000)
+        (should (string-search "1000/1000 (100.0%)" (car lines)))
+        (should-not (string-search "ETA" (car lines))))
+      (ende-archive-migrate--progress "copy events" 0 0)
+      (should (string-search "empty" (car lines))))))
+
 (ert-deftest ende-archive-migrate/resume-and-switch-after-kill ()
   :tags '(integration)
   (ende-recorder-test--with-archive

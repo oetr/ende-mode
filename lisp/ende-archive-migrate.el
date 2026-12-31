@@ -49,13 +49,48 @@ In particular, never accept an empty result on a SQLite stepping error."
 
 (defun ende-archive-migrate--check (db schema version)
   "Check the identity, integrity and relationships of SCHEMA in DB at VERSION."
-  (unless (and (= (ende-archive-migrate--scalar db (format "PRAGMA %s.application_id" schema))
-                  ende-recorder--application-id)
-               (= (ende-archive-migrate--scalar db (format "PRAGMA %s.user_version" schema)) version)
-               (equal (sqlite-select db (format "PRAGMA %s.integrity_check" schema)) '(("ok")))
-               (zerop (ende-archive-migrate--scalar db "SELECT count(*) FROM pragma_foreign_key_check(NULL,?)"
-                                                  (vector schema))))
-    (error "Invalid Ende archive: %s" schema)))
+  (let ((label (if (= version 1) "source" "target")) (start (float-time)))
+    (message "Ende archive: checking %s SQLite integrity (no ETA)..." label)
+    (unless (and (= (ende-archive-migrate--scalar db (format "PRAGMA %s.application_id" schema))
+                    ende-recorder--application-id)
+                 (= (ende-archive-migrate--scalar db (format "PRAGMA %s.user_version" schema)) version)
+                 (equal (sqlite-select db (format "PRAGMA %s.integrity_check" schema)) '(("ok"))))
+      (error "Invalid Ende archive: %s" schema))
+    (message "Ende archive: checking %s foreign keys (no ETA)..." label)
+    (unless (zerop (ende-archive-migrate--scalar db "SELECT count(*) FROM pragma_foreign_key_check(NULL,?)"
+                                                (vector schema)))
+      (error "Invalid Ende archive foreign keys: %s" schema))
+    (message "Ende archive: %s checks passed (%s)" label (ende-format-offset (- (float-time) start)))))
+
+(defun ende-archive-migrate--counts (db)
+  "Count the locked source rows on DB once for both progress and verification."
+  (message "Ende archive: counting source rows (no ETA)...")
+  (mapcar (lambda (table)
+            (cons table (ende-archive-migrate--scalar db (format "SELECT count(*) FROM archive.%s" table))))
+          (cons "blobs" (mapcar #'car ende-archive-migrate--tables))))
+
+(defun ende-archive-migrate--report (label total done new elapsed)
+  "Report DONE of TOTAL for LABEL, at NEW rows per ELAPSED seconds."
+  (let ((rate (and (> new 0) (> elapsed 0) (/ (float new) elapsed)))
+        ;; Don't round the last unfinished page up to 100%.
+        (percent (if (zerop total) "empty" (format "%.1f%%" (/ (floor (* 1000 done) total) 10.0)))))
+    (message "Ende archive: %s: %d/%d (%s), elapsed %s, %s"
+             label done total percent (ende-format-offset elapsed)
+             (cond ((= done total) "done")
+                   ((not rate) "phase ETA pending")
+                   (t (format "%.1f rows/s, phase ETA %s" rate
+                              (ende-format-offset (ceiling (/ (- total done) rate)))))))))
+
+(defun ende-archive-migrate--progress (label total initial)
+  "Report INITIAL of TOTAL rows in LABEL and return a cumulative progress function.
+Estimate time for this phase only, excluding work from previous invocations."
+  (let* ((start (float-time)) (last start))
+    (ende-archive-migrate--report label total initial 0 0)
+    (lambda (done)
+      (let ((now (float-time)))
+        (when (or (= done total) (>= (- now last) 5))
+          (setq last now)
+          (ende-archive-migrate--report label total done (- done initial) (- now start)))))))
 
 (defun ende-archive-migrate--stage (file fingerprint)
   "Publish private staging FILE bound to source FINGERPRINT."
@@ -91,9 +126,11 @@ In particular, never accept an empty result on a SQLite stepping error."
       (error "Unexpected archive schema: %s" table))
     names))
 
-(defun ende-archive-migrate--copy-table (db table keys)
-  "Copy TABLE in DB in key order, preserving KEYS and every implicit rowid."
+(defun ende-archive-migrate--copy-table (db table keys total)
+  "Copy TOTAL rows of TABLE in DB, preserving KEYS and every implicit rowid."
   (let* ((columns (ende-archive-migrate--columns db table))
+         (done (ende-archive-migrate--scalar db (format "SELECT count(*) FROM main.%s" table)))
+         (report (ende-archive-migrate--progress (concat "copy " table) total done))
          (fields (string-join (if (or keys (equal table "events")) columns (cons "rowid" columns)) ","))
          (order (or keys '("rowid"))) (key (string-join order ","))
          (last-key (format "SELECT %s FROM main.%s ORDER BY %s DESC LIMIT 1"
@@ -101,48 +138,48 @@ In particular, never accept an empty result on a SQLite stepping error."
          (after (format "WHERE (%s)>(%s)" key (string-join (make-list (length order) "?") ",")))
          (insert (format "INSERT INTO main.%s(%s) SELECT %s FROM archive.%s %%s ORDER BY %s LIMIT 16384"
                          table fields fields table key))
-         last)
+         last n)
     (while (progn
-             (setq last (car (sqlite-select db last-key)))
-             (with-sqlite-transaction db
-               (sqlite-execute db (format insert (if last after "")) (vconcat last))
-               (= (ende-archive-migrate--scalar db "SELECT changes()") 16384))))))
+             (setq last (car (sqlite-select db last-key))
+                   n (with-sqlite-transaction db
+                       (sqlite-execute db (format insert (if last after "")) (vconcat last))
+                       (ende-archive-migrate--scalar db "SELECT changes()")))
+             (when (> n 0) (funcall report (cl-incf done n)))
+             (= n 16384)))))
 
 (defun ende-archive-migrate--copy (db fingerprint)
-  "Resume copying the source identified by FINGERPRINT into DB."
+  "Resume the copy into DB for FINGERPRINT and return source row counts."
   (unless (equal (ende-archive-migrate--scalar db "SELECT source FROM migration") fingerprint)
     (error "Source changed since migration started; preserve and inspect the partial file"))
   ;; Runs can refer back to tools.  Check all relationships before sealing.
   (sqlite-execute db "PRAGMA foreign_keys=OFF")
-  (let ((total (ende-archive-migrate--scalar db "SELECT count(*) FROM manifests"))
-        (last 0) n)
+  (let* ((counts (ende-archive-migrate--counts db))
+         (done (ende-archive-migrate--scalar db "SELECT count(*) FROM manifests"))
+         (report (ende-archive-migrate--progress "copy payloads" (cdr (assoc "blobs" counts)) done)) n)
     (while (> (setq n (ende-archive-migrate--page db)) 0)
-      (cl-incf total n)
-      (when (> (- (float-time) last) 5)
-        (message "Ende archive: %d payloads committed" total)
-        (setq last (float-time)))))
-  (pcase-dolist (`(,table . ,keys) ende-archive-migrate--tables)
-    (ende-archive-migrate--copy-table db table keys)))
+      (funcall report (cl-incf done n)))
+    (pcase-dolist (`(,table . ,keys) ende-archive-migrate--tables)
+      (ende-archive-migrate--copy-table db table keys (cdr (assoc table counts))))
+    counts))
 
-(defun ende-archive-migrate--compare (db table match)
-  "Require equal source, target and MATCH counts for TABLE in DB."
-  (let ((count (ende-archive-migrate--scalar db (format "SELECT count(*) FROM archive.%s" table))))
-    (unless (= count (ende-archive-migrate--scalar db (format "SELECT count(*) FROM main.%s" table))
-               (ende-archive-migrate--scalar
-                db (format "SELECT count(*) FROM archive.%s a JOIN main.%s b ON %s" table table match)))
-      (error "Ende archive verification failed for %s" table))
-    (message "Ende archive: verified %d %s" count table)))
+(defun ende-archive-migrate--compare (db table count match)
+  "Require both target and MATCH counts for TABLE in DB to equal source COUNT."
+  (unless (= count (ende-archive-migrate--scalar db (format "SELECT count(*) FROM main.%s" table))
+             (ende-archive-migrate--scalar
+              db (format "SELECT count(*) FROM archive.%s a JOIN main.%s b ON %s" table table match)))
+    (error "Ende archive verification failed for %s" table))
+  (message "Ende archive: verified %d %s" count table))
 
-(defun ende-archive-migrate--verify (db version)
-  "Compare every logical row in DB, including payloads, before sealing VERSION."
+(defun ende-archive-migrate--verify (db version counts)
+  "Compare every logical row in DB using source COUNTS before sealing VERSION."
   (ende-archive-migrate--check db "main" version)
   ;; Reading b.bytes checks length and SHA-256; IS compares the original
   ;; binary bytes too.  A failed decoder cannot produce the aggregate row.
-  (ende-archive-migrate--compare db "blobs" "a.hash=b.hash AND a.bytes IS b.bytes")
+  (ende-archive-migrate--compare db "blobs" (cdr (assoc "blobs" counts)) "a.hash=b.hash AND a.bytes IS b.bytes")
   (pcase-dolist (`(,table . ,keys) ende-archive-migrate--tables)
     (let ((columns (ende-archive-migrate--columns db table)))
       (ende-archive-migrate--compare
-       db table
+       db table (cdr (assoc table counts))
        (mapconcat (lambda (name)
                     (format "a.%s IS b.%s AND typeof(a.%s)=typeof(b.%s)" name name name name))
                   (if keys columns (cons "rowid" columns)) " AND ")))))
@@ -164,8 +201,9 @@ In particular, never accept an empty result on a SQLite stepping error."
             (unless (and (= (ende-archive-migrate--scalar db "PRAGMA main.application_id") ende-recorder--application-id)
                          (or (= version 2) (and (not switch) (zerop version))))
               (error "Not an Ende migration target"))
-            (when (zerop version) (ende-archive-migrate--copy db fingerprint))
-            (ende-archive-migrate--verify db version)
+            (let ((counts (if (zerop version) (ende-archive-migrate--copy db fingerprint)
+                            (ende-archive-migrate--counts db))))
+              (ende-archive-migrate--verify db version counts))
             (when (zerop version)
               (with-sqlite-transaction db
                 (sqlite-execute db "DROP TABLE migration")
