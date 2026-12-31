@@ -5,16 +5,11 @@
 (clear-tool-resources)
 (skills t)
 
-;; File globs cross directory boundaries. Keep source trees and skill folders shallow.
 (resource project
-  (include "lisp/*.el" "tests/*.el" "tests/*.py" "tests/README.org" "benchmark/*.el"
-           "experiments/codex-http/*.el" "experiments/codex-http/*.py"
-           "experiments/codex-http/*.rs" "experiments/codex-http/README.md"
-           "experiments/codex-http/.gitignore" ".github/workflows/*.yml" ".gitignore"
-           "Makefile" "Containerfile" "add-header.sh" "codex-cache.sh" "opencode-cache.sh"
-           "README.org" "LICENSE" ".agents/skills/micro-refactoring/review-history.jsonl")
-  (exclude "lisp/*/*" "tests/*/*" "benchmark/*/*" "experiments/codex-http/*/*"
-           ".github/workflows/*/*"))
+  (include "*")
+  (exclude ".ende/*" "config.el" "Roadmap.org" "*.elc" "*.sqlite*"))
+
+;; Optional Org headings can grant these narrower resources without enlarging default snapshots.
 (resource skill-docs
   (include ".agents/skills/*/*.md")
   (exclude ".agents/skills/*/*/*" ".agents/skills/.*"))
@@ -40,8 +35,7 @@
 
 (tools project_info inspect list_history search_history read_history updated_memory
        workspace publish_changes accept_changes create_directory run_host_command spawn_agent)
-(set-tool-resources inspect workspace publish_changes accept_changes
-                    :resources project skill-docs skill-programs diagrams)
+(set-tool-resources inspect workspace publish_changes accept_changes :resources project)
 (set-tool-resources create_directory :resources skill-dirs)
 (restrict-host-commands
   (:fixed-args "git" "rev-parse" "HEAD")
@@ -71,7 +65,7 @@
     "--env=XDG_CACHE_HOME=/ende-home/.cache" "--env=XDG_RUNTIME_DIR=/ende-runtime"
     "--env=TMPDIR=/tmp" "--env=LC_ALL=C.UTF-8" "--log-driver=none")
   (tools workspace publish_changes run_host_command)
-  (set-tool-resources workspace publish_changes :resources project skill-docs skill-programs diagrams)
+  (set-tool-resources workspace publish_changes :resources project)
   (restrict-host-commands
     (:prefix-args "ende-activity" "sql")
     (:prefix-args "ende-activity" "data")
@@ -93,7 +87,7 @@ Report the receipt: status, version, snapshot and base.")
     "--env=XDG_CACHE_HOME=/ende-home/.cache" "--env=XDG_RUNTIME_DIR=/ende-runtime"
     "--env=TMPDIR=/tmp" "--env=LC_ALL=C.UTF-8" "--log-driver=none")
   (tools workspace)
-  (set-tool-resources workspace :resources project skill-docs skill-programs diagrams))
+  (set-tool-resources workspace :resources project))
 
 (agent-config skill-eval
   (purpose "Simulate one reply using only the attached skill and fixtures. Use a fresh agent per variant.")
