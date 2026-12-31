@@ -107,6 +107,37 @@
                      '((1 "first") (2 "second"))))
       (should (eq worker ende-recorder--worker)))))
 
+(ert-deftest ende-recorder/request-byte-deltas-preserve-wire-logical-and-retries ()
+  (dolist (version '(2 3))
+    (ende-recorder-test--with-archive
+      (let* ((ende-recorder--new-version version)
+             (run (ende-recorder-start-run 1 'chat nil nil))
+             (prefix (concat (unibyte-string 0 128 255) (make-string 65533 ?a)))
+             (first (concat prefix "old")) (second (concat prefix (make-string 12000 ?z)))
+             (changed (concat (substring second 0 70001) (unibyte-string 128 255 0)))
+             (send (symbol-function 'ende-worker-send)) (traffic 0))
+        (ende-recorder-prepared (ende-recorder--begin run nil nil nil) first nil nil)
+        (ende-recorder-test--await)
+        (cl-letf (((symbol-function 'ende-worker-send)
+                   (lambda (process packet &optional eof)
+                     (cl-incf traffic (length packet)) (funcall send process packet eof))))
+          (let* ((ende-recorder--draining t) (turn (ende-recorder--begin run nil nil nil)))
+            (ende-recorder-prepared turn "socket" second nil)
+            (ende-recorder-retry turn "retry")
+            (ende-recorder-prepared turn second nil nil)
+            (ende-recorder-prepared (ende-recorder--begin run nil nil nil) changed nil nil)
+            (ende-recorder-prepared (ende-recorder--begin run nil nil nil) prefix nil nil)
+            (ende-recorder-finish-run run "completed"))
+          (ende-recorder--drain)
+          (ende-recorder-test--await))
+        (when (= version 3) (should (< 0 traffic (length prefix))))
+        (should (equal (ende-recorder-test--rows
+                        "SELECT w.bytes,l.bytes FROM attempts a JOIN blobs w ON a.prepared=w.hash
+                           JOIN blobs l ON a.logical=l.hash ORDER BY a.rowid")
+                       (list (list first first) (list "socket" second) (list second second)
+                             (list changed changed) (list prefix prefix))))
+        (should-not (ende-recorder-test--rows "PRAGMA foreign_key_check"))))))
+
 (ert-deftest ende-recorder/queued-input-prefixes-survive-rollback-and-native-edits ()
   (ende-recorder-test--with-archive
     (let* ((a (ende-recorder-start-run 1 'chat nil nil))

@@ -824,14 +824,6 @@ Return (PREFIX-IDENTICAL APPENDED-COUNT)."
       (list t (- (length new-value) (length old-value))))
      (t (list nil 0)))))
 
-(defun ende-debug--common-byte-prefix-length (left right)
-  "Return the number of equal leading bytes in LEFT and RIGHT."
-  (let ((limit (min (length left) (length right)))
-        (index 0))
-    (while (and (< index limit) (= (aref left index) (aref right index)))
-      (cl-incf index))
-    index))
-
 (defun ende-debug--valid-fingerprints (capture)
   "Return complete, supported structural input fingerprints in CAPTURE."
   (let* ((fingerprints (ende-protocol-json-get
@@ -1034,7 +1026,7 @@ Fall back to saved values when fingerprints cannot establish equality."
          (reasoning (if settings-changed "changed" "unchanged"))
          (difference (ende-debug--first-difference old-request new-request))
          (prefix-bytes
-          (ende-debug--common-byte-prefix-length
+          (ende-protocol-common-byte-prefix
            (plist-get previous :bytes) (plist-get current :bytes)))
          (old-length (length (plist-get previous :bytes)))
          (old-job (ende-debug--capture-identity previous))

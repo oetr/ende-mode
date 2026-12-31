@@ -47,6 +47,17 @@ static int bind_value(sqlite3_stmt *q, int i, struct packet *b, struct store *s,
         int rc = store_put(s, p, n, hash);
         return rc ? rc : sqlite3_bind_text(q, i, hash, 64, SQLITE_TRANSIENT);
     }
+    if (type == 'D') {
+        /* Prefix byte count, base and full SHA-256 addresses, then literal bytes. */
+        enum { HEADER = 4+64+64 };
+        if (n < HEADER || length(p) > INT32_MAX) return SQLITE_ERROR;
+        int prefix = (int)length(p);
+        const char *base = (const char *)p+4, *hash = base+64;
+        int rc = store_extend(s, base, prefix, p+HEADER, n-HEADER, hash);
+        if (rc) return rc;
+        *logical += prefix + (n-HEADER);
+        return sqlite3_bind_text(q, i, hash, 64, SQLITE_STATIC);
+    }
     if (type == 'T') return sqlite3_bind_text(q, i, (const char *)p, n, SQLITE_STATIC);
     char number[64];
     if (n >= (int)sizeof number) return SQLITE_ERROR;

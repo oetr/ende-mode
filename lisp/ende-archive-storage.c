@@ -31,7 +31,7 @@ static void address(const uint8_t *p, int n, char out[65])
 struct slice { sqlite3_int64 blob; int start, size; };
 struct store {
     sqlite3 *db;
-    sqlite3_stmt *manifest, *find, *insert, *part;
+    sqlite3_stmt *manifest, *find, *insert, *part, *copy;
     sqlite3_int64 written;
     uint64_t gear[256];
     int used, count;
@@ -46,6 +46,7 @@ void store_close(struct store *s)
     sqlite3_finalize(s->find);
     sqlite3_finalize(s->insert);
     sqlite3_finalize(s->part);
+    sqlite3_finalize(s->copy);
     sqlite3_free(s);
 }
 
@@ -147,12 +148,60 @@ static int boundary(const struct store *s, const uint8_t *p, int n)
     return n;
 }
 
+static int manifest(struct store *s, const char hash[64], int size)
+{
+    int rc = sqlite3_bind_text(s->manifest, 1, hash, 64, SQLITE_STATIC);
+    if (!rc) rc = sqlite3_bind_int(s->manifest, 2, size);
+    return execute(s->manifest, rc);
+}
+
+static int chunks(struct store *s, sqlite3_int64 blob, int ordinal, const uint8_t *bytes, int n)
+{
+    while (n) {
+        int len = boundary(s, bytes, n);
+        sqlite3_int64 id;
+        int rc = chunk(s, bytes, len, &id);
+        if (!rc) rc = part(s, blob, ordinal++, id, 0, len);
+        if (rc) return rc;
+        bytes += len;
+        n -= len;
+    }
+    return SQLITE_OK;
+}
+
+/* The producer hashes the entire body before dropping the common prefix.
+ * Copy flat chunk references, clipping the last one: reads never chase a
+ * chain of older requests.  Reject a missing or incomplete predecessor. */
+int store_extend(struct store *s, const char base[64], int prefix,
+                 const uint8_t *tail, int n, const char hash[64])
+{
+    if (prefix < MIN_CHUNK || n < 0 || prefix > INT32_MAX - n) return SQLITE_ERROR;
+    int rc = manifest(s, hash, prefix+n);
+    if (rc || !sqlite3_changes(s->db)) return rc;
+    sqlite3_int64 blob = sqlite3_last_insert_rowid(s->db);
+    if (!s->copy) {
+        rc = sqlite3_prepare_v2(s->db,
+            "INSERT INTO main.parts SELECT ?1,ordinal,chunk,start,min(size,?2-pos) FROM ("
+            " SELECT ordinal,chunk,start,size,sum(size) OVER (ORDER BY ordinal)-size AS pos,"
+            "        sum(size) OVER () AS total FROM main.parts"
+            " WHERE blob=(SELECT id FROM main.manifests WHERE hash=?3 AND size>=?2))"
+            " WHERE pos<?2 AND total>=?2", -1, &s->copy, NULL);
+        if (rc) return rc;
+    }
+    rc = sqlite3_bind_int64(s->copy, 1, blob);
+    if (!rc) rc = sqlite3_bind_int(s->copy, 2, prefix);
+    if (!rc) rc = sqlite3_bind_text(s->copy, 3, base, 64, SQLITE_STATIC);
+    rc = execute(s->copy, rc);
+    if (rc) return rc;
+    int ordinal = sqlite3_changes(s->db);
+    if (!ordinal) return SQLITE_CORRUPT;
+    return chunks(s, blob, ordinal, tail, n);
+}
+
 int store_put(struct store *s, const uint8_t *bytes, int n, char hash[65])
 {
     address(bytes, n, hash);
-    int rc = sqlite3_bind_text(s->manifest, 1, hash, 64, SQLITE_STATIC);
-    if (!rc) rc = sqlite3_bind_int(s->manifest, 2, n);
-    rc = execute(s->manifest, rc);
+    int rc = manifest(s, hash, n);
     if (rc || !sqlite3_changes(s->db)) return rc;
     sqlite3_int64 blob = sqlite3_last_insert_rowid(s->db);
     if (n < MIN_CHUNK) {
@@ -165,16 +214,7 @@ int store_put(struct store *s, const uint8_t *bytes, int n, char hash[65])
         s->used += n;
         return SQLITE_OK;
     }
-    for (int i = 0; n; ++i) {
-        int len = boundary(s, bytes, n);
-        sqlite3_int64 id;
-        rc = chunk(s, bytes, len, &id);
-        if (!rc) rc = part(s, blob, i, id, 0, len);
-        if (rc) return rc;
-        bytes += len;
-        n -= len;
-    }
-    return SQLITE_OK;
+    return chunks(s, blob, 0, bytes, n);
 }
 
 /* A pure aggregate: no SQL callbacks, file access or archive-controlled

@@ -233,6 +233,7 @@ output file for the main schema, committed only on success."
             ((numberp value) (insert (if (integerp value) ?I ?F))
              (ende-recorder--field (number-to-string value)))
             ((stringp value) (insert ?T) (ende-recorder--field (ende-recorder--text value)))
+            ((eq (car-safe value) :delta) (insert ?D) (ende-recorder--field (cdr value)))
             ((eq (car-safe value) :blob)
              (insert ?B)
              (ende-recorder--field (if (multibyte-string-p (cdr value))
@@ -420,6 +421,8 @@ in pending writes per second over the last watchdog interval."
                                 :last-recovery (or summary (ende-recorder--s-last-recovery s))))
     (when summary
       (message "Ende recorder: recovered; committed %d write%s." count (if (= count 1) "" "s")))))
+
+(cl-defstruct (ende-recorder--input (:constructor ende-recorder--input)) stream rows start body)
 
 (defvar ende-recorder--inputs (make-hash-table :test #'eq :weakness 'key)
   "Latest frozen input for each active recorder run.")
@@ -666,17 +669,37 @@ Retain only Org identifiers and agent role from INSTRUCTION, never job state."
     (ende-recorder--execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
                     (vector request index part path media (ende-recorder--blob db bytes)))))
 
+(defun ende-recorder--body-delta (run bytes)
+  "Freeze a delta against RUN's last complete request, if worth sharing.
+Retain at most one MiB per active run, never an oversized media body.
+Round down to 4 KiB boundaries so tiny appends don't accumulate a new
+chunk reference on every turn.  The archive still addresses whole bodies."
+  (when-let* ((input (gethash run ende-recorder--inputs)))
+    (let* ((old (ende-recorder--input-body input))
+           (body (and (not (multibyte-string-p bytes)) (<= 4096 (length bytes) (* 1024 1024))
+                      (cons bytes (secure-hash 'sha256 bytes)))))
+      (setf (ende-recorder--input-body input) body)
+      (when (and body old)
+        (let ((prefix (* 4096 (/ (ende-protocol-common-byte-prefix (car old) bytes) 4096))))
+          (when (> prefix 0)
+            (cons :delta (concat (bindat-pack (bindat-type uint 32) prefix)
+                                 (cdr old) (cdr body) (substring bytes prefix)))))))))
+
 (defun ende-recorder-prepared (turn wire logical attachments)
   "Record immutable WIRE and LOGICAL bytes and original ATTACHMENTS for TURN."
-  (let ((id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn)))
+  (let* ((id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn))
+         (run (ende-recorder-turn-run turn))
+         ;; On a continuation socket the logical request, not the small wire
+         ;; envelope, contains the history.  Never change the actual send.
+         (delta (ende-recorder--body-delta run (or logical wire))))
     (ende-recorder--write
-     (ende-recorder-turn-run turn)
-     (lambda (db)
-       ;; When there is only one representation, send it over the pipe once.
-       (ende-recorder--execute db "UPDATE attempts SET prepared=?1,logical=coalesce(?2,?1) WHERE id=?3"
-                               (vector (ende-recorder--blob db wire)
-                                       (and logical (ende-recorder--blob db logical)) attempt))
-       (ende-recorder--attachments db id attachments)))))
+     run (lambda (db)
+           (let ((full (or (and (eq db :packet) (eq ende-recorder--transaction-version 3) delta)
+                           (ende-recorder--blob db (or logical wire)))))
+             (ende-recorder--execute db "UPDATE attempts SET prepared=?1,logical=coalesce(?2,?1) WHERE id=?3"
+                                     (vector (if logical (ende-recorder--blob db wire) full)
+                                             (and logical full) attempt)))
+           (ende-recorder--attachments db id attachments)))))
 
 (cl-defstruct ende-recorder-submission id owners)
 
@@ -787,8 +810,6 @@ Retain only Org identifiers and agent role from INSTRUCTION, never job state."
                         :output-tokens :tool-definitions :image-input :audio-input :request-timeout)
            when (plist-member profile key) append (list key (plist-get profile key))))
 
-(cl-defstruct (ende-recorder--input (:constructor ende-recorder--input)) stream rows start)
-
 (defun ende-recorder--freeze-input (run id messages cache)
   "Snapshot MESSAGES for request ID, sharing exact prefixes under RUN if CACHE.
 Freeze the plan at enqueue time: FIFO order fixes the predecessor even when
@@ -805,7 +826,8 @@ uncommitted, and a rollback must resend the same suffix, not advance it."
                                    ((equal row (aref prior i)) (aref prior i))
                                    (t (setq start 0) row))))
     (let ((input (ende-recorder--input :stream (if (zerop start) id (ende-recorder--input-stream base))
-                                       :rows rows :start start)))
+                                       :rows rows :start start :body (and base (ende-recorder--input-body base)))))
+      (when base (setf (ende-recorder--input-body base) nil))
       (if cache (puthash run input ende-recorder--inputs) (remhash run ende-recorder--inputs))
       input)))
 

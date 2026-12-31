@@ -308,6 +308,11 @@ Match `ende-protocol-json-read-string' including its trailing-data rule."
   (and (hash-table-p object)
        (gethash key object)))
 
+(defun ende-protocol-common-byte-prefix (left right)
+  "Return the number of identical leading bytes of unibyte LEFT and RIGHT."
+  (let ((match (compare-strings left nil nil right nil nil)))
+    (if (eq match t) (length left) (1- (abs match)))))
+
 (defun ende-protocol-map-tool-results (body api function array)
   "Visit tool outputs in decoded request BODY for API.
 Call FUNCTION with the provider ID and content.  ARRAY validates the
