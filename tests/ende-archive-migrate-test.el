@@ -1,0 +1,86 @@
+;;; ende-archive-migrate-test.el --- Offline migration checks -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Code:
+
+(require 'ende-archive-migrate)
+(require 'ende-activity-plot-test)
+(require 'ende-lock-test-helpers)
+
+(defun ende-archive-migrate-test--digest (file)
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file)
+    (secure-hash 'sha256 (current-buffer))))
+
+(ert-deftest ende-archive-migrate/resume-and-switch-after-kill ()
+  :tags '(integration)
+  (ende-recorder-test--with-archive
+    (let* ((ende-recorder--new-version 1) (ende-dev-recording-enabled nil)
+           (file ende-dev-database-file) (ready (concat file ".v2"))
+           (part (concat ready ".part")) (backup (concat file ".v1"))
+           (bytes (unibyte-string 0 128 255)) child)
+      (ende-activity-plot-test--tools)
+      (ende-recorder--transaction
+       file (lambda (db)
+              (dotimes (i 4100) (ende-recorder--blob db (number-to-string i)))
+              (sqlite-execute db "UPDATE runs SET rowid=23 WHERE id='here'")
+              (sqlite-execute db "INSERT INTO events(seq,tool,kind,time,payload) VALUES(9,'a','progress',100.25,?)"
+                              (vector (ende-recorder--blob db bytes)))))
+      (let ((digest (ende-archive-migrate-test--digest file))
+            (series (ende-activity-plot-data file "read-file-latency" 100 200)))
+        (unwind-protect
+            (progn
+              (setq child (ende-lock-test--start
+                           `(progn
+                              (add-to-list 'load-path ,ende-archive-directory)
+                              (require 'ende-archive-migrate)
+                              (advice-add 'ende-archive-migrate--page :after
+                                          (lambda (&rest _) (message "page committed") (sleep-for 60)))
+                              (ende-archive-migrate ,file))))
+              (ende-lock-test--await child "page committed")
+              (signal-process child 'SIGKILL)
+              (ende-test--wait-for (lambda () (not (process-live-p child)))))
+          (ende-lock-test--stop child))
+        (should (file-exists-p part))
+        (should-not (file-exists-p ready))
+        (should-error (ende-recorder-open-reader part))
+        (let ((inode (file-attribute-inode-number (file-attributes part))))
+          (ende-archive-migrate file)
+          (should (= inode (file-attribute-inode-number (file-attributes ready)))))
+        (should (equal digest (ende-archive-migrate-test--digest file)))
+        (should (= (file-modes ready) #o600))
+        (should-error (ende-archive-migrate file) :type 'user-error)
+        (ende-archive-migrate file t)
+        (should (equal digest (ende-archive-migrate-test--digest backup)))
+        (should (equal (ende-recorder-test--rows "PRAGMA user_version") '((2))))
+        (should (equal (ende-recorder-test--rows "SELECT rowid FROM runs WHERE id='here'") '((23))))
+        (should (equal (ende-recorder-test--rows "SELECT seq,time,bytes FROM events JOIN blobs ON payload=hash")
+                       (list (list 9 100.25 bytes))))
+        (should (equal series (ende-activity-plot-data file "read-file-latency" 100 200)))))))
+
+(ert-deftest ende-archive-migrate/refuse-live-wal-and-divergent-targets ()
+  (ende-recorder-test--with-archive
+    (let* ((ende-recorder--new-version 1) (ende-dev-recording-enabled nil)
+           (file ende-dev-database-file) (ready (concat file ".v2")))
+      (ende-activity-plot-test--tools)
+      (let ((db (sqlite-open file)))
+        (unwind-protect
+            (progn
+              (sqlite-execute db "UPDATE tools SET name='committed'")
+              (should-error (ende-archive-migrate file) :type 'user-error)
+              (should (file-exists-p (concat file "-wal")))
+              (should-not (file-exists-p ready)))
+          (sqlite-close db)))
+      (ende-archive-migrate file)
+      (let ((digest (ende-archive-migrate-test--digest file)))
+        (dolist (sql '("UPDATE tools SET name='different'" "UPDATE tools SET name='committed'; DELETE FROM parts"))
+          (ende-recorder--transaction ready (lambda (db) (sqlite-execute-batch db sql)))
+          (should-error (ende-archive-migrate file t))
+          (should-not (file-exists-p (concat file ".v1")))
+          (should (equal digest (ende-archive-migrate-test--digest file))))))))
+
+(provide 'ende-archive-migrate-test)
+;;; ende-archive-migrate-test.el ends here

@@ -222,3 +222,9 @@ lisp/ende-archive-codec.so: lisp/ende-archive-storage.c lisp/ende-archive-module
 	$(CC) $(ARCHIVE_CFLAGS) -fPIC -shared -o $@ lisp/ende-archive-storage.c lisp/ende-archive-module.c $(ARCHIVE_LIBS)
 lisp/ende-archive-worker: lisp/ende-archive-storage.c lisp/ende-archive-worker.c lisp/ende-archive-storage.h
 	$(CC) $(ARCHIVE_CFLAGS) -o $@ lisp/ende-archive-storage.c lisp/ende-archive-worker.c $(ARCHIVE_LIBS)
+
+override export ARCHIVE := $(value ARCHIVE)
+.PHONY: archive-migrate archive-switch
+archive-migrate archive-switch: archive
+	@$(EMACS) -Q --batch -L lisp --eval '(setq load-prefer-newer t)' \
+		-l ende-archive-migrate -f ende-archive-migrate-batch $(@:archive-%=%)

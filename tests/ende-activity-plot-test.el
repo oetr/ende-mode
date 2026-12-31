@@ -115,7 +115,7 @@
       (should-error (funcall read-it))
       (let ((db (sqlite-open)))
         (unwind-protect
-            (progn (ende-activity-plot--attach db ende-dev-database-file)
+            (progn (ende-archive-attach db ende-dev-database-file)
                    (should (equal (sqlite-select db "SELECT name FROM archive.sqlite_schema") '(("unrelated")))))
           (sqlite-close db))))))
 
@@ -128,7 +128,7 @@
           (progn
             (sqlite-execute writer "UPDATE tools SET name='changed' WHERE id='d'")
             (should (> (file-attribute-size (file-attributes (concat ende-dev-database-file "-wal"))) 0))
-            (ende-activity-plot--attach reader ende-dev-database-file)
+            (ende-archive-attach reader ende-dev-database-file)
             (should-error (sqlite-execute reader "UPDATE archive.tools SET name='wrong' WHERE id='d'") :type 'sqlite-error)
             (should (equal (plist-get (ende-activity-plot-data ende-dev-database-file "tool-calls" 100 200 "/here/") :rows)
                            [["read_file" 7] ["changed" 1]])))

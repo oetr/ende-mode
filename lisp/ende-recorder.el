@@ -91,15 +91,15 @@ project and Org tool store.  Relative paths are resolved against
             (sqlite-execute db (format "PRAGMA user_version=%d" version))))
       (sqlite-close db))))
 
-(defun ende-recorder--check-header (file)
-  "Return the supported version of FILE before SQLite can create a sidecar."
+(defun ende-recorder--check-header (file &optional versions)
+  "Check FILE against supported VERSIONS before SQLite can create a sidecar."
   (let ((header (with-temp-buffer
                   (set-buffer-multibyte nil)
                   (insert-file-contents-literally file nil 0 72)
                   (buffer-string))))
     (unless (and (= (length header) 72) (string-prefix-p "SQLite format 3\0" header)
                  (= (bindat-unpack (bindat-type uint 32) header 68) ende-recorder--application-id)
-                 (memq (bindat-unpack (bindat-type uint 32) header 60) '(1 2)))
+                 (memq (bindat-unpack (bindat-type uint 32) header 60) (or versions '(1 2))))
       (error "Not a supported Ende activity archive: %s" file))
     (bindat-unpack (bindat-type uint 32) header 60)))
 

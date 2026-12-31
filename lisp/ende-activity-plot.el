@@ -13,7 +13,6 @@
 (require 'cl-lib)
 (require 'json)
 (require 'svg)
-(require 'url-util)
 (require 'ende-artifact)
 (require 'ende-recorder)
 
@@ -112,14 +111,6 @@ Measure the decoded string, not JSON escaping, character count, or file size."
                    (_ (cl-incf unusable)))))))
     (list :rows (vconcat (nreverse rows)) :unfinished unfinished :failed failed :unusable unusable)))
 
-(defun ende-activity-plot--attach (db file)
-  "Attach local absolute FILE read-only to the in-memory DB as archive.
-Emacs 30's `sqlite-open' has no read-only argument and expands filenames.
-ATTACH accepts a parameterized SQLite URI and honors live committed WAL."
-  (let* ((path (if (string-prefix-p "/" file) file (concat "/" file)))
-         (uri (concat "file://" (mapconcat #'url-hexify-string (split-string path "/") "/") "?mode=ro&cache=private")))
-    (sqlite-execute db "ATTACH DATABASE ? AS archive" (vector uri))))
-
 (defun ende-activity-plot--checked-file (file)
   "Check private archive FILE without writes and return its absolute name."
   (unless (and (stringp file) (not (file-remote-p file)) (file-regular-p file))
@@ -136,7 +127,7 @@ ATTACH accepts a parameterized SQLite URI and honors live committed WAL."
     (unwind-protect
         (progn
           (sqlite-execute db "PRAGMA trusted_schema=OFF")
-          (ende-activity-plot--attach db file)
+          (ende-archive-attach db file)
           (sqlite-execute db "BEGIN")
           (unless (and (= (caar (sqlite-select db "PRAGMA archive.application_id")) ende-recorder--application-id)
                        (= (caar (sqlite-select db "PRAGMA archive.user_version")) (ende-recorder--check-header file)))

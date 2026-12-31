@@ -1,0 +1,221 @@
+;;; ende-archive-migrate.el --- Offline activity archive conversion -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Peter Samarin
+;; SPDX-License-Identifier: AGPL-3.0-only
+
+;;; Commentary:
+;; Run in a separate batch Emacs with all recorder clients stopped.  Only
+;; the explicit switch step publishes at the original name, retaining v1.
+;;; Code:
+
+(require 'ende-recorder)
+
+(defconst ende-archive-migrate--tables
+  '(("runs") ("requests") ("attempts") ("submissions") ("tools") ("events")
+    ("messages" "request" "direction" "ordinal") ("attachments" "request" "message" "part"))
+  "Tables with their WITHOUT ROWID keys, if any.")
+
+(defun ende-archive-migrate--scalar (db sql &optional params)
+  "Require exactly one scalar result from SQL on DB with PARAMS.
+In particular, never accept an empty result on a SQLite stepping error."
+  (pcase (sqlite-select db sql params)
+    (`((,value)) value)
+    (_ (error "Archive migration query failed: %s" sql))))
+
+(defun ende-archive-migrate--closed (file &optional version)
+  "Require a private, checkpointed FILE, optionally an archive at VERSION."
+  (ende-file-protect-sqlite file nil t)
+  (when version
+    (ende-recorder--check-header file (list version))
+    ;; Killing the guard can leave an empty WAL and shared memory.  Let
+    ;; SQLite clean up on last close; never unlink or replay a source WAL.
+    (let ((wal (file-attributes (concat file "-wal"))))
+      (when (and wal (zerop (file-attribute-size wal))
+                 (not (file-exists-p (concat file "-journal"))))
+        (let ((db (sqlite-open file)))
+          (unwind-protect
+              (progn
+                (sqlite-execute db "PRAGMA trusted_schema=OFF")
+                (ende-archive-migrate--scalar db "PRAGMA user_version"))
+            (sqlite-close db))))))
+  (when (cl-some #'file-exists-p (cdr (ende-file-sqlite-files file)))
+    (user-error "Close and checkpoint %s first; never discard SQLite sidecars" file)))
+
+(defun ende-archive-migrate--identity (file)
+  "Identify a closed FILE across interrupted batch invocations."
+  (let ((a (file-attributes file 'integer)))
+    (list (file-attribute-device-number a) (file-attribute-inode-number a)
+          (file-attribute-size a) (file-attribute-modification-time a))))
+
+(defun ende-archive-migrate--check (db schema version)
+  "Check the identity, integrity and relationships of SCHEMA in DB at VERSION."
+  (unless (and (= (ende-archive-migrate--scalar db (format "PRAGMA %s.application_id" schema))
+                  ende-recorder--application-id)
+               (= (ende-archive-migrate--scalar db (format "PRAGMA %s.user_version" schema)) version)
+               (equal (sqlite-select db (format "PRAGMA %s.integrity_check" schema)) '(("ok")))
+               (zerop (ende-archive-migrate--scalar db "SELECT count(*) FROM pragma_foreign_key_check(NULL,?)"
+                                                  (vector schema))))
+    (error "Invalid Ende archive: %s" schema)))
+
+(defun ende-archive-migrate--stage (file fingerprint)
+  "Publish private staging FILE bound to source FINGERPRINT."
+  (ende-archive-migrate--closed file)
+  (ende-file-publish-new
+   file (lambda (path)
+          (ende-recorder--initialize path 2)
+          (let ((db (sqlite-open path)))
+            (unwind-protect
+                (with-sqlite-transaction db
+                  ;; A partial copy is neither readable nor writable as v2.
+                  (sqlite-execute db "PRAGMA user_version=0")
+                  (sqlite-execute db "CREATE TABLE migration(source TEXT NOT NULL)")
+                  (sqlite-execute db "INSERT INTO migration VALUES(?)" (vector fingerprint)))
+              (sqlite-close db)))
+          (ende-archive-migrate--closed path))))
+
+(defun ende-archive-migrate--page (db)
+  "Import the next hash range in DB, returning its row count."
+  (with-sqlite-transaction db
+    (ende-archive-migrate--scalar db "SELECT ende_import(coalesce((SELECT max(hash) FROM manifests),''))")))
+
+(defun ende-archive-migrate--columns (db table)
+  "Return the validated ordered column names for TABLE in DB."
+  (let* ((query (format "PRAGMA %%s.table_info(%s)" table))
+         (info (sqlite-select db (format query "main")))
+         (names (mapcar #'cadr info)))
+    (unless (and names (equal info (sqlite-select db (format query "archive")))
+                 (cl-every (lambda (name) (string-match-p "\\`[a-z_]+\\'" name)) names))
+      (error "Unexpected archive schema: %s" table))
+    names))
+
+(defun ende-archive-migrate--copy-table (db table keys)
+  "Copy TABLE in DB in key order, preserving KEYS and every implicit rowid."
+  (let* ((columns (ende-archive-migrate--columns db table))
+         (fields (string-join (if (or keys (equal table "events")) columns (cons "rowid" columns)) ","))
+         (order (or keys '("rowid"))) (key (string-join order ","))
+         (last-key (format "SELECT %s FROM main.%s ORDER BY %s DESC LIMIT 1"
+                           key table (string-join order " DESC,")))
+         (after (format "WHERE (%s)>(%s)" key (string-join (make-list (length order) "?") ",")))
+         (insert (format "INSERT INTO main.%s(%s) SELECT %s FROM archive.%s %%s ORDER BY %s LIMIT 16384"
+                         table fields fields table key))
+         last)
+    (while (progn
+             (setq last (car (sqlite-select db last-key)))
+             (with-sqlite-transaction db
+               (sqlite-execute db (format insert (if last after "")) (vconcat last))
+               (= (ende-archive-migrate--scalar db "SELECT changes()") 16384))))))
+
+(defun ende-archive-migrate--copy (db fingerprint)
+  "Resume copying the source identified by FINGERPRINT into DB."
+  (unless (equal (ende-archive-migrate--scalar db "SELECT source FROM migration") fingerprint)
+    (error "Source changed since migration started; preserve and inspect the partial file"))
+  ;; Runs can refer back to tools.  Check all relationships before sealing.
+  (sqlite-execute db "PRAGMA foreign_keys=OFF")
+  (let ((total (ende-archive-migrate--scalar db "SELECT count(*) FROM manifests"))
+        (last 0) n)
+    (while (> (setq n (ende-archive-migrate--page db)) 0)
+      (cl-incf total n)
+      (when (> (- (float-time) last) 5)
+        (message "Ende archive: %d payloads committed" total)
+        (setq last (float-time)))))
+  (pcase-dolist (`(,table . ,keys) ende-archive-migrate--tables)
+    (ende-archive-migrate--copy-table db table keys)))
+
+(defun ende-archive-migrate--compare (db table match)
+  "Require equal source, target and MATCH counts for TABLE in DB."
+  (let ((count (ende-archive-migrate--scalar db (format "SELECT count(*) FROM archive.%s" table))))
+    (unless (= count (ende-archive-migrate--scalar db (format "SELECT count(*) FROM main.%s" table))
+               (ende-archive-migrate--scalar
+                db (format "SELECT count(*) FROM archive.%s a JOIN main.%s b ON %s" table table match)))
+      (error "Ende archive verification failed for %s" table))
+    (message "Ende archive: verified %d %s" count table)))
+
+(defun ende-archive-migrate--verify (db version)
+  "Compare every logical row in DB, including payloads, before sealing VERSION."
+  (ende-archive-migrate--check db "main" version)
+  ;; Reading b.bytes checks length and SHA-256; IS compares the original
+  ;; binary bytes too.  A failed decoder cannot produce the aggregate row.
+  (ende-archive-migrate--compare db "blobs" "a.hash=b.hash AND a.bytes IS b.bytes")
+  (pcase-dolist (`(,table . ,keys) ende-archive-migrate--tables)
+    (let ((columns (ende-archive-migrate--columns db table)))
+      (ende-archive-migrate--compare
+       db table
+       (mapconcat (lambda (name)
+                    (format "a.%s IS b.%s AND typeof(a.%s)=typeof(b.%s)" name name name name))
+                  (if keys columns (cons "rowid" columns)) " AND ")))))
+
+(defun ende-archive-migrate--convert (source target fingerprint switch)
+  "Copy SOURCE or recheck TARGET before SWITCH, guarding FINGERPRINT."
+  (unless (file-exists-p target)
+    (if switch (user-error "Prepare the verified .v2 archive before switching")
+      (ende-archive-migrate--stage target fingerprint)))
+  (ende-file-protect-sqlite target nil t)
+  (ende-recorder--check-header target (if switch '(2) '(0 2)))
+  (let ((db (ende-archive-open target nil (not switch))))
+    (unwind-protect
+        (progn
+          (sqlite-execute db "PRAGMA trusted_schema=OFF")
+          (sqlite-execute db "PRAGMA main.locking_mode=EXCLUSIVE")
+          (ende-archive-attach db source)
+          (let ((version (ende-archive-migrate--scalar db "PRAGMA main.user_version")))
+            (unless (and (= (ende-archive-migrate--scalar db "PRAGMA main.application_id") ende-recorder--application-id)
+                         (or (= version 2) (and (not switch) (zerop version))))
+              (error "Not an Ende migration target"))
+            (when (zerop version) (ende-archive-migrate--copy db fingerprint))
+            (ende-archive-migrate--verify db version)
+            (when (zerop version)
+              (with-sqlite-transaction db
+                (sqlite-execute db "DROP TABLE migration")
+                (sqlite-execute db "PRAGMA main.user_version=2")))))
+      (sqlite-close db))))
+
+(defun ende-archive-migrate (file &optional switch)
+  "Convert closed v1 FILE to FILE.v2; resume FILE.v2.part after interruption.
+With SWITCH, reverify FILE.v2, keep FILE.v1 as backup and replace FILE.
+Stop all recording clients before either step.  Use only in batch Emacs."
+  (when (or (not noninteractive) ende-dev-recording-enabled ende-recorder--pending)
+    (user-error "Run offline in a fresh batch Emacs with all recorders stopped"))
+  (setq file (expand-file-name file))
+  (let* ((ready (concat file ".v2")) (backup (concat file ".v1"))
+         (target (if switch ready (concat ready ".part")))
+         (new (if switch backup ready)))
+    (ende-archive-migrate--closed file 1)
+    (ende-archive-migrate--closed new)
+    (when (file-exists-p new) (user-error "Refusing to overwrite %s" new))
+    (when (and switch (file-exists-p target)) (ende-archive-migrate--closed target 2))
+    (with-file-modes #o700
+      (let* ((identity (ende-archive-migrate--identity file))
+             (guard (sqlite-open file)))
+        (unwind-protect
+            (progn
+              (sqlite-execute guard "PRAGMA trusted_schema=OFF")
+              (sqlite-execute guard "BEGIN IMMEDIATE")
+              (ende-archive-migrate--check guard "main" 1)
+              (unless (equal (sort (mapcar #'car (sqlite-select guard "SELECT name FROM sqlite_schema WHERE type='table'"))
+                                   #'string-lessp)
+                             (sort (cons "blobs" (mapcar #'car ende-archive-migrate--tables)) #'string-lessp))
+                (error "Unexpected v1 archive tables"))
+              (ende-archive-migrate--convert file target (prin1-to-string identity) switch))
+          (sqlite-close guard))
+        (dolist (path (list file target new)) (ende-archive-migrate--closed path))
+        (unless (equal identity (ende-archive-migrate--identity file))
+          (error "Source changed during migration"))
+        (if (not switch) (rename-file target ready)
+          ;; The backup link also prevents new Ende writers opening v1 in
+          ;; the interval before the atomic same-directory replacement.
+          (add-name-to-file file backup)
+          (condition-case err (rename-file target file t)
+            (file-error
+             (when (file-equal-p file backup) (delete-file backup))
+             (signal (car err) (cdr err)))))
+        (message "Ende archive: %s at %s (%d bytes)" (if switch "switched" "verified")
+                 (if switch file ready) (file-attribute-size (file-attributes (if switch file ready))))))))
+
+(defun ende-archive-migrate-batch ()
+  "Migrate the archive named by the Makefile's ARCHIVE variable."
+  (let ((file (getenv "ARCHIVE")))
+    (when (or (not file) (string-empty-p file)) (user-error "Set ARCHIVE to a closed local v1 file"))
+    (ende-archive-migrate file (equal (pop command-line-args-left) "switch"))))
+
+(provide 'ende-archive-migrate)
+;;; ende-archive-migrate.el ends here

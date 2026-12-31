@@ -260,10 +260,60 @@ static void put(sqlite3_context *ctx, int argc, sqlite3_value **v)
     else sqlite3_result_text(ctx, hash, 64, SQLITE_TRANSIENT);
 }
 
+/* One bounded keyset page per transaction.  The greatest manifest hash is
+ * the checkpoint; it advances atomically with every slice of every blob. */
+static void import_page(sqlite3_context *ctx, int argc, sqlite3_value **v)
+{
+    (void)argc;
+    sqlite3 *db = sqlite3_context_db_handle(ctx);
+    if (sqlite3_get_autocommit(db)) {
+        sqlite3_result_error(ctx, "Expected archive migration transaction", -1);
+        return;
+    }
+    struct store *s = store_open(db);
+    if (!s) { sqlite3_result_error(ctx, "Cannot open Ende store", -1); return; }
+    sqlite3_stmt *rows = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "SELECT hash,bytes FROM archive.blobs WHERE hash>? ORDER BY hash LIMIT 4096",
+        -1, &rows, NULL);
+    if (!rc) rc = sqlite3_bind_value(rows, 1, *v);
+    sqlite3_int64 total = 0;
+    int count = 0;
+    while (!rc && total < 16*1024*1024) {
+        rc = sqlite3_step(rows);
+        if (rc == SQLITE_DONE) { rc = SQLITE_OK; break; }
+        if (rc != SQLITE_ROW) break;
+        if (sqlite3_column_type(rows, 0) != SQLITE_TEXT ||
+            sqlite3_column_type(rows, 1) != SQLITE_BLOB) {
+            rc = SQLITE_CORRUPT;
+            break;
+        }
+        const uint8_t *h = sqlite3_column_text(rows, 0);
+        const uint8_t *bytes = sqlite3_column_blob(rows, 1);
+        int n = sqlite3_column_bytes(rows, 1);
+        if (!h || sqlite3_column_bytes(rows, 0) != 64 || (!bytes && n)) {
+            rc = SQLITE_CORRUPT;
+            break;
+        }
+        char hash[65];
+        rc = store_put(s, bytes ? bytes : (const uint8_t *)"", n, hash);
+        if (!rc && memcmp(h, hash, 64)) rc = SQLITE_CORRUPT;
+        total += n;
+        ++count;
+    }
+    sqlite3_finalize(rows);
+    if (!rc) rc = store_flush(s);
+    store_close(s);
+    if (rc) sqlite3_result_error_code(ctx, rc);
+    else sqlite3_result_int(ctx, count);
+}
+
 int archive_writer(sqlite3 *db)
 {
-    return sqlite3_create_function(db, "ende_store", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
-                                   NULL, put, NULL, NULL);
+    int flags = SQLITE_UTF8 | SQLITE_DIRECTONLY;
+    int rc = sqlite3_create_function(db, "ende_store", 1, flags, NULL, put, NULL, NULL);
+    if (!rc) rc = sqlite3_create_function(db, "ende_import", 1, flags, NULL, import_page, NULL, NULL);
+    return rc;
 }
 
 int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines *api)
