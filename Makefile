@@ -228,3 +228,8 @@ override export ARCHIVE := $(value ARCHIVE)
 archive-inspect archive-migrate archive-switch: archive
 	@$(EMACS) -Q --batch -L lisp --eval '(setq load-prefer-newer t)' \
 		-l ende-archive-migrate -f ende-archive-migrate-batch $(@:archive-%=%)
+
+.PHONY: archive-analytics
+archive-analytics: archive
+	@$(EMACS) -Q --batch -L lisp --eval '(setq load-prefer-newer t)' \
+		-l ende-analytics -f ende-analytics-batch
