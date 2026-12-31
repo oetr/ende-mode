@@ -27,7 +27,8 @@ def decoder(db, version):
         views["messages"] = "messages"
     for name, schema in views.items():
         ddl = (directory / f"ende-archive-{schema}.sql").read_text(encoding="utf-8")
-        expected = ddl[ddl.index(f"CREATE VIEW {name}"):].strip().rstrip(";")
+        start = ddl.index(f"CREATE VIEW {name}")
+        expected = ddl[start:ddl.index(";", start)]
         row = db.execute("SELECT sql FROM main.sqlite_master WHERE type='view' AND name=?", (name,)).fetchone()
         if row != (expected,):
             raise ValueError(f"unsupported Ende {name} view")
