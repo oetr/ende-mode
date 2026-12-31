@@ -7,6 +7,7 @@
 ;; Install before loading tests, including fixtures that start worker Emacsen.
 ;;; Code:
 
+(declare-function ende-recorder-open-reader "ende-recorder" (file &optional attach))
 (defvar ende-dev-database-file)
 (defvar ende-dev-recording-enabled)
 (defvar ende-test-storage-directory (make-temp-file "ende-test-storage-" t))
@@ -30,7 +31,7 @@
      (unwind-protect (ende-recorder-test--isolated ,@body) (delete-directory dir t))))
 
 (defun ende-recorder-test--rows (sql &optional values)
-  (let ((db (sqlite-open ende-dev-database-file t)))
+  (let ((db (ende-recorder-open-reader ende-dev-database-file)))
     (unwind-protect (sqlite-select db sql values) (sqlite-close db))))
 
 (provide 'ende-test-storage)

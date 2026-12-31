@@ -121,7 +121,7 @@ ATTACH accepts a parameterized SQLite URI and honors live committed WAL."
     (sqlite-execute db "ATTACH DATABASE ? AS archive" (vector uri))))
 
 (defun ende-activity-plot--checked-file (file)
-  "Return the absolute name of existing private v1 archive FILE, without writes."
+  "Check private archive FILE without writes and return its absolute name."
   (unless (and (stringp file) (not (file-remote-p file)) (file-regular-p file))
     (user-error "No local Ende activity archive at %s (recording is optional)" file))
   (setq file (expand-file-name file))
@@ -130,16 +130,17 @@ ATTACH accepts a parameterized SQLite URI and honors live committed WAL."
   file)
 
 (defun ende-activity-plot--read (file function)
-  "Call FUNCTION with a read-only snapshot of private v1 archive FILE."
+  "Call FUNCTION with a read-only snapshot of private activity archive FILE."
   (setq file (ende-activity-plot--checked-file file))
-  (let ((db (sqlite-open)))
+  (let ((db (ende-recorder-open-reader file t)))
     (unwind-protect
         (progn
+          (sqlite-execute db "PRAGMA trusted_schema=OFF")
           (ende-activity-plot--attach db file)
           (sqlite-execute db "BEGIN")
           (unless (and (= (caar (sqlite-select db "PRAGMA archive.application_id")) ende-recorder--application-id)
-                       (= (caar (sqlite-select db "PRAGMA archive.user_version")) ende-recorder--version))
-            (error "Not a supported Ende v1 activity archive"))
+                       (= (caar (sqlite-select db "PRAGMA archive.user_version")) (ende-recorder--check-header file)))
+            (error "Not a supported Ende activity archive"))
           (funcall function db))
       (sqlite-close db))))
 

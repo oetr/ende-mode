@@ -107,5 +107,23 @@ Fail unless the process exits with EXPECTED."
       (should-not (file-exists-p other))
       (should (equal (plist-get (ende-activity-query-test--sql "SELECT count(*) FROM tools") :rows) [[11]])))))
 
+(ert-deftest ende-activity-query/identical-analysis-and-only-the-fixed-view ()
+  (skip-unless (executable-find "python3"))
+  (let (results)
+    (dolist (version '(1 2))
+      (ende-recorder-test--with-archive
+        (let ((ende-recorder--new-version version)) (ende-activity-plot-test--tools))
+        (push (list (ende-activity-query-test--sql
+                     "SELECT t.id,length(bytes),CAST(bytes AS TEXT) FROM tools t JOIN blobs ON hash=t.result ORDER BY t.id")
+                    (ende-activity-plot-data ende-dev-database-file "read-file-latency" 100 200)) results)
+        (when (= version 2)
+          (should-error (ende-activity-query-test--sql "SELECT ende_unpack(1,2,3,4,5,6,7,8)") :type 'user-error)
+          (ende-recorder--transaction
+           ende-dev-database-file (lambda (db)
+                                    (sqlite-execute db "DROP VIEW blobs")
+                                    (sqlite-execute db "CREATE VIEW blobs AS SELECT id AS hash,status AS bytes FROM tools")))
+          (should-error (ende-activity-query-test--sql "SELECT count(*) FROM blobs") :type 'user-error))))
+    (should (equal (car results) (cadr results)))))
+
 (provide 'ende-activity-query-test)
 ;;; ende-activity-query-test.el ends here

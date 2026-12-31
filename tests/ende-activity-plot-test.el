@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: AGPL-3.0-only
 
 ;;; Commentary:
-;; Real v1 tables, fixed times, no user archive or display required.
+;; Real archive tables, fixed times, no user archive or display required.
 ;;; Code:
 
 (require 'ert)

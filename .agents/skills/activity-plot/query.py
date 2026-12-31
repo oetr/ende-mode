@@ -18,17 +18,38 @@ SECONDS = 10
 SQLITE_INNOCUOUS = 0x200000  # sqlite3.h: safe even in untrusted schema objects
 
 
-def restrict(db):
-    """Permit SELECTs on ordinary archive tables and innocuous built-ins only."""
+def decoder(db):
+    """Enable only the checkout's decoder and its exact logical view."""
+    directory = Path(__file__).resolve().parents[3] / "lisp"
+    ddl = (directory / "ende-archive-storage.sql").read_text(encoding="utf-8")
+    expected = ddl[ddl.index("CREATE VIEW blobs"):].strip().rstrip(";")
+    if db.execute("SELECT sql FROM main.sqlite_master WHERE type='view' AND name='blobs'").fetchone() != (expected,):
+        raise ValueError("unsupported Ende blobs view")
+    try:
+        db.enable_load_extension(True)
+        try:
+            db.load_extension(str(directory / "ende-archive-codec.so"))
+        finally:
+            db.enable_load_extension(False)
+    except (AttributeError, sqlite3.Error) as err:
+        raise ValueError("Ende v2 needs make archive and Python SQLite extension support") from err
+
+
+def restrict(db, compressed):
+    """Permit ordinary tables, innocuous built-ins and the fixed v2 view."""
     # sqlite_master normalizes the opening CREATE TABLE keywords. Do not
     # authorize virtual tables, including table-valued PRAGMAs or extensions.
     tables = {name for name, in db.execute(
         "SELECT name FROM main.sqlite_master WHERE type='table' AND sql GLOB 'CREATE TABLE *'"
     )} | {"sqlite_master", "sqlite_schema"}
-    # The authorizer sees the function name, not the arity. Check *all* overloads.
-    functions = {name for name, in db.execute(
-        "SELECT lower(name) FROM pragma_function_list GROUP BY lower(name) "
-        "HAVING min(builtin)=1 AND min(flags & ?) != 0", (SQLITE_INNOCUOUS,))}
+    if compressed:
+        tables.add("blobs")
+    # Use a real PRAGMA, not a table name that a schema object can shadow.
+    # The authorizer sees the name, not the arity. Check *all* overloads.
+    functions, unsafe = set(), set()
+    for name, builtin, _, _, _, flags in db.execute("PRAGMA function_list"):
+        (functions if builtin and flags & SQLITE_INNOCUOUS else unsafe).add(name.lower())
+    functions -= unsafe
 
     def authorize(action, table, column, database, source):
         if action in (sqlite3.SQLITE_SELECT, 33):  # SQLITE_RECURSIVE in sqlite3.h
@@ -37,8 +58,9 @@ def restrict(db):
             database == "main" or (database is None and column == "")
         ):  # SQLite can omit the database for count(*)'s column-less read.
             return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_FUNCTION and column.lower() in functions:
-            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION:
+            if column.lower() in functions or (compressed and source == "blobs" and column.lower() == "ende_unpack"):
+                return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
     db.set_authorizer(authorize)
@@ -88,10 +110,12 @@ def query(path, app_id, version, sql, params):
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
             db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 64)
         db.execute("BEGIN")
-        if (db.execute("PRAGMA application_id").fetchone()[0] != app_id or
-                db.execute("PRAGMA user_version").fetchone()[0] != version):
-            raise ValueError("not a supported Ende v1 activity archive")
-        restrict(db)
+        actual = db.execute("PRAGMA user_version").fetchone()[0]
+        if db.execute("PRAGMA application_id").fetchone()[0] != app_id or actual not in (1, version):
+            raise ValueError("not a supported Ende activity archive")
+        if actual == 2:
+            decoder(db)
+        restrict(db, actual == 2)
         deadline = time.monotonic() + SECONDS
         db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
         try:
@@ -114,5 +138,5 @@ if __name__ == "__main__":
                                       sql.decode("utf-8"), json.loads(sys.argv[4])))
     except MemoryError:
         sys.exit("SQLite memory budget exceeded")
-    except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError) as err:
+    except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError, OSError) as err:
         sys.exit(str(err))

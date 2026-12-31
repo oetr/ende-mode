@@ -13,6 +13,7 @@
 (require 'ende-core)
 (require 'ende-content)
 (require 'ende-file)
+(require 'ende-archive)
 (require 'ende-worker)
 
 (defcustom ende-dev-recording-enabled nil
@@ -32,7 +33,10 @@ project and Org tool store.  Relative paths are resolved against
   :type 'file :group 'ende)
 
 (defconst ende-recorder--application-id #x454e4445) ; ENDE
-(defconst ende-recorder--version 1)
+(defconst ende-recorder--version 2)
+(defvar ende-recorder--new-version ende-recorder--version
+  "Format for a new file.  The isolated Elisp-only evaluation harness uses v1.")
+(defvar ende-recorder--transaction-version nil)
 (defconst ende-recorder--schema
   '("CREATE TABLE blobs (hash TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL) WITHOUT ROWID"
     "CREATE TABLE runs (id TEXT PRIMARY KEY, job INTEGER, kind TEXT, source TEXT, directory TEXT,
@@ -69,33 +73,45 @@ project and Org tool store.  Relative paths are resolved against
 (cl-defstruct (ende-recorder-turn (:constructor ende-recorder--turn))
   run (id (ende-recorder--id)) (attempt (ende-recorder--id)) (number 1) direct settled)
 
-(defun ende-recorder--initialize (file)
-  "Create a complete archive in private staging FILE before publication."
-  (let ((db (sqlite-open file)))
+(defun ende-recorder--initialize (file &optional version)
+  "Create a complete archive of VERSION in private staging FILE."
+  (let* ((version (or version ende-recorder--new-version))
+         (db (if (= version 1) (sqlite-open file) (ende-archive-open file))))
     (unwind-protect
         (progn
           (sqlite-execute db "PRAGMA journal_mode=WAL")
           (with-sqlite-transaction db
-            (dolist (sql ende-recorder--schema) (sqlite-execute db sql))
+            (if (= version 1)
+                (dolist (sql ende-recorder--schema) (sqlite-execute db sql))
+              (ende-archive-create-storage db)
+              (dolist (sql (cdr ende-recorder--schema))
+                (sqlite-execute db (string-replace "REFERENCES blobs" "REFERENCES manifests(hash)" sql))))
             (sqlite-execute db (format "PRAGMA application_id=%d" ende-recorder--application-id))
-            (sqlite-execute db (format "PRAGMA user_version=%d" ende-recorder--version))))
+            (sqlite-execute db (format "PRAGMA user_version=%d" version))))
       (sqlite-close db))))
 
 (defun ende-recorder--check-header (file)
-  "Reject foreign or unsupported FILE before SQLite can create any sidecar."
+  "Return the supported version of FILE before SQLite can create a sidecar."
   (let ((header (with-temp-buffer
                   (set-buffer-multibyte nil)
                   (insert-file-contents-literally file nil 0 72)
                   (buffer-string))))
     (unless (and (= (length header) 72) (string-prefix-p "SQLite format 3\0" header)
                  (= (bindat-unpack (bindat-type uint 32) header 68) ende-recorder--application-id)
-                 (= (bindat-unpack (bindat-type uint 32) header 60) ende-recorder--version))
-      (error "Not a supported Ende activity archive: %s" file))))
+                 (memq (bindat-unpack (bindat-type uint 32) header 60) '(1 2)))
+      (error "Not a supported Ende activity archive: %s" file))
+    (bindat-unpack (bindat-type uint 32) header 60)))
+
+(defun ende-recorder-open-reader (file &optional attach)
+  "Open a decoder-aware connection for FILE, or an empty one for ATTACH."
+  (if (= (ende-recorder--check-header file) 1)
+      (if attach (sqlite-open) (sqlite-open file t))
+    (if attach (ende-archive-open) (ende-archive-open file t))))
 
 (define-error 'ende-recorder-commit-uncertain "Activity archive commit outcome unknown")
 
-(defun ende-recorder--transaction (file function)
-  "Call FUNCTION in one immediate, non-waiting transaction on FILE."
+(defun ende-recorder--ensure (file)
+  "Validate or privately publish FILE and return its format version."
   (with-file-modes #o700
     (when (file-remote-p file) (error "Ende activity archive must be local"))
     (unless (file-exists-p file)
@@ -106,15 +122,22 @@ project and Org tool store.  Relative paths are resolved against
       (condition-case nil (ende-file-publish-new file #'ende-recorder--initialize)
         (file-already-exists nil)))
     (ende-file-protect-sqlite file nil t)
-    (ende-recorder--check-header file)
-    (let ((db (sqlite-open file)))
+    (ende-recorder--check-header file)))
+
+(defun ende-recorder--transaction (file function)
+  "Call FUNCTION in one immediate, non-waiting transaction on FILE."
+  (with-file-modes #o700
+    (let* ((ende-recorder--transaction-version (ende-recorder--ensure file))
+           (db (if (= ende-recorder--transaction-version 1) (sqlite-open file)
+                 (ende-archive-open file nil t))))
       (unwind-protect
           (progn
             (sqlite-execute db "PRAGMA busy_timeout=0")
+            (sqlite-execute db "PRAGMA trusted_schema=OFF")
             (sqlite-execute db "PRAGMA foreign_keys=ON")
             (sqlite-execute db "BEGIN IMMEDIATE")
             (unless (and (= (caar (sqlite-select db "PRAGMA application_id")) ende-recorder--application-id)
-                         (= (caar (sqlite-select db "PRAGMA user_version")) ende-recorder--version))
+                         (= (caar (sqlite-select db "PRAGMA user_version")) ende-recorder--transaction-version))
               (error "Activity archive changed identity or version"))
             (funcall function db)
             (condition-case err
@@ -129,9 +152,12 @@ project and Org tool store.  Relative paths are resolved against
 
 (defun ende-recorder--blob (db bytes)
   "Put exact unibyte BYTES in DB and return their content address."
-  (let ((hash (secure-hash 'sha256 bytes)))
-    (sqlite-execute db "INSERT OR IGNORE INTO blobs VALUES (?,CAST(? AS BLOB))" (vector hash bytes))
-    hash))
+  (if (eq ende-recorder--transaction-version 2)
+      (or (caar (sqlite-select db "SELECT ende_store(CAST(? AS BLOB))" (vector bytes)))
+          (error "Archive blob write failed"))
+    (let ((hash (secure-hash 'sha256 bytes)))
+      (sqlite-execute db "INSERT OR IGNORE INTO blobs VALUES (?,CAST(? AS BLOB))" (vector hash bytes))
+      hash)))
 
 (defvar ende-recorder--pending nil)
 (defvar ende-recorder--tail nil)

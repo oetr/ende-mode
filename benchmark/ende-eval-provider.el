@@ -306,7 +306,7 @@ after settlement to flush a harmless suffix and close the receiver."
         (file (ende-recorder-run-file (ende-recorder-turn-run turn))))
     (while (and ende-recorder--pending (< (float-time) until)) (accept-process-output nil 0.02))
     (when (file-exists-p file)
-      (let ((db (sqlite-open file t)))
+      (let ((db (ende-recorder-open-reader file)))
         (unwind-protect
             (when-let* ((row (car (sqlite-select db "SELECT e.time,b.bytes FROM events e LEFT JOIN blobs b ON b.hash=e.payload
                            WHERE e.attempt=? AND e.kind='send' ORDER BY e.seq LIMIT 1" (vector (ende-recorder-turn-attempt turn))))))
@@ -357,7 +357,9 @@ after settlement to flush a harmless suffix and close the receiver."
 (defun ende-eval-provider--work (state messages seconds profile key)
   (when (ende-eval-provider--contains-key-p (cons messages (ende-recorder--settings profile)) key)
     (ende-eval-provider--invalid "credential-in-request"))
-  (let* ((ende-dev-database-file ende-eval-provider-archive-file) (ende-dev-recording-enabled t)
+  ;; Runner mounts deliberately contain Elisp only, never native code.
+  (let* ((ende-recorder--new-version 1)
+         (ende-dev-database-file ende-eval-provider-archive-file) (ende-dev-recording-enabled t)
          (api (plist-get profile :api)) (deadline (+ (float-time) seconds)) done cancel value receive
          (callbacks (ende-recorder-callbacks
                      messages (list :on-start (lambda (fn) (setq cancel fn))

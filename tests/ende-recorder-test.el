@@ -252,7 +252,7 @@
          (should (file-exists-p (concat ende-dev-database-file "-wal")))))
       (should (equal (ende-recorder-test--rows "SELECT hash,hex(bytes),typeof(bytes) FROM blobs")
                      (list (list (secure-hash 'sha256 bytes) "0080FF41" "blob"))))
-      (should (equal (ende-recorder-test--rows "SELECT count(*) FROM sqlite_schema WHERE type='table'") '((9)))))))
+      (should (equal (ende-recorder-test--rows "PRAGMA user_version") '((2)))))))
 
 (ert-deftest ende-recorder/reject-before-mutation ()
   (dolist (kind '(symlink sidecar foreign newer))
@@ -269,7 +269,7 @@
         (pcase kind
           ('symlink (make-symbolic-link target ende-dev-database-file))
           ('sidecar (make-symbolic-link target (concat file "-wal")))
-          ('newer (let ((db (sqlite-open file))) (sqlite-execute db "PRAGMA user_version=2") (sqlite-close db))))
+          ('newer (let ((db (sqlite-open file))) (sqlite-execute db "PRAGMA user_version=3") (sqlite-close db))))
         (let ((before (funcall bytes)) (mode (file-modes file)) (names (directory-files dir)))
           (should-error (ende-recorder--transaction ende-dev-database-file (lambda (_) (ert-fail "writer ran"))))
           (should (equal before (funcall bytes)))

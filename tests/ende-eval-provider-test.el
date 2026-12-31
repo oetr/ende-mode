@@ -33,7 +33,7 @@
        (delete-directory dir t))))
 
 (defun ende-eval-provider-test--query (sql &optional params)
-  (let ((db (sqlite-open ende-eval-provider-archive-file t)))
+  (let ((db (ende-recorder-open-reader ende-eval-provider-archive-file)))
     (unwind-protect (sqlite-select db sql params) (sqlite-close db))))
 
 (defun ende-eval-provider-test--http (request fixture)
