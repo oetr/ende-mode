@@ -283,21 +283,13 @@ after settlement to flush a harmless suffix and close the receiver."
 
 (defun ende-eval-provider--delivered (body api)
   "Return ID/UTF-8 digest pairs for actual tool reply text in wire BODY."
-  (let ((rows (ende-eval-provider--array (gethash (if (eq api 'openai-responses) "input" "messages") body))) seen)
-    (cl-flet ((record (id content)
-                (push `((id . ,(ende-eval-provider--string id))
-                        (sha256 . ,(secure-hash 'sha256 (encode-coding-string (ende-eval-provider--string content t) 'utf-8-unix)))) seen)))
-      (seq-doseq (row rows)
-        (pcase api
-          ('openai-responses (when (equal (gethash "type" row) "function_call_output")
-                               (record (gethash "call_id" row) (gethash "output" row))))
-          ('openai-chat-completions (when (equal (gethash "role" row) "tool")
-                                      (record (gethash "tool_call_id" row) (gethash "content" row))))
-          ('anthropic-messages
-           (when (equal (gethash "role" row) "user")
-             (seq-doseq (block (ende-eval-provider--array (gethash "content" row)))
-               (when (equal (gethash "type" block) "tool_result")
-                 (record (gethash "tool_use_id" block) (gethash "content" block)))))))))
+  (let (seen)
+    (ende-protocol-map-tool-results
+     body api
+     (lambda (id content)
+       (push `((id . ,(ende-eval-provider--string id))
+               (sha256 . ,(secure-hash 'sha256 (encode-coding-string (ende-eval-provider--string content t) 'utf-8-unix)))) seen))
+     #'ende-eval-provider--array)
     (vconcat (nreverse seen))))
 
 (defun ende-eval-provider--evidence (state turn profile)

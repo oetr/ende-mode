@@ -150,6 +150,46 @@ Unprintable provider objects leave the corresponding measurements unknown."
      (sqlite-execute db "INSERT INTO errors VALUES(?,NULL,'provider',?)"
                      (vector attempt (ende-analytics--category reason))))))
 
+(defun ende-analytics--outputs (bytes api pending)
+  "Return unambiguous text results in sent BYTES for API and PENDING IDs."
+  (let ((body (ende-analytics--json bytes)) (outputs (make-hash-table :test #'equal)))
+    (when (hash-table-p body)
+      (condition-case nil
+          (ende-protocol-map-tool-results
+           body (intern-soft api)
+           (lambda (id content)
+             (when (gethash id pending)
+               (puthash id (if (or (gethash id outputs) (not (stringp content))) :unknown content) outputs)))
+           (lambda (value) (and (vectorp value) value)))
+        (wrong-type-argument (clrhash outputs))))
+    outputs))
+
+(defun ende-analytics--delivery (db)
+  "Find first proven local sends in DB, not preparation or remote acceptance.
+Keep at most one agent's pending IDs and one decoded send in memory."
+  (let ((pending (make-hash-table :test #'equal)) current)
+    (ende-analytics--scan
+     db "tool result sends"
+     "SELECT agent,ordinal,attempt,seq,sent,api,payload FROM wires ORDER BY agent,seq"
+     (caar (sqlite-select db "SELECT count(*) FROM wires"))
+     (pcase-lambda (`(,agent ,ordinal ,attempt ,seq ,sent ,api ,payload))
+       (unless (eq current agent)
+         (setq current agent)
+         (clrhash pending)
+         (dolist (row (sqlite-select db "SELECT provider_id,call,ordinal,finished,result FROM candidates WHERE agent=?"
+                                     (vector agent)))
+           (puthash (car row) (cdr row) pending)))
+       (unless (hash-table-empty-p pending)
+         (let ((bytes (caar (sqlite-select db "SELECT bytes FROM archive.blobs WHERE hash=?" (vector payload)))))
+           (maphash
+            (lambda (id content)
+              (pcase-let ((`(,call ,source ,finished ,hash) (gethash id pending)))
+                (when (and (> ordinal source) (>= sent finished) (stringp content)
+                           (equal hash (secure-hash 'sha256 (encode-coding-string content 'utf-8-unix))))
+                  (sqlite-execute db "INSERT INTO deliveries VALUES(?,?,?,?)" (vector call attempt seq sent))
+                  (remhash id pending))))
+            (ende-analytics--outputs bytes api pending))))))))
+
 (defun ende-analytics--project (db file)
   "Project one snapshot of FILE into the private main schema of DB."
   (let ((version (caar (sqlite-select db "PRAGMA archive.user_version"))))
@@ -167,6 +207,7 @@ Unprintable provider objects leave the corresponding measurements unknown."
       (error "Unresolved agent ancestry in activity archive"))
     (ende-analytics--profiles db)
     (ende-analytics--tools db version)
+    (ende-analytics--delivery db)
     (unless (equal (sqlite-select db "PRAGMA main.quick_check") '(("ok")))
       (error "Invalid analytics database"))))
 

@@ -108,5 +108,36 @@
             (insert-file-contents-literally path)
             (should-not (search-forward "private " nil t))))))))
 
+(ert-deftest ende-analytics/first-sent-exact-unambiguous-results ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run 1 'chat nil nil))
+           (other (ende-recorder-start-run 2 'agent nil nil))
+           (source (ende-recorder--begin run nil nil nil))
+           (body "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":\"λ\"}]}"))
+      (dolist (id '("a" "b" "c" "duplicate" "duplicate" "missing" "ambiguous"))
+        (ende-recorder-finish-tool (ende-recorder-start-tool source id id "{}") "λ" nil))
+      (cl-flet ((send (owner api text &optional unsent)
+                  (let ((turn (ende-recorder--begin owner nil (list :api api) nil)))
+                    (ende-recorder-prepared turn (encode-coding-string text 'utf-8-unix) nil nil)
+                    (unless unsent (ende-recorder-delivered turn)))))
+        (send other 'openai-responses body)
+        (send run 'openai-responses body t)
+        (send run 'openai-responses
+              (concat "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":\"wrong\"},"
+                      "{\"type\":\"function_call_output\",\"call_id\":\"duplicate\",\"output\":\"λ\"},"
+                      "{\"type\":\"function_call_output\",\"call_id\":\"ambiguous\",\"output\":\"λ\"},"
+                      "{\"type\":\"function_call_output\",\"call_id\":\"ambiguous\",\"output\":\"other\"}]}"))
+        (send run 'openai-responses body)
+        (send run 'openai-responses body)
+        (send run 'openai-chat-completions "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"λ\"}]}")
+        (send run 'anthropic-messages
+              "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c\",\"content\":\"λ\"}]}]}"))
+      (ende-recorder-test--await)
+      (should (equal (ende-analytics-test--rows
+                      (ende-analytics-rebuild ende-dev-database-file)
+                      "SELECT t.name,q.ordinal,d.event FROM deliveries d JOIN tool_calls t ON d.call=t.id
+                         JOIN attempts a ON d.attempt=a.id JOIN requests q ON q.id=a.request ORDER BY d.event")
+                     '(("a" 4 3) ("b" 6 5) ("c" 7 6)))))))
+
 (provide 'ende-analytics-test)
 ;;; ende-analytics-test.el ends here

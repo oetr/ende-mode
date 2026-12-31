@@ -56,8 +56,7 @@ CREATE VIEW compactions AS SELECT * FROM requests WHERE phase='compact';
 
 -- Batch sends belong to a submission, not to an arbitrary member.
 CREATE TEMP TABLE sends AS
-  SELECT attempt,submission,min(time) AS sent FROM archive.events
-   WHERE kind='send' GROUP BY attempt,submission;
+  SELECT seq,attempt,submission,time,payload FROM archive.events WHERE kind='send';
 CREATE INDEX temp.sent_attempt ON sends(attempt) WHERE attempt IS NOT NULL;
 CREATE INDEX temp.sent_batch ON sends(submission) WHERE submission IS NOT NULL;
 CREATE TABLE attempts (
@@ -65,11 +64,32 @@ CREATE TABLE attempts (
   started REAL, sent REAL, finished REAL, status TEXT
 );
 INSERT INTO attempts
-  SELECT a.rowid,a.id,q.rowid,a.ordinal,a.started,coalesce(s.sent,b.sent),a.finished,a.status
-    FROM archive.attempts a JOIN archive.requests q ON q.id=a.request
-    LEFT JOIN sends s ON s.attempt=a.id LEFT JOIN sends b ON b.submission=a.submission;
+  SELECT a.rowid,a.id,q.rowid,a.ordinal,a.started,
+         coalesce((SELECT min(time) FROM sends WHERE attempt=a.id),
+                  (SELECT min(time) FROM sends WHERE submission=a.submission)),
+         a.finished,a.status
+    FROM archive.attempts a JOIN archive.requests q ON q.id=a.request;
 CREATE UNIQUE INDEX attempt_order ON attempts(request,ordinal);
-DROP TABLE sends;
+
+-- A repeated provider ID, even for an unfinished call, is ambiguous.
+CREATE TEMP TABLE candidates AS
+  SELECT q.agent,t.provider_id,t.rowid AS call,q.ordinal,t.finished,t.result
+    FROM archive.tools t JOIN archive.attempts a ON a.id=t.attempt
+    JOIN attempts x ON x.id=a.rowid JOIN requests q ON q.id=x.request
+   WHERE t.provider_id<>'' GROUP BY q.agent,t.provider_id
+  HAVING count(*)=1 AND t.finished IS NOT NULL AND t.result IS NOT NULL;
+CREATE INDEX temp.pending_agent ON candidates(agent,ordinal);
+-- Only direct requests can carry tool results. The image batch API forbids them.
+CREATE TEMP VIEW wires AS
+  SELECT q.agent,q.ordinal,a.rowid AS attempt,e.seq,e.time AS sent,c.api,e.payload
+    FROM sends e JOIN archive.attempts a ON a.id=e.attempt
+    JOIN attempts x ON x.id=a.rowid JOIN requests q ON q.id=x.request
+    JOIN configurations c ON c.id=q.config
+   WHERE e.payload IS NOT NULL
+     AND c.api IN ('openai-responses','openai-chat-completions','anthropic-messages')
+     AND EXISTS (SELECT 1 FROM candidates k WHERE k.agent=q.agent AND k.ordinal<q.ordinal);
+CREATE TABLE deliveries (call INTEGER PRIMARY KEY, attempt INTEGER NOT NULL, event INTEGER NOT NULL, sent REAL NOT NULL);
+CREATE INDEX delivery_attempt ON deliveries(attempt);
 
 -- A schema in a profile is not proof of permission, selection or execution.
 CREATE VIEW tool_availability AS

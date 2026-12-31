@@ -308,6 +308,24 @@ Match `ende-protocol-json-read-string' including its trailing-data rule."
   (and (hash-table-p object)
        (gethash key object)))
 
+(defun ende-protocol-map-tool-results (body api function array)
+  "Visit tool outputs in decoded request BODY for API.
+Call FUNCTION with the provider ID and content.  ARRAY validates the
+collection fields, so evidence consumers can reject malformed messages."
+  (seq-doseq (row (funcall array (gethash (if (eq api 'openai-responses) "input" "messages") body)))
+    (pcase api
+      ('openai-responses
+       (when (equal (gethash "type" row) "function_call_output")
+         (funcall function (gethash "call_id" row) (gethash "output" row))))
+      ('openai-chat-completions
+       (when (equal (gethash "role" row) "tool")
+         (funcall function (gethash "tool_call_id" row) (gethash "content" row))))
+      ('anthropic-messages
+       (when (equal (gethash "role" row) "user")
+         (seq-doseq (block (funcall array (gethash "content" row)))
+           (when (equal (gethash "type" block) "tool_result")
+             (funcall function (gethash "tool_use_id" block) (gethash "content" block)))))))))
+
 (defun ende-protocol-responses-error (json)
   "Return (PAYLOAD . STATUS) from a Responses error event JSON."
   (cons (or (ende-protocol-json-get "error" (ende-protocol-json-get "response" json))
