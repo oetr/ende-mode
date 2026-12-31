@@ -180,12 +180,42 @@ In particular, never accept an empty result on a SQLite stepping error."
   (ende-archive-migrate--closed file 1)
   file)
 
+(defconst ende-archive-migrate--roles
+  '(("logical requests" ("attempts" "logical"))
+    ("additional prepared bodies" ("attempts" "prepared"))
+    ("attachments" ("attachments" "payload"))
+    ("tool I/O" ("tools" "arguments" "result" "error"))
+    ("messages and replies" ("messages" "payload" "content") ("attempts" "result"))
+    ("settings and errors" ("requests" "settings") ("attempts" "error")))
+  "First reference class wins for payloads shared across multiple roles.
+The remainder covers event-only and unreferenced blobs; no need to build
+an index of every received streaming fragment.")
+
+(defun ende-archive-migrate--breakdown (db total)
+  "Attribute TOTAL unique v1 payload bytes on DB, never counting a hash twice."
+  (sqlite-execute db "CREATE TEMP TABLE roles(hash TEXT PRIMARY KEY, role TEXT NOT NULL) WITHOUT ROWID")
+  (let ((rest total) breakdown)
+    (pcase-dolist (`(,role . ,sources) ende-archive-migrate--roles)
+      (pcase-dolist (`(,table . ,columns) sources)
+        (dolist (column columns)
+          (sqlite-execute db (format "INSERT OR IGNORE INTO temp.roles
+                                       SELECT %s,? FROM archive.%s WHERE %s IS NOT NULL" column table column)
+                          (vector role))))
+      ;; Drive the lookup by the smaller hash set, not the whole archive.
+      (let ((bytes (ende-archive-migrate--scalar
+                    db "SELECT coalesce(sum(length(b.bytes)),0) FROM temp.roles r
+                         CROSS JOIN archive.blobs b ON b.hash=r.hash WHERE r.role=?" (vector role))))
+        (push (cons role bytes) breakdown)
+        (cl-decf rest bytes)))
+    (nreverse (cons (cons "events or unreferenced" rest) breakdown))))
+
 (defun ende-archive-migrate--estimate (db)
   "Measure v1 payloads and sample the real importer in memory on DB."
   (pcase-let* ((`((,count ,bytes ,small ,large ,largest))
                 (sqlite-select db "SELECT count(*),coalesce(sum(n),0),count(*) FILTER(WHERE n<2048),
                                    count(*) FILTER(WHERE n>=1048576),coalesce(max(n),0)
                                    FROM (SELECT length(bytes) n FROM archive.blobs)"))
+               (breakdown (ende-archive-migrate--breakdown db bytes))
                (start (float-time))
                ;; Hash order spreads the sample across the recording history.
                ;; Stop early if a large payload takes us past the byte target.
@@ -199,7 +229,7 @@ In particular, never accept an empty result on a SQLite stepping error."
                           (ende-archive-migrate--scalar db "PRAGMA main.page_count")))
                (scale (if (zerop sample) 1.0 (/ (float bytes) sample))))
     (when (and (> bytes 0) (zerop sample)) (error "No representative payloads in archive sample"))
-    (list :count count :bytes bytes :small small :large large :largest largest
+    (list :count count :bytes bytes :small small :large large :largest largest :breakdown breakdown
           :rows rows :sample sample :stored stored :estimated-bytes (ceiling (* stored scale))
           :seconds (* elapsed scale))))
 
@@ -227,6 +257,9 @@ writes, relational copies and verification.  Allow extra room for the WAL."
       (message "Ende v1: %d bytes; %d unique payloads (%d bytes): %d below 2 KiB, %d at least 1 MiB, largest %d"
                size (plist-get report :count) bytes (plist-get report :small)
                (plist-get report :large) (plist-get report :largest))
+      (message "Unique payload bytes by first matching role (shared hashes counted once):")
+      (pcase-dolist (`(,role . ,n) (plist-get report :breakdown))
+        (message "  %s: %d bytes (%.1f%%)" role n (/ (* 100.0 n) (max 1 bytes))))
       (message "Sample: %d payloads, %d bytes to %d bytes including v2 payload indexes"
                (plist-get report :rows) (plist-get report :sample) (plist-get report :stored))
       (message "Rough v2 estimate: %d extra bytes (%+.1f%% vs v1); %s available. Allow extra space for WAL."

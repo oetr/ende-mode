@@ -32,6 +32,29 @@
         (should (equal names (directory-files dir)))
         (should (equal before (ende-archive-migrate-test--digest file)))))))
 
+(ert-deftest ende-archive-migrate/inspect-charges-shared-payloads-once ()
+  (ende-recorder-test--with-archive
+    (let ((ende-recorder--new-version 1) (ende-dev-recording-enabled nil))
+      (ende-recorder--transaction
+       ende-dev-database-file
+       (lambda (db)
+         (let ((logical (ende-recorder--blob db "complete")) (wire (ende-recorder--blob db "delta"))
+               (tool (ende-recorder--blob db "tool")) (fragment (ende-recorder--blob db "abc")))
+           (sqlite-execute db "INSERT INTO runs(id,started) VALUES('r',1)")
+           (sqlite-execute db "INSERT INTO requests(id,run,ordinal,started) VALUES('q','r',1,1)")
+           (sqlite-execute db "INSERT INTO attempts(id,request,ordinal,logical,prepared,started)
+                                VALUES('a','q',1,?1,?1,1),('b','q',2,?1,?2,2)" (vector logical wire))
+           (sqlite-execute db "INSERT INTO tools(id,attempt,arguments,started) VALUES('t','b',?,2)" (vector tool))
+           (sqlite-execute db "INSERT INTO messages VALUES('q','input',1,'user',?,?)" (vector tool tool))
+           (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload)
+                                VALUES('b','send',3,?),('b','receive',4,?)" (vector wire fragment)))))
+      (let* ((report (ende-archive-inspect ende-dev-database-file)) (roles (plist-get report :breakdown)))
+        (should (= (plist-get report :bytes) 20 (apply #'+ (mapcar #'cdr roles))))
+        (should (= 8 (cdr (assoc "logical requests" roles))))
+        (should (= 5 (cdr (assoc "additional prepared bodies" roles))))
+        (should (= 4 (cdr (assoc "tool I/O" roles))))
+        (should (= 3 (cdr (assoc "events or unreferenced" roles))))))))
+
 (ert-deftest ende-archive-migrate/resume-and-switch-after-kill ()
   :tags '(integration)
   (ende-recorder-test--with-archive
