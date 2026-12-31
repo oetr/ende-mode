@@ -9,8 +9,146 @@
 ;;; Code:
 
 (require 'ende-recorder)
+(require 'ende-compact)
 
 (defconst ende-analytics--application-id #x454e4441) ; ENDA
+
+(defun ende-analytics--scan (db label sql count function)
+  "Stream SQL rows from DB to FUNCTION; verify COUNT and report LABEL."
+  (message "Ende analytics: %s (%d)..." label count)
+  (let ((rows (sqlite-select db sql nil 'set)) (n 0) (last (float-time)))
+    (unwind-protect
+        (while-let ((row (sqlite-next rows)))
+          (funcall function row)
+          (cl-incf n)
+          (when (> (- (float-time) last) 5)
+            (message "Ende analytics: %s %d/%d" label n count)
+            (setq last (float-time))))
+      (sqlite-finalize rows))
+    (unless (= n count) (error "Incomplete analytics scan: %s %d/%d" label n count))))
+
+(defun ende-analytics--plist (bytes)
+  "Read only recorder-printed plist data from BYTES, never evaluate it.
+Unprintable provider objects leave the corresponding measurements unknown."
+  (when (and (stringp bytes) (string-prefix-p "(:" bytes))
+    (let ((read-circle nil) (read-symbol-shorthands nil))
+      (condition-case nil (read (decode-coding-string bytes 'utf-8-unix)) (error nil)))))
+
+(defun ende-analytics--label (value)
+  "Keep scalar labels only, not arbitrary objects."
+  (cond ((stringp value) value) ((and value (symbolp value)) (symbol-name value))))
+
+(defun ende-analytics--profiles (db)
+  "Decode each distinct settings blob once and measure accepted responses in DB."
+  (pcase-dolist (`(,id ,hash) (sqlite-select db "SELECT id,settings FROM configurations"))
+    (let* ((bytes (caar (sqlite-select db "SELECT bytes FROM archive.blobs WHERE hash=?" (vector hash))))
+           (profile (ende-analytics--plist bytes)))
+      (sqlite-execute db "UPDATE configurations SET model=?,service=?,api=?,transport=?,effort=? WHERE id=?"
+                      (append (mapcar (lambda (k) (ende-analytics--label (plist-get profile k)))
+                                      '(:model :service :api :transport :reasoning-effort)) (list id)))
+      (seq-doseq (schema (plist-get profile :tool-definitions))
+        (when-let* (((listp schema)) (function (alist-get :function schema)) ((listp function))
+                    (name (alist-get :name function)) ((stringp name)))
+          (sqlite-execute db "INSERT OR IGNORE INTO schemas VALUES(?,?)" (vector id name))))))
+  (ende-analytics--scan
+   db "accepted responses"
+   "SELECT a.rowid,c.api,(SELECT bytes FROM archive.blobs WHERE hash=a.result)
+      FROM archive.attempts a JOIN requests q ON q.id=(SELECT rowid FROM archive.requests WHERE id=a.request)
+      LEFT JOIN configurations c ON c.id=q.config WHERE a.result IS NOT NULL"
+   (caar (sqlite-select db "SELECT count(*) FROM archive.attempts WHERE result IS NOT NULL"))
+   (pcase-lambda (`(,attempt ,api ,bytes))
+     (let* ((value (ende-analytics--plist bytes)) (usage (plist-get value :usage))
+            (counts (ende--usage-token-counts usage)) (messages (equal api "anthropic-messages")))
+       (when usage
+         (sqlite-execute db "INSERT INTO usage VALUES(?,?,?,?,?,?,?)"
+                         (vector attempt (ende-analytics--label (plist-get value :model))
+                                 (ende-analytics--label (plist-get value :provider))
+                                 (if messages (ende-compact-input-tokens usage 'anthropic-messages) (plist-get counts :input))
+                                 (plist-get counts :output)
+                                 (if messages (ende--usage-number usage :cache_read_input_tokens) (plist-get counts :cached))
+                                 (plist-get counts :cache-write))))))))
+
+(defun ende-analytics--json (bytes)
+  "Decode UTF-8 JSON BYTES, leaving non-JSON observations unknown."
+  (when bytes
+    (condition-case nil (ende-protocol-json-read-string (decode-coding-string bytes 'utf-8-unix))
+      (json-error nil))))
+
+(defun ende-analytics--category (text)
+  "Classify a recorded failure by stable diagnostics, never store TEXT."
+  (let ((case-fold-search t) (text (if (stringp text) text "")))
+    (cond ((string-match-p "anchor was not found\\|anchor matches\\|patch hunk" text) "edit_context")
+          ((string-match-p "not authorized\\|not allowed\\|permission denied" text) "permission")
+          ((string-match-p "unknown tool\\|not enabled\\|unavailable tool" text) "unavailable")
+          ((string-match-p "expected_version\\|version changed\\|stale\\|expected_digest" text) "stale_input")
+          ((string-match-p "byte limit\\|too large" text) "size_limit")
+          ((string-match-p "no such file\\|file does not exist" text) "missing_file")
+          ((string-match-p "timed out\\|timeout" text) "timeout")
+          ((string-match-p "rate limit\\|HTTP 429" text) "rate_limit")
+          (t "other"))))
+
+(defun ende-analytics--files (db call name args result)
+  "Index paths and observed ranges for CALL of NAME with ARGS and RESULT in DB."
+  (cl-flet ((record (entry fallback)
+              (when-let* ((path (or (ende-protocol-json-get "path" entry) fallback)) ((stringp path)))
+                (sqlite-execute db "INSERT INTO file_access VALUES(?,?,?,?,?,?,?)"
+                                (append (list call path (or (ende-analytics--label (ende-protocol-json-get "operation" entry)) name)
+                                              (ende-analytics--label (ende-protocol-json-get "source_version" entry)))
+                                        (mapcar (lambda (key)
+                                                  (let ((n (ende-protocol-json-get key entry))) (and (natnump n) n)))
+                                                '("start_line" "char_offset" "end_line")))))))
+    (cond ((member name '("read_file" "file_info" "edit_file" "create_file" "delete_file" "copy_from_sandbox"))
+           (record result (ende-protocol-json-get (if (equal name "copy_from_sandbox") "destination" "path") args)))
+          ((member name '("apply_patch" "accept_changes"))
+           (when-let* ((files (ende-protocol-json-get "files" result)) ((vectorp files)))
+             (seq-doseq (entry files) (record entry nil)))))))
+
+(defun ende-analytics--boolean (value)
+  "Map a JSON boolean VALUE to a nullable SQL integer."
+  (pcase value ('t 1) (:false 0)))
+
+(defun ende-analytics--tools (db version)
+  "Measure each execution once in DB for archive VERSION."
+  (sqlite-execute db (if (= version 1)
+                         "CREATE TEMP VIEW argument_keys AS SELECT hash,hash AS id FROM archive.blobs"
+                       "CREATE TEMP VIEW argument_keys AS SELECT hash,id FROM archive.manifests"))
+  (ende-analytics--scan
+   db "tool executions"
+   "SELECT t.rowid,t.id,a.rowid,q.agent,t.name,t.started,t.finished,t.status,k.id,
+           (SELECT bytes FROM archive.blobs WHERE hash=t.arguments),
+           (SELECT bytes FROM archive.blobs WHERE hash=t.result),
+           (SELECT bytes FROM archive.blobs WHERE hash=t.error)
+      FROM archive.tools t JOIN archive.attempts a ON a.id=t.attempt
+      JOIN attempts x ON x.id=a.rowid JOIN requests q ON q.id=x.request JOIN argument_keys k ON k.hash=t.arguments"
+   (caar (sqlite-select db "SELECT count(*) FROM archive.tools"))
+   (pcase-lambda (`(,id ,execution ,attempt ,agent ,name ,start ,end ,status ,key ,args ,bytes ,error-bytes))
+     (let* ((reply (ende-analytics--json bytes)) (result (ende-protocol-json-get "result" reply))
+            (ok (ende-analytics--boolean (ende-protocol-json-get "ok" reply)))
+            (command (member name '("run_host_command" "run_sandbox_command")))
+            (code (and command (ende-protocol-json-get "exit_code" result)))
+            (exit (and (integerp code) code))
+            (operation (and command (if exit (if (zerop exit) 1 0)
+                                      (ende-analytics--boolean (ende-protocol-json-get "process_ok" result)))))
+            (truncated (cl-loop for key in '("truncated" "stdout_truncated" "stderr_truncated")
+                                for flag = (ende-analytics--boolean (ende-protocol-json-get key result))
+                                when flag collect flag))
+            (source (cond ((equal status "failed") "tool") ((eq ok 0) "reply") ((eq operation 0) "process"))))
+       (sqlite-execute db "INSERT INTO tool_calls VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                       (vector id execution attempt agent name start end status key (length args) (and bytes (length bytes))
+                               ok exit operation (and truncated (apply #'max truncated))))
+       (ende-analytics--files db id name (ende-analytics--json args) result)
+       (when source
+         (sqlite-execute db "INSERT INTO errors VALUES(?,?,?,?)"
+                         (vector attempt id source
+                                 (if (equal source "process") "command_failed"
+                                   (ende-analytics--category (or (ende-protocol-json-get "error" reply) error-bytes)))))))))
+  (ende-analytics--scan
+   db "failed provider attempts"
+   "SELECT a.rowid,(SELECT bytes FROM archive.blobs WHERE hash=a.error) FROM archive.attempts a WHERE a.status='failed'"
+   (caar (sqlite-select db "SELECT count(*) FROM attempts WHERE status='failed'"))
+   (pcase-lambda (`(,attempt ,reason))
+     (sqlite-execute db "INSERT INTO errors VALUES(?,NULL,'provider',?)"
+                     (vector attempt (ende-analytics--category reason))))))
 
 (defun ende-analytics--project (db file)
   "Project one snapshot of FILE into the private main schema of DB."
@@ -27,6 +165,8 @@
     (sqlite-execute db "INSERT INTO origin VALUES(?,?,?)" (vector file version (float-time)))
     (unless (equal (sqlite-select db "SELECT count(*) FROM agents WHERE task IS NULL") '((0)))
       (error "Unresolved agent ancestry in activity archive"))
+    (ende-analytics--profiles db)
+    (ende-analytics--tools db version)
     (unless (equal (sqlite-select db "PRAGMA main.quick_check") '(("ok")))
       (error "Invalid analytics database"))))
 

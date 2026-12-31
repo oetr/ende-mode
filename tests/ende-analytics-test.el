@@ -60,5 +60,53 @@
       (should-error (ende-analytics-rebuild ende-dev-database-file) :type 'user-error)
       (should (equal (ende-analytics-test--rows path "PRAGMA application_id") '((123)))))))
 
+(ert-deftest ende-analytics/tool-outcomes-availability-usage-and-recovery ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run 1 'chat nil "/game/"))
+           (profile '(:api openai-responses :model "small"
+                      :tool-definitions (((:function (:name . "read_file"))) ((:function (:name . "ignored"))))))
+           (turn (ende-recorder--begin run '(("user" . "private query")) profile nil))
+           (cmd "run_sandbox_command") (args "{\"command\":\"private command\"}")
+           (pass "{\"ok\":true,\"result\":{\"exit_code\":0}}"))
+      (ende-recorder-retry turn "HTTP 429")
+      (ende-recorder-settle turn t (list :content "private answer" :usage
+                                        (ende-protocol-json-read-string
+                                         "{\"input_tokens\":40,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":32}}")))
+      (cl-flet ((call (name arguments reply &optional failure)
+                  (ende-recorder-finish-tool (ende-recorder-start-tool turn "duplicate" name arguments) reply failure)))
+        (call cmd args "{\"ok\":true,\"result\":{\"exit_code\":2,\"stdout_truncated\":true}}")
+        (call cmd "{}" pass)
+        (call "edit_file" "{\"path\":\"bad.gd\"}" "{\"ok\":false}" "anchor was not found")
+        (call "read_file" "{}" "{\"ok\":false,\"error\":\"Browse metadata exceeds byte limit\"}")
+        (call "read_file" "{}" (concat "{\"ok\":true,\"result\":{\"path\":\"a.gd\",\"source_version\":\"v1\",\"start_line\":4,"
+                                          "\"end_line\":6,\"content\":\"private reply λ\",\"truncated\":false}}"))
+        (call cmd args pass)
+        (call "other" "not json" "non-JSON media"))
+      (ende-recorder-start-tool turn "unfinished" "other" "{}")
+      (ende-recorder-settle (ende-recorder--begin run nil '(:api anthropic-messages) nil) t
+                            '(:usage (:input_tokens 5 :cache_read_input_tokens 10 :cache_creation_input_tokens 2)))
+      (ende-recorder-test--await)
+      (ende-recorder--transaction
+       ende-dev-database-file
+       (lambda (db) (sqlite-execute db "UPDATE tools SET started=rowid*2,finished=CASE WHEN finished IS NOT NULL THEN rowid*2+1 END")))
+      (let ((path (ende-analytics-rebuild ende-dev-database-file)))
+        (cl-flet ((rows (sql) (ende-analytics-test--rows path sql)))
+          (should (equal (rows "SELECT name FROM tool_availability ORDER BY name") '(("ignored") ("read_file"))))
+          (should (equal (rows "SELECT input_tokens,output_tokens,cached_tokens,cache_write_tokens FROM usage ORDER BY attempt")
+                         '((40 9 32 nil) (17 nil 10 2))))
+          (should (equal (rows "SELECT count(*),count(status),count(reply_ok) FROM tool_activity WHERE project='/game/' AND model='small'")
+                         '((8 7 6))))
+          (should (equal (rows "SELECT source,category FROM errors ORDER BY source")
+                         '(("process" "command_failed") ("provider" "rate_limit") ("reply" "size_limit") ("tool" "edit_context"))))
+          (should (equal (rows "SELECT status,reply_ok,operation_ok,exit_code,truncated,duration_ms FROM tool_activity WHERE exit_code=2")
+                         '(("succeeded" 1 0 2 1 1000.0))))
+          (should (equal (rows "SELECT recovery_seconds FROM verification WHERE operation_ok=0") '((10.0))))
+          (should (equal (rows "SELECT path,version,start_line,end_line FROM file_access ORDER BY path")
+                         '(("a.gd" "v1" 4 6) ("bad.gd" nil nil nil))))
+          (should (equal (rows "SELECT next_tool FROM tool_sequences WHERE name='edit_file'") '(("read_file"))))
+          (with-temp-buffer
+            (insert-file-contents-literally path)
+            (should-not (search-forward "private " nil t))))))))
+
 (provide 'ende-analytics-test)
 ;;; ende-analytics-test.el ends here

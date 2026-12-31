@@ -40,7 +40,9 @@ INSERT INTO sessions
 CREATE INDEX session_project ON sessions(project,started);
 CREATE VIEW projects AS SELECT project,count(*) AS sessions,sum(tasks) AS tasks FROM sessions GROUP BY project;
 
-CREATE TABLE configurations (id INTEGER PRIMARY KEY, settings TEXT NOT NULL UNIQUE);
+CREATE TABLE configurations (id INTEGER PRIMARY KEY, settings TEXT NOT NULL UNIQUE,
+                             model TEXT, service TEXT, api TEXT, transport TEXT, effort TEXT);
+CREATE TABLE schemas (config INTEGER, name TEXT, PRIMARY KEY(config,name)) WITHOUT ROWID;
 INSERT INTO configurations(settings) SELECT DISTINCT settings FROM archive.requests WHERE settings IS NOT NULL;
 CREATE TABLE requests (
   id INTEGER PRIMARY KEY, request TEXT NOT NULL, agent INTEGER NOT NULL, ordinal INTEGER,
@@ -68,3 +70,45 @@ INSERT INTO attempts
     LEFT JOIN sends s ON s.attempt=a.id LEFT JOIN sends b ON b.submission=a.submission;
 CREATE UNIQUE INDEX attempt_order ON attempts(request,ordinal);
 DROP TABLE sends;
+
+-- A schema in a profile is not proof of permission, selection or execution.
+CREATE VIEW tool_availability AS
+  SELECT q.id AS request,q.agent,q.phase,s.name FROM requests q JOIN schemas s ON s.config=q.config;
+CREATE TABLE usage (attempt INTEGER PRIMARY KEY, model TEXT, provider TEXT, input_tokens INTEGER,
+                    output_tokens INTEGER, cached_tokens INTEGER, cache_write_tokens INTEGER);
+CREATE TABLE tool_calls (
+  id INTEGER PRIMARY KEY, execution TEXT NOT NULL, attempt INTEGER NOT NULL, agent INTEGER NOT NULL,
+  name TEXT, started REAL, finished REAL, status TEXT, argument_key, argument_bytes INTEGER, result_bytes INTEGER,
+  reply_ok INTEGER, exit_code INTEGER, operation_ok INTEGER, truncated INTEGER
+);
+CREATE INDEX tool_order ON tool_calls(agent,started);
+CREATE INDEX tool_attempt ON tool_calls(attempt,name);
+CREATE INDEX tool_by_name ON tool_calls(name,started);
+CREATE INDEX passed_commands ON tool_calls(agent,name,argument_key,started)
+  WHERE operation_ok=1 AND status='succeeded' AND reply_ok=1;
+CREATE TABLE file_access (call INTEGER, path TEXT, operation TEXT, version TEXT,
+                          start_line INTEGER, char_offset INTEGER, end_line INTEGER);
+CREATE INDEX file_path ON file_access(path,version);
+CREATE INDEX file_call ON file_access(call);
+CREATE TABLE errors (attempt INTEGER NOT NULL, call INTEGER, source TEXT NOT NULL, category TEXT NOT NULL);
+CREATE INDEX error_category ON errors(category,attempt);
+CREATE INDEX error_call ON errors(call);
+
+CREATE VIEW tool_activity AS
+  SELECT t.project,t.session,t.id AS task,g.role,q.id AS request,q.phase,c.model,c.service,
+         CASE WHEN x.finished>=x.started THEN 1000*(x.finished-x.started) END AS duration_ms,x.*
+    FROM tool_calls x JOIN attempts a ON a.id=x.attempt JOIN requests q ON q.id=a.request
+    JOIN agents g ON g.id=q.agent JOIN tasks t ON t.id=g.task LEFT JOIN configurations c ON c.id=q.config;
+CREATE VIEW tool_sequences AS
+  SELECT id AS call,agent,name,lead(name) OVER (PARTITION BY agent ORDER BY started,id) AS next_tool
+    FROM tool_calls;
+-- Elapsed until an observed passing rerun with byte-identical arguments,
+-- not a claim that the earlier failure caused the entire interval.
+CREATE VIEW verification AS
+  SELECT x.id AS call,x.name,x.exit_code,x.operation_ok,
+         CASE WHEN x.operation_ok=0 AND x.finished>=x.started THEN
+           (SELECT min(y.finished)-x.finished FROM tool_calls y
+             WHERE y.agent=x.agent AND y.name=x.name AND y.argument_key=x.argument_key
+               AND y.started>=x.finished AND y.finished>=y.started
+               AND y.operation_ok=1 AND y.status='succeeded' AND y.reply_ok=1) END AS recovery_seconds
+    FROM tool_calls x WHERE x.name IN ('run_host_command','run_sandbox_command');
