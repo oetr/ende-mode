@@ -30,6 +30,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'text-property-search)
 (require 'ende-queue)
 (require 'ende-queue-source)
 (require 'ende-compact)
@@ -59,7 +60,8 @@
 (defvar ende-queue-ui--marked-ids (make-hash-table :test #'eql))
 (defvar ende-queue-ui--folds (make-hash-table :test #'eql)
   "Explicit folding choices keyed by stable job ID: expanded or collapsed.")
-(defvar ende-queue-ui--swarm-folds (make-hash-table :test #'eql))
+(defvar ende-queue-ui--swarm-sections (make-hash-table :test #'equal)
+  "Swarm folds keyed by job ID for descendants or (SECTION ROOT-ID) for details.")
 (defvar-local ende-queue-ui--refresh-timer nil)
 (defvar-local ende-queue-ui--clock-timer nil)
 (defvar-local ende-queue-ui--rendering nil)
@@ -78,7 +80,8 @@
     (dolist (id (plist-get event :ids))
       (remhash id ende-queue-ui--marked-ids)
       (remhash id ende-queue-ui--folds)
-      (remhash id ende-queue-ui--swarm-folds)))
+      (remhash id ende-queue-ui--swarm-sections)
+      (remhash (list 'swarm id) ende-queue-ui--swarm-sections)))
   (ende-queue-ui--schedule-refresh))
 
 (defun ende-queue-ui--job-event (job event)
@@ -145,11 +148,12 @@
   (when (eq ende-queue-ui--swarm-buffer (current-buffer))
     (setq ende-queue-ui--swarm-buffer nil)))
 
-(defun ende-queue-ui--line (text &optional id face)
-  "Insert TEXT on one line with optional stable job ID and FACE."
+(defun ende-queue-ui--line (text &optional id face section)
+  "Insert TEXT with optional navigable job ID, FACE and stable SECTION key."
   (let ((start (point)))
     (insert text)
     (when id (put-text-property start (point) 'ende-queue-ui-job-id id))
+    (when section (put-text-property start (point) 'ende-queue-ui-section section))
     (when face (add-face-text-property start (point) face t))
     (insert "\n")))
 
@@ -249,14 +253,11 @@
 (defun ende-queue-ui--cells (job now &optional swarm)
   "Return JOB's dashboard cells at NOW, using SWARM metrics if requested."
   (let* ((family (ende-job-family job))
-         (buffer (ende-job-family-origin family))
          (id (number-to-string (ende-job-id job)))
          (status (ende-queue-ui--job-status job))
          (end (or (ende-job-finished-at job) now))
          (elapsed (ende-queue-ui--duration
                    (- end (or (ende-job-started-at job) (ende-job-enqueued-at job) now)))))
-    (when (buffer-live-p buffer)
-      (setf (ende-job-family-origin-name family) (buffer-name buffer)))
     (if swarm
         (let ((role (if (ende-job-parent job)
                         (concat (make-string (* 2 (length (ende-job-schedule-path job))) ?\s)
@@ -289,14 +290,16 @@
 
 (defun ende-queue-ui--fold-table ()
   "Return this dashboard's independent folding choices."
-  (if (derived-mode-p 'ende-swarm-ui-mode) ende-queue-ui--swarm-folds ende-queue-ui--folds))
+  (if (derived-mode-p 'ende-swarm-ui-mode) ende-queue-ui--swarm-sections ende-queue-ui--folds))
 
-(defun ende-queue-ui--expanded-p (job)
-  "Return JOB's explicit folding choice or its section default."
-  (eq (gethash (ende-job-id job) (ende-queue-ui--fold-table)
-               (if (ende-job-family-archived-p (ende-job-family job))
-                   'collapsed 'expanded))
-      'expanded))
+(defun ende-queue-ui--expanded-p (job &optional section)
+  "Return the folding choice for JOB's descendants or its named SECTION."
+  (let ((id (ende-job-id job)))
+    (eq (gethash (if section (list section id) id) (ende-queue-ui--fold-table)
+                 (cond ((and (not section) (derived-mode-p 'ende-swarm-ui-mode)) 'expanded)
+                       ((ende-job-family-archived-p (ende-job-family job)) 'collapsed)
+                       (t 'expanded)))
+        'expanded)))
 
 (defun ende-queue-ui--entry-key-at (position)
   "Return the stable job key at POSITION."
@@ -319,19 +322,28 @@
               (or positions (ende-queue-ui--entry-positions))))
 
 (defun ende-queue-ui--remember-position (positions)
-  "Return the job key, index in POSITIONS and display column at point."
-  (let ((line (line-beginning-position)))
-    (list (ende-queue-ui--entry-key-at line)
+  "Save the current job, index in POSITIONS, column and optional section."
+  (let* ((line (line-beginning-position))
+         (section (get-text-property line 'ende-queue-ui-section)))
+    (list (if section (cons 'job (cadr section)) (ende-queue-ui--entry-key-at line))
           (or (cl-position line positions) 0)
-          (current-column))))
+          (current-column) section)))
+
+(defun ende-queue-ui--section-position (section)
+  "Return the position of SECTION without making it a job navigation stop."
+  (save-excursion
+    (goto-char (point-min))
+    (when-let* ((match (text-property-search-forward 'ende-queue-ui-section section t)))
+      (prop-match-beginning match))))
 
 (defun ende-queue-ui--restore-position (saved positions)
   "Restore the SAVED job and column using the visible row POSITIONS.
 If the job is hidden or gone, use a visible ancestor or the old row index."
   (if (null positions)
       (goto-char (point-min))
-    (pcase-let* ((`(,key ,index ,column) saved)
-                 (position (and key (ende-queue-ui--position-for-key key positions)))
+    (pcase-let* ((`(,key ,index ,column ,section) saved)
+                 (position (or (and section (ende-queue-ui--section-position section))
+                               (and key (ende-queue-ui--position-for-key key positions))))
                  (job (and key (ende-queue-retained-job-by-id (cdr key)))))
       (while (and (not position) job (ende-job-parent job))
         (setq job (ende-job-parent job)
@@ -373,19 +385,35 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                         collect (ende-job-family-root family))))
     (if swarm (sort roots #'ende-queue-ui--swarm-before-p) roots)))
 
-(defun ende-queue-ui--swarm-summary (root)
-  "Insert the goal, task board and recent activity for swarm ROOT."
-  (let* ((state (ende-job-swarm root))
-         (paused (gethash :paused state))
-         (assignments (cond ((ende-job-terminal-p root) "closed") (paused "PAUSED") (t "active"))))
+(defun ende-queue-ui--title (job &optional goal)
+  "Return JOB's title or GOAL as a single line, never previewing its prompt."
+  (let ((text (or goal (ende-job-title job) "")))
+    (if (string-blank-p text) "tbd."
+      (replace-regexp-in-string "[[:cntrl:]]" " " (substring-no-properties text)))))
+
+(defun ende-queue-ui--swarm-heading (root expanded)
+  "Insert ROOT's heading, standing in for its job row unless EXPANDED."
+  (let* ((id (ende-job-id root))
+         (state (ende-job-swarm root))
+         (goal (plist-get (gethash :board state) :goal))
+         (origin (ende-ui--display-label (ende-job-family-origin-name (ende-job-family root)))))
     (ende-queue-ui--line
-     (format "Swarm #%d  Assignments: %s  %s" (ende-job-id root) assignments
-             (or (ende-ui--display-label (ende-job-family-origin-name (ende-job-family root))) ""))
-     nil 'ende-queue-ui-heading-face)
+     (concat (propertize (format "Swarm #%d" id) 'face 'ende-queue-ui-heading-face)
+             (cond ((ende-job-terminal-p root)
+                    (let ((result (pcase (ende-job-state root)
+                                    ('completed "ok") ('failed "error") (other other))))
+                      (propertize (format " (%s)" result) 'face (ende-queue-ui--status-face root))))
+                   ((gethash :paused state) (propertize " (PAUSED)" 'face 'ende-render-warning-face)))
+             (when origin (propertize (concat "  " origin) 'face 'font-lock-function-name-face))
+             "  " (propertize (ende-queue-ui--title root goal) 'face 'italic))
+     (unless expanded id) nil (list 'swarm id))))
+
+(defun ende-queue-ui--swarm-summary (root)
+  "Insert the task board and recent activity for swarm ROOT."
+  (let ((state (ende-job-swarm root)))
     (cl-flet ((detail (label text)
                 (when-let* ((text (ende-bounded-single-line text 200 t)))
                   (ende-queue-ui--line (concat "  " label ": " (substring-no-properties text))))))
-      (detail "Goal" (or (plist-get (gethash :board state) :goal) (ende-job-title root)))
       (detail "Tasks" (gethash :summary state))
       (detail "Integration" (gethash :integration state))
       (cl-loop for event in (gethash :recent state) repeat 3 do (detail "Recent" event)))))
@@ -432,12 +460,16 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                  (unless (ende-queue-live-job-by-id id)
                    (remhash id ende-queue-ui--marked-ids))) ende-queue-ui--marked-ids)
       (dolist (root roots)
-        (dolist (job (ende-job-family-members (ende-job-family root)))
-          (let ((values (ende-queue-ui--cells job now swarm)))
-            (puthash (ende-job-id job) values cells)
-            (setq widths (cl-mapcar #'max widths (mapcar #'string-width values))))
-          (when-let* ((parent (ende-job-parent job)))
-            (push job (gethash (ende-job-id parent) children)))))
+        (let* ((family (ende-job-family root)) (buffer (ende-job-family-origin family)))
+          (when (buffer-live-p buffer)
+            (setf (ende-job-family-origin-name family) (buffer-name buffer)))
+          (when (or (not swarm) (ende-queue-ui--expanded-p root 'swarm))
+            (dolist (job (ende-job-family-members family))
+              (let ((values (ende-queue-ui--cells job now swarm)))
+                (puthash (ende-job-id job) values cells)
+                (setq widths (cl-mapcar #'max widths (mapcar #'string-width values))))
+              (when-let* ((parent (ende-job-parent job)))
+                (push job (gethash (ende-job-id parent) children)))))))
       (setf (nth 3 widths) ende-queue-ui--status-width)
       (let ((before (if swarm #'ende-queue-ui--swarm-before-p
                       (lambda (a b)
@@ -458,10 +490,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                  (ende-queue-ui--line
                   (concat (ende-queue-ui--columns-text (gethash id cells) widths swarm)
                           "  " prefix branch triangle
-                          (replace-regexp-in-string
-                           "[[:cntrl:]]" " "
-                           (if (string-blank-p (or (ende-job-title job) ""))
-                               "tbd." (ende-job-title job))))
+                          (ende-queue-ui--title job))
                   id (and (not swarm) (gethash id ende-queue-ui--marked-ids) 'ende-queue-ui-mark-face))
                  (when expanded
                    (let ((remaining descendants))
@@ -470,13 +499,17 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                        (tree child (concat prefix (pcase branch ("├─ " "│  ") ("└─ " "   ") (_ "")))
                              (if remaining "├─ " "└─ "))))))))
           (dolist (section (list (cons "Active" active) (cons "Finished" finished)))
+            (when (and swarm (equal (car section) "Finished")) (insert "\n"))
             (ende-queue-ui--line (format "%s (%d)" (car section) (length (cdr section)))
                                  nil 'ende-queue-ui-heading-face)
             (dolist (root (cdr section))
-              (when swarm
-                (ende-queue-ui--swarm-summary root)
-                (ende-queue-ui--line columns nil 'font-lock-type-face))
-              (tree root "" "")))))
+              (let ((expanded (gethash (ende-job-id root) cells)))
+                (when swarm (ende-queue-ui--swarm-heading root expanded))
+                (when expanded
+                  (when swarm
+                    (ende-queue-ui--swarm-summary root)
+                    (ende-queue-ui--line columns nil 'font-lock-type-face))
+                  (tree root "" "")))))))
       (let ((positions (ende-queue-ui--entry-positions)))
         (ende-queue-ui--restore-position saved-point positions)
         (dolist (state windows)
@@ -484,7 +517,10 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
 
 (defun ende-queue-ui--current-job (&optional live)
   "Resolve the current row through the retained index, requiring live if LIVE."
-  (let* ((id (get-text-property (line-beginning-position) 'ende-queue-ui-job-id))
+  (let* ((line (line-beginning-position))
+         (section (get-text-property line 'ende-queue-ui-section))
+         (id (or (get-text-property line 'ende-queue-ui-job-id)
+                 (and (eq (car section) 'swarm) (cadr section))))
          (job (and id (if live (ende-queue-live-job-by-id id)
                         (ende-queue-retained-job-by-id id)))))
     (or job (user-error (if live "Select an eligible live job" "No retained job at point")))))
@@ -591,12 +627,14 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
   (ende-queue-ui--render))
 
 (defun ende-queue-ui-toggle-entry ()
-  "Toggle descendants only; leaves do not expand details."
+  "Toggle a swarm heading or a job's descendants."
   (interactive)
-  (let ((job (ende-queue-ui--current-job)))
-    (when (cl-some (lambda (member) (eq (ende-job-parent member) job))
-                    (ende-job-family-members (ende-job-family job)))
-      (puthash (ende-job-id job) (if (ende-queue-ui--expanded-p job) 'collapsed 'expanded)
+  (let ((job (ende-queue-ui--current-job))
+        (section (get-text-property (line-beginning-position) 'ende-queue-ui-section)))
+    (when (or section (cl-some (lambda (member) (eq (ende-job-parent member) job))
+                               (ende-job-family-members (ende-job-family job))))
+      (puthash (or section (ende-job-id job))
+               (if (ende-queue-ui--expanded-p job (car section)) 'collapsed 'expanded)
                (ende-queue-ui--fold-table))
       (ende-queue-ui--render))))
 
@@ -644,6 +682,7 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
       (princ "w Inspect work   d Diagnostics   i Type guidance   v/V Voice guidance\n")
       (if swarm
           (progn
+            (princ "TAB on Swarm: show or hide its task board and jobs.\n")
             (princ "P/R Pause/resume new assignments for this swarm\nk Cancel job and descendants   K Cancel entire swarm\n")
             (princ "Input: last reported tokens.  Cache: percentage of input served from cache.\n")
             (princ "Idle: time since last response.  –: unavailable.\n"))
@@ -685,7 +724,9 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
 
 (defun ende-queue-ui--setup ()
   "Configure this dashboard and attach timer cleanup."
-  (setq-local truncate-lines t)
+  (if (derived-mode-p 'ende-swarm-ui-mode)
+      (setq-local truncate-lines nil truncate-partial-width-windows nil word-wrap t wrap-prefix "    ")
+    (setq-local truncate-lines t))
   (buffer-disable-undo)
   (add-hook 'kill-buffer-hook #'ende-queue-ui--cleanup nil t))
 
@@ -705,6 +746,7 @@ Use ? to list dashboard commands."
 
 (dolist (buffer (ende-queue-ui--buffers))
   (with-current-buffer buffer
+    (ende-queue-ui--setup)
     (use-local-map (if (derived-mode-p 'ende-swarm-ui-mode) ende-swarm-ui-mode-map ende-queue-ui-mode-map))
     (ende-queue-ui--request-refresh)))
 
