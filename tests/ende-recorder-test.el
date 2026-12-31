@@ -185,6 +185,32 @@
       (should (equal (ende-recorder-test--rows "SELECT count(*),count(DISTINCT stream) FROM message_rows") '((7 3))))
       (should-not (ende-recorder-test--rows "PRAGMA foreign_key_check")))))
 
+(ert-deftest ende-recorder/frozen-text-is-reused-until-its-value-or-properties-change ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run 1 'agent nil nil))
+           (text (copy-sequence "λabc")) (id (copy-sequence "a"))
+           (message (list :role "tool" :tool-call-id id :content text))
+           (print (symbol-function 'ende-recorder--snapshot)) (printed 0))
+      (cl-letf (((symbol-function 'ende-recorder--snapshot)
+                 (lambda (value) (when (eq value message) (cl-incf printed)) (funcall print value))))
+        (let ((ende-recorder--draining t))
+          (ende-recorder--begin run (list message) nil nil)
+          (ende-recorder--begin run (list message) nil nil)
+          (should (= printed 1))
+          (aset id 0 ?b)
+          (ende-recorder--begin run (list message) nil nil)
+          (aset text 1 ?x)
+          (ende-recorder--begin run (list message) nil nil)
+          (put-text-property 0 1 'face 'bold text)
+          (ende-recorder--begin run (list message) nil nil)
+          (aset text 1 ?y)))
+      (ende-recorder--drain)
+      (should (equal (ende-recorder-test--rows
+                      "SELECT q.ordinal,CAST(c.bytes AS TEXT),instr(p.bytes,'bold')>0,instr(p.bytes,'\"b\"')>0
+                         FROM messages m JOIN requests q ON m.request=q.id JOIN blobs c ON c.hash=m.content
+                         JOIN blobs p ON p.hash=m.payload ORDER BY q.ordinal")
+                     '((1 "λabc" 0 0) (2 "λabc" 0 0) (3 "λabc" 0 1) (4 "λxbc" 0 1) (5 "λxbc" 1 1)))))))
+
 (ert-deftest ende-recorder/append-sends-only-the-suffix-and-compaction-resets-the-stream ()
   (ende-recorder-test--with-archive
     (let* ((run (ende-recorder-start-run 1 'chat nil nil))

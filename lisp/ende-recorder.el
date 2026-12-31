@@ -810,6 +810,27 @@ chunk reference on every turn.  The archive still addresses whole bodies."
                         :output-tokens :tool-definitions :image-input :audio-input :request-timeout)
            when (plist-member profile key) append (list key (plist-get profile key))))
 
+(defun ende-recorder--plain-message (message)
+  "Detach plain text MESSAGE for exact comparison without printing it again.
+Native objects and property values can be mutable; compare their snapshots
+instead.  A shallow copy of the message or its strings would not suffice."
+  (let ((copy (cond ((stringp (car-safe message))
+                     (cons (substring-no-properties (car message)) (substring-no-properties (cdr message))))
+                    ((and (proper-list-p message) (cl-every (lambda (x) (or (stringp x) (keywordp x))) message))
+                     (mapcar (lambda (x) (if (stringp x) (substring-no-properties x) x)) message)))))
+    (and copy (equal-including-properties copy message) copy)))
+
+(defun ende-recorder--freeze-row (message previous)
+  "Reuse PREVIOUS only for an exact match; otherwise freeze MESSAGE."
+  (if (and (nth 3 previous) (equal-including-properties (nth 3 previous) message)) previous
+    (let* ((content (ende-content-body message))
+           (plain (and (stringp content) (ende-recorder--plain-message message)))
+           ;; The detached message already owns the text; encode it only if
+           ;; this row is actually written, avoiding another retained copy.
+           (row (list (substring-no-properties (ende-content-role message)) (ende-recorder--snapshot message)
+                      (and (not plain) (stringp content) (ende-recorder--text content)) plain)))
+      (if (equal previous row) previous row))))
+
 (defun ende-recorder--freeze-input (run id messages cache)
   "Snapshot MESSAGES for request ID, sharing exact prefixes under RUN if CACHE.
 Freeze the plan at enqueue time: FIFO order fixes the predecessor even when
@@ -819,12 +840,10 @@ uncommitted, and a rollback must resend the same suffix, not advance it."
          (rows (make-vector (length messages) nil))
          (start (if (<= (length prior) (length rows)) (length prior) 0)))
     (cl-loop for message in messages for i from 0
-             for content = (ende-content-body message)
-             for row = (list (copy-sequence (ende-content-role message)) (ende-recorder--snapshot message)
-                             (and (stringp content) (ende-recorder--text content)))
-             do (aset rows i (cond ((>= i start) row)
-                                   ((equal row (aref prior i)) (aref prior i))
-                                   (t (setq start 0) row))))
+             for previous = (and (< i (length prior)) (aref prior i))
+             for row = (ende-recorder--freeze-row message previous)
+             do (when (and (< i start) (not (eq row previous))) (setq start 0))
+             (aset rows i row))
     (let ((input (ende-recorder--input :stream (if (zerop start) id (ende-recorder--input-stream base))
                                        :rows rows :start start :body (and base (ende-recorder--input-body base)))))
       (when base (setf (ende-recorder--input-body base) nil))
@@ -854,8 +873,9 @@ uncommitted, and a rollback must resend the same suffix, not advance it."
   (let* ((rows (ende-recorder--input-rows input))
          (stream (and (eq ende-recorder--transaction-version 3) (ende-recorder--input-stream input))))
     (cl-loop for i from (if stream (ende-recorder--input-start input) 0) below (length rows)
-             for (role snapshot content) = (aref rows i)
-             do (ende-recorder--message db request "input" i role snapshot content stream))
+             for (role snapshot content plain) = (aref rows i)
+             do (ende-recorder--message db request "input" i role snapshot
+                                        (if plain (ende-recorder--text (ende-content-body plain)) content) stream))
     (when (and stream (> (length rows) 0))
       (ende-recorder--message-range db request "input" stream (1- (length rows))))))
 
