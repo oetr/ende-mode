@@ -9,8 +9,10 @@
 
 (require 'ende-recorder)
 
-(defun ende-archive-query (file sql &optional params)
+(defun ende-archive-query (file sql &optional params analytics)
   "Run one read-only SQL statement against FILE, binding vector PARAMS.
+ANALYTICS, when non-nil, describes the private derived database to attach
+with its :file, :application_id and :version.
 Return the complete JSON result or signal an error; never return a prefix."
   (let ((archive (ende-recorder-checked-file file))
         (python (executable-find "python3"))
@@ -20,7 +22,7 @@ Return the complete JSON result or signal an error; never return a prefix."
     ;; Keep both SQL and bound values off the process command line.
     ;; Emacs's SQLite binding doesn't expose sqlite3_set_authorizer.
     (with-temp-buffer
-      (json-insert (vector sql (or params [])))
+      (json-insert (vector sql (or params []) (or analytics :null)))
       (let ((status (call-process-region
                      (point-min) (point-max) python t '(t t) nil
                      "-I" "-S" "-X" "utf8"

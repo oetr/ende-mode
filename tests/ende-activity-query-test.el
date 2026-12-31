@@ -9,6 +9,7 @@
 
 (require 'ende-activity-plot-test)
 (require 'ende-activity-query)
+(require 'ende-analytics)
 
 (defun ende-activity-query-test--sql (sql &optional params)
   "Run SQL with bound PARAMS on the current fixture; decode the whole result."
@@ -83,6 +84,35 @@ Fail unless the process exits with EXPECTED."
             (should (equal (ende-activity-query-test--sql "SELECT id FROM tools WHERE 0")
                            '(:columns ["id"] :rows []))))
         (sqlite-close writer)))))
+
+(ert-deftest ende-activity-query/joins-verified-analytics-and-archive-payloads ()
+  (skip-unless (executable-find "python3"))
+  (dolist (version '(1 2 3))
+    (ende-recorder-test--with-archive
+      (setq ende-dev-database-file (expand-file-name "é#?% archive.sqlite" dir))
+      (let ((ende-recorder--new-version version)) (ende-activity-plot-test--tools))
+      (should (equal (ende-analytics-query
+                      ende-dev-database-file
+                      "SELECT a.project,CAST(b.bytes AS TEXT) AS reply FROM analytics.tool_activity a
+                         JOIN main.tools t ON t.id=a.execution JOIN main.blobs b ON t.result=b.hash
+                        WHERE t.id=?" ["f"] t)
+                     '(:columns ["project" "reply"] :rows [["/here/" "not-json"]])))
+      ;; The skill's pinned archive-only command never gains a second input.
+      (should-error (ende-activity-query-test--sql "SELECT * FROM analytics.origin") :type 'user-error))))
+
+(ert-deftest ende-activity-query/only-the-matching-read-only-attachment ()
+  (skip-unless (executable-find "python3"))
+  (ende-recorder-test--with-archive
+    (ende-activity-plot-test--tools)
+    (let ((path (ende-analytics-rebuild ende-dev-database-file)))
+      (cl-flet ((query (sql) (ende-analytics-query ende-dev-database-file sql nil nil)))
+        (dolist (sql '("DELETE FROM analytics.tool_calls" "DETACH analytics"
+                       "ATTACH DATABASE ':memory:' AS other" "PRAGMA analytics.user_version=7"))
+          (should (string-match-p "not authorized" (error-message-string (should-error (query sql))))))
+        (should (equal (plist-get (query "SELECT count(*) FROM analytics.tool_activity") :rows) [[11]]))
+        (let ((db (sqlite-open path)))
+          (unwind-protect (sqlite-execute db "UPDATE origin SET archive='unrelated'") (sqlite-close db)))
+        (should-error (query "SELECT * FROM analytics.origin") :type 'user-error)))))
 
 (ert-deftest ende-activity-query/denies-side-effects-and-incomplete-results ()
   (skip-unless (executable-find "python3"))

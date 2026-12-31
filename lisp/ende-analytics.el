@@ -9,9 +9,11 @@
 ;;; Code:
 
 (require 'ende-recorder)
+(require 'ende-archive-query)
 (require 'ende-compact)
 
 (defconst ende-analytics--application-id #x454e4441) ; ENDA
+(defconst ende-analytics--version 1)
 
 (defun ende-analytics--scan (db label sql count function)
   "Stream SQL rows from DB to FUNCTION; verify COUNT and report LABEL."
@@ -195,7 +197,7 @@ Keep at most one agent's pending IDs and one decoded send in memory."
   (let ((version (caar (sqlite-select db "PRAGMA archive.user_version"))))
     (message "Ende analytics: grouping runs, requests and transport attempts...")
     (sqlite-execute db (format "PRAGMA main.application_id=%d" ende-analytics--application-id))
-    (sqlite-execute db "PRAGMA main.user_version=1")
+    (sqlite-execute db (format "PRAGMA main.user_version=%d" ende-analytics--version))
     (sqlite-execute db (if (= version 3)
                            "CREATE TEMP VIEW context AS SELECT * FROM archive.run_context"
                          "CREATE TEMP TABLE context(run TEXT PRIMARY KEY, conversation, question, org_request, role, project)"))
@@ -233,13 +235,17 @@ Keep at most one agent's pending IDs and one decoded send in memory."
     (let ((attrs (file-attributes path)))
       (list (file-attribute-inode-number attrs) (file-attribute-modification-time attrs)))))
 
+(defun ende-analytics--file (file)
+  "Return the analytics path for absolute archive FILE."
+  (concat file ".analytics.sqlite3"))
+
 (defun ende-analytics-rebuild (file)
   "Build FILE.analytics.sqlite3 from one read-only snapshot of archive FILE.
 Use `make archive-analytics ARCHIVE=/absolute/path' in a separate process.
 A failed build leaves the last published database intact.  Return its path."
   (unless noninteractive (user-error "Build activity analytics in batch Emacs"))
   (setq file (ende-recorder-checked-file file))
-  (let* ((path (concat file ".analytics.sqlite3"))
+  (let* ((path (ende-analytics--file file))
          (previous (ende-analytics--target path file))
          (build (lambda (stage)
                   (ende-recorder-read-snapshot file (lambda (db) (ende-analytics--project db file)) stage))))
@@ -254,6 +260,20 @@ A failed build leaves the last published database intact.  Return its path."
                 (rename-file stage path t))
             (when (file-exists-p stage) (delete-file stage))))))
     path))
+
+(defun ende-analytics-query (file sql params refresh)
+  "Run SQL with bound PARAMS on archive FILE and its latest analytics.
+With REFRESH, rebuild analytics before querying.  Otherwise a missing
+projection leaves the live archive available on its own."
+  (let ((path (if refresh (ende-analytics-rebuild file)
+                (ende-analytics--file (expand-file-name file)))))
+    (ende-file-protect-sqlite path nil t)
+    (json-parse-string
+     (ende-archive-query file sql params
+                         (when (file-exists-p path)
+                           (list :file path :application_id ende-analytics--application-id
+                                 :version ende-analytics--version)))
+     :object-type 'plist :null-object nil)))
 
 (defun ende-analytics-batch ()
   "Rebuild local analytics for the explicit ARCHIVE supplied to make."
