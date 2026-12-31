@@ -209,6 +209,81 @@ an index of every received streaming fragment.")
         (cl-decf rest bytes)))
     (nreverse (cons (cons "events or unreferenced" rest) breakdown))))
 
+(defconst ende-archive-migrate--sample-limit (* 128 1024 1024))
+
+(defun ende-archive-migrate--sequences (db)
+  "Group unique request bodies on DB into windows of up to 16 requests.
+A retry, or identical logical and prepared bodies, must not inflate reuse.
+Leave packed small blobs, singletons and oversized windows in
+the general population, not the related-request projection."
+  (sqlite-execute
+   db "CREATE TEMP TABLE series AS
+       WITH bodies AS (
+         SELECT request,logical AS hash FROM archive.attempts WHERE logical IS NOT NULL
+         UNION ALL SELECT request,prepared FROM archive.attempts WHERE prepared IS NOT NULL),
+       first_use AS (
+         SELECT hash,min(q.rowid) AS id FROM bodies JOIN archive.requests q ON q.id=request GROUP BY hash),
+       ordered AS (
+         SELECT f.hash,q.run,q.ordinal,length(b.bytes) AS n,
+                (dense_rank() OVER (PARTITION BY q.run ORDER BY q.ordinal)-1)/16 AS block
+           FROM first_use f JOIN archive.requests q ON q.rowid=f.id
+           CROSS JOIN archive.blobs b ON b.hash=f.hash WHERE length(b.bytes)>=2048),
+       windows AS (
+         SELECT run,block FROM ordered GROUP BY run,block
+          HAVING min(ordinal)<max(ordinal) AND sum(n)<=?)
+       SELECT * FROM ordered JOIN windows USING(run,block)" (vector ende-archive-migrate--sample-limit))
+  (sqlite-execute db "CREATE UNIQUE INDEX temp.series_hash ON series(hash)")
+  (sqlite-execute db "CREATE INDEX temp.series_window ON series(run,block)"))
+
+(defun ende-archive-migrate--related (db)
+  "Encode whole request windows in isolation on DB and measure chunk reuse."
+  (ende-archive-migrate--sequences db)
+  ;; Roll back the sample before the hash importer uses max(hash) as its cursor.
+  (sqlite-execute db "SAVEPOINT related")
+  (let ((sample 0) (rows 0) (requests 0) (windows 0))
+    ;; Scatter windows by hash but keep the bodies *within* each one together.
+    (pcase-dolist (`(,run ,block ,n ,count ,turns)
+                   (sqlite-select db "SELECT run,block,sum(n),count(*),count(DISTINCT ordinal)
+                                        FROM temp.series GROUP BY run,block ORDER BY min(hash) LIMIT 16"))
+      (when (<= (+ sample n) ende-archive-migrate--sample-limit)
+        (unless (= count (ende-archive-migrate--scalar
+                          db "SELECT sum(ende_store(b.bytes)=s.hash) FROM temp.series s
+                               CROSS JOIN archive.blobs b ON b.hash=s.hash WHERE s.run=? AND s.block=?"
+                          (vector run block)))
+          (error "Invalid request body in archive sample"))
+        (cl-incf windows) (cl-incf requests turns) (cl-incf rows count) (cl-incf sample n)))
+    (prog1
+        (when (> sample 0)
+          (let ((data (ende-archive-migrate--scalar db "SELECT sum(length(data)) FROM chunks"))
+                ;; Count a chunk once per distinct body, not once per part.
+                (separate (ende-archive-migrate--scalar
+                           db "SELECT sum(length(data)) FROM (SELECT DISTINCT blob,chunk FROM parts)
+                                JOIN chunks ON id=chunk")))
+            (list :windows windows :requests requests :rows rows :sample sample :data data :shared (- separate data)
+                  :population (ende-archive-migrate--scalar db "SELECT sum(n) FROM temp.series"))))
+      (sqlite-execute db "ROLLBACK TO related")
+      (sqlite-execute db "RELEASE related"))))
+
+(defun ende-archive-migrate--projection (db related bytes sample stored)
+  "Weight RELATED and hash sample chunk costs by their actual v1 BYTES.
+Use the hash sample's page overhead (STORED less chunk data) for both.
+Keep the hash estimate if SAMPLE is complete or lacks other payloads."
+  (when (and related (< sample bytes))
+    (let* ((other (- bytes (plist-get related :population)))
+           (sample-other (ende-archive-migrate--scalar
+                          db "SELECT coalesce(sum(size),0) FROM manifests m
+                               WHERE NOT EXISTS (SELECT 1 FROM temp.series s WHERE s.hash=m.hash)")))
+      (when (or (zerop other) (> sample-other 0))
+        (let ((data (ende-archive-migrate--scalar db "SELECT sum(length(data)) FROM chunks"))
+              (other-data (ende-archive-migrate--scalar
+                           db "SELECT coalesce(sum(length(data)),0) FROM chunks WHERE id IN
+                                (SELECT p.chunk FROM parts p JOIN manifests m ON m.id=p.blob
+                                  WHERE NOT EXISTS (SELECT 1 FROM temp.series s WHERE s.hash=m.hash))")))
+          (ceiling (+ (* (- stored data) (/ (float bytes) sample))
+                      (* other-data (/ (float other) (max 1 sample-other)))
+                      (* (plist-get related :data) (/ (float (plist-get related :population))
+                                                     (plist-get related :sample))))))))))
+
 (defun ende-archive-migrate--estimate (db)
   "Measure v1 payloads and sample the real importer in memory on DB."
   (pcase-let* ((`((,count ,bytes ,small ,large ,largest))
@@ -216,27 +291,31 @@ an index of every received streaming fragment.")
                                    count(*) FILTER(WHERE n>=1048576),coalesce(max(n),0)
                                    FROM (SELECT length(bytes) n FROM archive.blobs)"))
                (breakdown (ende-archive-migrate--breakdown db bytes))
+               (related (ende-archive-migrate--related db))
                (start (float-time))
                ;; Hash order spreads the sample across the recording history.
                ;; Stop early if a large payload takes us past the byte target.
                (sample 0)
-               (rows (cl-loop repeat 8 while (< sample (* 128 1024 1024))
+               (rows (cl-loop repeat 8 while (< sample ende-archive-migrate--sample-limit)
                               for n = (ende-archive-migrate--import db) while (> n 0)
                               do (setq sample (ende-archive-migrate--scalar db "SELECT sum(size) FROM manifests"))
                               sum n))
                (elapsed (- (float-time) start))
                (stored (* (ende-archive-migrate--scalar db "PRAGMA main.page_size")
                           (ende-archive-migrate--scalar db "PRAGMA main.page_count")))
-               (scale (if (zerop sample) 1.0 (/ (float bytes) sample))))
+               (scale (if (zerop sample) 1.0 (/ (float bytes) sample)))
+               (baseline (ceiling (* stored scale))))
     (when (and (> bytes 0) (zerop sample)) (error "No representative payloads in archive sample"))
     (list :count count :bytes bytes :small small :large large :largest largest :breakdown breakdown
-          :rows rows :sample sample :stored stored :estimated-bytes (ceiling (* stored scale))
+          :rows rows :sample sample :stored stored :related related :hash-estimate baseline
+          :estimated-bytes (or (ende-archive-migrate--projection db related bytes sample stored) baseline)
           :seconds (* elapsed scale))))
 
 (defun ende-archive-inspect (file)
   "Check closed v1 FILE and estimate migration costs without staging a copy.
-The sample covers up to eight import pages.  Encoding time excludes disk
-writes, relational copies and verification.  Allow extra room for the WAL."
+Measure up to eight hash-ordered pages plus up to 16 related request
+windows.  Encoding time uses the hash sample and excludes disk writes,
+relational copies and verification.  Allow extra room for the WAL."
   (setq file (ende-archive-migrate--source file))
   (let ((db (ende-archive-open nil nil t))
         (size (file-attribute-size (file-attributes file)))
@@ -260,8 +339,18 @@ writes, relational copies and verification.  Allow extra room for the WAL."
       (message "Unique payload bytes by first matching role (shared hashes counted once):")
       (pcase-dolist (`(,role . ,n) (plist-get report :breakdown))
         (message "  %s: %d bytes (%.1f%%)" role n (/ (* 100.0 n) (max 1 bytes))))
-      (message "Sample: %d payloads, %d bytes to %d bytes including v2 payload indexes"
+      (message "Hash sample: %d payloads, %d bytes to %d bytes including v2 payload indexes"
                (plist-get report :rows) (plist-get report :sample) (plist-get report :stored))
+      (when-let* ((related (plist-get report :related)))
+        (message "Related sample: %d windows, %d requests, %d distinct bodies, %d of %d eligible bytes"
+                 (plist-get related :windows) (plist-get related :requests) (plist-get related :rows)
+                 (plist-get related :sample) (plist-get related :population))
+        (message "  %d chunk bytes; sharing across bodies saved %d bytes before indexes"
+                 (plist-get related :data) (plist-get related :shared))
+        (message "Hash-only v2 estimate: %d bytes; %s"
+                 (+ (- size bytes) (plist-get report :hash-estimate))
+                 (if (= (plist-get report :estimated-bytes) (plist-get report :hash-estimate))
+                     "keeping hash estimate" "weighting related and other payloads separately")))
       (message "Rough v2 estimate: %d extra bytes (%+.1f%% vs v1); %s available. Allow extra space for WAL."
                estimate (* 100.0 (/ (float (- estimate size)) size))
                (if free (format "%d bytes" free) "unknown"))

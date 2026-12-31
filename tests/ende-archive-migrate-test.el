@@ -55,6 +55,46 @@
         (should (= 4 (cdr (assoc "tool I/O" roles))))
         (should (= 3 (cdr (assoc "events or unreferenced" roles))))))))
 
+(ert-deftest ende-archive-migrate/inspect-measures-reuse-across-distinct-request-bodies ()
+  (ende-recorder-test--with-archive
+    (let ((ende-recorder--new-version 1) (ende-dev-recording-enabled nil)
+          (file ende-dev-database-file)
+          (prefix (mapconcat (lambda (n) (secure-hash 'sha256 (number-to-string n)))
+                             (number-sequence 1 2048) "")))
+      (ende-recorder--transaction
+       file (lambda (db)
+              (sqlite-execute db "INSERT INTO runs(id,started) VALUES('r',1),('single',2)")
+              (dolist (id '("1" "2" "3" "4"))
+                (let ((hash (ende-recorder--blob db (concat prefix id))))
+                  (sqlite-execute db "INSERT INTO requests(id,run,ordinal,started) VALUES(?,?,?,1)"
+                                  (vector id (if (equal id "4") "single" "r") (string-to-number id)))
+                  (sqlite-execute db "INSERT INTO attempts(id,request,ordinal,logical,prepared,started)
+                                       VALUES(?1,?1,1,?2,?2,1)" (vector id hash))))))
+      (let* ((digest (ende-archive-migrate-test--digest file))
+             (report (ende-archive-inspect file)) (related (plist-get report :related)))
+        (should (equal (mapcar (lambda (key) (plist-get related key)) '(:windows :requests :rows :sample :population))
+                       '(1 3 3 393219 393219)))
+        (should (> (plist-get related :shared) 0))
+        ;; A complete hash sample remains authoritative and includes the singleton.
+        (should (= (plist-get report :rows) 4))
+        (should (= (plist-get report :estimated-bytes) (plist-get report :stored)))
+        (should (equal digest (ende-archive-migrate-test--digest file)))))))
+
+(ert-deftest ende-archive-migrate/estimate-weights-the-two-populations-not-the-samples ()
+  (let ((db (ende-archive-open nil nil t)))
+    (unwind-protect
+        (with-sqlite-transaction db
+          (ende-archive-create-storage db)
+          ;; Scale model: 10 raw bytes of uncompressed chunks, 2 bytes overhead.
+          (sqlite-execute db "CREATE TEMP TABLE series(hash TEXT PRIMARY KEY)")
+          (sqlite-execute db "INSERT INTO series VALUES(ende_store(CAST('request' AS BLOB)))")
+          (ende-archive-migrate--scalar db "SELECT ende_store(CAST('abc' AS BLOB))")
+          ;; Of 100 bytes, 40 are related and shrink to a quarter.  Keep the
+          ;; other 60 and 20 bytes of overhead.  Do not charge 'request' twice.
+          (should (= 90 (ende-archive-migrate--projection
+                         db '(:population 40 :sample 20 :data 5) 100 10 12))))
+      (sqlite-close db))))
+
 (ert-deftest ende-archive-migrate/resume-and-switch-after-kill ()
   :tags '(integration)
   (ende-recorder-test--with-archive
