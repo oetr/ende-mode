@@ -588,9 +588,10 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
     (ende-recorder--write
      (ende-recorder-turn-run turn)
      (lambda (db)
-       (let ((prepared (ende-recorder--blob db wire)))
-         (ende-recorder--execute db "UPDATE attempts SET prepared=?,logical=? WHERE id=?"
-                         (vector prepared (if logical (ende-recorder--blob db logical) prepared) attempt)))
+       ;; When there is only one representation, send it over the pipe once.
+       (ende-recorder--execute db "UPDATE attempts SET prepared=?1,logical=coalesce(?2,?1) WHERE id=?3"
+                               (vector (ende-recorder--blob db wire)
+                                       (and logical (ende-recorder--blob db logical)) attempt))
        (ende-recorder--attachments db id attachments)))))
 
 (cl-defstruct ende-recorder-submission id owners)

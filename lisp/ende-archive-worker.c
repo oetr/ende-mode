@@ -1,5 +1,9 @@
 /* Native, single-file FIFO writer.  Copyright (C) 2026 Peter Samarin
  * SPDX-License-Identifier: AGPL-3.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <fcntl.h>
 #include "ende-archive-storage.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,6 +141,11 @@ int main(int argc, char **argv)
 {
     if (argc != 2) return 1;
     umask(0077);
+#ifdef F_SETPIPE_SZ
+    /* Each full pipe can make Emacs wait before retrying a large send.
+     * Request more headroom where permitted; correctness never needs it. */
+    (void)fcntl(fileno(stdin), F_SETPIPE_SZ, 1024 * 1024);
+#endif
     sqlite3 *db = NULL;
     uint8_t header[4];
     while (fread(header, 1, 4, stdin) == 4) {
