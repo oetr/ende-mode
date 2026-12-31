@@ -27,9 +27,9 @@ not delete existing data, and an in-flight run may be incomplete."
 
 (defcustom ende-dev-database-file (expand-file-name "ende/activity.sqlite3" user-emacs-directory)
   "Private local SQLite archive of live Ende activity, including payloads.
-Used only when `ende-dev-recording-enabled' is non-nil, independently of
-project and Org tool store.  Relative paths are resolved against
-`user-emacs-directory', never the current project."
+Recording requires `ende-dev-recording-enabled'.  The opt-in `query_dev_db'
+tool can read existing data even while recording is off.  Relative paths
+are resolved against `user-emacs-directory', never the current project."
   :type 'file :group 'ende)
 
 (defconst ende-recorder--application-id #x454e4445) ; ENDE

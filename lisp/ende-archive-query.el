@@ -22,7 +22,7 @@ Return the complete JSON result or signal an error; never return a prefix."
     ;; Keep both SQL and bound values off the process command line.
     ;; Emacs's SQLite binding doesn't expose sqlite3_set_authorizer.
     (with-temp-buffer
-      (json-insert (vector sql (or params []) (or analytics :null)))
+      (json-insert (vector sql (or params []) (or analytics :null) (emacs-pid)))
       (let ((status (call-process-region
                      (point-min) (point-max) python t '(t t) nil
                      "-I" "-S" "-X" "utf8"

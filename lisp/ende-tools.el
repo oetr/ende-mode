@@ -45,6 +45,7 @@
 (require 'ende-project)
 (require 'ende-browse)
 (require 'ende-worker)
+(require 'ende-curl)
 (require 'ende-url)
 (require 'ende-patch)
 (require 'ende-web-fetch)
@@ -323,6 +324,9 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
            (cl-loop for (name . tool) in ende-tools--registry
                     when (ende-tool-always-available tool) collect name))))
 
+(defconst ende-tools--opt-in-names '(updated_memory query_dev_db)
+  "Rootless tools whose schemas and calls require explicit activation.")
+
 (defconst ende-tools-history-names '(list_history search_history read_history)
   "Opt-in tools whose schemas also require a selected, committed fence.")
 
@@ -344,14 +348,15 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
 
 (defun ende-tool-definitions (&optional access-config omit-internal api fenced local-tools)
   "Return tool schemas for ACCESS-CONFIG and API, including job-owned LOCAL-TOOLS.
-Omit host-only tools when OMIT-INTERNAL is non-nil.  Working memory is
-opt-in; opted-in history schemas additionally require FENCED."
+Omit host-only tools when OMIT-INTERNAL is non-nil.  Memory and developer SQL
+are opt-in; opted-in history schemas additionally require FENCED."
   (cl-loop for (_ . tool) in (append local-tools ende-tools--registry)
            for name = (ende-tool-name tool)
            unless (or (and omit-internal (ende-tool-internal-only tool))
                       (and (memq name ende-tools-swarm-names)
                            (not (memq name (plist-get access-config :swarm-tools))))
-                      (and (eq name 'updated_memory) (not (memq name (plist-get access-config :active-tools))))
+                      (and (memq name ende-tools--opt-in-names)
+                           (not (memq name (plist-get access-config :active-tools))))
                       (and (memq name ende-tools-history-names)
                            (not (and fenced (memq name (plist-get access-config :active-tools))))))
            collect
@@ -381,7 +386,9 @@ opt-in; opted-in history schemas additionally require FENCED."
     (when (and (ende-tool-internal-only tool)
                (not (functionp ende-tools--generate-title-function)))
       (error "internal tool requires a host-created title phase"))
-    (when (and (or access-config (eq (ende-tool-resource-kind tool) 'mcp)) (not (ende-tool-internal-only tool)))
+    (when (and (not (ende-tool-internal-only tool))
+               (or access-config (memq tool-name ende-tools--opt-in-names)
+                   (eq (ende-tool-resource-kind tool) 'mcp)))
       (unless (if (eq (ende-tool-resource-kind tool) 'mcp)
                   (member (ende-tool-mcp-grant tool) (plist-get access-config :mcp-tools))
                 (memq tool-name (ende-tool-active-names (plist-get access-config :active-tools))))
@@ -395,7 +402,7 @@ opt-in; opted-in history schemas additionally require FENCED."
            ;; Activity, title, and job-local evidence do not access the project.
            (unless (or (ende-tool-always-available tool)
                        (ende-tool-internal-only tool)
-                       (eq tool-name 'updated_memory)
+                       (memq tool-name ende-tools--opt-in-names)
                        (memq tool-name ende-tools-swarm-names)
                        (memq (ende-tool-resource-kind tool) '(job-evidence mcp))
                        (memq tool-name ende-tools-history-names))
@@ -1503,6 +1510,34 @@ line counting uses the bounded browsing decoder with the host's CODING."
   (when (ende-tools--argument arguments "destination")
     (error "read_file does not support a capture destination"))
   (ende-tools--read-source (ende-tools--resolve-disk-source arguments root) arguments))
+
+(defun ende-tools--query-dev-db (arguments _root callback)
+  "Query the configured activity archive with ARGUMENTS and notify CALLBACK."
+  (ende-tools--assert-properties arguments '("sql" "params" "refresh_analytics") "query_dev_db")
+  (let ((sql (ende-tools--required-string arguments "sql"))
+        (params (or (ende-tools--argument arguments "params") []))
+        (refresh (ende-tools--argument arguments "refresh_analytics")))
+    (when (or (string-blank-p sql) (> (string-bytes sql) 32768))
+      (error "Expected a nonblank SQL statement of at most 32768 bytes"))
+    (unless (and (vectorp params)
+                 (cl-every (lambda (v) (or (stringp v) (numberp v) (memq v '(t :false :null)))) params))
+      (error "params must be an array of SQL scalar values"))
+    (unless (memq refresh '(nil t :false :json-false))
+      (error "refresh_analytics must be a boolean"))
+    ;; Killing the worker skips its unwind-protect.  Own both the process
+    ;; input file and any SQLite staging files here, even on cancellation.
+    (let* ((file (expand-file-name ende-dev-database-file user-emacs-directory))
+           (base (if (eq refresh t) (file-name-directory file) (ende-curl-local-directory))))
+      (when (file-remote-p file) (user-error "Ende activity archive must be local"))
+      (let ((directory (make-temp-file (expand-file-name ".ende-query-" base) t)))
+        (ende-worker-run 'ende-analytics 'ende-analytics-query
+                         (list file sql params (when (eq refresh t) directory))
+                         (list (cons 'temporary-file-directory (file-name-as-directory directory))
+                               (cons 'user-emacs-directory user-emacs-directory) (cons 'exec-path exec-path))
+                         (lambda (value error)
+                           (ende-ignore-errors #'delete-directory directory t)
+                           (funcall callback value error))
+                         ende-tools--register-cancellation-function)))))
 
 (defun ende-tools--capture-media (path identity capture)
   "Run CAPTURE on authorized PATH in a worker only if it still has IDENTITY."
@@ -4219,6 +4254,22 @@ The returned record belongs to the family and must not be modified."
   (cons :additionalProperties :json-false))
  #'ende-tools--about-thinking
  '(:resource-kind none :requires-root nil :always-available t))
+
+(ende-tool-register
+ 'query_dev_db
+ (concat "Run one read-only SQLite query across the entire developer archive, including private content from all projects. "
+         "Use main for committed activity and analytics for the last derived snapshot. Discover tables and views via "
+         "each schema's sqlite_master. Returns columns and rows, at most 500 rows and 32 KiB; cast BLOBs to text or measure them.")
+ '((:type . "object")
+   (:properties . ((:sql . ((:type . "string") (:minLength . 1) (:maxLength . 32768)))
+                   (:params . ((:type . "array") (:items . ((:type . ["string" "number" "boolean" "null"])))
+                               (:description . "Values to bind to ? placeholders in order.")))
+                   (:refresh_analytics . ((:type . "boolean")
+                                          (:description . "Build or replace analytics before querying. Default false; main works without analytics.")))))
+   (:required . ["sql"]) (:additionalProperties . :json-false))
+ #'ende-tools--query-dev-db
+ ;; Only the explicit refresh writes a local file, never the caller's SQL.
+ '(:resource-kind none :requires-root nil :async t :mutates-local t))
 
 (ende-tool-register
  'project_info

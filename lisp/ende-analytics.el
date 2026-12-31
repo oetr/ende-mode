@@ -239,9 +239,9 @@ Keep at most one agent's pending IDs and one decoded send in memory."
   "Return the analytics path for absolute archive FILE."
   (concat file ".analytics.sqlite3"))
 
-(defun ende-analytics-rebuild (file)
+(defun ende-analytics-rebuild (file &optional directory)
   "Build FILE.analytics.sqlite3 from one read-only snapshot of archive FILE.
-Use `make archive-analytics ARCHIVE=/absolute/path' in a separate process.
+Stage beside FILE or in a private DIRECTORY on the same filesystem.
 A failed build leaves the last published database intact.  Return its path."
   (unless noninteractive (user-error "Build activity analytics in batch Emacs"))
   (setq file (ende-recorder-checked-file file))
@@ -250,8 +250,8 @@ A failed build leaves the last published database intact.  Return its path."
          (build (lambda (stage)
                   (ende-recorder-read-snapshot file (lambda (db) (ende-analytics--project db file)) stage))))
     (with-file-modes #o700
-      (if (not previous) (ende-file-publish-new path build)
-        (let ((stage (make-temp-file (expand-file-name ".ende-analytics-" (file-name-directory path)))))
+      (if (not previous) (ende-file-publish-new path build directory)
+        (let ((stage (make-temp-file (expand-file-name ".ende-analytics-" (or directory (file-name-directory path))))))
           (unwind-protect
               (progn
                 (funcall build stage)
@@ -261,11 +261,11 @@ A failed build leaves the last published database intact.  Return its path."
             (when (file-exists-p stage) (delete-file stage))))))
     path))
 
-(defun ende-analytics-query (file sql params refresh)
+(defun ende-analytics-query (file sql params refresh-directory)
   "Run SQL with bound PARAMS on archive FILE and its latest analytics.
-With REFRESH, rebuild analytics before querying.  Otherwise a missing
-projection leaves the live archive available on its own."
-  (let ((path (if refresh (ende-analytics-rebuild file)
+If given, stage a rebuild in REFRESH-DIRECTORY before querying.  Otherwise
+an absent projection leaves the live archive available on its own."
+  (let ((path (if refresh-directory (ende-analytics-rebuild file refresh-directory)
                 (ende-analytics--file (expand-file-name file)))))
     (ende-file-protect-sqlite path nil t)
     (json-parse-string

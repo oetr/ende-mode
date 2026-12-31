@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -185,7 +186,7 @@ def readonly_uri(path):
     return Path(path).as_uri() + "?mode=ro&cache=private"
 
 
-def query(path, app_id, version, sql, params, analytics):
+def query(path, app_id, version, sql, params, analytics, parent):
     if not isinstance(params, list):
         raise ValueError("SQL parameters must be a JSON array")
     with closing(sqlite3.connect(readonly_uri(path), uri=True, timeout=1, cached_statements=0)) as db:
@@ -213,7 +214,8 @@ def query(path, app_id, version, sql, params, analytics):
             objects["main"].update(decoder(db, actual))
         payload_reads = restrict(db, objects, actual >= 2)
         deadline = time.monotonic() + SECONDS
-        db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+        # Cancelling the owning batch Emacs can leave its subprocess alive.
+        db.set_progress_handler(lambda: time.monotonic() >= deadline or os.getppid() != parent, 1000)
         try:
             if actual >= 2:
                 fast, labels = size_query(sql)
@@ -240,10 +242,11 @@ if __name__ == "__main__":
         if sys.version_info < (3, 8) or sqlite3.sqlite_version_info < (3, 31):
             raise ValueError(f"need Python 3.8+ with SQLite 3.31+; found "
                              f"{sys.version.split()[0]} / {sqlite3.sqlite_version}")
-        sql, params, analytics = json.load(sys.stdin)
+        sql, params, analytics, parent = json.load(sys.stdin)
         if len(sql.encode("utf-8")) > MAX_SQL:
             raise ValueError(f"SQL exceeds {MAX_SQL} bytes")
-        sys.stdout.buffer.write(query(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sql, params, analytics))
+        sys.stdout.buffer.write(query(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]),
+                                      sql, params, analytics, parent))
     except MemoryError:
         sys.exit("SQLite memory budget exceeded")
     except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError, OSError) as err:

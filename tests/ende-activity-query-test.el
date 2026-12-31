@@ -95,7 +95,7 @@ Fail unless the process exits with EXPECTED."
                       ende-dev-database-file
                       "SELECT a.project,CAST(b.bytes AS TEXT) AS reply FROM analytics.tool_activity a
                          JOIN main.tools t ON t.id=a.execution JOIN main.blobs b ON t.result=b.hash
-                        WHERE t.id=?" ["f"] t)
+                        WHERE t.id=?" ["f"] dir)
                      '(:columns ["project" "reply"] :rows [["/here/" "not-json"]])))
       ;; The skill's pinned archive-only command never gains a second input.
       (should-error (ende-activity-query-test--sql "SELECT * FROM analytics.origin") :type 'user-error))))
