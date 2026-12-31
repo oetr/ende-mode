@@ -20,7 +20,7 @@
 (defun ende-activity-query--sql (file sql params)
   "Run one read-only SQL statement against FILE, binding JSON array PARAMS.
 Return the complete JSON result or signal an error; never return a prefix."
-  (let ((archive (ende-activity-plot--checked-file file))
+  (let ((archive (ende-recorder-checked-file file))
         (python (executable-find "python3"))
         (coding-system-for-read 'utf-8-unix)
         (coding-system-for-write 'utf-8-unix))

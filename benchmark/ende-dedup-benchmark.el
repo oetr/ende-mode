@@ -10,7 +10,7 @@
 
 ;;; Code:
 
-(require 'ende-activity-plot)
+(require 'ende-recorder)
 (require 'ende-dedup-view)
 
 (cl-defstruct (ende-dedup-benchmark--counts (:constructor ende-dedup-benchmark--counts)
@@ -169,7 +169,7 @@ This never reads historical Lisp as code or issues provider requests."
     (append (list :version 1 :scope "work_string_messages" :from from :until until
                   :directory_filtered (if directory t :false) :unit (if counter "tokens" "utf8_bytes")
                   :tokenizer tokenizer :minimum_chars ende-dedup-minimum :minimum_savings_percent 50)
-            (ende-activity-plot--read
+            (ende-recorder-read-snapshot
              file (lambda (db) (ende-dedup-benchmark--replay db (vector from until directory)
                                                              (or counter #'string-bytes)))))))
 

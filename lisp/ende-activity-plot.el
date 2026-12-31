@@ -111,30 +111,6 @@ Measure the decoded string, not JSON escaping, character count, or file size."
                    (_ (cl-incf unusable)))))))
     (list :rows (vconcat (nreverse rows)) :unfinished unfinished :failed failed :unusable unusable)))
 
-(defun ende-activity-plot--checked-file (file)
-  "Check private archive FILE without writes and return its absolute name."
-  (unless (and (stringp file) (not (file-remote-p file)) (file-regular-p file))
-    (user-error "No local Ende activity archive at %s (recording is optional)" file))
-  (setq file (expand-file-name file))
-  (ende-file-protect-sqlite file nil t)
-  (ende-recorder--check-header file)
-  file)
-
-(defun ende-activity-plot--read (file function)
-  "Call FUNCTION with a read-only snapshot of private activity archive FILE."
-  (setq file (ende-activity-plot--checked-file file))
-  (let ((db (ende-recorder-open-reader file t)))
-    (unwind-protect
-        (progn
-          (sqlite-execute db "PRAGMA trusted_schema=OFF")
-          (ende-archive-attach db file)
-          (sqlite-execute db "BEGIN")
-          (unless (and (= (caar (sqlite-select db "PRAGMA archive.application_id")) ende-recorder--application-id)
-                       (= (caar (sqlite-select db "PRAGMA archive.user_version")) (ende-recorder--check-header file)))
-            (error "Not a supported Ende activity archive"))
-          (funcall function db))
-      (sqlite-close db))))
-
 (defun ende-activity-plot-data (file recipe &optional from until directory)
   "Read a RECIPE series from one read-only transaction on local archive FILE.
 For `tool-durations', omit all bounds: rows are [duration-band count] for
@@ -149,7 +125,7 @@ UNTIL.  Rows are [label count] for `tool-calls' and `retry-outcomes', or
       (when (or from until directory) (user-error "tool-durations takes no time or directory bounds"))
     (unless (and (integerp from) (integerp until) (< from until))
       (user-error "Expected integer UTC epoch seconds FROM < UNTIL")))
-  (ende-activity-plot--read
+  (ende-recorder-read-snapshot
    file (lambda (db)
           (let ((bounds (vector from until directory)))
             (append (list :version 1 :recipe recipe :from from :until until :directory directory)

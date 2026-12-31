@@ -115,11 +115,41 @@ project and Org tool store.  Relative paths are resolved against
       (error "Not a supported Ende activity archive: %s" file))
     (bindat-unpack (bindat-type uint 32) header 60)))
 
+(defun ende-recorder-checked-file (file)
+  "Check private archive FILE without writes and return its absolute name."
+  (unless (and (stringp file) (not (file-remote-p file)) (file-regular-p file))
+    (user-error "No local Ende activity archive at %s (recording is optional)" file))
+  (setq file (expand-file-name file))
+  (ende-file-protect-sqlite file nil t)
+  (ende-recorder--check-header file)
+  file)
+
 (defun ende-recorder-open-reader (file &optional attach)
-  "Open a decoder-aware connection for FILE, or an empty one for ATTACH."
-  (if (= (ende-recorder--check-header file) 1)
-      (if attach (sqlite-open) (sqlite-open file t))
-    (if attach (ende-archive-open) (ende-archive-open file t))))
+  "Open a decoder-aware connection for FILE, or one for ATTACH.
+For a later read-only attachment of FILE, pass t for an in-memory main
+schema or the path to a private staging database for derived data."
+  (let ((main (cond ((eq attach t) nil) (attach) (t file))))
+    (if (= (ende-recorder--check-header file) 1)
+        (if attach (sqlite-open main) (sqlite-open file t))
+      (ende-archive-open main (not attach)))))
+
+(defun ende-recorder-read-snapshot (file function &optional stage)
+  "Call FUNCTION on one read-only snapshot of private archive FILE.
+The archive is attached as archive.  When supplied, STAGE is the private
+output file for the main schema, committed only on success."
+  (setq file (ende-recorder-checked-file file))
+  (let ((db (ende-recorder-open-reader file (or stage t))))
+    (unwind-protect
+        (progn
+          (sqlite-execute db "PRAGMA trusted_schema=OFF")
+          (ende-archive-attach db file)
+          (sqlite-execute db "BEGIN")
+          (unless (and (= (caar (sqlite-select db "PRAGMA archive.application_id")) ende-recorder--application-id)
+                       (= (caar (sqlite-select db "PRAGMA archive.user_version")) (ende-recorder--check-header file)))
+            (error "Not a supported Ende activity archive"))
+          (prog1 (funcall function db)
+            (when stage (sqlite-execute db "COMMIT"))))
+      (sqlite-close db))))
 
 (define-error 'ende-recorder-commit-uncertain "Activity archive commit outcome unknown")
 
