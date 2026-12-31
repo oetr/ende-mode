@@ -76,8 +76,8 @@
           (setcdr (ende-swarm--mailbox-tail box) cell)
         (setf (ende-swarm--mailbox-head box) cell))
       (setf (ende-swarm--mailbox-tail box) cell)
-      (puthash :recent (cons (ende-bounded-single-line line 160 t)
-                             (seq-take (gethash :recent state) 7)) state)
+      ;; Share the full event string, not the mailbox cells consumed on delivery.
+      (push line (gethash :recent state))
       (ende-swarm--wake job box interrupt)
       id)))
 
