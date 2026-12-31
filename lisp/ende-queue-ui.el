@@ -715,5 +715,15 @@ Use ? to list dashboard commands."
   (ende-queue-ui--open ende-queue-ui--swarm-buffer ende-queue-ui-swarm-buffer-name
                        'ende-queue-ui--owned-swarm #'ende-swarm-ui-mode))
 
+(defun ende-queue-ui-return-from-work (job)
+  "Return to Swarms for JOB if its swarm is active or the view is visible.
+Otherwise return to the global queue."
+  (if (and (ignore-error args-out-of-range (ende-job-swarm job))
+           (or (ende-job-live-p (ende-job-family-root (ende-job-family job)))
+               (and (buffer-live-p ende-queue-ui--swarm-buffer)
+                    (get-buffer-window ende-queue-ui--swarm-buffer t))))
+      (ende-swarm-open)
+    (ende-queue-open)))
+
 (provide 'ende-queue-ui)
 ;;; ende-queue-ui.el ends here

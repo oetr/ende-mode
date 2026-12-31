@@ -40,7 +40,7 @@
 (require 'ende-transcript)
 (require 'ende-tool-store)
 
-(declare-function ende-queue-open "ende-queue-ui" ())
+(declare-function ende-queue-ui-return-from-work "ende-queue-ui" (job))
 (declare-function ende-queue-ui-guide-job "ende-queue-ui" (job &optional voice))
 (declare-function ende-queue-ui-confirm-cancellation "ende-queue-ui" (ids &optional prompt))
 
@@ -88,7 +88,7 @@
 Use TAB to fold, r to inspect original data, and s to toggle live streaming.
 Use i/I to type guidance or v/V to dictate and edit it for this job.
 Use k/K to cancel this job and its live descendants.
-Use q to kill the viewer and return to the queue dashboard."
+Use q to kill the viewer and return to the swarm or queue dashboard."
   :lighter " Work"
   :keymap (make-sparse-keymap)
   (when ende-work-buffer-mode
@@ -1015,11 +1015,12 @@ fallbacks use the entry's explicit filename, never the viewer's local defaults."
      (list id) (format "Cancel job %d and its live descendants? " id))))
 
 (defun ende-work-buffer-quit ()
-  "Kill this Work viewer and its stream pane, then return to the queue dashboard."
+  "Kill this Work viewer and its stream pane, then return to the job's dashboard."
   (interactive)
-  (quit-window t)
   (require 'ende-queue-ui)
-  (ende-queue-open))
+  (let ((job (ende-work-buffer--current-job)))
+    (quit-window t)
+    (ende-queue-ui-return-from-work job)))
 
 (provide 'ende-work-buffer)
 ;;; ende-work-buffer.el ends here
