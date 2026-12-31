@@ -15,6 +15,23 @@
     (insert-file-contents-literally file)
     (secure-hash 'sha256 (current-buffer))))
 
+(ert-deftest ende-archive-migrate/inspect-measures-unique-bytes-without-staging ()
+  (ende-recorder-test--with-archive
+    (let ((ende-recorder--new-version 1) (ende-dev-recording-enabled nil)
+          (file ende-dev-database-file))
+      (ende-recorder--transaction
+       file (lambda (db)
+              (dolist (bytes (list "" "abc" "abc" (make-string 2048 ?a) (make-string 1048576 ?b)))
+                (ende-recorder--blob db bytes))))
+      (let* ((names (directory-files dir)) (before (ende-archive-migrate-test--digest file))
+             (report (ende-archive-inspect file)))
+        (should (equal (mapcar (lambda (key) (plist-get report key))
+                               '(:count :bytes :small :large :largest :sample))
+                       '(4 1050627 2 1 1048576 1050627)))
+        (should (< 0 (plist-get report :estimated-bytes) (plist-get report :bytes)))
+        (should (equal names (directory-files dir)))
+        (should (equal before (ende-archive-migrate-test--digest file)))))))
+
 (ert-deftest ende-archive-migrate/resume-and-switch-after-kill ()
   :tags '(integration)
   (ende-recorder-test--with-archive

@@ -224,7 +224,7 @@ lisp/ende-archive-worker: lisp/ende-archive-storage.c lisp/ende-archive-worker.c
 	$(CC) $(ARCHIVE_CFLAGS) -o $@ lisp/ende-archive-storage.c lisp/ende-archive-worker.c $(ARCHIVE_LIBS)
 
 override export ARCHIVE := $(value ARCHIVE)
-.PHONY: archive-migrate archive-switch
-archive-migrate archive-switch: archive
+.PHONY: archive-inspect archive-migrate archive-switch
+archive-inspect archive-migrate archive-switch: archive
 	@$(EMACS) -Q --batch -L lisp --eval '(setq load-prefer-newer t)' \
 		-l ende-archive-migrate -f ende-archive-migrate-batch $(@:archive-%=%)

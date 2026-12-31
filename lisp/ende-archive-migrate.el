@@ -73,10 +73,13 @@ In particular, never accept an empty result on a SQLite stepping error."
               (sqlite-close db)))
           (ende-archive-migrate--closed path))))
 
+(defun ende-archive-migrate--import (db)
+  "Import the next hash range in an open transaction on DB."
+  (ende-archive-migrate--scalar db "SELECT ende_import(coalesce((SELECT max(hash) FROM manifests),''))"))
+
 (defun ende-archive-migrate--page (db)
-  "Import the next hash range in DB, returning its row count."
-  (with-sqlite-transaction db
-    (ende-archive-migrate--scalar db "SELECT ende_import(coalesce((SELECT max(hash) FROM manifests),''))")))
+  "Commit the next hash range in DB, returning its row count."
+  (with-sqlite-transaction db (ende-archive-migrate--import db)))
 
 (defun ende-archive-migrate--columns (db table)
   "Return the validated ordered column names for TABLE in DB."
@@ -169,17 +172,78 @@ In particular, never accept an empty result on a SQLite stepping error."
                 (sqlite-execute db "PRAGMA main.user_version=2")))))
       (sqlite-close db))))
 
+(defun ende-archive-migrate--source (file)
+  "Validate the offline batch context and return absolute v1 FILE."
+  (when (or (not noninteractive) ende-dev-recording-enabled ende-recorder--pending)
+    (user-error "Run offline in a fresh batch Emacs with all recorders stopped"))
+  (setq file (expand-file-name file))
+  (ende-archive-migrate--closed file 1)
+  file)
+
+(defun ende-archive-migrate--estimate (db)
+  "Measure v1 payloads and sample the real importer in memory on DB."
+  (pcase-let* ((`((,count ,bytes ,small ,large ,largest))
+                (sqlite-select db "SELECT count(*),coalesce(sum(n),0),count(*) FILTER(WHERE n<2048),
+                                   count(*) FILTER(WHERE n>=1048576),coalesce(max(n),0)
+                                   FROM (SELECT length(bytes) n FROM archive.blobs)"))
+               (start (float-time))
+               ;; Hash order spreads the sample across the recording history.
+               ;; Stop early if a large payload takes us past the byte target.
+               (sample 0)
+               (rows (cl-loop repeat 8 while (< sample (* 128 1024 1024))
+                              for n = (ende-archive-migrate--import db) while (> n 0)
+                              do (setq sample (ende-archive-migrate--scalar db "SELECT sum(size) FROM manifests"))
+                              sum n))
+               (elapsed (- (float-time) start))
+               (stored (* (ende-archive-migrate--scalar db "PRAGMA main.page_size")
+                          (ende-archive-migrate--scalar db "PRAGMA main.page_count")))
+               (scale (if (zerop sample) 1.0 (/ (float bytes) sample))))
+    (when (and (> bytes 0) (zerop sample)) (error "No representative payloads in archive sample"))
+    (list :count count :bytes bytes :small small :large large :largest largest
+          :rows rows :sample sample :stored stored :estimated-bytes (ceiling (* stored scale))
+          :seconds (* elapsed scale))))
+
+(defun ende-archive-inspect (file)
+  "Check closed v1 FILE and estimate migration costs without staging a copy.
+The sample covers up to eight import pages.  Encoding time excludes disk
+writes, relational copies and verification.  Allow extra room for the WAL."
+  (setq file (ende-archive-migrate--source file))
+  (let ((db (ende-archive-open nil nil t))
+        (size (file-attribute-size (file-attributes file)))
+        (free (nth 2 (file-system-info file))) report)
+    (unwind-protect
+        (progn
+          (sqlite-execute db "PRAGMA trusted_schema=OFF")
+          (ende-archive-create-storage db)
+          (ende-archive-attach db file)
+          (with-sqlite-transaction db
+            (ende-archive-migrate--check db "archive" 1)
+            (setq report (ende-archive-migrate--estimate db))))
+      (sqlite-close db))
+    (ende-archive-migrate--closed file 1)
+    (let* ((bytes (plist-get report :bytes))
+           ;; Keep the original non-payload space, including page slack.
+           (estimate (+ (- size bytes) (plist-get report :estimated-bytes))))
+      (message "Ende v1: %d bytes; %d unique payloads (%d bytes): %d below 2 KiB, %d at least 1 MiB, largest %d"
+               size (plist-get report :count) bytes (plist-get report :small)
+               (plist-get report :large) (plist-get report :largest))
+      (message "Sample: %d payloads, %d bytes to %d bytes including v2 payload indexes"
+               (plist-get report :rows) (plist-get report :sample) (plist-get report :stored))
+      (message "Rough v2 estimate: %d extra bytes (%+.1f%% vs v1); %s available. Allow extra space for WAL."
+               estimate (* 100.0 (/ (float (- estimate size)) size))
+               (if free (format "%d bytes" free) "unknown"))
+      (message "Estimated encoding: %.1f s, excluding disk writes, metadata and verification"
+               (plist-get report :seconds))
+      report)))
+
 (defun ende-archive-migrate (file &optional switch)
   "Convert closed v1 FILE to FILE.v2; resume FILE.v2.part after interruption.
 With SWITCH, reverify FILE.v2, keep FILE.v1 as backup and replace FILE.
 Stop all recording clients before either step.  Use only in batch Emacs."
-  (when (or (not noninteractive) ende-dev-recording-enabled ende-recorder--pending)
-    (user-error "Run offline in a fresh batch Emacs with all recorders stopped"))
-  (setq file (expand-file-name file))
+  (setq file (ende-archive-migrate--source file))
   (let* ((ready (concat file ".v2")) (backup (concat file ".v1"))
          (target (if switch ready (concat ready ".part")))
          (new (if switch backup ready)))
-    (ende-archive-migrate--closed file 1)
     (ende-archive-migrate--closed new)
     (when (file-exists-p new) (user-error "Refusing to overwrite %s" new))
     (when (and switch (file-exists-p target)) (ende-archive-migrate--closed target 2))
@@ -212,10 +276,14 @@ Stop all recording clients before either step.  Use only in batch Emacs."
                  (if switch file ready) (file-attribute-size (file-attributes (if switch file ready))))))))
 
 (defun ende-archive-migrate-batch ()
-  "Migrate the archive named by the Makefile's ARCHIVE variable."
+  "Inspect, migrate or switch the archive named by the Makefile's ARCHIVE variable."
   (let ((file (getenv "ARCHIVE")))
     (when (or (not file) (string-empty-p file)) (user-error "Set ARCHIVE to a closed local v1 file"))
-    (ende-archive-migrate file (equal (pop command-line-args-left) "switch"))))
+    (pcase (pop command-line-args-left)
+      ("inspect" (ende-archive-inspect file))
+      ("migrate" (ende-archive-migrate file))
+      ("switch" (ende-archive-migrate file t))
+      (_ (user-error "Expected inspect, migrate or switch")))))
 
 (provide 'ende-archive-migrate)
 ;;; ende-archive-migrate.el ends here

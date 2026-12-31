@@ -156,7 +156,7 @@
           :variants (ende-dedup-benchmark--results trials original))))
 
 (defun ende-dedup-benchmark-data (file &optional from until directory counter tokenizer)
-  "Compare repeated string content in the private v1 activity archive FILE.
+  "Compare repeated string content in the private activity archive FILE.
 Optional UTC epoch bounds select starts in [FROM, UNTIL), completed before
 UNTIL.  DIRECTORY matches the originating directory exactly.  Use UTF-8
 bytes unless both a local string token COUNTER and TOKENIZER name are given.
