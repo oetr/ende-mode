@@ -110,24 +110,47 @@ Fail unless the process exits with EXPECTED."
 (ert-deftest ende-activity-query/identical-analysis-and-only-the-fixed-view ()
   (skip-unless (executable-find "python3"))
   (let (results)
-    (dolist (version '(1 2))
+    (dolist (version '(1 2 3))
       (ende-recorder-test--with-archive
         (let ((ende-recorder--new-version version)) (ende-activity-plot-test--tools))
         (push (list (ende-activity-query-test--sql
                      "SELECT t.id,length(bytes),CAST(bytes AS TEXT) FROM tools t JOIN blobs ON hash=t.result ORDER BY t.id")
                     (ende-activity-plot-data ende-dev-database-file "read-file-latency" 100 200)) results)
-        (when (= version 2)
+        (when (>= version 2)
           (should-error (ende-activity-query-test--sql "SELECT ende_unpack(1,2,3,4,5,6,7,8)") :type 'user-error)
           (ende-recorder--transaction
            ende-dev-database-file (lambda (db)
                                     (sqlite-execute db "DROP VIEW blobs")
                                     (sqlite-execute db "CREATE VIEW blobs AS SELECT id AS hash,status AS bytes FROM tools")))
           (should-error (ende-activity-query-test--sql "SELECT count(*) FROM blobs") :type 'user-error))))
-    (should (equal (car results) (cadr results)))))
+    (should (cl-every (lambda (result) (equal (car results) result)) (cdr results)))))
+
+(ert-deftest ende-activity-query/identical-message-joins-and-only-the-fixed-view ()
+  (skip-unless (executable-find "python3"))
+  (dolist (version '(1 2 3))
+    (ende-recorder-test--with-archive
+      (let* ((ende-recorder--new-version version)
+             (run (ende-recorder-start-run 1 'chat nil nil)))
+        (ende-recorder--begin run '(("user" . "λ")) nil nil)
+        (ende-recorder-settle (ende-recorder--begin run '(("user" . "λ") ("tool" . "tail")) nil nil) t "reply")
+        (ende-recorder-test--await))
+      (should (equal (ende-recorder-test--rows "PRAGMA user_version") (list (list version))))
+      (should (equal (plist-get (ende-activity-query-test--sql
+                                 "SELECT q.ordinal,m.direction,m.ordinal,m.role,length(b.bytes)
+                                    FROM messages m JOIN requests q ON q.id=m.request JOIN blobs b ON b.hash=m.content
+                                   ORDER BY q.ordinal,m.direction,m.ordinal") :rows)
+                     [[1 "input" 0 "user" 2] [2 "input" 0 "user" 2]
+                      [2 "input" 1 "tool" 4] [2 "output" 0 "assistant" 5]]))
+      (when (= version 3)
+        (ende-recorder--transaction
+         ende-dev-database-file (lambda (db)
+                                  (sqlite-execute db "DROP VIEW messages")
+                                  (sqlite-execute db "CREATE VIEW messages AS SELECT * FROM message_rows")))
+        (should-error (ende-activity-query-test--sql "SELECT count(*) FROM messages") :type 'user-error)))))
 
 (ert-deftest ende-activity-query/large-blob-lengths-do-not-need-the-payload ()
   (skip-unless (executable-find "python3"))
-  (dolist (version '(1 2))
+  (dolist (version '(1 2 3))
     (ende-recorder-test--with-archive
       (let ((ende-recorder--new-version version))
         (ende-recorder--transaction

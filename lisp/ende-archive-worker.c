@@ -106,7 +106,7 @@ static int open_file(const char *file, sqlite3 **db)
     return rc;
 }
 
-static int respond(const char *file, sqlite3 **handle, struct packet b)
+static int respond(const char *file, int version, sqlite3 **handle, struct packet b)
 {
     int rc = *handle ? SQLITE_OK : open_file(file, handle);
     sqlite3 *db = *handle;
@@ -116,7 +116,7 @@ static int respond(const char *file, sqlite3 **handle, struct packet b)
     if (!rc && moved) rc = SQLITE_ERROR;
     if (!rc) rc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
     if (!rc) rc = check(db, "PRAGMA application_id", 0x454e4445);
-    if (!rc) rc = check(db, "PRAGMA user_version", 2);
+    if (!rc) rc = check(db, "PRAGMA user_version", version);
     if (!rc) rc = write_batch(db, b, &logical, &stored);
     if (!rc) {
         rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
@@ -139,7 +139,11 @@ static int respond(const char *file, sqlite3 **handle, struct packet b)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 1;
+    /* Already-running v2 editors pass only the filename. */
+    if (argc != 2 && argc != 3) return 1;
+    const char *format = argc == 3 ? argv[2] : "2";
+    if (strcmp(format, "2") && strcmp(format, "3")) return 1;
+    int version = format[0] - '0';
     umask(0077);
 #ifdef F_SETPIPE_SZ
     /* Each full pipe can make Emacs wait before retrying a large send.
@@ -152,7 +156,7 @@ int main(int argc, char **argv)
         uint32_t n = length(header);
         uint8_t *data = malloc(n);
         if (!data || fread(data, 1, n, stdin) != n) { free(data); break; }
-        int more = respond(argv[1], &db, (struct packet){data, n});
+        int more = respond(argv[1], version, &db, (struct packet){data, n});
         free(data);
         if (fflush(stdout) || !more) break;
     }

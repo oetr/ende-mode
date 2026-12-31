@@ -107,6 +107,71 @@
                      '((1 "first") (2 "second"))))
       (should (eq worker ende-recorder--worker)))))
 
+(ert-deftest ende-recorder/queued-input-prefixes-survive-rollback-and-native-edits ()
+  (ende-recorder-test--with-archive
+    (let* ((a (ende-recorder-start-run 1 'chat nil nil))
+           (b (ende-recorder-start-run 2 'agent nil nil))
+           (item (list :id "old"))
+           (first (cons (copy-sequence "user") (copy-sequence "aλ")))
+           (prefix (list first (list :role "assistant" :content "same" :protocol-items (list 'openai-responses item))))
+           (extended (append prefix '((:role "tool" :content ((:type :text :text "tail")))))))
+      (ende-recorder-test--await)
+      (ende-recorder--transaction
+       ende-dev-database-file
+       (lambda (db)
+         (sqlite-execute db "CREATE TRIGGER stop BEFORE INSERT ON attempts
+                             WHEN (SELECT ordinal FROM requests WHERE id=NEW.request)=2
+                             BEGIN SELECT raise(ABORT,'stop'); END")))
+      (let ((ende-recorder--draining t))
+        (ende-recorder--begin a prefix nil nil)
+        (ende-recorder--begin b (list first) nil nil)
+        (ende-recorder--begin a (copy-tree extended) nil nil)
+        (setf (plist-get item :id) "new")
+        (ende-recorder--begin a extended nil nil)
+        (ende-recorder-finish-run a "completed")
+        (aset (car first) 0 ?x)
+        (aset (cdr first) 0 ?x))
+      (ende-recorder--commit a nil)
+      (should (= 5 ende-recorder--in-flight))
+      (ende-recorder--drain)
+      (ende-recorder-test--await)
+      (should (eq (plist-get (ende-recorder-health) :cause) 'sqlite-error))
+      (should (equal (ende-recorder-test--rows "SELECT count(*) FROM message_rows") '((3))))
+      (ende-recorder--transaction ende-dev-database-file (lambda (db) (sqlite-execute db "DROP TRIGGER stop")))
+      (ende-recorder-retry-now)
+      (ende-test--wait-for (lambda () (not ende-recorder--pending)))
+      (let ((user '(0 "user" "aλ" "(\"user\" . \"aλ\")\n"))
+            (old '(1 "assistant" "same" "(:role \"assistant\" :content \"same\" :protocol-items (openai-responses (:id \"old\")))\n"))
+            (new '(1 "assistant" "same" "(:role \"assistant\" :content \"same\" :protocol-items (openai-responses (:id \"new\")))\n"))
+            (tail '(2 "tool" nil "(:role \"tool\" :content ((:type :text :text \"tail\")))\n")))
+        (should (equal (ende-recorder-test--rows
+                        "SELECT job,q.ordinal,m.ordinal,role,CAST(c.bytes AS TEXT),CAST(p.bytes AS TEXT)
+                           FROM messages m JOIN requests q ON q.id=m.request JOIN runs ON runs.id=q.run
+                           JOIN blobs p ON p.hash=m.payload LEFT JOIN blobs c ON c.hash=m.content
+                          WHERE m.direction='input' ORDER BY job,q.ordinal,m.ordinal")
+                       `((1 1 ,@user) (1 1 ,@old) (1 2 ,@user) (1 2 ,@old) (1 2 ,@tail)
+                         (1 3 ,@user) (1 3 ,@new) (1 3 ,@tail) (2 1 ,@user)))))
+      (should (equal (ende-recorder-test--rows "SELECT count(*),count(DISTINCT stream) FROM message_rows") '((7 3))))
+      (should-not (ende-recorder-test--rows "PRAGMA foreign_key_check")))))
+
+(ert-deftest ende-recorder/append-sends-only-the-suffix-and-compaction-resets-the-stream ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run 1 'chat nil nil))
+           (prefix (list (cons "user" (make-string 4096 ?a))))
+           (extended (append prefix '(("tool" . "tail")))))
+      (ende-recorder--begin run prefix nil nil)
+      (ende-recorder-test--await)
+      (let ((before (plist-get (ende-recorder-health) :logical-bytes)))
+        (ende-recorder--begin run extended nil nil)
+        (ende-recorder-test--await)
+        (should (< 0 (- (plist-get (ende-recorder-health) :logical-bytes) before) 4096)))
+      (ende-recorder--begin run extended nil nil)
+      (ende-recorder--begin run prefix nil nil)
+      (ende-recorder--begin run extended '(:request-phase compact) nil)
+      (ende-recorder--begin run extended nil nil)
+      (should (equal (ende-recorder-test--rows "SELECT count(*),count(DISTINCT stream) FROM message_rows") '((7 4))))
+      (should (equal (ende-recorder-test--rows "SELECT count(*) FROM messages") '((10)))))))
+
 (ert-deftest ende-recorder/lost-resume-recovers-on-main-without-further-writes ()
   (ende-recorder-test--with-archive
     (let* ((run (ende-recorder-start-run nil 'inference nil nil))
@@ -292,7 +357,7 @@
          (should (file-exists-p (concat ende-dev-database-file "-wal")))))
       (should (equal (ende-recorder-test--rows "SELECT hash,hex(bytes),typeof(bytes) FROM blobs")
                      (list (list (secure-hash 'sha256 bytes) "0080FF41" "blob"))))
-      (should (equal (ende-recorder-test--rows "PRAGMA user_version") '((2)))))))
+      (should (equal (ende-recorder-test--rows "PRAGMA user_version") '((3)))))))
 
 (ert-deftest ende-recorder/reject-before-mutation ()
   (dolist (kind '(symlink sidecar foreign newer))
@@ -309,7 +374,7 @@
         (pcase kind
           ('symlink (make-symbolic-link target ende-dev-database-file))
           ('sidecar (make-symbolic-link target (concat file "-wal")))
-          ('newer (let ((db (sqlite-open file))) (sqlite-execute db "PRAGMA user_version=3") (sqlite-close db))))
+          ('newer (let ((db (sqlite-open file))) (sqlite-execute db "PRAGMA user_version=4") (sqlite-close db))))
         (let ((before (funcall bytes)) (mode (file-modes file)) (names (directory-files dir)))
           (should-error (ende-recorder--transaction ende-dev-database-file (lambda (_) (ert-fail "writer ran"))))
           (should (equal before (funcall bytes)))

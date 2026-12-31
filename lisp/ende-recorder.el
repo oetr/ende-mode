@@ -20,10 +20,9 @@
   "Non-nil means record live Ende activity in `ende-dev-database-file'.
 This developer archive includes prompts, replies, tool payloads and
 attachments across projects.  New archives need `make archive'; existing
-v1 archives retain their format until migrated.  Blocked writes keep
-accumulating in memory until they can be committed.  Turning recording off
-stops further writes; it does not delete existing data, and an in-flight
-run may be incomplete."
+archives retain their format.  Blocked writes accumulate in memory until
+they can be committed.  Turning recording off stops further writes; it does
+not delete existing data, and an in-flight run may be incomplete."
   :type 'boolean :risky t :group 'ende)
 
 (defcustom ende-dev-database-file (expand-file-name "ende/activity.sqlite3" user-emacs-directory)
@@ -34,20 +33,20 @@ project and Org tool store.  Relative paths are resolved against
   :type 'file :group 'ende)
 
 (defconst ende-recorder--application-id #x454e4445) ; ENDE
-(defconst ende-recorder--version 2)
-(defvar ende-recorder--new-version ende-recorder--version
+(defconst ende-recorder--version 3)
+(defvar ende-recorder--new-version nil
   "Format for a new file.  The isolated Elisp-only evaluation harness uses v1.")
-(defvar ende-recorder--transaction-version nil)
+;; Reload the default without overriding a dynamically bound fixture format.
+(set-default-toplevel-value 'ende-recorder--new-version ende-recorder--version)
+(defvar ende-recorder--transaction-version nil
+  "Archive format while executing a transaction or constructing a FIFO packet.")
+
 (defconst ende-recorder--schema
-  '("CREATE TABLE blobs (hash TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL) WITHOUT ROWID"
-    "CREATE TABLE runs (id TEXT PRIMARY KEY, job INTEGER, kind TEXT, source TEXT, directory TEXT,
+  '("CREATE TABLE runs (id TEXT PRIMARY KEY, job INTEGER, kind TEXT, source TEXT, directory TEXT,
                         parent_call TEXT REFERENCES tools, started REAL NOT NULL, finished REAL, status TEXT)"
     "CREATE TABLE requests (id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs, ordinal INTEGER NOT NULL,
                             phase TEXT, settings TEXT REFERENCES blobs, started REAL NOT NULL, finished REAL,
                             UNIQUE(run,ordinal))"
-    "CREATE TABLE messages (request TEXT NOT NULL REFERENCES requests, direction TEXT NOT NULL,
-                            ordinal INTEGER NOT NULL, role TEXT, payload TEXT NOT NULL REFERENCES blobs, content TEXT REFERENCES blobs,
-                            PRIMARY KEY(request,direction,ordinal)) WITHOUT ROWID"
     "CREATE TABLE submissions (id TEXT PRIMARY KEY, started REAL NOT NULL)"
     "CREATE TABLE attempts (id TEXT PRIMARY KEY, request TEXT NOT NULL REFERENCES requests, ordinal INTEGER NOT NULL,
                             logical TEXT REFERENCES blobs, prepared TEXT REFERENCES blobs, submission TEXT REFERENCES submissions, routing_id TEXT,
@@ -62,6 +61,11 @@ project and Org tool store.  Relative paths are resolved against
     "CREATE TABLE attachments (request TEXT NOT NULL REFERENCES requests, message INTEGER NOT NULL, part INTEGER NOT NULL,
                                path TEXT, media TEXT, payload TEXT NOT NULL REFERENCES blobs,
                                PRIMARY KEY(request,message,part)) WITHOUT ROWID"))
+
+(defconst ende-recorder--legacy-messages
+  "CREATE TABLE messages (request TEXT NOT NULL REFERENCES requests, direction TEXT NOT NULL,
+                          ordinal INTEGER NOT NULL, role TEXT, payload TEXT NOT NULL REFERENCES blobs, content TEXT REFERENCES blobs,
+                          PRIMARY KEY(request,direction,ordinal)) WITHOUT ROWID")
 
 (defvar ende-recorder--prefix (secure-hash 'sha256 (format "%S:%s:%s" (current-time) (emacs-pid) (random))))
 (defvar ende-recorder--counter 0)
@@ -83,10 +87,16 @@ project and Org tool store.  Relative paths are resolved against
           (sqlite-execute db "PRAGMA journal_mode=WAL")
           (with-sqlite-transaction db
             (if (= version 1)
-                (dolist (sql ende-recorder--schema) (sqlite-execute db sql))
-              (ende-archive-create-storage db)
-              (dolist (sql (cdr ende-recorder--schema))
-                (sqlite-execute db (string-replace "REFERENCES blobs" "REFERENCES manifests(hash)" sql))))
+                (sqlite-execute db "CREATE TABLE blobs (hash TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL) WITHOUT ROWID")
+              (ende-archive-create-storage db))
+            (dolist (sql (if (= version 3) ende-recorder--schema
+                           (cons ende-recorder--legacy-messages ende-recorder--schema)))
+              (sqlite-execute db (if (= version 1) sql
+                                   (string-replace "REFERENCES blobs" "REFERENCES manifests(hash)" sql))))
+            (when (= version 3)
+              (sqlite-execute-batch db (with-temp-buffer
+                                         (insert-file-contents (expand-file-name "ende-archive-messages.sql" ende-archive-directory))
+                                         (buffer-string))))
             (sqlite-execute db (format "PRAGMA application_id=%d" ende-recorder--application-id))
             (sqlite-execute db (format "PRAGMA user_version=%d" version))))
       (sqlite-close db))))
@@ -99,7 +109,7 @@ project and Org tool store.  Relative paths are resolved against
                   (buffer-string))))
     (unless (and (= (length header) 72) (string-prefix-p "SQLite format 3\0" header)
                  (= (bindat-unpack (bindat-type uint 32) header 68) ende-recorder--application-id)
-                 (memq (bindat-unpack (bindat-type uint 32) header 60) (or versions '(1 2))))
+                 (memq (bindat-unpack (bindat-type uint 32) header 60) (or versions '(1 2 3))))
       (error "Not a supported Ende activity archive: %s" file))
     (bindat-unpack (bindat-type uint 32) header 60)))
 
@@ -154,7 +164,7 @@ project and Org tool store.  Relative paths are resolved against
 (defun ende-recorder--blob (db bytes)
   "Return the content address of BYTES in DB, deferred for worker packets."
   (cond ((eq db :packet) (cons :blob bytes))
-        ((eq ende-recorder--transaction-version 2)
+        ((memq ende-recorder--transaction-version '(2 3))
          (or (caar (sqlite-select db "SELECT ende_store(CAST(? AS BLOB))" (vector bytes)))
              (error "Archive blob write failed")))
         (t (let ((hash (secure-hash 'sha256 bytes)))
@@ -215,17 +225,20 @@ project and Org tool store.  Relative paths are resolved against
 (defun ende-recorder--worker (file)
   "Return the persistent native writer for local FILE."
   (unless (and ende-recorder--worker (process-live-p ende-recorder--worker)
-               (equal file (process-get ende-recorder--worker :file)))
+               (equal file (process-get ende-recorder--worker :file))
+               (eq ende-recorder--transaction-version (process-get ende-recorder--worker :version)))
     (ende-recorder--stop-worker)
     (let ((default-directory ende-archive-directory)
           (program (expand-file-name "ende-archive-worker" ende-archive-directory)))
       (setq ende-recorder--worker
-            (make-process :name "ende-archive" :command (list program file)
+            (make-process :name "ende-archive"
+                          :command (list program file (number-to-string ende-recorder--transaction-version))
                           :connection-type 'pipe :coding 'binary :noquery t
                           :filter (lambda (process text)
                                     (process-put process :reply (concat (process-get process :reply) text)))
                           :sentinel #'ignore))
-      (process-put ende-recorder--worker :file file)))
+      (process-put ende-recorder--worker :file file)
+      (process-put ende-recorder--worker :version ende-recorder--transaction-version)))
   ende-recorder--worker)
 
 (defun ende-recorder--send (file until)
@@ -376,9 +389,13 @@ in pending writes per second over the last watchdog interval."
     (when summary
       (message "Ende recorder: recovered; committed %d write%s." count (if (= count 1) "" "s")))))
 
+(defvar ende-recorder--inputs (make-hash-table :test #'eq :weakness 'key)
+  "Latest frozen input for each active recorder run.")
+
 (defun ende-recorder--failed (run err)
   "Mark RUN incomplete once and report ERR outside the provider callbacks."
   (unless (ende-recorder-run-failed run)
+    (remhash run ende-recorder--inputs)
     (setf (ende-recorder-run-failed run) t)
     (display-warning 'ende (format "Activity recording incomplete (%s): %s"
                                    (ende-recorder-run-file run) (error-message-string err)) :error)))
@@ -387,7 +404,9 @@ in pending writes per second over the last watchdog interval."
   "Return a writable owner in RUNS, or retire them if recording is off."
   (if ende-dev-recording-enabled
       (cl-find-if-not #'ende-recorder-run-failed runs)
-    (dolist (run runs) (setf (ende-recorder-run-failed run) t))))
+    (dolist (run runs)
+      (remhash run ende-recorder--inputs)
+      (setf (ende-recorder-run-failed run) t))))
 
 (defun ende-recorder--dequeue (s size)
   "Remove SIZE entries from the FIFO and update S."
@@ -400,9 +419,10 @@ in pending writes per second over the last watchdog interval."
 
 (defun ende-recorder--commit (run until)
   "Submit the FIFO head for RUN, bounding batch preparation by UNTIL."
-  (let ((file (ende-recorder-run-file run)))
-    ;; Pre-reload closures only accept a real SQLite connection.
-    (if (and (nth 4 (car ende-recorder--pending)) (= (ende-recorder--ensure file) 2))
+  (let* ((file (ende-recorder-run-file run))
+         ;; Pre-reload closures only accept a real SQLite connection.
+         (ende-recorder--transaction-version (and (nth 4 (car ende-recorder--pending)) (ende-recorder--ensure file))))
+    (if (memq ende-recorder--transaction-version '(2 3))
         (ende-recorder--send file until)
       (let ((size 1))
         (pcase-let ((`(,owners ,write ,_ ,receive . ,_) (car ende-recorder--pending)))
@@ -570,6 +590,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
 
 (defun ende-recorder-finish-run (run status)
   "Close RUN with scheduler STATUS, unless recording is incomplete."
+  (remhash run ende-recorder--inputs)
   (let ((now (float-time)))
     (ende-recorder--write
      run (lambda (db) (ende-recorder--execute db "UPDATE runs SET status=?,finished=? WHERE id=?"
@@ -703,28 +724,71 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
                         :output-tokens :tool-definitions :image-input :audio-input :request-timeout)
            when (plist-member profile key) append (list key (plist-get profile key))))
 
-(defun ende-recorder--message (db request direction ordinal role snapshot content)
-  (let ((payload (ende-recorder--blob db snapshot)))
-    (ende-recorder--execute db "INSERT INTO messages VALUES (?,?,?,?,?,?)"
-                    (vector request direction ordinal role payload (and content (ende-recorder--blob db content))))
+(cl-defstruct (ende-recorder--input (:constructor ende-recorder--input)) stream rows start)
+
+(defun ende-recorder--freeze-input (run id messages cache)
+  "Snapshot MESSAGES for request ID, sharing exact prefixes under RUN if CACHE.
+Freeze the plan at enqueue time: FIFO order fixes the predecessor even when
+uncommitted, and a rollback must resend the same suffix, not advance it."
+  (let* ((base (and cache (gethash run ende-recorder--inputs)))
+         (prior (and base (ende-recorder--input-rows base)))
+         (rows (make-vector (length messages) nil))
+         (start (if (<= (length prior) (length rows)) (length prior) 0)))
+    (cl-loop for message in messages for i from 0
+             for content = (ende-content-body message)
+             for row = (list (copy-sequence (ende-content-role message)) (ende-recorder--snapshot message)
+                             (and (stringp content) (ende-recorder--text content)))
+             do (aset rows i (cond ((>= i start) row)
+                                   ((equal row (aref prior i)) (aref prior i))
+                                   (t (setq start 0) row))))
+    (let ((input (ende-recorder--input :stream (if (zerop start) id (ende-recorder--input-stream base))
+                                       :rows rows :start start)))
+      (if cache (puthash run input ende-recorder--inputs) (remhash run ende-recorder--inputs))
+      input)))
+
+(defun ende-recorder--message-range (db request direction stream last)
+  "Expose STREAM through ordinal LAST for REQUEST and DIRECTION in DB."
+  (ende-recorder--execute db "INSERT INTO message_ranges VALUES(?,?,?,?)
+                              ON CONFLICT(request,direction) DO UPDATE SET last=max(last,excluded.last)"
+                          (vector request direction stream last)))
+
+(defun ende-recorder--message (db request direction ordinal role snapshot content &optional stream)
+  "Record one message.  Callers supplying STREAM bound the range separately."
+  (let ((payload (ende-recorder--blob db snapshot))
+        (ranges (eq ende-recorder--transaction-version 3)))
+    (ende-recorder--execute db (if ranges "INSERT INTO message_rows VALUES (?,?,?,?,?,?)"
+                                 "INSERT INTO messages VALUES (?,?,?,?,?,?)")
+                            (vector (or stream request) direction ordinal role payload
+                                    (and content (ende-recorder--blob db content))))
+    (when (and ranges (not stream))
+      (ende-recorder--message-range db request direction request ordinal))
     payload))
+
+(defun ende-recorder--write-input (db request input)
+  "Bind REQUEST to INPUT in DB, writing only the suffix on v3."
+  (let* ((rows (ende-recorder--input-rows input))
+         (stream (and (eq ende-recorder--transaction-version 3) (ende-recorder--input-stream input))))
+    (cl-loop for i from (if stream (ende-recorder--input-start input) 0) below (length rows)
+             for (role snapshot content) = (aref rows i)
+             do (ende-recorder--message db request "input" i role snapshot content stream))
+    (when (and stream (> (length rows) 0))
+      (ende-recorder--message-range db request "input" stream (1- (length rows))))))
 
 (defun ende-recorder--begin (run messages profile direct)
   (let* ((turn (ende-recorder--turn :run run :direct direct))
          (id (ende-recorder-turn-id turn)) (attempt (ende-recorder-turn-attempt turn))
          (order (cl-incf (ende-recorder-run-requests run))) (now (float-time)))
     (condition-case err
-        (let ((phase (symbol-name (or (plist-get profile :request-phase) 'work)))
-              (settings (ende-recorder--snapshot (ende-recorder--settings profile)))
-              (rows (cl-loop for message in messages for i from 0
-                             for content = (ende-content-body message)
-                             collect (list i (ende-content-role message) (ende-recorder--snapshot message)
-                                           (and (stringp content) (ende-recorder--text content))))))
+        (let* ((phase (symbol-name (or (plist-get profile :request-phase) 'work)))
+               (settings (ende-recorder--snapshot (ende-recorder--settings profile)))
+               (input (ende-recorder--freeze-input run id messages
+                                                   (and (not direct) (not (equal phase "compact"))
+                                                        (not (ende-recorder-run-failed run))))))
           (ende-recorder--write
            run (lambda (db)
                  (ende-recorder--execute db "INSERT INTO requests(id,run,ordinal,phase,settings,started) VALUES(?,?,?,?,?,?)"
                                  (vector id (ende-recorder-run-id run) order phase (ende-recorder--blob db settings) now))
-                 (dolist (row rows) (apply #'ende-recorder--message db id "input" row))
+                 (ende-recorder--write-input db id input)
                  (ende-recorder--execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,1,?)"
                                  (vector attempt id now)))))
       (error (ende-recorder--failed run err)))

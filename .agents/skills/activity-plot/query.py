@@ -19,13 +19,18 @@ SECONDS = 10
 SQLITE_INNOCUOUS = 0x200000  # sqlite3.h: safe even in untrusted schema objects
 
 
-def decoder(db):
-    """Enable only the checkout's decoder and its exact logical view."""
+def decoder(db, version):
+    """Enable only the checkout's decoder and return its verified logical views."""
     directory = Path(__file__).resolve().parents[3] / "lisp"
-    ddl = (directory / "ende-archive-storage.sql").read_text(encoding="utf-8")
-    expected = ddl[ddl.index("CREATE VIEW blobs"):].strip().rstrip(";")
-    if db.execute("SELECT sql FROM main.sqlite_master WHERE type='view' AND name='blobs'").fetchone() != (expected,):
-        raise ValueError("unsupported Ende blobs view")
+    views = {"blobs": "storage"}
+    if version == 3:
+        views["messages"] = "messages"
+    for name, schema in views.items():
+        ddl = (directory / f"ende-archive-{schema}.sql").read_text(encoding="utf-8")
+        expected = ddl[ddl.index(f"CREATE VIEW {name}"):].strip().rstrip(";")
+        row = db.execute("SELECT sql FROM main.sqlite_master WHERE type='view' AND name=?", (name,)).fetchone()
+        if row != (expected,):
+            raise ValueError(f"unsupported Ende {name} view")
     try:
         db.enable_load_extension(True)
         try:
@@ -33,18 +38,19 @@ def decoder(db):
         finally:
             db.enable_load_extension(False)
     except (AttributeError, sqlite3.Error) as err:
-        raise ValueError("Ende v2 needs make archive and Python SQLite extension support") from err
+        raise ValueError(f"Ende v{version} needs make archive and Python SQLite extension support") from err
+    return views.keys()
 
 
-def restrict(db, compressed):
-    """Permit ordinary tables, innocuous built-ins and the fixed v2 view."""
+def restrict(db, views):
+    """Permit ordinary tables, innocuous built-ins and the verified views."""
     # sqlite_master normalizes the opening CREATE TABLE keywords. Do not
     # authorize virtual tables, including table-valued PRAGMAs or extensions.
     tables = {name for name, in db.execute(
         "SELECT name FROM main.sqlite_master WHERE type='table' AND sql GLOB 'CREATE TABLE *'"
     )} | {"sqlite_master", "sqlite_schema"}
-    if compressed:
-        tables.add("blobs")
+    tables.update(views)
+    compressed = "blobs" in views
     # Use a real PRAGMA, not a table name that a schema object can shadow.
     # The authorizer sees the name, not the arity. Check *all* overloads.
     functions, unsafe = set(), set()
@@ -167,15 +173,15 @@ def query(path, app_id, version, sql, params):
             db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 64)
         db.execute("BEGIN")
         actual = db.execute("PRAGMA user_version").fetchone()[0]
-        if db.execute("PRAGMA application_id").fetchone()[0] != app_id or actual not in (1, version):
+        if (db.execute("PRAGMA application_id").fetchone()[0] != app_id
+                or actual not in (1, 2, 3) or actual > version):
             raise ValueError("not a supported Ende activity archive")
-        if actual == 2:
-            decoder(db)
-        payload_reads = restrict(db, actual == 2)
+        views = decoder(db, actual) if actual >= 2 else ()
+        payload_reads = restrict(db, views)
         deadline = time.monotonic() + SECONDS
         db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
         try:
-            if actual == 2:
+            if actual >= 2:
                 fast, labels = size_query(sql)
                 if labels:
                     # Authorize the original and check SQLite resolved every
