@@ -12,7 +12,7 @@ RUN apt-get update \
       libgif-dev libjpeg-dev liblcms2-dev libpng-dev librsvg2-dev \
       libtiff-dev libxpm-dev zlib1g-dev \
       libacl1-dev libasound2-dev libdbus-1-dev libgmp-dev libgnutls28-dev \
-      libgpm-dev libseccomp-dev libsqlite3-dev libsystemd-dev libxml2-dev \
+      libgpm-dev libseccomp-dev libsqlite3-dev libzstd-dev nettle-dev libsystemd-dev libxml2-dev \
  && rm -rf /var/lib/apt/lists/* \
  && export EMACS_REVISION=95cd3d5e8c6d902244cb20bc77b380cd78bb8258 \
  && git init /tmp/emacs \

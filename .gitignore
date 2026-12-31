@@ -3,3 +3,4 @@
 Roadmap.org
 
 .ende-artifacts/*
+/lisp/ende-archive-codec.so

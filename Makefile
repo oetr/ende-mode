@@ -197,7 +197,7 @@ eval-live:
 RUN-SCORED:
 	@:
 
-test-run:
+test-run: archive
 	@log=$$(mktemp); \
 	status=0; \
 	ENDE_TEST_LOG="$$log" $(EMACS_BATCH) \
@@ -212,3 +212,11 @@ test-run:
 	if [ "$$status" -eq 0 ]; then rm -f "$$log"; \
 	else printf 'Full test output: %s\n' "$$log"; fi; \
 	exit "$$status"
+
+# Optional developer archive, linked against the system SQLite.
+ARCHIVE_CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror $(CFLAGS)
+ARCHIVE_LIBS = -lsqlite3 -lzstd -lnettle
+.PHONY: archive
+archive: lisp/ende-archive-codec.so
+lisp/ende-archive-codec.so: lisp/ende-archive-storage.c lisp/ende-archive-module.c lisp/ende-archive-storage.h
+	$(CC) $(ARCHIVE_CFLAGS) -fPIC -shared -o $@ lisp/ende-archive-storage.c lisp/ende-archive-module.c $(ARCHIVE_LIBS)
