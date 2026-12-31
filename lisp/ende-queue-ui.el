@@ -199,6 +199,11 @@
                  (unless (eq state 'lagging) (format "  %d committed" (plist-get health :recovered)))))
         (ende-queue-ui--line
          (format "  oldest %s  last commit %s" (ende-queue-ui--duration (plist-get health :oldest-age)) last)))
+      (when (> (or (plist-get health :logical-bytes) 0) 0)
+        (ende-queue-ui--line
+         (format "  Session payloads: %s logical, %s new chunk data"
+                 (file-size-human-readable (plist-get health :logical-bytes))
+                 (file-size-human-readable (plist-get health :stored-bytes)))))
       (insert "\n"))))
 
 (defun ende-queue-ui--policy (job)

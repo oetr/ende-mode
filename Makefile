@@ -217,6 +217,8 @@ test-run: archive
 ARCHIVE_CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror $(CFLAGS)
 ARCHIVE_LIBS = -lsqlite3 -lzstd -lnettle
 .PHONY: archive
-archive: lisp/ende-archive-codec.so
+archive: lisp/ende-archive-codec.so lisp/ende-archive-worker
 lisp/ende-archive-codec.so: lisp/ende-archive-storage.c lisp/ende-archive-module.c lisp/ende-archive-storage.h
 	$(CC) $(ARCHIVE_CFLAGS) -fPIC -shared -o $@ lisp/ende-archive-storage.c lisp/ende-archive-module.c $(ARCHIVE_LIBS)
+lisp/ende-archive-worker: lisp/ende-archive-storage.c lisp/ende-archive-worker.c lisp/ende-archive-storage.h
+	$(CC) $(ARCHIVE_CFLAGS) -o $@ lisp/ende-archive-storage.c lisp/ende-archive-worker.c $(ARCHIVE_LIBS)

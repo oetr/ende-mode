@@ -19,7 +19,8 @@
 (defcustom ende-dev-recording-enabled nil
   "Non-nil means record live Ende activity in `ende-dev-database-file'.
 This developer archive includes prompts, replies, tool payloads and
-attachments across projects.  When the archive is blocked, writes keep
+attachments across projects.  New archives need `make archive'; existing
+v1 archives retain their format until migrated.  Blocked writes keep
 accumulating in memory until they can be committed.  Turning recording off
 stops further writes; it does not delete existing data, and an in-flight
 run may be incomplete."
@@ -151,13 +152,14 @@ project and Org tool store.  Relative paths are resolved against
         (ignore-errors (sqlite-close db))))))
 
 (defun ende-recorder--blob (db bytes)
-  "Put exact unibyte BYTES in DB and return their content address."
-  (if (eq ende-recorder--transaction-version 2)
-      (or (caar (sqlite-select db "SELECT ende_store(CAST(? AS BLOB))" (vector bytes)))
-          (error "Archive blob write failed"))
-    (let ((hash (secure-hash 'sha256 bytes)))
-      (sqlite-execute db "INSERT OR IGNORE INTO blobs VALUES (?,CAST(? AS BLOB))" (vector hash bytes))
-      hash)))
+  "Return the content address of BYTES in DB, deferred for worker packets."
+  (cond ((eq db :packet) (cons :blob bytes))
+        ((eq ende-recorder--transaction-version 2)
+         (or (caar (sqlite-select db "SELECT ende_store(CAST(? AS BLOB))" (vector bytes)))
+             (error "Archive blob write failed")))
+        (t (let ((hash (secure-hash 'sha256 bytes)))
+             (sqlite-execute db "INSERT OR IGNORE INTO blobs VALUES (?,CAST(? AS BLOB))" (vector hash bytes))
+             hash))))
 
 (defvar ende-recorder--pending nil)
 (defvar ende-recorder--tail nil)
@@ -175,6 +177,103 @@ project and Org tool store.  Relative paths are resolved against
 
 (defvar ende-recorder--stats (ende-recorder--stats))
 
+(defun ende-recorder--field (bytes)
+  "Append a length-delimited BYTES field to the current unibyte packet."
+  (when (> (length bytes) #x7fffffff) (error "Archive field too large"))
+  (insert (bindat-pack (bindat-type uint 32) (length bytes)) bytes))
+
+(defun ende-recorder--execute (db sql values)
+  "Execute SQL with VALUES in DB, or append it to the native batch."
+  (if (not (eq db :packet)) (sqlite-execute db sql values)
+    (ende-recorder--field sql)
+    (seq-doseq (value values)
+      (cond ((null value) (insert ?N))
+            ((numberp value) (insert (if (integerp value) ?I ?F))
+             (ende-recorder--field (number-to-string value)))
+            ((stringp value) (insert ?T) (ende-recorder--field (ende-recorder--text value)))
+            ((eq (car-safe value) :blob)
+             (insert ?B)
+             (ende-recorder--field (if (multibyte-string-p (cdr value))
+                                       (ende-recorder--text (cdr value)) (cdr value))))
+            (t (error "Invalid archive binding"))))))
+
+(defvar ende-recorder--worker nil)
+(defvar ende-recorder--in-flight nil "Number of FIFO entries awaiting one commit reply.")
+(defvar ende-recorder--single nil "Retry a rolled-back batch one entry at a time.")
+(defvar ende-recorder--logical 0)
+(defvar ende-recorder--stored 0)
+
+(defun ende-recorder--stop-worker ()
+  "Retire the current worker without disposing of queued writes."
+  (when ende-recorder--worker
+    ;; EOF lets SQLite checkpoint and close an idle connection normally.
+    (condition-case nil
+        (process-send-eof ende-recorder--worker)
+      (error (ignore-errors (delete-process ende-recorder--worker))))
+    (setq ende-recorder--worker nil)))
+
+(defun ende-recorder--worker (file)
+  "Return the persistent native writer for local FILE."
+  (unless (and ende-recorder--worker (process-live-p ende-recorder--worker)
+               (equal file (process-get ende-recorder--worker :file)))
+    (ende-recorder--stop-worker)
+    (let ((default-directory ende-archive-directory)
+          (program (expand-file-name "ende-archive-worker" ende-archive-directory)))
+      (setq ende-recorder--worker
+            (make-process :name "ende-archive" :command (list program file)
+                          :connection-type 'pipe :coding 'binary :noquery t
+                          :filter (lambda (process text)
+                                    (process-put process :reply (concat (process-get process :reply) text)))
+                          :sentinel #'ignore))
+      (process-put ende-recorder--worker :file file)))
+  ende-recorder--worker)
+
+(defun ende-recorder--send (file until)
+  "Submit a bounded FIFO prefix for FILE, stopping at UNTIL if given."
+  (let ((worker (ende-recorder--worker file)) (size 0))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert "\0\0\0\0")
+      (cl-loop for (owners write _time _receive native) in ende-recorder--pending
+               repeat (if ende-recorder--single 1 128)
+               while (and native (< (buffer-size) (* 4 1024 1024))
+                          (or (zerop size) (not until) (< (float-time) until))
+                          (equal file (ende-recorder-run-file (car owners)))
+                          (ende-recorder--writable-run owners))
+               do (funcall write :packet) (cl-incf size))
+      (goto-char (point-min))
+      (delete-char 4)
+      (when (> (buffer-size) #xffffffff) (error "Archive batch too large"))
+      (insert (bindat-pack (bindat-type uint 32) (buffer-size)))
+      (process-put worker :reply nil)
+      (setq ende-recorder--in-flight size)
+      (condition-case nil
+          (ende-worker-send worker (buffer-substring-no-properties (point-min) (point-max)))
+        (error (signal 'ende-recorder-commit-uncertain nil))))))
+
+(defun ende-recorder--ack (exiting)
+  "Poll for one commit reply, waiting only when EXITING."
+  (let ((worker ende-recorder--worker) (size ende-recorder--in-flight)
+        (deadline (and exiting (+ (float-time) 30))))
+    (while (and deadline (process-live-p worker) (< (float-time) deadline)
+                (not (string-suffix-p "\n" (or (process-get worker :reply) ""))))
+      (accept-process-output worker 0.02 nil 1))
+    (let ((reply (or (process-get worker :reply) "")))
+      (cond
+       ((string-match "\\`ok \\([0-9]+\\) \\([0-9]+\\)\n\\'" reply)
+        (cl-incf ende-recorder--logical (string-to-number (match-string 1 reply)))
+        (cl-incf ende-recorder--stored (string-to-number (match-string 2 reply)))
+        (setq ende-recorder--in-flight nil ende-recorder--single nil)
+        (ende-recorder--committed size))
+       ((equal reply "locked\n")
+        (setq ende-recorder--in-flight nil)
+        (signal 'sqlite-locked-error nil))
+       ((equal reply "error\n")
+        (setq ende-recorder--in-flight nil ende-recorder--single t)
+        (when (= size 1) (signal 'sqlite-error nil)))
+       ((or exiting (not (process-live-p worker)) (string-search "\n" reply))
+        (signal 'ende-recorder-commit-uncertain nil))))))
+
 (defun ende-recorder--oldest-time () (nth 2 (car ende-recorder--pending)))
 
 (defun ende-recorder-health ()
@@ -186,6 +285,7 @@ in pending writes per second over the last watchdog interval."
     (list :state (if ende-dev-recording-enabled (ende-recorder--s-state s) 'off)
           :cause (ende-recorder--s-cause s)
           :pending (ende-recorder--s-count s)
+          :logical-bytes ende-recorder--logical :stored-bytes ende-recorder--stored
           :oldest-age (and oldest (max 0 (- (float-time) oldest)))
           :last-commit (ende-recorder--s-last-commit s)
           :growth (ende-recorder--s-growth s)
@@ -299,22 +399,27 @@ in pending writes per second over the last watchdog interval."
       (setf (ende-recorder--s-state s) 'healthy (ende-recorder--s-cause s) nil))))
 
 (defun ende-recorder--commit (run until)
-  "Commit and dequeue the queue head for RUN.
-Only adjacent receives with the same failure owners can share a transaction.
-Stop growing the batch at deadline UNTIL, if given."
-  (let ((size 1) (s ende-recorder--stats) (inhibit-quit t))
-    (cl-destructuring-bind (owners write _ receive) (car ende-recorder--pending)
-      (ende-recorder--transaction
-       (ende-recorder-run-file run)
-       (lambda (db)
-         (funcall write db)
-         (when receive
-           (cl-loop for (runs function _ queued-receive) in (cdr ende-recorder--pending)
-                    repeat 63
-                    while (and queued-receive (equal runs owners)
-                               (or (null until) (< (float-time) until)))
-                    do (funcall function db)
-                       (cl-incf size))))))
+  "Submit the FIFO head for RUN, bounding batch preparation by UNTIL."
+  (let ((file (ende-recorder-run-file run)))
+    ;; Pre-reload closures only accept a real SQLite connection.
+    (if (and (nth 4 (car ende-recorder--pending)) (= (ende-recorder--ensure file) 2))
+        (ende-recorder--send file until)
+      (let ((size 1))
+        (pcase-let ((`(,owners ,write ,_ ,receive . ,_) (car ende-recorder--pending)))
+          (ende-recorder--transaction
+           file (lambda (db)
+                  (funcall write db)
+                  (when receive
+                    (cl-loop for (runs function _ queued-receive) in (cdr ende-recorder--pending)
+                             repeat 63
+                             while (and queued-receive (equal runs owners)
+                                        (or (null until) (< (float-time) until)))
+                             do (funcall function db) (cl-incf size))))))
+        (ende-recorder--committed size)))))
+
+(defun ende-recorder--committed (size)
+  "Retire SIZE writes after a confirmed commit."
+  (let ((s ende-recorder--stats))
     (ende-recorder--dequeue s size)
     (setf (ende-recorder--s-last-commit s) (float-time))
     (when (eq (ende-recorder--s-state s) 'blocked)
@@ -337,21 +442,27 @@ When EXITING, flush all available records without waiting for locks."
           (until (unless exiting (+ (float-time) 0.005))) delay)
       (while (and ende-recorder--pending (not delay)
                   (not (and ende-dev-recording-enabled (eq (ende-recorder--s-cause s) 'commit-uncertain))))
-        (if-let* ((run (ende-recorder--writable-run (caar ende-recorder--pending))))
-            (condition-case err
-                (ende-recorder--commit run until)
-              (sqlite-locked-error (setq delay (ende-recorder--locked s (float-time))))
-              (error
-               (ende-recorder--clear-lock s)
-               (ende-recorder--incident s 'blocked
-                                        (pcase (car err)
-                                          ('ende-recorder-commit-uncertain 'commit-uncertain)
-                                          ('sqlite-error 'sqlite-error)
-                                          ('file-error 'file-error)
-                                          (_ 'write-error))
-                                        (float-time))
-               (setq delay 'blocked)))
-          (ende-recorder--dequeue s 1))
+        (condition-case err
+            (let ((inhibit-quit t))
+              (if ende-recorder--in-flight (ende-recorder--ack exiting)
+                (if-let* ((run (ende-recorder--writable-run (caar ende-recorder--pending))))
+                    (ende-recorder--commit run until)
+                  (ende-recorder--dequeue s 1)))
+              (when (and ende-recorder--in-flight (not exiting)) (setq delay 0.01)))
+          (sqlite-locked-error (setq delay (ende-recorder--locked s (float-time))))
+          (error
+           (when (eq (car err) 'ende-recorder-commit-uncertain)
+             (setq ende-recorder--in-flight nil)
+             (ende-recorder--stop-worker))
+           (ende-recorder--clear-lock s)
+           (ende-recorder--incident s 'blocked
+                                    (pcase (car err)
+                                      ('ende-recorder-commit-uncertain 'commit-uncertain)
+                                      ('sqlite-error 'sqlite-error)
+                                      ('file-error 'file-error)
+                                      (_ 'write-error))
+                                    (float-time))
+           (setq delay 'blocked)))
         (when (and (not delay) until (> (float-time) until)) (setq delay 0.005)))
       (cond ((null ende-recorder--pending) (ende-recorder--idle s))
             ((and (numberp delay) (not exiting))
@@ -413,7 +524,12 @@ When EXITING, flush all available records without waiting for locks."
   (unwind-protect
       (when (and ende-recorder--pending (not ende-recorder--draining))
         (ende-recorder--drain t))
-    (ende-recorder--stop-watchdog)))
+    (ende-recorder--stop-watchdog)
+    (let ((worker ende-recorder--worker) (until (+ (float-time) 1)))
+      (ende-recorder--stop-worker)
+      ;; Do not race a subsequent reader against SQLite's last-close lock.
+      (while (and worker (process-live-p worker) (< (float-time) until))
+        (accept-process-output worker 0.02 nil 1)))))
 
 (add-hook 'kill-emacs-hook #'ende-recorder--shutdown)
 (ende-recorder--ensure-watchdog)
@@ -423,7 +539,7 @@ When EXITING, flush all available records without waiting for locks."
 Defer RECEIVE chunks until the first chunk's timer or the next other write."
   (let ((runs (if (ende-recorder-run-p owners) (list owners) owners)))
     (when (ende-recorder--writable-run runs)
-      (let* ((now (float-time)) (s ende-recorder--stats) (cell (list (list runs function now receive))))
+      (let* ((now (float-time)) (s ende-recorder--stats) (cell (list (list runs function now receive t))))
         (if ende-recorder--pending (setcdr ende-recorder--tail cell) (setq ende-recorder--pending cell))
         (setq ende-recorder--tail cell)
         (when (= (cl-incf (ende-recorder--s-count s)) (1+ ende-recorder--large-queue))
@@ -431,11 +547,15 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
         (when (>= now (ende-recorder--s-check-at s))
           (setf (ende-recorder--s-check-at s) (+ now 1))
           (funcall (ende-worker-main-callback #'ende-recorder--ensure-watchdog))))
-      (unless (or ende-recorder--timer ende-recorder--draining
-                  (eq (ende-recorder--s-state ende-recorder--stats) 'blocked))
-        (cond ((not receive) (ende-recorder--drain))
-              ((not ende-recorder--receive-timer)
-               (setq ende-recorder--receive-timer (run-at-time 0.1 nil #'ende-recorder--drain))))))))
+      (funcall (ende-worker-main-callback #'ende-recorder--schedule) receive))))
+
+(defun ende-recorder--schedule (receive)
+  "Schedule the next drain, briefly coalescing a burst of RECEIVE writes."
+  (unless (or ende-recorder--timer ende-recorder--draining
+              (eq (ende-recorder--s-state ende-recorder--stats) 'blocked))
+    (cond ((not receive) (ende-recorder--drain))
+          ((not ende-recorder--receive-timer)
+           (setq ende-recorder--receive-timer (run-at-time 0.1 nil #'ende-recorder--drain))))))
 
 (defun ende-recorder-start-run (job kind source directory &optional parent-call)
   "If recording is enabled, start a run for JOB of KIND in SOURCE and DIRECTORY."
@@ -444,7 +564,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
                  (ende-recorder--run))) (now (float-time)))
       (ende-recorder--write
        run (lambda (db)
-             (sqlite-execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
+             (ende-recorder--execute db "INSERT INTO runs(id,job,kind,source,directory,parent_call,started) VALUES(?,?,?,?,?,?,?)"
                              (vector (ende-recorder-run-id run) job (symbol-name kind) source directory (cdr parent-call) now))))
       run)))
 
@@ -452,14 +572,14 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
   "Close RUN with scheduler STATUS, unless recording is incomplete."
   (let ((now (float-time)))
     (ende-recorder--write
-     run (lambda (db) (sqlite-execute db "UPDATE runs SET status=?,finished=? WHERE id=?"
+     run (lambda (db) (ende-recorder--execute db "UPDATE runs SET status=?,finished=? WHERE id=?"
                                       (vector status now (ende-recorder-run-id run)))))))
 
 (defun ende-recorder--text (text) (encode-coding-string text 'utf-8-unix))
 
 (defun ende-recorder--attachments (db request attachments)
   (pcase-dolist (`(,index ,part ,path ,media ,bytes) attachments)
-    (sqlite-execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
+    (ende-recorder--execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
                     (vector request index part path media (ende-recorder--blob db bytes)))))
 
 (defun ende-recorder-prepared (turn wire logical attachments)
@@ -469,7 +589,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
      (ende-recorder-turn-run turn)
      (lambda (db)
        (let ((prepared (ende-recorder--blob db wire)))
-         (sqlite-execute db "UPDATE attempts SET prepared=?,logical=? WHERE id=?"
+         (ende-recorder--execute db "UPDATE attempts SET prepared=?,logical=? WHERE id=?"
                          (vector prepared (if logical (ende-recorder--blob db logical) prepared) attempt)))
        (ende-recorder--attachments db id attachments)))))
 
@@ -485,12 +605,12 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
         (push runs writers)
         (ende-recorder--write
          runs (lambda (db)
-                (sqlite-execute db "INSERT INTO submissions VALUES(?,?)" (vector id now))
-                (sqlite-execute db "INSERT INTO events(submission,kind,time,payload) VALUES(?,'send',?,?)"
+                (ende-recorder--execute db "INSERT INTO submissions VALUES(?,?)" (vector id now))
+                (ende-recorder--execute db "INSERT INTO events(submission,kind,time,payload) VALUES(?,'send',?,?)"
                                 (vector id now (ende-recorder--blob db wire)))
                 (pcase-dolist (`(,turn ,route ,attachments) batch)
                   (unless (ende-recorder-run-failed (ende-recorder-turn-run turn))
-                    (sqlite-execute db "UPDATE attempts SET submission=?,routing_id=? WHERE id=?"
+                    (ende-recorder--execute db "UPDATE attempts SET submission=?,routing_id=? WHERE id=?"
                                     (vector id route (ende-recorder-turn-attempt turn)))
                     (ende-recorder--attachments db (ende-recorder-turn-id turn) attachments)))))))
     (make-ende-recorder-submission :id id :owners writers)))
@@ -501,7 +621,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
     (let ((id (ende-recorder-turn-attempt turn)) (now (float-time)))
       (ende-recorder--write
        (ende-recorder-turn-run turn)
-       (lambda (db) (sqlite-execute db "INSERT INTO events(attempt,kind,time,payload)
+       (lambda (db) (ende-recorder--execute db "INSERT INTO events(attempt,kind,time,payload)
                                   SELECT id,'send',?,prepared FROM attempts WHERE id=?" (vector now id)))))))
 
 (defun ende-recorder-received (source text)
@@ -512,7 +632,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
            (submission (and batch (ende-recorder-submission-id source)))
            (now (float-time)) (bytes (ende-recorder--text text))
            (write (lambda (db)
-                    (sqlite-execute db "INSERT INTO events(attempt,submission,kind,time,payload) VALUES(?,?,'receive',?,?)"
+                    (ende-recorder--execute db "INSERT INTO events(attempt,submission,kind,time,payload) VALUES(?,?,'receive',?,?)"
                                     (vector attempt submission now (ende-recorder--blob db bytes))))))
       (if batch
           (dolist (runs (ende-recorder-submission-owners source)) (ende-recorder--write runs write t))
@@ -529,7 +649,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
           (id (ende-recorder--id)) (now (float-time)) (bytes (ende-recorder--text arguments)))
       (ende-recorder--write
        run (lambda (db)
-             (sqlite-execute db "INSERT INTO tools(id,attempt,provider_id,name,arguments,started) VALUES(?,?,?,?,?,?)"
+             (ende-recorder--execute db "INSERT INTO tools(id,attempt,provider_id,name,arguments,started) VALUES(?,?,?,?,?,?)"
                              (vector id attempt provider-id name (ende-recorder--blob db bytes) now))))
       (cons run id))))
 
@@ -539,7 +659,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
     (let ((now (float-time)))
       (ende-recorder--write
        (car execution) (lambda (db)
-                         (sqlite-execute db "INSERT INTO events(tool,kind,time,payload) VALUES(?,'progress',?,?)"
+                         (ende-recorder--execute db "INSERT INTO events(tool,kind,time,payload) VALUES(?,'progress',?,?)"
                                          (vector (cdr execution) now
                                                  (ende-recorder--blob db (ende-recorder--snapshot (list title status))))))))))
 
@@ -553,11 +673,11 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
       (ende-recorder--write
        (car execution)
        (lambda (db)
-         (sqlite-execute db "UPDATE tools SET finished=?,status=?,result=?,error=? WHERE id=? AND finished IS NULL"
+         (ende-recorder--execute db "UPDATE tools SET finished=?,status=?,result=?,error=? WHERE id=? AND finished IS NULL"
                          (vector now (if failure "failed" "succeeded") (ende-recorder--blob db bytes)
                                  (and error-bytes (ende-recorder--blob db error-bytes)) (cdr execution)))
          (when metrics
-           (sqlite-execute db "INSERT INTO events(tool,kind,time,payload) VALUES(?,'web_metrics',?,?)"
+           (ende-recorder--execute db "INSERT INTO events(tool,kind,time,payload) VALUES(?,'web_metrics',?,?)"
                            (vector (cdr execution) now (ende-recorder--blob db metrics)))))))))
 
 (defun ende-recorder-retry (turn reason)
@@ -569,9 +689,9 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
       (setf (ende-recorder-turn-attempt turn) new)
       (ende-recorder--write
        run (lambda (db)
-             (sqlite-execute db "UPDATE attempts SET finished=?,status='failed',error=? WHERE id=?"
+             (ende-recorder--execute db "UPDATE attempts SET finished=?,status='failed',error=? WHERE id=?"
                              (vector now (ende-recorder--blob db (ende-recorder--snapshot reason)) old))
-             (sqlite-execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,?,?)"
+             (ende-recorder--execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,?,?)"
                              (vector new request number now)))))))
 
 (defun ende-recorder--settings (profile)
@@ -584,7 +704,7 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
 
 (defun ende-recorder--message (db request direction ordinal role snapshot content)
   (let ((payload (ende-recorder--blob db snapshot)))
-    (sqlite-execute db "INSERT INTO messages VALUES (?,?,?,?,?,?)"
+    (ende-recorder--execute db "INSERT INTO messages VALUES (?,?,?,?,?,?)"
                     (vector request direction ordinal role payload (and content (ende-recorder--blob db content))))
     payload))
 
@@ -601,10 +721,10 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
                                            (and (stringp content) (ende-recorder--text content))))))
           (ende-recorder--write
            run (lambda (db)
-                 (sqlite-execute db "INSERT INTO requests(id,run,ordinal,phase,settings,started) VALUES(?,?,?,?,?,?)"
+                 (ende-recorder--execute db "INSERT INTO requests(id,run,ordinal,phase,settings,started) VALUES(?,?,?,?,?,?)"
                                  (vector id (ende-recorder-run-id run) order phase (ende-recorder--blob db settings) now))
                  (dolist (row rows) (apply #'ende-recorder--message db id "input" row))
-                 (sqlite-execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,1,?)"
+                 (ende-recorder--execute db "INSERT INTO attempts(id,request,ordinal,started) VALUES(?,?,1,?)"
                                  (vector attempt id now)))))
       (error (ende-recorder--failed run err)))
     turn))
@@ -624,9 +744,9 @@ Defer RECEIVE chunks until the first chunk's timer or the next other write."
              run (lambda (db)
                    (let ((result (and success (ende-recorder--message db id "output" 0 "assistant" snapshot text)))
                          (failure (unless success (ende-recorder--blob db snapshot))))
-                     (sqlite-execute db "UPDATE attempts SET finished=?,status=?,result=?,error=? WHERE id=?"
+                     (ende-recorder--execute db "UPDATE attempts SET finished=?,status=?,result=?,error=? WHERE id=?"
                                      (vector now status result failure attempt)))
-                   (sqlite-execute db "UPDATE requests SET finished=? WHERE id=?" (vector now id))))
+                   (ende-recorder--execute db "UPDATE requests SET finished=? WHERE id=?" (vector now id))))
             (when (ende-recorder-turn-direct turn) (ende-recorder-finish-run run status)))
         (error (ende-recorder--failed run err))))))
 
