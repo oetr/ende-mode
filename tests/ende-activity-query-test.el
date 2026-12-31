@@ -125,5 +125,36 @@ Fail unless the process exits with EXPECTED."
           (should-error (ende-activity-query-test--sql "SELECT count(*) FROM blobs") :type 'user-error))))
     (should (equal (car results) (cadr results)))))
 
+(ert-deftest ende-activity-query/large-blob-lengths-do-not-need-the-payload ()
+  (skip-unless (executable-find "python3"))
+  (dolist (version '(1 2))
+    (ende-recorder-test--with-archive
+      (let ((ende-recorder--new-version version))
+        (ende-recorder--transaction
+         ende-dev-database-file
+         (lambda (db)
+           (ende-recorder--blob db "abc")
+           (let ((hash (ende-recorder--blob db (make-string (* 10 1024 1024) ?x))))
+             (sqlite-execute db "INSERT INTO runs(id,started) VALUES('r',1)")
+             (sqlite-execute db "INSERT INTO requests(id,run,ordinal,settings,started) VALUES('q','r',1,?,1)"
+                             (vector hash))))))
+      (should (equal (ende-activity-query-test--sql "SELECT sum(length(bytes)) FROM blobs")
+                     '(:columns ["sum(length(bytes))"] :rows [[10485763]])))
+      (should (equal (ende-activity-query-test--sql
+                      "SELECT count(*), max(LeNgTh(b.\"bytes\")) AS n, 'length(bytes)' AS label
+                         FROM requests q JOIN main.blobs b ON q.settings=b.hash
+                        WHERE length(/* bytes */ b.bytes)>?" "[32]")
+                     '(:columns ["count(*)" "n" "label"] :rows [[1 10485760 "length(bytes)"]])))
+      (should (equal (ende-activity-query-test--sql
+                      "WITH blobs(bytes) AS (VALUES('abc')) SELECT length(bytes) FROM blobs")
+                     '(:columns ["length(bytes)"] :rows [[3]])))
+      (should (equal (ende-activity-query-test--sql
+                      "SELECT length(bytes) AS n,(SELECT length(bytes) FROM (SELECT 'xx' AS bytes)) AS other
+                         FROM blobs WHERE hash=?" (json-serialize (vector (secure-hash 'sha256 "abc"))))
+                     '(:columns ["n" "other"] :rows [[3 2]])))
+      (should-error (ende-activity-query-test--sql "SELECT length(bytes),bytes FROM blobs") :type 'user-error)
+      (should-error (ende-activity-query-test--sql "SELECT length(bytes),load_extension(?) FROM blobs" "[\"x\"]")
+                    :type 'user-error))))
+
 (provide 'ende-activity-query-test)
 ;;; ende-activity-query-test.el ends here

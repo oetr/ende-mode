@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -51,12 +52,16 @@ def restrict(db, compressed):
         (functions if builtin and flags & SQLITE_INNOCUOUS else unsafe).add(name.lower())
     functions -= unsafe
 
+    payload_reads = []
+
     def authorize(action, table, column, database, source):
         if action in (sqlite3.SQLITE_SELECT, 33):  # SQLITE_RECURSIVE in sqlite3.h
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ and table in tables and (
             database == "main" or (database is None and column == "")
         ):  # SQLite can omit the database for count(*)'s column-less read.
+            if compressed and table == "blobs" and column == "bytes":
+                payload_reads.append(source)
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_FUNCTION:
             if column.lower() in functions or (compressed and source == "blobs" and column.lower() == "ende_unpack"):
@@ -64,9 +69,57 @@ def restrict(db, compressed):
         return sqlite3.SQLITE_DENY
 
     db.set_authorizer(authorize)
+    return payload_reads
 
 
-def result(cursor):
+# Keep strings, quoted identifiers, parameters and comments opaque.  Recognize
+# only direct length([alias.]bytes) calls; leave other SQL to the ordinary view.
+TOKEN = re.compile(r'''--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*'|"(?:""|[^"])*"|
+                      `(?:``|[^`])*`|\[[^\]]*\]|[$:@][\w$]+(?:\([^)]*\))?|
+                      [\w$\x80-\U0010ffff]+|\S''', re.VERBOSE | re.DOTALL)
+
+
+def size_query(sql):
+    """Use a two-column manifest projection for length-only scans of blobs."""
+    if "__ende_size" in sql.lower():
+        return sql, {}
+    tokens = [m for m in TOKEN.finditer(sql) if not m[0].startswith(("--", "/*"))]
+    words = [(m[0][1:-1] if m[0][0] in '"[`' else m[0]).lower() for m in tokens]
+    if not words or words[0] not in ("select", "with") or "blobs" not in words:
+        return sql, {}
+    # Never substitute a size for an implicit read of the payload itself.
+    edits, labels = [], {}
+    for i, word in enumerate(words):
+        if word == "natural" or (word == "*" and words[max(0, i-2):i] != ["count", "("]):
+            return sql, {}
+        if word == "main" and words[i+1:i+3] == [".", "blobs"] and words[i-1] in ("from", "join"):
+            edits.append((tokens[i].start(), tokens[i+2].start(), ""))
+        if word != "bytes" or words[i-1] == "as":
+            continue
+        start = i - 4 if words[i-1] == "." else i - 2
+        if start < 0 or words[start:start+2] != ["length", "("] or words[i+1:i+2] != [")"]:
+            return sql, {}
+        left, right = tokens[start].start(), tokens[i+1].end()
+        qualifier = sql[tokens[start+2].start():tokens[i].start()]
+        # Unary + removes column affinity, just like the original function.
+        expr = f"(+{qualifier}[__ende_size]/*{len(labels)}*/)"
+        edits.append((left, right, expr))
+        labels[expr] = sql[left:right]
+    if not labels:
+        return sql, {}
+    for start, end, text in reversed(edits):
+        sql = sql[:start] + text + sql[end:]
+    # Let SQLite resolve aliases and joins.  The fresh name cannot bind to a
+    # caller's unrelated bytes column.  Discourage materializing self-joins.
+    hint = "NOT MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35) else ""
+    view = f"blobs AS {hint}(SELECT hash,size AS [__ende_size] FROM main.manifests)"
+    if words[0] == "with":
+        pos = tokens[1 if words[1] == "recursive" else 0].end()
+        return sql[:pos] + " " + view + "," + sql[pos:], labels
+    return "WITH " + view + " " + sql, labels
+
+
+def result(cursor, labels):
     """Buffer a bounded result: nothing has been printed if any check fails."""
     out = bytearray()
 
@@ -81,7 +134,10 @@ def result(cursor):
 
     if cursor.description is None:
         raise ValueError("expected one read-only query returning columns")
-    add('{"columns":' + compact([c[0] for c in cursor.description]) + ',"rows":[')
+    names = [c[0] for c in cursor.description]
+    for expr, original in labels.items():
+        names = [name.replace(expr, original) for name in names]
+    add('{"columns":' + compact(names) + ',"rows":[')
     for i, row in enumerate(cursor):
         if i >= MAX_ROWS:
             raise ValueError(f"result exceeds {MAX_ROWS} rows; aggregate or narrow the query")
@@ -115,11 +171,24 @@ def query(path, app_id, version, sql, params):
             raise ValueError("not a supported Ende activity archive")
         if actual == 2:
             decoder(db)
-        restrict(db, actual == 2)
+        payload_reads = restrict(db, actual == 2)
         deadline = time.monotonic() + SECONDS
         db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
         try:
-            return result(db.execute(sql, params))  # execute rejects a second statement
+            if actual == 2:
+                fast, labels = size_query(sql)
+                if labels:
+                    # Authorize the original and check SQLite resolved every
+                    # candidate to blobs.bytes, not e.g. a correlated alias.
+                    db.execute("EXPLAIN " + sql, params)
+                    if len(payload_reads) == len(labels):
+                        try:
+                            db.execute("EXPLAIN " + fast, params)
+                        except sqlite3.OperationalError:  # shadowing CTE etc.
+                            pass
+                        else:
+                            return result(db.execute(fast, params), labels)
+            return result(db.execute(sql, params), {})  # execute rejects a second statement
         except sqlite3.Error as err:
             if time.monotonic() >= deadline:
                 raise ValueError(f"SQL execution exceeded {SECONDS} seconds") from err
