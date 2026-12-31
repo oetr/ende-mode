@@ -1,12 +1,12 @@
-# TMPDIR=/mnt/ramdisk podman build --security-opt=seccomp=unconfined -t localhost/ende-dev:trixie-slim .
-FROM debian:trixie-slim
+# TMPDIR=/mnt/ramdisk podman build -t localhost/ende-dev:bookworm-slim .
+FROM docker.io/library/debian:bookworm-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential make git curl ripgrep \
       python3 python3-pip python3-venv ca-certificates \
       autoconf automake pkg-config texinfo \
-      libgccjit-14-dev libtree-sitter-dev libncurses-dev \
+      libgccjit-12-dev libtree-sitter-dev libncurses-dev \
       libgtk-3-dev libwebkit2gtk-4.1-dev libcairo2-dev \
       libharfbuzz-dev libm17n-dev libotf-dev libxft-dev \
       libgif-dev libjpeg-dev liblcms2-dev libpng-dev librsvg2-dev \
