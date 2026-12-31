@@ -1,79 +1,96 @@
+;;; config.el --- Ende policy data for (config "config.el")  -*- no-byte-compile: t; -*-
+
 (root ".")
+(clear-tools)
+(clear-tool-resources)
 (skills t)
 
-(group read-only project_info file_info list_project_files read_file search_project view_image)
-(group write-only edit_file create_file delete_file apply_patch)
-(group memory list_history search_history read_history updated_memory)
+(resource project
+  (include "*")
+  (exclude ".ende/*" "config.el" "Roadmap.org" "*.elc" "*.sqlite*"))
 
-(resource project 
-	  (include "*.el")
-	  (include "*.c")
-	  (include "*.svg")
-	  (include "add-header.sh")
-	  (include "Makefile")
-	  (include "Containerfile")
-	  (include "LICENSE")
-	  (include "README.org")
-	  (include ".agents/skills/*")
-	  ;;(include "sandbox-tmp/*")
-	  (exclude ".ende/*"))
+;; Optional Org headings can grant these narrower resources without enlarging default snapshots.
+(resource skill-docs
+  (include ".agents/skills/*/*.md")
+  (exclude ".agents/skills/*/*/*" ".agents/skills/.*"))
+(resource skill-programs
+  (include ".agents/skills/*/*.el" ".agents/skills/*/*.py" ".agents/skills/*/*.sh")
+  (exclude ".agents/skills/*/*/*" ".agents/skills/.*"))
+(resource diagrams (include "benchmark/*.svg") (exclude "benchmark/*/*"))
+(resource skill-dirs (include ".agents/skills/*") (exclude ".agents/skills/*/*" ".agents/skills/.*"))
 
+(group inspect list_project_files read_file search_project file_info)
+(group workspace run_sandbox_command refresh_sandbox merge_changes)
 
-(tools read-only write-only memory)
-(set-tool-resources read-only write-only :resources project)
+;; Agents share the definitions above, not Podman settings or permissions.
+(podman-image "localhost/ende-dev@sha256:d01d6b2d7498ca8b66b36a78633e14bd61598448f4fc0c6c25bf43b92d3f680f")
+(podman-args
+  "--read-only=true" "--read-only-tmpfs=true"
+  "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g"
+  "--tmpfs=/ende-home:rw,nosuid,nodev,mode=0700,size=512m"
+  "--tmpfs=/ende-runtime:rw,nosuid,nodev,mode=0700,size=64m"
+  "--env=HOME=/ende-home" "--env=XDG_CONFIG_HOME=/ende-home/.config"
+  "--env=XDG_CACHE_HOME=/ende-home/.cache" "--env=XDG_RUNTIME_DIR=/ende-runtime"
+  "--env=TMPDIR=/tmp" "--env=LC_ALL=C.UTF-8" "--log-driver=none")
 
-(tools run_host_command)
-(restrict-host-commands 
- "git"
- "emacs"
- (:prefix-args "make" "check")
- (:prefix-args "make" "test")
- ;; gh
- (:prefix-args "gh" "pr" "create")
- (:prefix-args "gh" "pr" "view")
- (:prefix-args "gh" "run" "view")
- )
-
-(tools spawn_agent)
+(tools project_info inspect list_history search_history read_history updated_memory
+       workspace publish_changes accept_changes create_directory run_host_command spawn_agent)
+(set-tool-resources inspect workspace publish_changes accept_changes :resources project)
+(set-tool-resources create_directory :resources skill-dirs)
+(restrict-host-commands
+  (:fixed-args "git" "rev-parse" "HEAD")
+  (:fixed-args "git" "-C" "/home/peter/Documents/Programming/LLM-Projects/ende-mode"
+               "--no-pager" "status" "--short" "--untracked-files=all")
+  (:prefix-args "git" "-C" "/home/peter/Documents/Programming/LLM-Projects/ende-mode"
+                "--no-pager" "--literal-pathspecs" "diff" "--no-ext-diff" "--no-textconv" "HEAD" "--")
+  (:prefix-args "git" "-C" "/home/peter/Documents/Programming/LLM-Projects/ende-mode"
+                "--literal-pathspecs" "add" "-N" "--")
+  (:prefix-args "git" "-C" "/home/peter/Documents/Programming/LLM-Projects/ende-mode"
+                "--literal-pathspecs" "commit" "--only" "-m" "Apply verified Ende change" "--")
+  (:prefix-args "ende-activity" "sql")
+  (:prefix-args "ende-activity" "data")
+  (:prefix-args "ende-activity" "svg"))
 
 (agent-config worker
-	      (root ".")
-	      (tools read-only  write-only)
-	      (set-tool-resources read-only write-only 
-				  :resources project)
+  (purpose "Implement and test. In Swarm, assign parallel background workers disjoint write_paths.")
+  (system-prompt "Work in your sandbox. Test and publish only assigned paths. Return changeset IDs and test results.")
+  (root ".")
+  (podman-image "localhost/ende-dev@sha256:d01d6b2d7498ca8b66b36a78633e14bd61598448f4fc0c6c25bf43b92d3f680f")
+  (podman-args
+    "--read-only=true" "--read-only-tmpfs=true"
+    "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g"
+    "--tmpfs=/ende-home:rw,nosuid,nodev,mode=0700,size=512m"
+    "--tmpfs=/ende-runtime:rw,nosuid,nodev,mode=0700,size=64m"
+    "--env=HOME=/ende-home" "--env=XDG_CONFIG_HOME=/ende-home/.config"
+    "--env=XDG_CACHE_HOME=/ende-home/.cache" "--env=XDG_RUNTIME_DIR=/ende-runtime"
+    "--env=TMPDIR=/tmp" "--env=LC_ALL=C.UTF-8" "--log-driver=none")
+  (tools workspace publish_changes run_host_command)
+  (set-tool-resources workspace publish_changes :resources project)
+  (restrict-host-commands
+    (:prefix-args "ende-activity" "sql")
+    (:prefix-args "ende-activity" "data")
+    (:prefix-args "ende-activity" "svg")))
 
-	      (tools run_host_command)
-	      (restrict-host-commands 
-	       "git"
-	       "emacs"
-	       (:prefix-args "make" "check")
-	       (:prefix-args "make" "test")
-	       ;; gh
-	       ;;(:prefix-args "gh" "pr" "create")
-	       (:prefix-args "gh" "pr" "view")
-	       ;;(:prefix-args "gh" "pr" "merge")
-	       (:prefix-args "gh" "run" "view")
-	       )
+(agent-config reviewer
+  (purpose "Investigate or review privately with changeset IDs in task text. Reserve spawn_agent's changesets field for one final Swarm verification.")
+  (system-prompt "For private review, start the sandbox with pwd before merge_changes and report evidence.
+For a fixed candidate, run one fail-fast run_sandbox_command with all checks, including make check for code.
+Report the receipt: status, version, snapshot and base.")
+  (root ".")
+  (podman-image "localhost/ende-dev@sha256:d01d6b2d7498ca8b66b36a78633e14bd61598448f4fc0c6c25bf43b92d3f680f")
+  (podman-args
+    "--read-only=true" "--read-only-tmpfs=true"
+    "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g"
+    "--tmpfs=/ende-home:rw,nosuid,nodev,mode=0700,size=512m"
+    "--tmpfs=/ende-runtime:rw,nosuid,nodev,mode=0700,size=64m"
+    "--env=HOME=/ende-home" "--env=XDG_CONFIG_HOME=/ende-home/.config"
+    "--env=XDG_CACHE_HOME=/ende-home/.cache" "--env=XDG_RUNTIME_DIR=/ende-runtime"
+    "--env=TMPDIR=/tmp" "--env=LC_ALL=C.UTF-8" "--log-driver=none")
+  (tools workspace)
+  (set-tool-resources workspace :resources project))
 
-	      (resource internet :type url (include "*"))
-	      (tools web_fetch)
-	      (set-tool-resources web_fetch :resources internet)
-	      )
+(agent-config skill-eval
+  (purpose "Simulate one reply using only the attached skill and fixtures. Use a fresh agent per variant.")
+  (skills nil))
 
-(spawn-agent-config worker)
-
-(tools generate_image)
-
-;; (tools web_fetch)
-;; (set-tool-resources web_fetch :resources internet)
-
-;; (resource internet :type url
-;;   (include "*")
-;;   (include "http://*/**"))
-
-;; (podman-image "localhost/ende-dev@sha256:1c646a001698c828cccd934fc1369c650d9f93890a5dd6d62c85009e87e09c9a")
-;; (set-tool-resources run_sandbox_command :resources project)
-;; (tools run_sandbox_command)
-
-;; (resource sandbox-out (include "sandbox-copy/**"))
-;; (set-tool-resources copy_from_sandbox :resources sandbox-out)
+(spawn-agent-config worker reviewer skill-eval)
