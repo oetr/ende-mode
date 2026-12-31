@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/usr/local/bin:/usr/bin:/bin
+
+case ${1-} in
+  sql|data|svg) ;;
+  ,*) echo 'Usage: ende-activity {sql|data|svg} ...' >&2; exit 64 ;;
+esac
+
+self=$(readlink -f -- "$0")
+cd "${self%/*}/.."
+
+# Trusted revision. Update manually after reviewing changes.
+rev=ced0502c3f499550f2bd448ac236e0c2364aa696
+
+tmp=$(mktemp -d /tmp/ende-activity.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+
+for f in lisp/ende-{activity-plot,artifact,content,core,css,file,org,protocol,recorder,worker}.el \
+         .agents/skills/activity-plot/{ende-activity-query.el,query.py}; do
+  env -i PATH="$PATH" git --no-replace-objects cat-file blob "$rev:$f" > "$tmp/${f##*/}"
+done
+
+cd "$tmp"
+env -i HOME="$HOME" PATH="$PATH" LC_ALL=C.UTF-8 \
+  XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}" \
+  emacs -Q --batch -L "$tmp" -l "$tmp/ende-activity-query.el" \
+  --eval '(progn
+            (unless (equal (pop command-line-args-left) "--")
+              (kill-emacs 64))
+            (ende-activity-query-batch))' -- "$@"
