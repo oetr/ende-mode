@@ -139,5 +139,30 @@
                          JOIN attempts a ON d.attempt=a.id JOIN requests q ON q.id=a.request ORDER BY d.event")
                      '(("a" 4 3) ("b" 6 5) ("c" 7 6)))))))
 
+(ert-deftest ende-analytics/consumed-guidance-and-compaction-boundaries ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run 1 'agent nil nil))
+           (job (ende--make-job :type 'agent :state 'queued :recording run))
+           (before '(("user" . "topic") ("tool" . "λ") ("tool" . "λ") ("assistant" . "removed")))
+           (after '(("user" . "summary") ("tool" . "λ") ("tool" . "λ"))))
+      (ende-recorder--begin run before nil nil)
+      (ende-queue-add-guidance job "λ")
+      (ende-queue-add-guidance job "more")
+      (should (equal (ende-job-take-pending-guidance job) '("λ" "more")))
+      (should-not (ende-job-take-pending-guidance job))
+      (ende-recorder--begin run before '(:request-phase compact) nil)
+      (ende-recorder--begin run after nil nil)
+      (ende-queue-add-guidance job "not consumed")
+      (ende-recorder--begin run after '(:request-phase compact) nil)
+      (should (equal (ende-recorder-test--rows
+                      "SELECT CAST(bytes AS TEXT) FROM guidance JOIN blobs ON payload=hash ORDER BY seq")
+                     '(("λ") ("more"))))
+      (let ((path (ende-analytics-rebuild ende-dev-database-file)))
+        (should (equal (ende-analytics-test--rows path "SELECT after_ordinal,bytes FROM interventions ORDER BY seq")
+                       '((1 2) (1 4))))
+        (should (equal (ende-analytics-test--rows path "SELECT input_messages,next_messages,shared_distinct_payloads
+                                                        FROM compactions ORDER BY ordinal")
+                       '((4 3 1) (3 nil nil))))))))
+
 (provide 'ende-analytics-test)
 ;;; ende-analytics-test.el ends here

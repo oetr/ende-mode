@@ -330,8 +330,10 @@ When EXPECTED is non-nil, update only if it is still JOB's cancellation."
 
 (defun ende-job-take-pending-guidance (job)
   "Atomically take and clear JOB's pending guidance in insertion order."
-  (prog1 (ende-job-pending-guidance job)
-    (setf (ende-job-pending-guidance job) nil)))
+  (let ((texts (ende-job-pending-guidance job)))
+    (setf (ende-job-pending-guidance job) nil)
+    (ende-recorder-guidance (ende-job-recording job) texts)
+    texts))
 
 (defun ende--job-release-worker (job)
   "Release JOB's provider worker without releasing its target or source."

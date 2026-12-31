@@ -205,6 +205,10 @@ Keep at most one agent's pending IDs and one decoded send in memory."
     (sqlite-execute db "INSERT INTO origin VALUES(?,?,?)" (vector file version (float-time)))
     (unless (equal (sqlite-select db "SELECT count(*) FROM agents WHERE task IS NULL") '((0)))
       (error "Unresolved agent ancestry in activity archive"))
+    (when (= version 3)
+      (sqlite-execute db "INSERT INTO interventions
+                            SELECT g.seq,r.rowid,g.after_ordinal,g.time,m.size FROM archive.guidance g
+                              JOIN archive.runs r ON r.id=g.run JOIN archive.manifests m ON m.hash=g.payload"))
     (ende-analytics--profiles db)
     (ende-analytics--tools db version)
     (ende-analytics--delivery db)

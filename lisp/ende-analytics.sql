@@ -52,7 +52,24 @@ INSERT INTO requests
   SELECT q.rowid,q.id,r.rowid,q.ordinal,q.phase,c.id,q.started,q.finished
     FROM archive.requests q JOIN archive.runs r ON r.id=q.run LEFT JOIN configurations c ON c.settings=q.settings;
 CREATE UNIQUE INDEX request_order ON requests(agent,ordinal);
-CREATE VIEW compactions AS SELECT * FROM requests WHERE phase='compact';
+-- Compare logical inputs, not transport retries or the meaning of a summary.
+-- No immediate work request (e.g. manual compaction) leaves retention unknown.
+CREATE TABLE compactions AS
+  SELECT c.*,w.id AS next_work,
+         (SELECT count(*) FROM archive.messages WHERE request=c.request AND direction='input') AS input_messages,
+         CASE WHEN w.id IS NOT NULL THEN
+           (SELECT count(*) FROM archive.messages WHERE request=w.request AND direction='input') END AS next_messages,
+         CASE WHEN w.id IS NOT NULL THEN (SELECT count(*) FROM (
+           SELECT payload FROM archive.messages WHERE request=c.request AND direction='input'
+           INTERSECT
+           SELECT payload FROM archive.messages WHERE request=w.request AND direction='input'
+         )) END AS shared_distinct_payloads
+    FROM requests c LEFT JOIN requests w ON w.agent=c.agent AND w.ordinal=c.ordinal+1 AND w.phase='work'
+   WHERE c.phase='compact';
+CREATE UNIQUE INDEX compact_request ON compactions(id);
+CREATE TABLE interventions (seq INTEGER PRIMARY KEY, agent INTEGER NOT NULL, after_ordinal INTEGER, time REAL, bytes INTEGER);
+CREATE INDEX intervention_agent ON interventions(agent,time);
+
 
 -- Batch sends belong to a submission, not to an arbitrary member.
 CREATE TEMP TABLE sends AS

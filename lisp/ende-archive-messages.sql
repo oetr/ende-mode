@@ -14,3 +14,7 @@ CREATE VIEW messages(request,direction,ordinal,role,payload,content) AS
   SELECT r.request,r.direction,m.ordinal,m.role,m.payload,m.content
     FROM message_ranges r JOIN message_rows m
       ON m.stream=r.stream AND m.direction=r.direction AND m.ordinal<=r.last;
+CREATE TABLE guidance (
+  seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs, after_ordinal INTEGER NOT NULL,
+  time REAL NOT NULL, payload TEXT NOT NULL REFERENCES manifests(hash)
+);

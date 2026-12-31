@@ -18,8 +18,8 @@
 
 (defcustom ende-dev-recording-enabled nil
   "Non-nil means record live Ende activity in `ende-dev-database-file'.
-This developer archive includes prompts, replies, tool payloads and
-attachments across projects.  New archives need `make archive'; existing
+This developer archive includes prompts, replies, guidance, tool payloads
+and attachments across projects.  New archives need `make archive'; existing
 archives retain their format.  Blocked writes accumulate in memory until
 they can be committed.  Turning recording off stops further writes; it does
 not delete existing data, and an in-flight run may be incomplete."
@@ -648,6 +648,18 @@ Retain only Org identifiers and agent role from INSTRUCTION, never job state."
                                       (vector status now (ende-recorder-run-id run)))))))
 
 (defun ende-recorder--text (text) (encode-coding-string text 'utf-8-unix))
+
+(defun ende-recorder-guidance (run texts)
+  "Record new user guidance TEXTS consumed by RUN, not synthetic repairs or replay."
+  (when (and run texts)
+    (let ((now (float-time)) (after (ende-recorder-run-requests run))
+          (items (mapcar #'ende-recorder--text texts)))
+      (ende-recorder--write
+       run (lambda (db)
+             (when (eq ende-recorder--transaction-version 3)
+               (dolist (item items)
+                 (ende-recorder--execute db "INSERT INTO guidance(run,after_ordinal,time,payload) VALUES(?,?,?,?)"
+                                         (vector (ende-recorder-run-id run) after now (ende-recorder--blob db item))))))))))
 
 (defun ende-recorder--attachments (db request attachments)
   (pcase-dolist (`(,index ,part ,path ,media ,bytes) attachments)
