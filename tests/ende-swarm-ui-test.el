@@ -31,6 +31,15 @@
 (require 'ende-chat-test-helpers)
 (require 'ende-queue-ui)
 
+(defun ende-test--swarm-child (root title)
+  "Publish a tester with TITLE in ROOT's swarm."
+  (ende-job-publish-child
+   root (list 'agent :profile '(:name alternate :auth-method none :model "test"
+                                :api anthropic-messages :url "https://remote.test/v1/messages")
+              :title title :prepare #'ende-agent-private-target
+              :instruction '(:role tester :task "PRIVATE_TASK"))
+   (ende-job-next-child-path root)))
+
 (cl-defmacro ende-test--with-swarm-dashboard ((root child) &body body)
   "Run BODY with a suspended queue and a swarm containing ROOT and CHILD."
   (declare (indent 1) (debug ((symbolp symbolp) body)))
@@ -46,12 +55,7 @@
                   (,root (ende-ask (append ende-test--dashboard-profile '(:swarm t))))
                   (,child (progn
                             (setf (ende-job-family-policy-frozen-p (ende-job-family ,root)) t)
-                            (ende-job-publish-child
-                             ,root (list 'agent :profile '(:name alternate :auth-method none :model "test"
-                                                           :api anthropic-messages :url "https://remote.test/v1/messages")
-                                         :title "Check fixtures" :prepare #'ende-agent-private-target
-                                         :instruction '(:role tester :task "PRIVATE_TASK"))
-                             (ende-job-next-child-path ,root)))))
+                            (ende-test--swarm-child ,root "Check fixtures"))))
              ,@body))
        (dolist (buffer (list ende-queue-ui--buffer ende-queue-ui--swarm-buffer))
          (when (buffer-live-p buffer) (kill-buffer buffer)))
@@ -117,6 +121,29 @@
       (should (eq (current-buffer) swarm))
       (should-not (buffer-live-p ende-queue-ui--buffer)))))
 
+(ert-deftest ende-test/swarm-dashboard-orders-live-then-newest-and-aligns-times ()
+  (ende-test--with-swarm-dashboard (root child)
+    (let ((done (ende-test--swarm-child root "Done"))
+          (latest (ende-test--swarm-child root "Newest live"))
+          (cancelled (ende-test--swarm-child root "Cancelled")))
+      (ende--job-settle done 'completed "done")
+      (ende-queue-cancel-ids (list (ende-job-id cancelled)))
+      (setf (ende-job-enqueued-at root) 0 (ende-job-enqueued-at child) 3655)
+      (ende-swarm-open)
+      (cl-letf (((symbol-function 'float-time) (lambda (&optional _) 3662)))
+        (ende-queue-ui--render))
+      (should (equal (mapcar (lambda (pos) (goto-char pos) (ende-queue-ui--current-job))
+                             (ende-queue-ui--entry-positions))
+                     (list root latest child cancelled done)))
+      (goto-char (point-min))
+      (re-search-forward "^  Role +ID +Elapsed")
+      (let ((end (current-column)))
+        (should (get-text-property (1- (point)) 'face))
+        (re-search-forward "^  Main +[0-9]+ +1h01m02s")
+        (should (= (current-column) end))
+        (re-search-forward "^    tester +[0-9]+ +7s")
+        (should (= (current-column) end))))))
+
 (ert-deftest ende-test/swarm-dashboard-coalesces-updates-and-displays-reported-usage ()
   (ende-test--with-swarm-dashboard (root child)
     (let* ((state (ende-job-swarm root))
@@ -144,8 +171,9 @@
       (should (eq child (ende-queue-ui--current-job)))
       (should-not ende-queue-ui--refresh-timer)
       (let ((text (buffer-string)))
-        (should (string-match-p "Main .*4,000 +3,000 +75\\.0%" text))
-        (should (string-match-p "tester .*100 +80 +80\\.0% .*Check fixtures" text))
+        (should (string-match-p "Input +Cache +Idle +Task" text))
+        (should (string-match-p "Main .*4,000 +75\\.0%" text))
+        (should (string-match-p "tester .*100 +80\\.0% .*Check fixtures" text))
         (should-not (string-search "PRIVATE_" text))
         (dolist (part '("Improve coverage" "1/2 resolved" "v3 passed" "Checked fixtures" "Started tests"))
           (should (string-search part text))))

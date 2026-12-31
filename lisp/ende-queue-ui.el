@@ -220,8 +220,17 @@
     ('cancelled "Cancelled") ('skipped "Skipped")
     (_ (or (ende-job-status job) "Thinking"))))
 
+(defun ende-queue-ui--status-face (job)
+  "Return a theme face for JOB's state."
+  (pcase (ende-job-state job)
+    ('completed 'font-lock-string-face)
+    ('failed 'ende-render-error-face)
+    ((or 'cancelled 'skipped) 'ende-render-warning-face)
+    ('running 'font-lock-function-name-face)
+    (_ 'font-lock-constant-face)))
+
 (defun ende-queue-ui--swarm-metrics (job end)
-  "Return JOB's latest reported input, cache hits and idle time as of END."
+  "Return JOB's latest reported input, cached percentage and idle time as of END."
   (let* ((usage (ende-job-last-usage job))
          (api (plist-get (ende-job-profile job) :api))
          (messages (eq api 'anthropic-messages))
@@ -232,7 +241,6 @@
          (times (gethash :last-response (ende-job-swarm job)))
          (last (and (hash-table-p times) (gethash (ende-job-id job) times))))
     (list (or (ende-ui--format-count input) "–")
-          (or (ende-ui--format-count cached) "–")
           (if (and input (> input 0) cached (<= 0 cached input))
               (format "%.1f%%" (/ (* cached 100.0) input))
             "–")
@@ -251,9 +259,11 @@
       (setf (ende-job-family-origin-name family) (buffer-name buffer)))
     (if swarm
         (let ((role (if (ende-job-parent job)
-                        (or (ende-ui--display-label (plist-get (ende-job-instruction job) :role)) "agent")
-                      "Main")))
-          (append (list role id elapsed status) (ende-queue-ui--swarm-metrics job end)))
+                        (concat (make-string (* 2 (length (ende-job-schedule-path job))) ?\s)
+                                (or (ende-ui--display-label (plist-get (ende-job-instruction job) :role)) "agent"))
+                      (propertize "Main" 'face 'bold))))
+          (append (list role id elapsed (propertize status 'face (ende-queue-ui--status-face job)))
+                  (ende-queue-ui--swarm-metrics job end)))
       (list (if (ende-job-parent job) "" (or (ende-job-family-origin-name family) ""))
             id (ende-queue-ui--policy job) status
             (if-let* ((input (plist-get (ende--usage-token-counts (ende-job-last-usage job)) :input)))
@@ -267,14 +277,15 @@
          (padding (make-string (max 0 (- width (string-width text))) ?\s)))
     (if right (concat padding text) (concat text padding))))
 
-(defun ende-queue-ui--columns-text (cells widths)
-  "Align CELLS with display WIDTHS, right-aligning the numeric columns."
+(defun ende-queue-ui--columns-text (cells widths swarm)
+  "Align CELLS with display WIDTHS for the global or SWARM dashboard."
   (let ((index -1))
-    (mapconcat (lambda (cell)
-                 (cl-incf index)
-                 (ende-queue-ui--fit cell (nth index widths)
-                                     (or (= index 1) (>= index 4))))
-               cells "  ")))
+    (concat (when swarm "  ")
+            (mapconcat (lambda (cell)
+                         (cl-incf index)
+                         (ende-queue-ui--fit cell (nth index widths)
+                                             (or (= index 1) (and swarm (= index 2)) (>= index 4))))
+                       cells "  "))))
 
 (defun ende-queue-ui--fold-table ()
   "Return this dashboard's independent folding choices."
@@ -348,12 +359,19 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
         (set-window-start window (point) t)
         (set-window-hscroll window hscroll)))))
 
+(defun ende-queue-ui--swarm-before-p (a b)
+  "Order swarm siblings A and B live first, then newest first."
+  (if (eq (ende-job-live-p a) (ende-job-live-p b))
+      (> (ende-job-id a) (ende-job-id b))
+    (ende-job-live-p a)))
+
 (defun ende-queue-ui--roots (families swarm)
-  "Return roots in FAMILIES, restricting to swarm families if SWARM."
-  (cl-loop for family in families
-           ;; `ende-reload' retains completed families that may lack this slot.
-           when (or (not swarm) (ignore-error args-out-of-range (ende-job-family-swarm family)))
-           collect (ende-job-family-root family)))
+  "Return roots in FAMILIES in global or SWARM display order."
+  (let ((roots (cl-loop for family in families
+                        ;; `ende-reload' retains completed families that may lack this slot.
+                        when (or (not swarm) (ignore-error args-out-of-range (ende-job-family-swarm family)))
+                        collect (ende-job-family-root family))))
+    (if swarm (sort roots #'ende-queue-ui--swarm-before-p) roots)))
 
 (defun ende-queue-ui--swarm-summary (root)
   "Insert the goal, task board and recent activity for swarm ROOT."
@@ -406,7 +424,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
            (roots (append active finished))
            (children (make-hash-table :test #'eql))
            (cells (make-hash-table :test #'eql))
-           (headers (if swarm '("Role" "ID" "Elapsed" "Status" "Input" "Cached" "Hit" "Idle")
+           (headers (if swarm '("Role" "ID" "Elapsed" "Status" "Input" "Cache" "Idle")
                       '("Origin" "ID" "Policy" "Status" "Context" "Elapsed")))
            (widths (mapcar #'string-width headers))
            (now (float-time)))
@@ -421,13 +439,12 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
           (when-let* ((parent (ende-job-parent job)))
             (push job (gethash (ende-job-id parent) children)))))
       (setf (nth 3 widths) ende-queue-ui--status-width)
-      (maphash (lambda (id jobs)
-                 (puthash id (sort jobs (lambda (a b)
-                                         (ende--schedule-path-before-p
-                                          (ende-job-schedule-path a)
-                                          (ende-job-schedule-path b)))) children)) children)
+      (let ((before (if swarm #'ende-queue-ui--swarm-before-p
+                      (lambda (a b)
+                        (ende--schedule-path-before-p (ende-job-schedule-path a) (ende-job-schedule-path b))))))
+        (maphash (lambda (id jobs) (puthash id (sort jobs before) children)) children))
       (let ((inhibit-read-only t)
-            (columns (concat (ende-queue-ui--columns-text headers widths) "  Task")))
+            (columns (concat (ende-queue-ui--columns-text headers widths swarm) "  Task")))
         (erase-buffer)
         (ende-queue-ui--header swarm now)
         (unless swarm (ende-queue-ui--line columns))
@@ -439,7 +456,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                                       ((string-empty-p branch) "  ")
                                       (t ""))))
                  (ende-queue-ui--line
-                  (concat (ende-queue-ui--columns-text (gethash id cells) widths)
+                  (concat (ende-queue-ui--columns-text (gethash id cells) widths swarm)
                           "  " prefix branch triangle
                           (replace-regexp-in-string
                            "[[:cntrl:]]" " "
@@ -458,7 +475,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
             (dolist (root (cdr section))
               (when swarm
                 (ende-queue-ui--swarm-summary root)
-                (ende-queue-ui--line columns))
+                (ende-queue-ui--line columns nil 'font-lock-type-face))
               (tree root "" "")))))
       (let ((positions (ende-queue-ui--entry-positions)))
         (ende-queue-ui--restore-position saved-point positions)
@@ -628,7 +645,7 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
       (if swarm
           (progn
             (princ "P/R Pause/resume new assignments for this swarm\nk Cancel job and descendants   K Cancel entire swarm\n")
-            (princ "Input/Cached/Hit: last reported usage and cached share of input.\n")
+            (princ "Input: last reported tokens.  Cache: percentage of input served from cache.\n")
             (princ "Idle: time since last response.  –: unavailable.\n"))
         (princ "P/R Pause/resume queue   c Change eligible queued policy\nk/K Cancel selected/all live work   m/u Mark/unmark live jobs\nM-<up/down> Reorder queued roots   r Retry recorder writes now\n"))
       (princ "g Refresh   q Quit\n"))))
