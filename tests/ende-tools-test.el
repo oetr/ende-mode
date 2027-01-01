@@ -138,6 +138,16 @@
         (should (eq (plist-get miss :found) :false))
         (should (equal (plist-get (excerpt resume) :content) "next"))))))
 
+(ert-deftest ende-test/evidence-local-reads-and-handoffs-need-no-chat-history ()
+  (ende-test--with-capture-job (job)
+    (setf (ende-job-type job) 'chat)
+    (let ((id (ende-evidence-register job '(("output" "Frozen text")))))
+      (cl-letf (((symbol-function 'ende-chat-prior-evidence) (lambda (_) (error "History unavailable"))))
+        (should (equal (plist-get (plist-get (ende-tool-call 'read_evidence (list :id id)) :result) :content)
+                       "Frozen text"))
+        (should (equal (mapcar #'ende-evidence-item-id (ende-evidence-resolve job (list id))) (list id)))
+        (should-error (ende-evidence-resolve job (list id "unknown")))))))
+
 (ert-deftest ende-test/evidence-appends-new-results-in-stable-completion-order ()
   (ende-test--with-project (root)
     (ende-test--with-capture-job (owner)

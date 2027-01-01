@@ -296,14 +296,19 @@ grants do not confer ownership.  Do not modify the returned list."
   "Find an immutable item by ID in authorized ITEMS only."
   (cl-find id items :key #'ende-evidence-item-id :test #'equal))
 
+(defun ende-evidence--find-owned (job id)
+  "Look up ID in JOB's own results before consulting selected prior turns."
+  (or (ende-evidence--find id (ende-evidence--index-items (ende-evidence--owned-index job)))
+      (and (eq (ende-job-type job) 'chat)
+           (ende-evidence--find id (ende-chat-prior-evidence job)))))
+
 (defun ende-evidence-resolve (job ids)
   "Return JOB's immutable items for IDS in spawn order, or signal an error."
   (when ids
     (unless (and (proper-list-p ids) (<= (length ids) ende-evidence-max-attachments)
                  (cl-every #'stringp ids) (= (length ids) (length (delete-dups (copy-sequence ids)))))
       (error "Expected up to %d distinct evidence IDs" ende-evidence-max-attachments))
-    (let ((items (ende-evidence-owned-items job)))
-      (mapcar (lambda (id) (or (ende-evidence--find id items) (error "No such evidence in this job"))) ids))))
+    (mapcar (lambda (id) (or (ende-evidence--find-owned job id) (error "No such evidence in this job"))) ids)))
 
 (defun ende-evidence--stream-headers (streams)
   "Describe retained STREAMS without including body text."
@@ -659,7 +664,7 @@ HEADER includes the retained stream's full :length, not the page length."
   (let* ((job (ende-evidence--caller 'read_evidence))
          (id (ende-tools--required-string arguments "id"))
          (item (or (ende-evidence--find id (plist-get (ende-job-instruction job) :assigned-evidence))
-                   (ende-evidence--find id (ende-evidence-owned-items job))
+                   (ende-evidence--find-owned job id)
                    (error "Evidence is not owned by or attached to this job")))
          (streams (ende-evidence-item-streams item))
          (name (ende-tools--argument arguments "stream"))
