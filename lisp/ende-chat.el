@@ -3114,13 +3114,15 @@ until the real fence has passed both compaction and live selection checks."
        (lambda (cancel) (setf (ende-chat--prefetch-cancel build) cancel)) preview)
       build)))
 
-(defun ende-chat-compaction-context (job messages)
+(defun ende-chat-compaction-context (job messages &optional automatic)
   "Snapshot JOB's canonical input and prefetch recall without checkpointing.
 Return :messages, :retained (system, full task, capabilities and skills),
 :recent (latest complete batch, preferring work over display updates, or nil),
 and opaque identity/source fields.
 MESSAGES supplies the stable system prompt and authoritative capability check.
-The snapshot is valid only for this running job, generation and source input."
+The snapshot is valid only for this running job, generation and source input.
+For AUTOMATIC compaction, keep MESSAGES as a fallback if the destination
+becomes unsafe, or return nil if it is already unsafe and input is unchanged."
   (let ((ende-chat--snapshot-documents (or (plist-get (ende-job-instruction job) :work-documents)
                                            (make-hash-table :test #'equal))))
     (setf (plist-get (ende-job-instruction job) :work-documents) nil)
@@ -3129,7 +3131,8 @@ The snapshot is valid only for this running job, generation and source input."
            (let ((snapshot (ende-chat--compaction-snapshot job messages doc pending)))
              (setf (plist-get snapshot :documents) ende-chat--snapshot-documents
                    (plist-get snapshot :prefetch) (ende-chat--prefetch-history job snapshot doc pending))
-             snapshot)) nil t)))
+             (when automatic (setf (plist-get snapshot :work-input) messages))
+             snapshot)) nil t automatic)))
 
 (defun ende-chat--render-context-fence
     (level question-id request-id summary sources &optional transcript-properties)
@@ -3174,9 +3177,9 @@ Retain the selected complete tool batch.  SUMMARY remains assistant content."
     (ende-memory-with-batch (append (list (car retained)) summary-messages (cdr retained))
                             (plist-get snapshot :recent))))
 
-(defun ende-chat--validate-compaction (job snapshot inspect)
-  "Validate JOB's SNAPSHOT, then INSPECT the same projected input.
-INSPECT receives the temporary document and its pending destination."
+(defun ende-chat--validate-compaction (job snapshot summary sources)
+  "Return JOB's validated replacement for SNAPSHOT with SUMMARY and SOURCES.
+Only an automatic checkpoint with unchanged input may be skipped."
   (unless (and (eq job (plist-get snapshot :job))
                (ende-job-execution-current-p job (plist-get snapshot :generation)))
     (error "Stale chat compaction generation"))
@@ -3186,47 +3189,47 @@ INSPECT receives the temporary document and its pending destination."
            (unless (and (equal (plist-get snapshot :history) (plist-get current :history))
                         (ende-chat--context-equal-p (plist-get snapshot :identity) (plist-get current :identity)))
              (error "Chat compaction sources changed")))
-         (funcall inspect document pending))))
+         (let ((candidate (ende--validate-messages (ende-chat-compaction-messages snapshot summary))))
+           (goto-char (ende-chat--compaction-position document pending sources))
+           (insert (ende-chat--compaction-fence-text snapshot summary sources))
+           (let* ((id (plist-get (ende-job-instruction job) :request-id))
+                  (updated (ende-chat--snapshot-document id (point)))
+                  (destination (ende-chat--request-state-headline updated id "pending"))
+                  (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
+             (unless (ende-chat--context-equal-p candidate projected)
+               (error "Compaction candidate disagrees with its source projection")))
+           candidate)) nil nil (plist-get snapshot :work-input)))
 
 (defun ende-chat-apply-compaction (job snapshot summary)
   "Validate SNAPSHOT, persist SUMMARY's fence and return its replacement input.
 Reject stale source input, execution generations and cancelled jobs before any
-write.  The selected complete tool batch is retained verbatim."
-  (let ((ende-chat--snapshot-documents (copy-hash-table (plist-get snapshot :documents)))
-        (candidate (ende--validate-messages (ende-chat-compaction-messages snapshot summary)))
-        (sources (ende-chat--compaction-retained snapshot)))
-    (ende-chat--validate-compaction
-     job snapshot
-     (lambda (document pending)
-       (goto-char (ende-chat--compaction-position document pending sources))
-       (insert (ende-chat--compaction-fence-text snapshot summary sources))
-       (let* ((id (plist-get (ende-job-instruction job) :request-id))
-              (updated (ende-chat--snapshot-document id (point)))
-              (destination (ende-chat--request-state-headline updated id "pending"))
-              (projected (cons (car candidate) (ende-chat--pending-context job updated destination))))
-         (unless (ende-chat--context-equal-p candidate projected)
-           (error "Compaction candidate disagrees with its source projection")))))
-    (let* ((build (plist-get snapshot :prefetch))
-           (stamp (and build (ende-chat--prefetch-stamp build)))
-           (buffer (ende-target-buffer (ende-job-target job)))
-           (unchanged (and build (eq build (plist-get (ende-job-instruction job) :history-prefetch))
-                           (with-current-buffer buffer (equal stamp (ende-chat--history-stamp stamp)))))
-           (entry (ende-chat--insert-context-fence job summary sources snapshot))
-           (committed (and unchanged (with-current-buffer buffer (ende-chat--history-stamp stamp))))
-           (fence (and committed (ende-chat--entry-fence-id job entry)))
-           (effective (ende-chat-refresh-context job candidate t)))
-      (unless (ende-chat--context-equal-p candidate effective)
-        (error "Compacted input disagrees with durable context"))
-      (setf (plist-get (ende-job-instruction job) :work-source)
-            (car (plist-get (ende-job-instruction job) :context-stamp)))
-      ;; Reuse the live parse already made by the durable context check.  A
-      ;; change even behind an earlier fence invalidates speculative selection.
-      (if (and committed (equal (cdr stamp) (cdr committed)) (equal (ende-chat-history job) fence))
-          (setf (ende-chat--prefetch-fence build) fence
-                (ende-chat--prefetch-stamp build) committed)
-        (ende-chat--drop-prefetch job))
-      (when-let* ((pending (ende-swarm-board-pending job))) (ende-swarm-post job pending))
-      candidate)))
+write.  Resume the original work input if an automatic fence lost its slot."
+  (let* ((ende-chat--snapshot-documents (copy-hash-table (plist-get snapshot :documents)))
+         (sources (ende-chat--compaction-retained snapshot))
+         (candidate (ende-chat--validate-compaction job snapshot summary sources)))
+    (if (not candidate)
+        (progn (ende-chat--drop-prefetch job) (plist-get snapshot :work-input))
+      (let* ((build (plist-get snapshot :prefetch))
+             (stamp (and build (ende-chat--prefetch-stamp build)))
+             (buffer (ende-target-buffer (ende-job-target job)))
+             (unchanged (and build (eq build (plist-get (ende-job-instruction job) :history-prefetch))
+                             (with-current-buffer buffer (equal stamp (ende-chat--history-stamp stamp)))))
+             (entry (ende-chat--insert-context-fence job summary sources snapshot))
+             (committed (and unchanged (with-current-buffer buffer (ende-chat--history-stamp stamp))))
+             (fence (and committed (ende-chat--entry-fence-id job entry)))
+             (effective (ende-chat-refresh-context job candidate t)))
+        (unless (ende-chat--context-equal-p candidate effective)
+          (error "Compacted input disagrees with durable context"))
+        (setf (plist-get (ende-job-instruction job) :work-source)
+              (car (plist-get (ende-job-instruction job) :context-stamp)))
+        ;; Reuse the live parse already made by the durable context check.  A
+        ;; change even behind an earlier fence invalidates speculative selection.
+        (if (and committed (equal (cdr stamp) (cdr committed)) (equal (ende-chat-history job) fence))
+            (setf (ende-chat--prefetch-fence build) fence
+                  (ende-chat--prefetch-stamp build) committed)
+          (ende-chat--drop-prefetch job))
+        (when-let* ((pending (ende-swarm-board-pending job))) (ende-swarm-post job pending))
+        candidate))))
 
 (defun ende-chat--live-input (job messages &optional bind-input allow-unplaced)
   "Rebuild JOB's input with MESSAGES' system prompt, optionally BIND-INPUT.
@@ -5727,7 +5730,7 @@ ASSISTANT-RESULT, when non-nil, is preserved as the content of its turn."
        (list
         :omit-source-metadata t ; Already placed after any preamble injections.
         :refresh-context (when live-context #'ende-chat--refresh-work-context)
-        :compaction-context #'ende-chat-compaction-context
+        :compaction-context (lambda (job input) (ende-chat-compaction-context job input t))
         :apply-compaction #'ende-chat-apply-compaction
         :tool-calls #'ende-agent--tool-call-list
         :tool-name (lambda (call) (ende-tools-call-value call :name))

@@ -351,32 +351,34 @@ Use PRESENT for the wire input and CALLBACKS for the checkpoint before SEND."
   (let* ((generation (or (ende-job-execution-generation job) 0))
          (profile (ende-job-profile job))
          (input (if present (funcall present messages) messages)))
-    (if (not (and (ende-protocol-json-equal-p (ende-compact--work-profile profile) (plist-get record :profile))
-                  (ende-compact--work-prefix-p (plist-get record :messages) input profile)))
-        (ende-compact--finish job generation (lambda () (funcall send messages)))
-      (let ((profile (ende-provider-config-copy profile))
-            (snapshot (funcall (plist-get callbacks :compaction-context) job messages)))
-        (setf (plist-get snapshot :tokens-before) (plist-get record :tokens))
-        (cl-labels ((resume (summary metadata)
-                      (unless (ende-protocol-json-equal-p profile (ende-job-profile job))
-                        (error "Compaction request changed while summarizing"))
-                      (setf (plist-get snapshot :compact-response)
-                            (list :request-phase 'compact
-                                  :metadata (ende-provider-response-metadata profile nil metadata)
-                                  :duration-ms (plist-get metadata :duration-ms)
-                                  :duration-kind (plist-get metadata :duration-kind)))
-                      (funcall send (funcall (plist-get callbacks :apply-compaction) job snapshot summary))))
-          (ende-compact-summarize
-           job input
-           (lambda (summary metadata)
-             (ende-compact--finish job generation (lambda () (resume summary metadata))))
-           (lambda (failure) (ende-job-fail job failure))))))))
+    (if-let* (((ende-protocol-json-equal-p (ende-compact--work-profile profile) (plist-get record :profile)))
+              ((ende-compact--work-prefix-p (plist-get record :messages) input profile))
+              (profile (ende-provider-config-copy profile))
+              (snapshot (funcall (plist-get callbacks :compaction-context) job messages)))
+        (progn
+          (setf (plist-get snapshot :tokens-before) (plist-get record :tokens))
+          (cl-labels ((resume (summary metadata)
+                        (unless (ende-protocol-json-equal-p profile (ende-job-profile job))
+                          (error "Compaction request changed while summarizing"))
+                        (setf (plist-get snapshot :compact-response)
+                              (list :request-phase 'compact
+                                    :metadata (ende-provider-response-metadata profile nil metadata)
+                                    :duration-ms (plist-get metadata :duration-ms)
+                                    :duration-kind (plist-get metadata :duration-kind)))
+                        (funcall send (funcall (plist-get callbacks :apply-compaction) job snapshot summary))))
+            (ende-compact-summarize
+             job input
+             (lambda (summary metadata)
+               (ende-compact--finish job generation (lambda () (resume summary metadata))))
+             (lambda (failure) (ende-job-fail job failure)))))
+      (ende-compact--finish job generation (lambda () (funcall send messages))))))
 
 (defun ende-compact-before-send (job messages state callbacks send &optional present)
   "Gate one pending work send with STATE and context CALLBACKS.
 Call SEND with the original input unless matching reported work usage exceeds
-the threshold.  In that case summarize the full input once, apply the fence,
-and send its replacement.  A failed summary never resumes work.  PRESENT
+the threshold and :compaction-context returns a snapshot.  In that case
+summarize the full input once, apply the fence and send the returned input.
+A failed summary never resumes work.  PRESENT
 adds work-time capabilities to the wire input, not to the stored sources."
   (let* ((refresh (plist-get callbacks :refresh-context))
          (messages (if refresh (funcall refresh job messages) messages))
