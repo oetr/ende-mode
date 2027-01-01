@@ -4534,8 +4534,7 @@ The returned record belongs to the family and must not be modified."
 
 (ende-tool-register
  'run_sandbox_command
- (concat "Run a command in the current job's private development workspace "
-         "using /bin/bash (or /bin/sh if Bash is unavailable). "
+ (concat "Run a command in the current job's private development workspace. "
          "Use this as the normal tool for builds, tests, linters, repository "
          "inspection, temporary diagnostics, and changes intended to stay "
          "in that workspace; use dedicated project mutation tools for desired "
