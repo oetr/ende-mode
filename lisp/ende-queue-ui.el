@@ -154,9 +154,9 @@
   (let ((start (point)))
     (insert text)
     (when id (put-text-property start (point) 'ende-queue-ui-job-id id))
-    (when section (put-text-property start (point) 'ende-queue-ui-section section))
     (when face (add-face-text-property start (point) face t))
-    (insert "\n")))
+    (insert "\n")
+    (when section (put-text-property start (point) 'ende-queue-ui-section section))))
 
 (defun ende-queue-ui--duration (seconds)
   "Format nonnegative elapsed SECONDS compactly, including seconds."
@@ -324,37 +324,38 @@
               (or positions (ende-queue-ui--entry-positions))))
 
 (defun ende-queue-ui--remember-position (positions)
-  "Save the current job, index in POSITIONS, column and optional section."
+  "Save the current job or section, job index in POSITIONS and column."
   (let* ((line (line-beginning-position))
-         (section (get-text-property line 'ende-queue-ui-section)))
-    (list (if section (cons 'job (cadr section)) (ende-queue-ui--entry-key-at line))
+         (section (or (get-text-property line 'ende-queue-ui-section)
+                      ;; An empty buffer should open on the first job, not at the end.
+                      (and (eobp) (not (bobp)) (derived-mode-p 'ende-swarm-ui-mode) '(end)))))
+    (list (if (cadr section) (cons 'job (cadr section)) (ende-queue-ui--entry-key-at line))
           (or (cl-position line positions) 0)
           (current-column) section)))
 
 (defun ende-queue-ui--section-position (section)
   "Return the position of SECTION without making it a job navigation stop."
-  (save-excursion
-    (goto-char (point-min))
-    (when-let* ((match (text-property-search-forward 'ende-queue-ui-section section t)))
-      (prop-match-beginning match))))
+  (if (eq (car section) 'end) (point-max)
+    (save-excursion
+      (goto-char (point-min))
+      (when-let* ((match (text-property-search-forward 'ende-queue-ui-section section t)))
+        (prop-match-beginning match)))))
 
 (defun ende-queue-ui--restore-position (saved positions)
-  "Restore the SAVED job and column using the visible row POSITIONS.
+  "Restore the SAVED row and column using the visible job POSITIONS.
 If the job is hidden or gone, use a visible ancestor or the old row index."
-  (if (null positions)
-      (goto-char (point-min))
-    (pcase-let* ((`(,key ,index ,column ,section) saved)
-                 (position (or (and section (ende-queue-ui--section-position section))
-                               (and key (ende-queue-ui--position-for-key key positions))))
-                 (job (and key (ende-queue-retained-job-by-id (cdr key)))))
-      (while (and (not position) job (ende-job-parent job))
-        (setq job (ende-job-parent job)
-              position (ende-queue-ui--position-for-key (cons 'job (ende-job-id job)) positions)))
-      (goto-char (or position (nth index positions) (car (last positions))))
-      (when key (move-to-column column)))))
+  (pcase-let* ((`(,key ,index ,column ,section) saved)
+               (position (or (and section (ende-queue-ui--section-position section))
+                             (and key positions (ende-queue-ui--position-for-key key positions))))
+               (job (and key (ende-queue-retained-job-by-id (cdr key)))))
+    (while (and positions (not position) job (ende-job-parent job))
+      (setq job (ende-job-parent job)
+            position (ende-queue-ui--position-for-key (cons 'job (ende-job-id job)) positions)))
+    (goto-char (or position (nth index positions) (car (last positions)) (point-min)))
+    (when (or position (and key positions)) (move-to-column column))))
 
 (defun ende-queue-ui--remember-window (window positions)
-  "Save WINDOW's job among POSITIONS, its row on screen and horizontal scroll."
+  "Save WINDOW's location among POSITIONS, its row on screen and horizontal scroll."
   (save-excursion
     (goto-char (window-point window))
     (let ((line (line-beginning-position)))
@@ -369,7 +370,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
       (save-excursion
         (ende-queue-ui--restore-position position positions)
         (set-window-point window (point))
-        (if (car position) (forward-line (- row)) (goto-char (point-min)))
+        (if (or (car position) (nth 3 position)) (forward-line (- row)) (goto-char (point-min)))
         (set-window-start window (point) t)
         (set-window-hscroll window hscroll)))))
 
@@ -459,19 +460,20 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
         (ende-queue-ui--line
          (concat "Swarms" (when ende-queue-paused "  QUEUE PAUSED")
                  "  P/R: pause/resume new assignments  q: quit  ?: help")
-         nil 'ende-queue-ui-heading-face)
-        (ende-queue-ui--line "w: work  i: guidance  v/V: voice guidance  k/K: cancel job/swarm"))
+         nil 'ende-queue-ui-heading-face '(title))
+        (ende-queue-ui--line "w: work  i: guidance  v/V: voice guidance  k/K: cancel job/swarm"
+                             nil nil '(controls)))
     (ende-queue-ui--line
      (format "Queue [Jobs]  %s  %s  q: quit  ?: help"
              (if ende-queue-paused "PAUSED" "ACTIVE")
              (if ende-queue-paused "R: resume" "P: pause")) nil 'ende-queue-ui-heading-face)
     (ende-queue-ui--line
      "c: policy  w: work  i: guidance  v/V: voice guidance  k/K: cancel selected/all"))
-  (insert "\n")
+  (ende-queue-ui--line "" nil nil (and swarm '(before-active)))
   (unless swarm (ende-queue-ui--recorder now)))
 
 (defun ende-queue-ui--render ()
-  "Render this tree, keeping each reader on the same job and column."
+  "Render this tree, keeping each reader on the same row and column."
   (interactive)
   (unless ende-queue-ui--rendering
     (let* ((ende-queue-ui--rendering t)
@@ -533,16 +535,18 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                        (tree child (concat prefix (pcase branch ("├─ " "│  ") ("└─ " "   ") (_ "")))
                              (if remaining "├─ " "└─ "))))))))
           (dolist (section (list (cons "Active" active) (cons "Finished" finished)))
-            (when (and swarm (equal (car section) "Finished")) (insert "\n"))
+            (when (and swarm (equal (car section) "Finished"))
+              (ende-queue-ui--line "" nil nil '(before-finished)))
             (ende-queue-ui--line (format "%s (%d)" (car section) (length (cdr section)))
-                                 nil 'ende-queue-ui-heading-face)
+                                 nil 'ende-queue-ui-heading-face (and swarm (list (car section))))
             (dolist (root (cdr section))
               (let ((expanded (gethash (ende-job-id root) cells)))
                 (when swarm (ende-queue-ui--swarm-heading root expanded))
                 (when expanded
                   (when swarm
                     (ende-queue-ui--swarm-summary root)
-                    (ende-queue-ui--line columns nil 'font-lock-type-face))
+                    (ende-queue-ui--line columns nil 'font-lock-type-face
+                                         (list 'columns (ende-job-id root))))
                   (tree root "" "")))))))
       (let ((positions (ende-queue-ui--entry-positions)))
         (ende-queue-ui--restore-position saved-point positions)
@@ -712,7 +716,8 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
   (interactive)
   (let ((swarm (derived-mode-p 'ende-swarm-ui-mode)))
     (with-help-window "*ende-queue help*"
-      (princ "TAB Fold descendants   n/p Next/previous job   j/RET Visit source\n")
+      (princ (format "TAB Fold descendants   n/p Next/previous %s   j/RET Visit source\n"
+                     (if swarm "line" "job")))
       (princ "w Inspect work   d Diagnostics   i Type guidance   v/V Voice guidance\n")
       (if swarm
           (progn
@@ -731,8 +736,7 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
   "Build a dashboard map with shared commands and view-specific BINDINGS."
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
-    (dolist (entry (append '(("n" . ende-queue-ui-next-job) ("p" . ende-queue-ui-previous-job)
-                             ("TAB" . ende-queue-ui-toggle-entry) ("q" . ende-queue-ui-quit)
+    (dolist (entry (append '(("TAB" . ende-queue-ui-toggle-entry) ("q" . ende-queue-ui-quit)
                              ("j" . ende-queue-ui-visit-source) ("RET" . ende-queue-ui-visit-source)
                              ("w" . ende-queue-ui-visit-agent-work) ("i" . ende-queue-ui-inject-guidance)
                              ("v" . ende-queue-ui-voice-guidance) ("V" . ende-queue-ui-voice-guidance)
@@ -745,7 +749,8 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
 (defvar ende-queue-ui-mode-map)
 (setq ende-queue-ui-mode-map
       (ende-queue-ui--keymap
-       '(("P" . ende-queue-pause) ("R" . ende-queue-resume)
+       '(("n" . ende-queue-ui-next-job) ("p" . ende-queue-ui-previous-job)
+         ("P" . ende-queue-pause) ("R" . ende-queue-resume)
          ("r" . ende-queue-ui-retry-recorder) ("K" . ende-queue-ui-cancel-all)
          ("c" . ende-queue-ui-change-policy) ("m" . ende-queue-ui-mark) ("u" . ende-queue-ui-unmark)
          ("M-<up>" . ende-queue-ui-move-up) ("M-<down>" . ende-queue-ui-move-down))))
@@ -753,7 +758,8 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
 (defvar ende-swarm-ui-mode-map)
 (setq ende-swarm-ui-mode-map
       (ende-queue-ui--keymap
-       '(("P" . ende-queue-ui-pause-swarm) ("R" . ende-queue-ui-resume-swarm)
+       '(("n" . next-line) ("p" . previous-line)
+         ("P" . ende-queue-ui-pause-swarm) ("R" . ende-queue-ui-resume-swarm)
          ("K" . ende-queue-ui-cancel-swarm))))
 
 (defun ende-queue-ui--setup ()
