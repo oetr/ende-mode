@@ -191,6 +191,26 @@
     (should (and start end))
     (substring wire start end)))
 
+(ert-deftest ende-codex-session-refreshes-optional-child-tools-between-rounds ()
+  (ende-codex-session-test--with-org
+    (with-temp-buffer
+      (org-mode)
+      (insert (ende-test--chat-config-block '((tools spawn_agent) (spawn-agent-config reader)
+                                              (agent-config reader (tools query_dev_db))))
+              "* Conversation\n** First\nCheck availability.\n")
+      (let ((available t))
+        (cl-letf (((symbol-function 'ende-tools--query-dev-db-available-p) (lambda () available))
+                  ((symbol-function 'ende-tools-call-async)
+                   (lambda (_call _policy done) (setq available nil) (funcall done "Tool reply"))))
+          (pcase-let* ((wires (ende-codex-session-test--org-wires
+                               "** First" #'ende-ask `(work ,@(ende-test--native-tool-result 'openai-responses))
+                               '(work :content "Done.")))
+                       (`(,first ,next) (mapcar #'ende-codex-session-test--decode wires))
+                       (suffix (ende-codex-session-test--suffix first next)))
+            (should (ende-codex-session-test--has-text (gethash "input" first) "developer" "query_dev_db"))
+            (should (ende-codex-session-test--has-text suffix "developer" "(capabilities "))
+            (should-not (ende-codex-session-test--has-text suffix "developer" "query_dev_db"))))))))
+
 (ert-deftest ende-codex-session-swarm-wait-wire-prefix ()
   (ende-codex-session-test--with-org
     (with-temp-buffer

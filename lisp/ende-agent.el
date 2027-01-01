@@ -923,6 +923,17 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
   (ende-agent--with-work-tools job configuration
                               (lambda () (ende-agent--send-prepared job messages configuration callbacks rounds base-messages))))
 
+(defun ende-agent--dynamic-capabilities-p (job configuration)
+  "Whether JOB's advertised tools can change between requests under CONFIGURATION."
+  ;; Fences affect only self.  Optional builds also affect reachable delegates.
+  (cl-flet ((needs-module (policy) (memq 'query_dev_db (plist-get policy :active-tools))))
+    (or (ende-tools-history-configured-p configuration)
+        (needs-module configuration)
+        (when-let* ((family (ende-job-family job)))
+          (cl-loop for (_ . policy) in (ende-chat-config-reachable-agents
+                                        configuration (ende-job-family-registry family))
+                   thereis (needs-module policy))))))
+
 (defun ende-agent--send-prepared (job messages configuration callbacks rounds base-messages)
   "Continue JOB's send with prepared tools and the original request arguments."
   (let ((fenced (ende-agent--set-tool-definitions job configuration))
@@ -932,7 +943,7 @@ BASE-MESSAGES is the immutable context preceding any title-phase prompt."
          job messages state callbacks
          (lambda (input)
            (ende-agent--send-work job input configuration callbacks rounds base-messages))
-         (when (ende-tools-history-configured-p configuration)
+         (when (ende-agent--dynamic-capabilities-p job configuration)
            (lambda (input) (ende-agent--work-capabilities job input fenced))))
       (unless (eq (ende-job-request-phase job) 'title)
         (setq messages (or (ende-agent--invoke callbacks :refresh-context job messages) messages)))
@@ -1001,7 +1012,7 @@ Keep the snapshot beside its source without changing the stored messages."
                                                           job (list events) nil "swarm_events"))))
     (ende-transcript-begin-response (ende-job-ensure-transcript job)))
   (let* ((input (if (and (eq (ende-job-request-phase job) 'work)
-                         (ende-tools-history-configured-p configuration))
+                         (ende-agent--dynamic-capabilities-p job configuration))
                     (ende-agent--work-capabilities job messages (ende-agent--set-tool-definitions job configuration))
                   messages))
          (state (and (not (eq (ende-job-request-phase job) 'title))

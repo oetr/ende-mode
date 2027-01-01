@@ -346,10 +346,17 @@ Do not modify CONFIGURED.  Resource-free tools are not implicitly activated."
   "Whether POLICY opts in to any fence-gated history tool."
   (cl-some (lambda (name) (memq name (plist-get policy :active-tools))) ende-tools-history-names))
 
+(defun ende-tools-unavailable-reason (name)
+  "Return why registered tool NAME cannot run on this host, or nil.
+Keep the registration so a shared configuration remains valid without
+the optional build.  Probe only after checking explicit activation."
+  (when (and (eq name 'query_dev_db) (not (ende-tools--query-dev-db-available-p)))
+    "query_dev_db is unavailable; enable Emacs module and SQLite support and run make archive"))
+
 (defun ende-tool-definitions (&optional access-config omit-internal api fenced local-tools)
   "Return tool schemas for ACCESS-CONFIG and API, including job-owned LOCAL-TOOLS.
 Omit host-only tools when OMIT-INTERNAL is non-nil.  Memory and developer SQL
-are opt-in; opted-in history schemas additionally require FENCED."
+are opt-in; omit unavailable tools and require FENCED for history schemas."
   (cl-loop for (_ . tool) in (append local-tools ende-tools--registry)
            for name = (ende-tool-name tool)
            unless (or (and omit-internal (ende-tool-internal-only tool))
@@ -358,7 +365,8 @@ are opt-in; opted-in history schemas additionally require FENCED."
                       (and (memq name ende-tools--opt-in-names)
                            (not (memq name (plist-get access-config :active-tools))))
                       (and (memq name ende-tools-history-names)
-                           (not (and fenced (memq name (plist-get access-config :active-tools))))))
+                           (not (and fenced (memq name (plist-get access-config :active-tools)))))
+                      (ende-tools-unavailable-reason name))
            collect
            (list (cons :type "function")
                  (cons :function
@@ -395,6 +403,8 @@ are opt-in; opted-in history schemas additionally require FENCED."
         (error "tool is not active in this chat: %s" tool-name))
       (when (and (ende-tool-requires-resources tool) (null assigned))
         (error "tool has no assigned resources: %s" tool-name)))
+    (when-let* ((reason (ende-tools-unavailable-reason tool-name)))
+      (error "%s" reason))
     (when (and access-config root-required
                (null (plist-get access-config :root)))
       (error "chat tool configuration has no explicit root"))
@@ -1511,6 +1521,33 @@ line counting uses the bounded browsing decoder with the host's CODING."
     (error "read_file does not support a capture destination"))
   (ende-tools--read-source (ende-tools--resolve-disk-source arguments root) arguments))
 
+(defvar ende-tools--query-module-check nil
+  "Last archive module signature and whether it supports developer SQL.")
+
+(defun ende-tools--probe-query-module (emacs module)
+  "Check the SQL entry point in MODULE in a fresh batch EMACS.
+The editor may still have an older module mapped after a rebuild."
+  (equal 0 (call-process emacs nil nil nil "-Q" "--batch"
+                         "--eval" "(module-load (pop command-line-args-left))" module
+                         "--eval" "(unless (and (fboundp 'ende-archive--query)
+                                        (equal (func-arity 'ende-archive--query) '(6 . 6)))
+                                   (kill-emacs 1))")))
+
+(defun ende-tools--query-dev-db-available-p ()
+  "Check native SQL support once per build without opening the archive."
+  (let ((module (ende-archive-module-file))
+        (emacs (expand-file-name invocation-name invocation-directory))
+        (default-directory ende-worker--directory))
+    (ignore-error file-error
+      (and (fboundp 'module-load) (fboundp 'sqlite-available-p) (sqlite-available-p)
+           (file-executable-p emacs) (not (file-remote-p module))
+           (file-regular-p module) (file-readable-p module)
+           (let ((signature (ende-worker--dependency-entry module)))
+             (unless (equal signature (car ende-tools--query-module-check))
+               (setq ende-tools--query-module-check
+                     (cons signature (ende-tools--probe-query-module emacs module))))
+             (cdr ende-tools--query-module-check))))))
+
 (defun ende-tools--query-dev-db (arguments _root callback)
   "Query the configured activity archive with ARGUMENTS and notify CALLBACK."
   (ende-tools--assert-properties arguments '("sql" "params" "refresh_analytics") "query_dev_db")
@@ -1533,7 +1570,7 @@ line counting uses the bounded browsing decoder with the host's CODING."
         (ende-worker-run 'ende-analytics 'ende-analytics-query
                          (list file sql params (when (eq refresh t) directory))
                          (list (cons 'temporary-file-directory (file-name-as-directory directory))
-                               (cons 'user-emacs-directory user-emacs-directory) (cons 'exec-path exec-path))
+                               (cons 'user-emacs-directory user-emacs-directory))
                          (lambda (value error)
                            (ende-ignore-errors #'delete-directory directory t)
                            (funcall callback value error))
