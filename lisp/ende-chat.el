@@ -4378,7 +4378,8 @@ For live DELIVERY, also require the last committed materialization markers."
 
 (defun ende-chat--pending-header-p (job document headline question &optional delivery)
   "Whether HEADLINE in DOCUMENT is JOB's pending header for QUESTION.
-Only final chat DELIVERY may replace a damaged plain title."
+The plain chat title is presentation, not identity.  DELIVERY additionally
+checks the committed materialization markers."
   (let ((instruction (ende-job-instruction job))
         (compact (eq (ende-job-type job) 'chat-compact))
         (title (org-element-property :raw-value headline))
@@ -4387,8 +4388,8 @@ Only final chat DELIVERY may replace a damaged plain title."
     (and (equal (ende-chat--property document headline :request-id) (plist-get instruction :request-id))
          (equal (ende-chat--property document headline :reply-to) (plist-get instruction :question-id))
          (equal (ende-chat--property document headline :state) "pending")
-         (if delivery (or (string-empty-p title) (ende-chat--valid-title-text-p title))
-           (equal title (if compact ende-chat--context-fence-title "Agent: Reply")))
+         (if compact (equal title ende-chat--context-fence-title)
+           (or (string-empty-p title) (ende-chat--valid-title-text-p title)))
          (ende-chat--pending-metadata-p job document headline delivery)
          (= (org-element-property :level headline) (plist-get instruction :response-level))
          (< question-start start)
@@ -4482,7 +4483,7 @@ For `context', additionally check metadata outside the selected root."
                                                  (plist-get sources :task) t)))))
 
 (defun ende-chat--validate-pending-placeholder (job document headline &optional delivery)
-  "Validate JOB's pending HEADLINE in DOCUMENT, allowing title-only DELIVERY."
+  "Validate JOB's pending HEADLINE in DOCUMENT, checking its prefix for DELIVERY."
   (let* ((instruction (ende-job-instruction job))
          (request-id (plist-get instruction :request-id))
          (request-headlines (ende-chat--request-headlines document request-id))
@@ -4511,7 +4512,7 @@ For `context', additionally check metadata outside the selected root."
                                   (ende-chat--validate-request-fence document section headline))))
               (signal 'ende-chat-destination-unavailable '("Malformed materialized chat request prefix")))))
         (when works
-          (ende-chat--validate-generated-work-section document (car works) (and delivery headline)))))
+          (ende-chat--validate-generated-work-section document (car works) headline))))
     headline))
 
 (defun ende-chat--failure-text (error)
