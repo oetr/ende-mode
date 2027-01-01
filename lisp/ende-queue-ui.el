@@ -53,6 +53,8 @@
 (defconst ende-queue-ui-swarm-buffer-name "*ende-swarm*")
 (defconst ende-queue-ui--status-width 20
   "Fixed display width for scheduler statuses and tool names.")
+(defconst ende-queue-ui--swarm-headings '(swarm tasks messages)
+  "Foldable headings whose commands act on the swarm root.")
 (defvar ende-queue-ui--buffer nil)
 (defvar ende-queue-ui--swarm-buffer nil)
 (defvar-local ende-queue-ui--owned-buffer nil)
@@ -81,8 +83,8 @@
       (remhash id ende-queue-ui--marked-ids)
       (remhash id ende-queue-ui--folds)
       (remhash id ende-queue-ui--swarm-sections)
-      (remhash (list 'swarm id) ende-queue-ui--swarm-sections)
-      (remhash (list 'tasks id) ende-queue-ui--swarm-sections)))
+      (dolist (section ende-queue-ui--swarm-headings)
+        (remhash (list section id) ende-queue-ui--swarm-sections))))
   (ende-queue-ui--schedule-refresh))
 
 (defun ende-queue-ui--job-event (job event)
@@ -297,7 +299,7 @@
   "Return the folding choice for JOB's descendants or its named SECTION."
   (let ((id (ende-job-id job)))
     (eq (gethash (if section (list section id) id) (ende-queue-ui--fold-table)
-                 (cond ((eq section 'tasks) 'collapsed)
+                 (cond ((memq section '(tasks messages)) 'collapsed)
                        ((and (not section) (derived-mode-p 'ende-swarm-ui-mode)) 'expanded)
                        ((ende-job-family-archived-p (ende-job-family job)) 'collapsed)
                        (t 'expanded)))
@@ -429,11 +431,12 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                           'wrap-prefix "      ")
               nil nil (list 'event id header number)))))
 
-(defun ende-queue-ui--swarm-summary (root)
-  "Insert ROOT's progress and, when expanded, its complete message board."
+(defun ende-queue-ui--swarm-tasks (root)
+  "Insert ROOT's progress and, when expanded, its board tasks."
   (let* ((id (ende-job-id root))
          (state (ende-job-swarm root))
          (expanded (ende-queue-ui--expanded-p root 'tasks))
+         (tasks (plist-get (gethash :board state) :tasks))
          (summary (or (gethash :summary state) "–"))
          (integration (gethash :integration state)))
     (ende-queue-ui--line
@@ -449,7 +452,25 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                                      (_ 'font-lock-constant-face))))))
      nil nil (list 'tasks id))
     (when expanded
-      (if-let* ((events (gethash :recent state)))
+      (if (length> tasks 0)
+          (cl-loop for task across tasks for task-id = (plist-get task :id) do
+                   (ende-queue-ui--line
+                    (concat "    " (propertize task-id 'face 'font-lock-function-name-face)
+                            " [" (plist-get task :state) "] " (plist-get task :title))
+                    nil nil (list 'task id task-id)))
+        (ende-queue-ui--line "    No tasks yet." nil 'ende-render-subdued-face (list 'task id))))))
+
+(defun ende-queue-ui--swarm-messages (root)
+  "Insert ROOT's message count and, when expanded, its full event history."
+  (let ((id (ende-job-id root))
+        (expanded (ende-queue-ui--expanded-p root 'messages))
+        (events (gethash :recent (ende-job-swarm root))))
+    (ende-queue-ui--line
+     (concat (propertize (if expanded "  ▼ Messages: " "  ▶ Messages: ") 'face 'ende-queue-ui-heading-face)
+             (ende-ui--format-count (length events)))
+     nil nil (list 'messages id))
+    (when expanded
+      (if events
           (dolist (event events) (ende-queue-ui--swarm-event id event))
         (ende-queue-ui--line "    No messages yet." nil 'ende-render-subdued-face (list 'event id))))))
 
@@ -544,7 +565,8 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                 (when swarm (ende-queue-ui--swarm-heading root expanded))
                 (when expanded
                   (when swarm
-                    (ende-queue-ui--swarm-summary root)
+                    (ende-queue-ui--swarm-tasks root)
+                    (ende-queue-ui--swarm-messages root)
                     (ende-queue-ui--line columns nil 'font-lock-type-face
                                          (list 'columns (ende-job-id root))))
                   (tree root "" "")))))))
@@ -558,7 +580,7 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
   (let* ((line (line-beginning-position))
          (section (get-text-property line 'ende-queue-ui-section))
          (id (or (get-text-property line 'ende-queue-ui-job-id)
-                 (and (memq (car section) '(swarm tasks)) (cadr section))))
+                 (and (memq (car section) ende-queue-ui--swarm-headings) (cadr section))))
          (job (and id (if live (ende-queue-live-job-by-id id)
                         (ende-queue-retained-job-by-id id)))))
     (or job (user-error (if live "Select an eligible live job" "No retained job at point")))))
@@ -665,7 +687,7 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
   (ende-queue-ui--render))
 
 (defun ende-queue-ui-toggle-entry ()
-  "Toggle a swarm, its Tasks message board or a job's descendants."
+  "Toggle a swarm, its Tasks or Messages section, or a job's descendants."
   (interactive)
   (let ((job (ende-queue-ui--current-job))
         (section (get-text-property (line-beginning-position) 'ende-queue-ui-section)))
@@ -721,7 +743,7 @@ Only the global dashboard uses marks; the swarm view acts on the current row."
       (princ "w Inspect work   d Diagnostics   i Type guidance   v/V Voice guidance\n")
       (if swarm
           (progn
-            (princ "TAB on Swarm: toggle details.  TAB on Tasks: toggle all messages.\n")
+            (princ "TAB on Swarm, Tasks or Messages: toggle that section.\n")
             (princ "P/R Pause/resume new assignments for this swarm\nk Cancel job and descendants   K Cancel entire swarm\n")
             (princ "Input: last reported tokens.  Cache: percentage of input served from cache.\n")
             (princ "Idle: time since last response.  –: unavailable.\n"))
@@ -779,7 +801,7 @@ Use ? to list dashboard commands."
 
 (define-derived-mode ende-swarm-ui-mode special-mode "ende-swarm"
   "Inspect active and retained swarm families.
-Use TAB on a swarm, its Tasks line or a job to toggle details.
+Use TAB on Swarm, Tasks, Messages or a job to toggle details.
 Use P/R to pause or resume new assignments in the swarm at point.
 Use ? to list dashboard commands."
   (setq ende-queue-ui--swarm-buffer (current-buffer))
