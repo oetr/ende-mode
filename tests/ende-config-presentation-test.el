@@ -139,7 +139,7 @@
   (with-temp-buffer
     (org-mode)
     (insert "#+begin_ende\n"
-            "(restrict-host-commands \"git\" (:fixed-args \"make\" \"test\") (:prefix-args \"git\" \"status\"))\n"
+            "(restrict-host-commands :project-git (:fixed-args \"make\" \"test\") (:prefix-args \"make\" \"check\"))\n"
             "(clear-tools run_host_command read_file)\n"
             "#+end_ende\n")
     (ende-mode 1)
@@ -151,6 +151,9 @@
       (should (eq (ende-test--presentation-face-at
                    "restrict-host-commands" block-start)
                   'font-lock-keyword-face))
+      (should (eq (ende-test--presentation-face-at ":project-git" block-start)
+                  'font-lock-type-face))
+      (should (string-match-p "project root" (ende-test--presentation-doc-at ":project-git" block-start)))
       (should (eq (ende-test--presentation-face-at ":fixed-args" block-start)
                   'font-lock-type-face))
       (should (eq (ende-test--presentation-face-at ":prefix-args" block-start)

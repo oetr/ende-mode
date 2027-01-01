@@ -3719,6 +3719,30 @@ defaults to the inline character limit for each stream."
   (and (<= (length prefix) (length argv))
        (equal prefix (cl-subseq argv 0 (length prefix)))))
 
+(defconst ende-tools-project-git-flags
+  '("--no-pager" "-P" "--paginate" "-p" "--no-optional-locks" "--no-replace-objects"
+    "--literal-pathspecs" "--no-literal-pathspecs" "--glob-pathspecs" "--noglob-pathspecs"
+    "--icase-pathspecs" "--version" "-v" "--help" "-h")
+  "Standalone global flags permitted by the :project-git host rule.")
+
+(defun ende-tools--check-project-git (args directory root)
+  "Check Git's global ARGS and resolved DIRECTORY against policy ROOT.
+This guards against accidental redirection, not arbitrary subcommand effects."
+  (unless (equal directory root)
+    (error ":project-git requires the project root as cwd"))
+  ;; Stop at the subcommand: e.g. diff -C and commit -C do not change directory.
+  (let (seen-directory)
+    (while (and args (string-prefix-p "-" (car args)))
+      (let ((flag (pop args)))
+        (cond
+         ((equal flag "-C")
+          (unless (and (not seen-directory)
+                       (member (pop args) (list "." root (directory-file-name root))))
+            (error ":project-git permits one global -C with . or the project root"))
+          (setq seen-directory t))
+         ((not (member flag ende-tools-project-git-flags))
+          (error "Global Git option %s is not allowed by :project-git" flag)))))))
+
 (defun ende-tools--run-host-command (arguments root callback)
   "Execute a host command asynchronously from ROOT under resolved policy."
   (let* ((policy (plist-get ende-tools--access-config :host-command-policy))
@@ -3735,10 +3759,11 @@ defaults to the inline character limit for each stream."
                            (cl-every #'stringp (append args nil)))
                 (error "command args must be an array of strings")))
            (argv (cons program (append args nil)))
+           (project-git (and restricted (equal program "git") (plist-get policy :project-git)))
            (cwd (or (ende-tools--argument arguments "cwd") "."))
            (timeout (ende-tools--bounded-integer arguments "timeout" 300 3600)))
-      (when (and restricted
-                 (not (or (member (car argv) (plist-get policy :open))
+      (when (and restricted (not project-git)
+                 (not (or (member program (plist-get policy :open))
                           (member argv (plist-get policy :fixed))
                           (cl-some (lambda (prefix)
                                      (ende-tools--argv-prefix-p prefix argv))
@@ -3746,8 +3771,11 @@ defaults to the inline character limit for each stream."
         (error "host command is not allowed by restrict-host-commands"))
       (when (cl-some (lambda (part) (string-match-p (string 0) part)) argv)
         (error "command must not contain NUL characters"))
-      (let ((directory (ende-tools-resolve-host-cwd cwd root))
-            (dest (ende-tools--capture-destination arguments)))
+      (let* ((directory (ende-tools-resolve-host-cwd cwd root))
+             (_ (when project-git
+                  (ende-tools--check-project-git
+                   (cdr argv) directory (plist-get ende-tools--access-config :root))))
+             (dest (ende-tools--capture-destination arguments)))
         (apply #'ende-tools--run-host-command-process argv directory timeout
                (ende-tools--command-callback dest callback) ende-tools--register-cancellation-function
                (when dest (list (car dest))))))))

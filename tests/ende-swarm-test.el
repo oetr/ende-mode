@@ -232,7 +232,7 @@
         (should (cl-find "Stored answer" items :key (lambda (row) (plist-get row :text)) :test #'equal))))))
 
 (defmacro ende-swarm-test--resume (allowed &rest body)
-  "Start a fresh swarm from disk with ALLOWED host program and run BODY."
+  "Start a fresh swarm from disk with ALLOWED host command rule and run BODY."
   (declare (indent 1) (debug t))
   `(progn
      (ende-test--reset)
@@ -271,7 +271,7 @@
             (unwind-protect
                 (progn
                   (should-not cancelled)
-                  (if (equal ,allowed "git")
+                  (if (member ,allowed '("git" :project-git))
                       (progn
                         (should (equal command (list '("git" "rev-parse" "HEAD") root 10)))
                         (should (functionp complete)))
@@ -282,7 +282,7 @@
 
 (ert-deftest ende-swarm-resume-reconciles-before-first-request ()
   (dolist (matches '(t nil))
-    (ende-swarm-test--resume "git"
+    (ende-swarm-test--resume :project-git
       (should-not ende-test--calls)
       (should-error (ende-swarm-check-recovery (plist-get (ende-job-instruction main) :swarm-recovery)) :type 'user-error)
       (with-temp-buffer

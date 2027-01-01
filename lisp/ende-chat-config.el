@@ -891,9 +891,10 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
     (ende-chat-config--error
      "expected host command rules or sole :unrestricted"))
    (t
-    (let (open fixed prefix)
+    (let (open fixed prefix project-git)
       (dolist (rule rules)
         (cond
+         ((eq rule :project-git) (setq project-git t))
          ((or (stringp rule) (symbolp rule))
           (let ((program (ende-chat-config--resolve-string rule configuration)))
             (ende-chat-config--host-command-program program)
@@ -910,8 +911,12 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
               (push argv prefix))))
          (t
           (ende-chat-config--error
-           "host command rule must be an executable string, (:fixed-args COMMAND ARG...), or (:prefix-args COMMAND ARG...): %S"
+           "expected :project-git, a command, (:fixed-args COMMAND ARG...), or (:prefix-args COMMAND ARG...): %S"
            rule))))
+      (when (and project-git
+                 (cl-some (lambda (program) (equal (file-name-nondirectory program) "git"))
+                          (append open (mapcar #'car fixed) (mapcar #'car prefix))))
+        (ende-chat-config--error "use :project-git instead of other git rules"))
       (setq open (delete-dups (nreverse open))
             fixed (delete-dups (nreverse fixed))
             prefix (delete-dups (nreverse prefix)))
@@ -933,7 +938,8 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
                             prefix)))
              fixed))
       (append (list :restricted t :open open :fixed fixed)
-              (when prefix (list :prefix prefix)))))))
+              (when prefix (list :prefix prefix))
+              (when project-git (list :project-git t)))))))
 
 (defun ende-chat-config--resource-names (names configuration)
   "Validate resource NAMES against CONFIGURATION."
@@ -1372,6 +1378,19 @@ With INFERENCE, include explicit provider and effort settings in model choices."
                                             for value = (plist-get choice key)
                                             when value append (list key value)))))))))
 
+(defun ende-chat-config--capability-host-commands (commands)
+  "Describe the active host command policy COMMANDS for the model."
+  (if (and (listp commands) (plist-get commands :restricted))
+      `(host-commands allowlist
+                      (open ,@(ende-chat-config--capability-set (plist-get commands :open)))
+                      (fixed ,@(ende-chat-config--capability-set (plist-get commands :fixed)))
+                      (prefix ,@(ende-chat-config--capability-set (plist-get commands :prefix)))
+                      ,@(when (plist-get commands :project-git)
+                          `((project-git "git" (cwd root) (optional-once ("-C" ".") ("-C" root))
+                                         (global-flags ,@ende-tools-project-git-flags)
+                                         (subcommands any)))))
+    '(host-commands unrestricted)))
+
 (defun ende-chat-config--capability-policy (policy &optional fenced)
   "Return available capabilities for POLICY, including history only if FENCED."
   (let ((tools (ende-chat-config--capability-set
@@ -1406,16 +1425,7 @@ With INFERENCE, include explicit provider and effort settings in model choices."
                              (ende-chat-config--capability-resource name policy))
                            (ende-chat-config--capability-set referenced)))
       ,@(when (memq 'run_host_command tools)
-          (list
-           (if (and (listp commands) (plist-get commands :restricted))
-               `(host-commands allowlist
-                               (open ,@(ende-chat-config--capability-set
-                                        (plist-get commands :open)))
-                               (fixed ,@(ende-chat-config--capability-set
-                                         (plist-get commands :fixed)))
-                               (prefix ,@(ende-chat-config--capability-set
-                                          (plist-get commands :prefix))))
-             '(host-commands unrestricted))))
+          (list (ende-chat-config--capability-host-commands commands)))
       ,@(when (memq 'run_sandbox_command tools)
           `((sandbox-image ,(plist-get policy :podman-image))))
       ,@(when (plist-get policy :provider)
