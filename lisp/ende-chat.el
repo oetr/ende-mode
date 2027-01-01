@@ -321,22 +321,28 @@ assistant role of its enclosing section."
 (defconst ende-chat--roles '("user" "assistant"))
 (defconst ende-chat--visibilities '("normal" "hidden" "reasoning" "reasoning_summary"))
 
+(define-error 'ende-chat-invalid-metadata "Invalid chat metadata")
+(define-error 'ende-chat-invalid-identity "Invalid chat identity")
+(define-error 'ende-chat-destination-unavailable "Chat response destination was edited or moved")
+
 (defun ende-chat--normalize-role (value headline)
   "Return normalized role VALUE, or signal for an invalid property."
   (let ((role (and value (downcase (string-trim value)))))
     (unless (or (null role) (member role ende-chat--roles))
-      (error "Invalid %s on headline: %s"
-             ende-chat-role-property
-             (org-element-property :raw-value headline)))
+      (signal 'ende-chat-invalid-metadata
+              (list (format "Invalid %s on headline: %s" ende-chat-role-property
+                            (org-element-property :raw-value headline))
+                    (org-element-begin headline))))
     role))
 
 (defun ende-chat--normalize-visibility (value headline)
   "Return normalized visibility VALUE, or signal for an invalid property."
   (let ((visibility (and value (downcase (string-trim value)))))
     (unless (or (null visibility) (member visibility ende-chat--visibilities))
-      (error "Invalid %s on headline: %s"
-             ende-chat-visibility-property
-             (org-element-property :raw-value headline)))
+      (signal 'ende-chat-invalid-metadata
+              (list (format "Invalid %s on headline: %s" ende-chat-visibility-property
+                            (org-element-property :raw-value headline))
+                    (org-element-begin headline))))
     visibility))
 
 (defun ende-chat--build-document ()
@@ -1467,8 +1473,9 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
     (error "Malformed generated request context fence"))
   fence)
 
-(defun ende-chat--validate-generated-work-section (document work)
-  "Validate the complete request containing WORK, including sibling segments."
+(defun ende-chat--validate-generated-work-section (document work &optional pending)
+  "Validate the complete request containing WORK, including sibling segments.
+PENDING, when given, is an independently validated live reply placeholder."
   (let* ((request-id (ende-chat--property document work :request-id))
          (works (ende-chat--request-work-sections document request-id))
          (sections (ende-chat--request-headlines document request-id))
@@ -1498,7 +1505,7 @@ SELECTED-WORK-P, when supplied, limits references to selected segments."
     (dolist (headline sections)
       (let* ((parent (ende-chat--parent document headline))
              (final-reply
-              (and (ende-chat--final-reply-headline-p document headline)
+              (and (or (eq headline pending) (ende-chat--final-reply-headline-p document headline))
                    (ende-chat--assistant-protocol-p document headline)))
              (fence (ende-chat--property document headline :context-fence))
              (valid (or (memq headline works)
@@ -3626,7 +3633,7 @@ Signal when the durable identifier is ambiguous.  ROOT limits the lookup."
                  (or (not root) (eq root (ende-chat--root document headline)))))
           (ende-chat--document-headlines document))))
     (when (> (length matches) 1)
-      (error "Duplicate %s value: %s" property value))
+      (signal 'ende-chat-invalid-identity (list (format "Duplicate %s value: %s" property value))))
     (car matches)))
 
 ;;;; Context and response protocol
@@ -3921,11 +3928,10 @@ LEVEL sets the heading depth; COMPACT selects the context-fence title."
             (equal (ende-chat--property document headline :state) state))
           (ende-chat--request-headlines document request-id))))
     (when (> (length matches) 1)
-      (error "Multiple %s sections for chat request %s: %s"
-             state request-id
-             (mapconcat (lambda (headline)
-                          (org-element-property :raw-value headline))
-                        matches ", ")))
+      (signal (if (equal state "pending") 'ende-chat-destination-unavailable 'error)
+              (list (format "Multiple %s sections for chat request %s: %s" state request-id
+                            (mapconcat (lambda (headline) (org-element-property :raw-value headline))
+                                       matches ", ")))))
     (car matches)))
 
 (defun ende-chat--reasoning-summary-heading (text)
@@ -4230,7 +4236,11 @@ Advance the in-memory list cursor only after its complete batch commits."
         (ignore-errors (delete-file file)))
       (when (and (plist-get instruction :recovery-current)
                  file (file-exists-p file))
-        (ende-job-emit-event job '(:type :work-retained)))
+        (ende-job-emit-event job '(:type :work-retained))
+        (when (and (not materialized) (eq (ende-job-state job) 'completed))
+          (display-warning
+           'ende (format "Job %d finished, but its reply destination is unsafe. Run M-x ende-chat-recover-work and select %s."
+                         (ende-job-id job) (file-name-nondirectory file)))))
       (when materialized
         (setq instruction
               (plist-put
@@ -4303,7 +4313,7 @@ With SUBTREE, find the full extent of a header-only parse in the buffer."
                  pair)))
            (let* ((document (ende-chat--build-document))
                   (question (ende-chat--find-by-property document ende-chat-id-property id)))
-             (unless question (error "Chat question no longer exists"))
+             (unless question (signal 'ende-chat-invalid-identity '("Chat question no longer exists")))
              (setf (plist-get (ende-job-instruction job) :question-marker)
                    (ende-chat--make-question-marker question marker))
              (list document question)))))))
@@ -4339,17 +4349,47 @@ exact durable request ID and pending state."
       (string-blank-p
        (buffer-substring-no-properties body-start end)))))
 
-(defun ende-chat--pending-header-p (job document headline question)
-  "Whether HEADLINE in DOCUMENT is JOB's pending header for the resolved QUESTION."
+(defun ende-chat--pending-materialization (document headline)
+  "Return the committed prefix properties of pending HEADLINE in DOCUMENT."
+  (when-let* ((frontier (ende-chat--property document headline :materialized-through)))
+    (list frontier (ende-chat--property document headline :archive)
+          (ende-chat--property document headline :archive-capabilities))))
+
+(defun ende-chat--pending-metadata-p (job document headline delivery)
+  "Reject any metadata not owned by JOB on HEADLINE in DOCUMENT.
+For live DELIVERY, also require the last committed materialization markers."
+  (let* ((instruction (ende-job-instruction job))
+         (prefix (ende-chat--pending-materialization document headline))
+         (expected (list ende-chat-role-property ende-chat-visibility-property ende-chat-reply-to-property
+                         ende-chat-request-id-property ende-chat-state-property)))
+    (when prefix
+      (push ende-chat-materialized-through-property expected)
+      (when (and (plist-get instruction :reply-only) (cadr prefix))
+        (push ende-chat-archive-property expected)
+        (when (nth 2 prefix) (push ende-chat-archive-capabilities-property expected))))
+    (and (not (cl-some (lambda (key) (org-element-property key headline))
+                       '(:tags :priority :todo-keyword :commentedp :closed :deadline :scheduled)))
+         (or (not delivery) (equal prefix (plist-get instruction :pending-materialization)))
+         ;; Org merges duplicate and additive properties.  Check literal keys.
+         (equal (sort expected #'string-lessp)
+                (sort (org-element-map headline 'node-property
+                        (lambda (property) (upcase (org-element-property :key property))))
+                      #'string-lessp)))))
+
+(defun ende-chat--pending-header-p (job document headline question &optional delivery)
+  "Whether HEADLINE in DOCUMENT is JOB's pending header for QUESTION.
+Only final chat DELIVERY may replace a damaged plain title."
   (let ((instruction (ende-job-instruction job))
         (compact (eq (ende-job-type job) 'chat-compact))
+        (title (org-element-property :raw-value headline))
         (start (org-element-begin headline))
         (question-start (org-element-begin question)))
     (and (equal (ende-chat--property document headline :request-id) (plist-get instruction :request-id))
          (equal (ende-chat--property document headline :reply-to) (plist-get instruction :question-id))
          (equal (ende-chat--property document headline :state) "pending")
-         (equal (org-element-property :raw-value headline)
-                (if compact ende-chat--context-fence-title "Agent: Reply"))
+         (if delivery (or (string-empty-p title) (ende-chat--valid-title-text-p title))
+           (equal title (if compact ende-chat--context-fence-title "Agent: Reply")))
+         (ende-chat--pending-metadata-p job document headline delivery)
          (= (org-element-property :level headline) (plist-get instruction :response-level))
          (< question-start start)
          (eql (ende-chat--headline-parent-position start)
@@ -4360,8 +4400,50 @@ exact durable request ID and pending state."
          (equal (ende-chat--property document headline :role) "assistant")
          (equal (ende-chat--property document headline :visibility) "hidden"))))
 
+(defun ende-chat--live-destination (job destination)
+  "Resolve JOB's live reply at DESTINATION in the widened source buffer.
+Signal `ende-chat-destination-unavailable' for a missing or unsafe slot.
+Only ordinary chat delivery can repair title damage and marker drift."
+  (let* ((instruction (ende-job-instruction job))
+         (chat (eq (ende-job-type job) 'chat))
+         (request-id (plist-get instruction :request-id))
+         (question-id (plist-get instruction :question-id)))
+    (unless (or chat (and (markerp destination) (eq (marker-buffer destination) (current-buffer))))
+      (error "Chat response destination no longer exists"))
+    (condition-case failure
+        (pcase-let* ((`(,source ,question) (ende-chat--resolve-question-marker job))
+                     (pair (ende-chat--adjacent-request-header destination request-id))
+                     (pending (cadr pair)))
+          (when (and chat (not (equal (ende-chat--property source question :role) "user")))
+            (signal 'ende-chat-invalid-identity '("Chat question no longer has the user role")))
+          ;; A header alone cannot prove uniqueness or validate a materialized prefix.
+          (if (and chat
+                   (or (not pending) (ende-chat--property (car pair) pending :materialized-through)
+                       (ende-chat--property-outside-p ende-chat-request-id-property request-id
+                                                      (org-element-begin pending) (org-element-end pending))
+                       (ende-chat--property-outside-p ende-chat-id-property question-id
+                                                      (org-element-begin question) (org-element-end question))))
+              (let* ((document (ende-chat--snapshot-document request-id destination))
+                     (headline (ende-chat--request-state-headline document request-id "pending")))
+                (unless headline (signal 'ende-chat-destination-unavailable nil))
+                (ende-chat--validate-pending-placeholder job document headline t)
+                (set-marker destination (org-element-begin headline))
+                (list document headline))
+            (unless (and pending (ende-chat--pending-header-p job (car pair) pending question chat)
+                         (ende-chat--pending-placeholder-empty-p pending))
+              (signal 'ende-chat-destination-unavailable nil))
+            pair))
+      (ende-chat-invalid-metadata
+       (let ((begin (nth 2 failure)))
+         (if (and (equal (org-entry-get begin ende-chat-request-id-property) request-id)
+                  (equal (org-entry-get begin ende-chat-state-property) "pending"))
+             (signal 'ende-chat-destination-unavailable (cdr failure))
+           (signal (car failure) (cdr failure))))))))
+
 (defun ende-chat--resolve-request-destination (job &optional allow-edited)
-  "Return JOB's pending reply from its live markers, or nil.
+  "Return JOB's pending (DOCUMENT HEADLINE), or nil for a missing source.
+Live chat delivery signals `ende-chat-destination-unavailable' for damage to
+the pending slot and `ende-chat-invalid-identity' for an unresolved question.
 ALLOW-EDITED selects durable-ID lookup; `snapshot' also validates its structure.
 For `context', additionally check metadata outside the selected root."
   (let* ((instruction (ende-job-instruction job))
@@ -4381,21 +4463,13 @@ For `context', additionally check metadata outside the selected root."
                (when headline
                  (when snapshot (ende-chat--validate-pending-placeholder job document headline))
                  (list document headline)))
-           (unless (and (markerp destination) (eq (marker-buffer destination) buffer))
-             (error "Chat response destination no longer exists"))
-           (let* ((question (cadr (ende-chat--resolve-question-marker job)))
-                  (pair (ende-chat--adjacent-request-header destination request-id))
-                  (headline (cadr pair)))
-             (unless (and headline (ende-chat--pending-header-p job (car pair) headline question)
-                          (ende-chat--pending-placeholder-empty-p headline))
-               (error "Chat response destination was edited or moved"))
-             pair)))))))
+           (ende-chat--live-destination job destination)))))))
 
 (defun ende-chat--materialized-through (document headline)
   "Read HEADLINE's durable materialization frontier in DOCUMENT."
   (let ((value (ende-chat--property document headline :materialized-through)))
     (when (and value (not (string-match-p "\\`[0-9]+\\'" value)))
-      (error "Malformed chat materialization frontier"))
+      (signal 'ende-chat-destination-unavailable '("Malformed chat materialization frontier")))
     (if value (string-to-number value) 0)))
 
 (defun ende-chat--initial-fence-p (document fence question)
@@ -4407,30 +4481,25 @@ For `context', additionally check metadata outside the selected root."
          (eq question (ende-chat--context-source document fence :id
                                                  (plist-get sources :task) t)))))
 
-(defun ende-chat--validate-pending-placeholder (job document headline)
-  "Validate that HEADLINE is JOB's exact safe pending destination in DOCUMENT."
+(defun ende-chat--validate-pending-placeholder (job document headline &optional delivery)
+  "Validate JOB's pending HEADLINE in DOCUMENT, allowing title-only DELIVERY."
   (let* ((instruction (ende-job-instruction job))
          (request-id (plist-get instruction :request-id))
          (request-headlines (ende-chat--request-headlines document request-id))
          (frontier (ende-chat--materialized-through document headline))
          (question (ende-chat--find-by-property document ende-chat-id-property
-                                                (plist-get instruction :question-id)))
-         (text (ende-chat--section-text document headline))
-         (newline (string-match "\n" text)))
-    (unless (and question
-                 (or (and (= (length request-headlines) 1)
+                                                (plist-get instruction :question-id))))
+    (unless question (signal 'ende-chat-invalid-identity '("Chat question no longer exists")))
+    (unless (and (or (and (= (length request-headlines) 1)
                           (eq headline (car request-headlines)))
                      (and (not (eq (ende-job-type job) 'chat-compact)) (> frontier 0)))
                  (eq headline (ende-chat--request-state-headline document request-id "pending"))
-                 (ende-chat--pending-header-p job document headline question)
+                 (ende-chat--pending-header-p job document headline question delivery)
                  (null (ende-chat--children document headline))
-                 newline
-                 (string-blank-p (substring text (1+ newline))))
-      (error "Chat response destination was edited or moved"))
+                 (ende-chat--pending-placeholder-empty-p headline))
+      (signal 'ende-chat-destination-unavailable nil))
     (when (> frontier 0)
       (let ((works (ende-chat--request-work-sections document request-id)))
-        (when works
-          (ende-chat--validate-generated-work-section document (car works)))
         (dolist (section request-headlines)
           (unless (eq section headline)
             (unless (and (or (< (org-element-begin question) (org-element-begin section))
@@ -4440,7 +4509,9 @@ For `context', additionally check metadata outside the selected root."
                              (memq (ende-chat--parent document section) works)
                              (and (ende-chat--property document section :context-fence)
                                   (ende-chat--validate-request-fence document section headline))))
-              (error "Malformed materialized chat request prefix"))))))
+              (signal 'ende-chat-destination-unavailable '("Malformed materialized chat request prefix")))))
+        (when works
+          (ende-chat--validate-generated-work-section document (car works) (and delivery headline)))))
     headline))
 
 (defun ende-chat--failure-text (error)
@@ -4495,8 +4566,10 @@ Advance the pending frontier in the same transaction."
                       (ende-chat--validate-pending-placeholder job updated reply)
                       (ende-chat--fold-transcript-sections
                        updated (ende-chat--request-work-sections updated id)
-                       begin (+ begin (length suffix))))
-                    (set-marker (ende-target-cursor-marker (ende-job-target job)) marker)
+                       begin (+ begin (length suffix)))
+                      (set-marker (ende-target-cursor-marker (ende-job-target job)) marker)
+                      (setf (plist-get (ende-job-instruction job) :pending-materialization)
+                            (ende-chat--pending-materialization updated reply)))
                     (setq committed t))
                 (unless committed
                   (goto-char marker)
@@ -4636,7 +4709,9 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
                    (nreverse sections) "")))))
 
 (defun ende-chat--commit-transcript (job transcript &optional allow-edited)
-  "Commit rendered TRANSCRIPT at JOB's validated pending request."
+  "Commit rendered TRANSCRIPT at JOB's validated pending request.
+Return nil if live delivery is unsafe but a current checkpoint is available.
+ALLOW-EDITED selects strict durable lookup for failure handling and recovery."
   (condition-case failure
       (let* ((pending (ende-chat--resolve-request-destination job allow-edited))
              (document (car pending))
@@ -4646,8 +4721,6 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
         (when (plist-get (ende-job-instruction job) :reply-only)
           (with-current-buffer (ende-target-buffer (ende-job-target job))
             (ende-chat--check-archive-store (ende-job-instruction job))))
-        (when (and frontier (> frontier 0))
-          (setq document (car (ende-chat--resolve-request-destination job 'snapshot))))
         (ende-chat--insert-transcript
          job transcript allow-edited
          (or (ende-chat--request-work-sections document (plist-get (ende-job-instruction job) :request-id))
@@ -4657,8 +4730,11 @@ Reject a snapshot that cannot be split exactly at the committed boundary."
                                        :state (if (eq allow-edited 'snapshot) 'failed 'complete)))
         t)
     ((error quit)
-     (ende-job-emit-event job '(:type :chat-save-failed))
-     (signal (car failure) (cdr failure)))))
+     (unless (and (not allow-edited)
+                  (memq (car failure) '(ende-chat-destination-unavailable ende-chat-invalid-identity))
+                  (plist-get (ende-job-instruction job) :recovery-current))
+       (ende-job-emit-event job '(:type :chat-save-failed))
+       (signal (car failure) (cdr failure))))))
 
 (defun ende-chat--finish-work-sections (instruction start end frontier)
   "Validate INSTRUCTION's Work, including any prefix through FRONTIER.
@@ -4741,7 +4817,7 @@ ALLOW-EDITED selects how to recheck the destination before editing."
   "Mark JOB's pending reply as failed, if it still exists."
   (condition-case nil
       (let ((placeholder
-             (ende-chat--resolve-request-destination job t)))
+             (ende-chat--resolve-request-destination job (if (eq (ende-job-type job) 'chat) 'snapshot t))))
         (when placeholder
           (pcase-let ((`(,_document ,headline) placeholder))
             (let ((buffer (ende-target-buffer (ende-job-target job))))

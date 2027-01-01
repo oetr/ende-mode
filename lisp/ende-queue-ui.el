@@ -219,18 +219,25 @@
                  (ende-job-family-root (ende-job-family job))) :parallel)
       "parallel" "sequential"))
 
+(defun ende-queue-ui--recovery-p (job)
+  "Whether JOB completed with a checkpoint instead of an inserted reply."
+  (and (eq (ende-job-type job) 'chat) (eq (ende-job-state job) 'completed)
+       (plist-get (ende-job-instruction job) :recovery-current)
+       (not (plist-get (ende-job-instruction job) :transcript-materialized))))
+
 (defun ende-queue-ui--job-status (job)
   "Return scheduler or execution status, never an activity title."
   (pcase (ende-job-state job)
     ('queued "Queued") ('suspended "Waiting")
-    ('completed "Done (ok)") ('failed "Done (error)")
+    ('completed (if (ende-queue-ui--recovery-p job) "Ready for recovery" "Done (ok)"))
+    ('failed "Done (error)")
     ('cancelled "Cancelled") ('skipped "Skipped")
     (_ (or (ende-job-status job) "Thinking"))))
 
 (defun ende-queue-ui--status-face (job)
   "Return a theme face for JOB's state."
   (pcase (ende-job-state job)
-    ('completed 'font-lock-string-face)
+    ('completed (if (ende-queue-ui--recovery-p job) 'ende-render-warning-face 'font-lock-string-face))
     ('failed 'ende-render-error-face)
     ((or 'cancelled 'skipped) 'ende-render-warning-face)
     ('running 'font-lock-function-name-face)
@@ -406,7 +413,8 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
      (concat (propertize (format "Swarm #%d" id) 'face 'ende-queue-ui-heading-face)
              (cond ((ende-job-terminal-p root)
                     (let ((result (pcase (ende-job-state root)
-                                    ('completed "ok") ('failed "error") (other other))))
+                                    ('completed (if (ende-queue-ui--recovery-p root) "ready for recovery" "ok"))
+                                    ('failed "error") (other other))))
                       (propertize (format " (%s)" result) 'face (ende-queue-ui--status-face root))))
                    ((gethash :paused state) (propertize " (PAUSED)" 'face 'ende-render-warning-face)))
              (when origin (propertize (concat "  " origin) 'face 'font-lock-function-name-face))
