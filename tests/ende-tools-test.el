@@ -433,7 +433,6 @@
         (should-not (plist-get (ende-test--tool-call 'query_dev_db args nil policy) :ok))))))
 
 (ert-deftest ende-test/query-dev-db-live-wal-and-on-demand-refresh ()
-  (skip-unless (executable-find "python3"))
   (ende-recorder-test--with-archive
     (ende-recorder--ensure ende-dev-database-file)
     (let* ((writer (sqlite-open ende-dev-database-file))

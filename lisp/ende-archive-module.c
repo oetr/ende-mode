@@ -1,6 +1,6 @@
 /* Explicit archive connections for Emacs.  Copyright (C) 2026 Peter Samarin
  * SPDX-License-Identifier: AGPL-3.0-only */
-#include <emacs-module.h>
+#include "ende-archive-query.h"
 #include "ende-archive-storage.h"
 
 int plugin_is_GPL_compatible;
@@ -37,13 +37,22 @@ static emacs_value open_db(emacs_env *env, ptrdiff_t argc, emacs_value *argv, vo
     return db;
 }
 
-int emacs_module_init(struct emacs_runtime *runtime)
+static int define(emacs_env *env, const char *name, int argc, emacs_function fn, const char *doc)
 {
-    emacs_env *env = runtime->get_environment(runtime);
     emacs_value args[] = {
-        env->intern(env, "ende-archive--sqlite-open"),
-        env->make_function(env, 3, 3, open_db, "Open FILE with READONLY and optional WRITER functions.", NULL)
+        env->intern(env, name), env->make_function(env, argc, argc, fn, doc, NULL)
     };
     env->funcall(env, env->intern(env, "fset"), 2, args);
     return env->non_local_exit_check(env) != emacs_funcall_exit_return;
+}
+
+int emacs_module_init(struct emacs_runtime *runtime)
+{
+    emacs_env *env = runtime->get_environment(runtime);
+    return define(env, "ende-archive--sqlite-open", 3, open_db,
+                  "Open FILE with READONLY and optional WRITER functions.") ||
+           define(env, "ende-archive--query", 6, archive_query,
+                  "Run SQL with PARAMS on MAIN and optional ANALYTICS in a batch worker.\n"
+                  "FAST and COUNT describe an optional manifest-length rewrite.\n"
+                  "Return a vector [COLUMNS ROWS] or signal a user error.");
 }

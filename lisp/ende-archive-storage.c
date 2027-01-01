@@ -355,10 +355,3 @@ int archive_writer(sqlite3 *db)
     if (!rc) rc = sqlite3_create_function(db, "ende_import", 1, flags, NULL, import_page, NULL, NULL);
     return rc;
 }
-
-int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines *api)
-{
-    (void)error;
-    (void)api;
-    return archive_reader(db);
-}

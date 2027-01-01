@@ -52,18 +52,19 @@ Fail unless the process exits with EXPECTED."
         (should (cl-every (lambda (b) (equal (dom-attr b 'x) "16")) bars))
         (should (equal (mapcar (lambda (b) (string-to-number (dom-attr b 'width))) bars)
                        '(160.0 0.0 240.0 240.0 0.0 80.0))))
-      (when (executable-find "python3")
-        (should (equal (json-parse-string (ende-activity-query-test--batch
-                                           0 "sql" "SELECT count(*) AS n FROM tools WHERE name=?" "[\"read_file\"]")
-                                          :object-type 'plist)
-                       '(:columns ["n"] :rows [[10]]))))
+      (should (equal (json-parse-string (ende-activity-query-test--batch
+                                         0 "sql" "SELECT count(*) AS n FROM tools WHERE name=?" "[\"read_file\"]")
+                                        :object-type 'plist)
+                     '(:columns ["n"] :rows [[10]])))
+      (let ((failure (ende-activity-query-test--batch 1 "sql" "SELECT 'first' AS s UNION ALL SELECT x'41'")))
+        (should (string-search "raw BLOB" failure))
+        (should-not (string-search "{\"columns\":" failure)))
       (ende-recorder--transaction ende-dev-database-file
                                   (lambda (db) (sqlite-execute db "UPDATE tools SET finished=NULL WHERE finished>=started")))
       (should (string-search "No plottable tool durations: 10 unfinished · 1 invalid"
                              (ende-activity-query-test--batch 1 "svg" "tool-durations"))))))
 
 (ert-deftest ende-activity-query/joins-parameters-and-live-wal ()
-  (skip-unless (executable-find "python3"))
   (ende-recorder-test--with-archive
     (setq ende-dev-database-file (expand-file-name "é#?% archive.sqlite" dir))
     (ende-activity-plot-test--tools)
@@ -79,14 +80,32 @@ Fail unless the process exits with EXPECTED."
                              SELECT directory,count(*) AS n FROM calls WHERE name=? GROUP BY 1 ORDER BY 1"
                             ["read_file"])
                            '(:columns ["directory" "n"] :rows [["/café/" 9] ["/elsewhere/" 1]])))
-            (should (equal (ende-activity-query-test--sql "SELECT ? AS s, NULL AS missing" ["α;β'"])
-                           '(:columns ["s" "missing"] :rows [["α;β'" nil]])))
+            (should (equal (ende-activity-query-test--sql
+                            "SELECT ? AS s,? AS n,? AS f,? AS yes,? AS no,? AS missing"
+                            ["α;β'\0γ" 9223372036854775807 1.25 t :false :null])
+                           '(:columns ["s" "n" "f" "yes" "no" "missing"]
+                                      :rows [["α;β'\0γ" 9223372036854775807 1.25 1 0 nil]])))
+            (dolist (params '([] [1 2] [[1]] "not an array"))
+              (should-error (ende-activity-query-test--sql "SELECT ?" params) :type 'user-error))
             (should (equal (ende-activity-query-test--sql "SELECT id FROM tools WHERE 0")
                            '(:columns ["id"] :rows []))))
         (sqlite-close writer)))))
 
+(ert-deftest ende-activity-query/utf8-limits-include-json-escaping ()
+  (ende-recorder-test--with-archive
+    (ende-activity-plot-test--tools)
+    (let* ((prefix "SELECT 1 AS x --")
+           (sql (concat prefix (make-string (/ (- 32768 (length prefix)) 2) ?λ))))
+      (should (equal (plist-get (ende-activity-query-test--sql sql) :rows) [[1]]))
+      (should-error (ende-activity-query-test--sql (concat sql "x")) :type 'user-error))
+    ;; Both λ and each escaped quote occupy two UTF-8 bytes.
+    (let* ((envelope "{\"columns\":[\"x\"],\"rows\":[[\"\"]]}\n")
+           (text (concat "λ" (make-string (1- (/ (- 32768 (length envelope)) 2)) ?\"))))
+      (should (equal (plist-get (ende-activity-query-test--sql "SELECT ? AS x" (vector text)) :rows)
+                     (vector (vector text))))
+      (should-error (ende-activity-query-test--sql "SELECT ? AS x" (vector (concat text "x"))) :type 'user-error))))
+
 (ert-deftest ende-activity-query/joins-verified-analytics-and-archive-payloads ()
-  (skip-unless (executable-find "python3"))
   (dolist (version '(1 2 3))
     (ende-recorder-test--with-archive
       (setq ende-dev-database-file (expand-file-name "é#?% archive.sqlite" dir))
@@ -101,7 +120,6 @@ Fail unless the process exits with EXPECTED."
       (should-error (ende-activity-query-test--sql "SELECT * FROM analytics.origin") :type 'user-error))))
 
 (ert-deftest ende-activity-query/only-the-matching-read-only-attachment ()
-  (skip-unless (executable-find "python3"))
   (ende-recorder-test--with-archive
     (ende-activity-plot-test--tools)
     (let ((path (ende-analytics-rebuild ende-dev-database-file)))
@@ -115,7 +133,6 @@ Fail unless the process exits with EXPECTED."
         (should-error (query "SELECT * FROM analytics.origin") :type 'user-error)))))
 
 (ert-deftest ende-activity-query/denies-side-effects-and-incomplete-results ()
-  (skip-unless (executable-find "python3"))
   (ende-recorder-test--with-archive
     (ende-activity-plot-test--tools)
     (let ((other (expand-file-name "other.sqlite" dir)))
@@ -129,6 +146,7 @@ Fail unless the process exits with EXPECTED."
                        ("SELECT * FROM pragma_function_list" "authorized\\|prohibited\\|vtable constructor failed")
                        ("SELECT 1; SELECT 2" "one statement")
                        ("SELECT bytes FROM blobs LIMIT 1" "raw BLOB")
+                       ("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)" "integer overflow")
                        ("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<500) SELECT i FROM n" "500 rows")
                        ("SELECT printf('%040000d', 1)" "32768 bytes")))
         (let ((err (should-error (ende-activity-query-test--sql sql) :type 'user-error)))
@@ -138,7 +156,6 @@ Fail unless the process exits with EXPECTED."
       (should (equal (plist-get (ende-activity-query-test--sql "SELECT count(*) FROM tools") :rows) [[11]])))))
 
 (ert-deftest ende-activity-query/identical-analysis-and-only-the-fixed-view ()
-  (skip-unless (executable-find "python3"))
   (let (results)
     (dolist (version '(1 2 3))
       (ende-recorder-test--with-archive
@@ -147,7 +164,11 @@ Fail unless the process exits with EXPECTED."
                      "SELECT t.id,length(bytes),CAST(bytes AS TEXT) FROM tools t JOIN blobs ON hash=t.result ORDER BY t.id")
                     (ende-activity-plot-data ende-dev-database-file "read-file-latency" 100 200)) results)
         (when (>= version 2)
-          (should-error (ende-activity-query-test--sql "SELECT ende_unpack(1,2,3,4,5,6,7,8)") :type 'user-error)
+          ;; A caller's CTE can report the same source name as the verified view.
+          (dolist (sql '("SELECT ende_unpack(1,2,3,4,5,6,7,8)"
+                         "WITH blobs AS (SELECT ENDE_UNPACK(1,2,3,4,5,6,7,8)) SELECT * FROM blobs"))
+            (should (string-match-p "not authorized" (error-message-string
+                                                     (should-error (ende-activity-query-test--sql sql) :type 'user-error)))))
           (ende-recorder--transaction
            ende-dev-database-file (lambda (db)
                                     (sqlite-execute db "DROP VIEW blobs")
@@ -156,7 +177,6 @@ Fail unless the process exits with EXPECTED."
     (should (cl-every (lambda (result) (equal (car results) result)) (cdr results)))))
 
 (ert-deftest ende-activity-query/identical-message-joins-and-only-the-fixed-view ()
-  (skip-unless (executable-find "python3"))
   (dolist (version '(1 2 3))
     (ende-recorder-test--with-archive
       (let* ((ende-recorder--new-version version)
@@ -179,7 +199,6 @@ Fail unless the process exits with EXPECTED."
         (should-error (ende-activity-query-test--sql "SELECT count(*) FROM messages") :type 'user-error)))))
 
 (ert-deftest ende-activity-query/large-blob-lengths-do-not-need-the-payload ()
-  (skip-unless (executable-find "python3"))
   (dolist (version '(1 2 3))
     (ende-recorder-test--with-archive
       (let ((ende-recorder--new-version version))
@@ -198,6 +217,15 @@ Fail unless the process exits with EXPECTED."
                          FROM requests q JOIN main.blobs b ON q.settings=b.hash
                         WHERE length(/* bytes */ b.bytes)>?" [32])
                      '(:columns ["count(*)" "n" "label"] :rows [[1 10485760 "length(bytes)"]])))
+      (should (equal (ende-activity-query-test--sql
+                      "WITH RECURSIVE q AS (SELECT settings FROM requests)
+                       SELECT LeNgTh(/*x*/[b].`bytes`), length(b.bytes) = ? AS same
+                         FROM main.blobs b JOIN q ON hash=q.settings" ["10485760"])
+                     '(:columns ["LeNgTh(/*x*/[b].`bytes`)" "same"] :rows [[10485760 0]])))
+      (should (equal (ende-activity-query-test--sql
+                      "SELECT \"length(bytes)\" FROM (SELECT length(bytes) FROM blobs WHERE hash=?)"
+                      (vector (secure-hash 'sha256 "abc")))
+                     '(:columns ["length(bytes)"] :rows [[3]])))
       (should (equal (ende-activity-query-test--sql
                       "WITH blobs(bytes) AS (VALUES('abc')) SELECT length(bytes) FROM blobs")
                      '(:columns ["length(bytes)"] :rows [[3]])))
