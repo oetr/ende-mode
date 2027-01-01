@@ -55,6 +55,7 @@
     (insert "Ordinary prose: tools inspect and resource outside.\n"
             "#+begin_ende\n"
             "(config \"settings.el\")\n"
+            "(define root (path \".\"))\n"
             "(resource docs (:type file) (include \"file;url\") (exclude \"tmp\") ; note\n"
             "(tools inspect)\n"
             "#+end_ende\n")
@@ -78,6 +79,10 @@
                   'font-lock-keyword-face))
       (should (eq (ende-test--presentation-face-at "config" block-start)
                   'font-lock-keyword-face))
+      (should (eq (ende-test--presentation-face-at "define" block-start)
+                  'font-lock-keyword-face))
+      (should (eq (ende-test--presentation-face-at "path" block-start)
+                  'font-lock-builtin-face))
       (should (eq (ende-test--presentation-face-at "include" block-start)
                   'font-lock-builtin-face))
       (should (eq (ende-test--presentation-face-at "exclude" block-start)
@@ -99,6 +104,7 @@
     (insert "config outside\nresource outside\ninclude outside\n:type outside\n"
             "set-tool-resources outside\n#+begin_ende\n"
             "(config \"settings.el\")\n"
+            "(define root (path \".\"))\n"
             "(resource docs (:type file) (include \"*.el\"))\n"
             "(set-tool-resources inspect :resources docs)\n"
             "#+end_ende\n")
@@ -111,7 +117,7 @@
                            (goto-char (point-min))
                            (search-forward "#+begin_ende")
                            (line-beginning-position))))
-        (dolist (token '("config" "resource" "include" ":type"
+        (dolist (token '("config" "define" "path" "resource" "include" ":type"
                          "set-tool-resources" "#+begin_ende"))
           (should (> (length (ende-test--presentation-doc-at token block-start))
                      0))))

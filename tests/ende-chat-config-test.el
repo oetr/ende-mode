@@ -218,6 +218,108 @@
           (should (equal (car policies) (cadr policies))))
       (delete-directory root t))))
 
+(ert-deftest ende-test/chat-config-string-definitions-match-literal-policy ()
+  (ende-test--with-project (root)
+    (let ((default-directory (file-name-as-directory root)))
+      (make-directory "settings")
+      (with-temp-file "settings/entry.el" (insert "(config \"rules.el\")\n"))
+      (with-temp-file "settings/names.el" (insert "(define git \"git\")\n"))
+      (with-temp-file "settings/rules.el"
+        (insert (ende-test--chat-config-block
+                 '((root root)
+                   (resource source :root root (include source) (exclude private))
+                   (tools read_file run_host_command)
+                   (set-tool-resources read_file :resources source)
+                   (restrict-host-commands
+                    (:fixed-args git "-C" root "commit" "-m" message)
+                    (:prefix-args git "-C" relative "status"))
+                   (define root (path "."))))))
+      (let ((named (ende-test--agent-environment
+                    '(config "settings/entry.el" "settings/names.el")
+                    '(define message "Apply verified Ende change")
+                    '(define relative ".")
+                    '(define source "*.el") '(define private "private/*")
+                    '(define unused "not in policy")))
+            (literal (ende-test--agent-environment
+                      `(root ,root)
+                      `(resource source :root ,root (include "*.el") (exclude "private/*"))
+                      '(tools read_file run_host_command)
+                      '(set-tool-resources read_file :resources source)
+                      `(restrict-host-commands
+                        (:fixed-args "git" "-C" ,root "commit" "-m" "Apply verified Ende change")
+                        (:prefix-args "git" "-C" "." "status")))))
+        (should-error (ende-test--agent-environment
+                       '(define entry "settings/names.el") '(config entry)))
+        (should-error (ende-test--agent-environment
+                       '(config "settings/names.el") '(define git "git")))
+        (should (equal named literal))
+        (should (equal (ende-chat-config-capabilities named)
+                       (ende-chat-config-capabilities literal)))
+        (should (equal (json-encode (ende-tool-definitions (plist-get named :access-policy)))
+                       (json-encode (ende-tool-definitions (plist-get literal :access-policy)))))))))
+
+(ert-deftest ende-test/chat-config-string-definitions-follow-headings-and-roles ()
+  (let ((ende-providers '(local)))
+    (with-temp-buffer
+      (org-mode)
+      (insert (ende-test--chat-config-block
+               '((define model "base") (define local "high")
+                 (root ".") (tools run_host_command)
+                 (agent-config observer
+                               (models (model :purpose model :provider local :reasoning-effort local)))
+                 (agent-config worker
+                               (model model :reasoning-effort local)
+                               (purpose model) (system-prompt model)
+                               (define model "private"))))
+              "* Branch\n" (ende-test--chat-config-block '((define model "branch")))
+              "** Nested\n" (ende-test--chat-config-block '((model model)))
+              "* Sibling\n" (ende-test--chat-config-block '((model model))))
+      (let ((doc (ende-chat--build-document)))
+        (pcase-dolist (`(,title ,expected) '(("Nested" "branch") ("Sibling" "base")))
+          (let* ((env (ende-chat--environment doc (ende-test--chat-headline doc title)))
+                 (registry (plist-get env :registry))
+                 (worker (alist-get 'worker registry))
+                 (choice (car (plist-get (alist-get 'observer registry) :models))))
+            (should (equal (plist-get (plist-get env :access-policy) :model) expected))
+            (should (equal (plist-get choice :model) expected))
+            (should (equal (plist-get choice :purpose) expected))
+            (should (eq (plist-get choice :provider) 'local))
+            (should (equal (plist-get choice :reasoning-effort) "high"))
+            (dolist (field '(:model :purpose :system-prompt))
+              (should (equal (plist-get worker field) "private")))
+            (should (equal (plist-get worker :reasoning-effort) "high"))
+            (should-not (plist-get worker :root))
+            (should-not (memq 'run_host_command (plist-get worker :active-tools)))))))))
+
+(ert-deftest ende-test/chat-config-string-definitions-preserve-symbolic-selectors ()
+  (ende-mcp-test--with-catalog '((mcp-server docs (stdio "/not-an-executable")))
+    (let* ((image (concat "fixture@sha256:" (make-string 64 ?a)))
+           (env (ende-test--agent-environment
+                 '(tools (mcp docs docs remove)) '(clear-tools (mcp docs remove))
+                 '(podman-image image) '(podman-args option) '(restrict-host-commands command)
+                 '(define docs "lookup") '(define remove "delete")
+                 `(define image ,image) '(define option "--env=A=two words")
+                 '(define command (path "/usr/bin/make"))))
+           (policy (plist-get env :access-policy)))
+      (should (equal (mapcar #'car (plist-get policy :mcp-tools)) '(mcp__docs__lookup)))
+      (should (equal (plist-get policy :podman-image) image))
+      (should (equal (plist-get policy :podman-args) '("--env=A=two words")))
+      (should (equal (plist-get (plist-get policy :host-command-policy) :open)
+                     '("/usr/bin/make"))))))
+
+(ert-deftest ende-test/chat-config-string-definitions-reject-invalid-values-and-uses ()
+  (dolist (forms '(((define)) ((define :key "a")) ((define t "a")) ((define nil "a"))
+                   ((define key "a" "b")) ((define key (concat "a" "b")))
+                   ((define key (path "a" "b"))) ((define key "a") (define other key))
+                   ((define key "a") (define other (path key)))
+                   ((agent-config worker (define key "a") (define key "b")))
+                   ((agent-config worker (define key "a")) (model key))
+                   ((define key "../secret") (resource files (include key)))
+                   ((define key "./git") (restrict-host-commands (:fixed-args key)))
+                   ((define key "--entrypoint=sh") (podman-args key))))
+    (ert-info ((format "Rejected forms: %S" forms))
+      (should-error (apply #'ende-test--agent-environment forms)))))
+
 (ert-deftest ende-test/chat-config-imports-fail-closed-with-source-context ()
   (let* ((root (make-temp-file "ende-config-import-errors-" t))
          (default-directory (file-name-as-directory root)))
@@ -230,6 +332,9 @@
                             "(config \"entry.el\")"
                             "(root \".\") (root \".\")"
                             "(tools read_file)"
+                            "(define key (path 1))" "(root missing)"
+                            "(define key \"a\") (define key \"b\")"
+                            "(agent-config worker (restrict-host-commands (:fixed-args \"git\" missing)))"
                             "(agent-config worker (unknown))"
                             "Content-Type: text/enriched\n\n(model \"x\")\n"
                             "#+begin_ende\n(model \"x\")\n#+end_ende\n(model \"y\")"))

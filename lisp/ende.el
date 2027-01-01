@@ -154,6 +154,10 @@
 (defconst ende--config-vocabulary
   '(("config" top-level
      "config FILE... — Prepend configuration files to this body. Paths are relative to the buffer directory, or the importing file's directory for nested imports. Duplicate declarations are errors.")
+    ("define" top-level
+     "define NAME VALUE — Bind NAME to a literal string or (path STRING) throughout this block, including imports. Use NAME in string positions except import filenames. Descendants and agent-config bodies can override it.")
+    ("path" rule
+     "path STRING — Inside define, expand STRING to an absolute path relative to the chat buffer's directory, even in imported files. Plain strings stay literal.")
     ("root" top-level "root PATH — Set the configuration root directory.")
     ("agent-config" top-level "agent-config ROLE FORM... — Define a named role with its own tool policy. Visible roles are not implicit spawn grants.")
     ("spawn-agent-config" top-level "spawn-agent-config ROLE... — Replace this caller's role allowlist. Requires an active spawn_agent to delegate; the list does not schedule work.")
@@ -169,7 +173,7 @@
     ("podman-image" top-level
      "podman-image IMAGE — Select a digest-pinned Podman image.")
     ("podman-args" top-level
-     "podman-args [ARG...] — Replace inherited podman run options. Use one literal --option=value string per argument, e.g. \"--device=nvidia.com/gpu=0\". An empty form clears them. Only use trusted options: they can expose host files and weaken isolation.")
+     "podman-args [ARG...] — Replace inherited podman run options. Use one --option=value string per argument, e.g. \"--device=nvidia.com/gpu=0\". An empty form clears them. Only use trusted options: they can expose host files and weaken isolation.")
     ("group" top-level "group NAME TOOL... — Define a named tool group.")
     ("resource" top-level "resource NAME ... — Define a named file or URL resource.")
     ("tools" top-level "tools NAME... — Activate one or more tools or tool groups.")

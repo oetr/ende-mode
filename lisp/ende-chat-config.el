@@ -346,12 +346,13 @@ BINDING identifies the transport and options without copying them into grants."
   (and (stringp name) (<= 1 (length name) 256)
        (not (string-match-p "[[:cntrl:]]" name))))
 
-(defun ende-chat-config--mcp-grants (selector)
-  "Resolve (mcp SERVER TOOL...) SELECTOR to named grants without discovery."
-  (unless (and (proper-list-p selector) (eq (car-safe selector) 'mcp) (cddr selector)
-               (cl-every #'ende-chat-config--mcp-tool-name-p (cddr selector)))
-    (ende-chat-config--error "expected (mcp SERVER \"tool\" ...)"))
-  (let* ((server (ende-chat-config--name (cadr selector) "MCP server"))
+(defun ende-chat-config--mcp-grants (selector configuration)
+  "Resolve (mcp SERVER TOOL...) SELECTOR in CONFIGURATION without discovery."
+  (let* ((remotes (and (proper-list-p selector) (eq (car-safe selector) 'mcp)
+                       (ende-chat-config--resolve-strings (cddr selector) configuration)))
+         (server (if (and remotes (cl-every #'ende-chat-config--mcp-tool-name-p remotes))
+                     (ende-chat-config--name (cadr selector) "MCP server")
+                   (ende-chat-config--error "expected (mcp SERVER \"tool\" ...)")))
          (cache ende-chat-config--mcp-catalog-cache)
          (catalog (if (and cache (car cache)) (cdr cache)
                     (let ((entries (ende-chat-config-mcp-catalog)))
@@ -360,7 +361,7 @@ BINDING identifies the transport and options without copying them into grants."
     (unless entry (ende-chat-config--error "unknown MCP server: %s" server))
     (pcase (cadr entry)
       (`(codex-app ,_ nil . ,_) (ende-chat-config--error "No local codex executable on global exec-path")))
-    (cl-loop for remote in (cddr selector) for name = (ende-chat-config--mcp-alias server remote)
+    (cl-loop for remote in remotes for name = (ende-chat-config--mcp-alias server remote)
              when (ende-tool--find name) do (ende-chat-config--error "MCP name conflicts with registered tool: %s" name)
              collect (list name server remote (nth 2 entry)))))
 
@@ -368,7 +369,7 @@ BINDING identifies the transport and options without copying them into grants."
   "Apply SELECTOR to CONFIGURATION, removing grants when CLEAR.
 A server has either named grants or one wildcard with excluded names
 in its fifth field.  Never mutate a grant inherited from another scope."
-  (dolist (grant (ende-chat-config--mcp-grants selector))
+  (dolist (grant (ende-chat-config--mcp-grants selector configuration))
     (let* ((grants (plist-get configuration :mcp-tools))
            (server (cadr grant)) (remote (caddr grant))
            (wild (cl-find-if (lambda (g) (and (eq (cadr g) server) (equal (caddr g) "*"))) grants))
@@ -395,21 +396,23 @@ in its fifth field.  Never mutate a grant inherited from another scope."
     (ende-chat-config--error "provider expects a configured provider name"))
   value)
 
-(defun ende-chat-config--model-id (value)
-  "Validate and return configured model ID VALUE."
+(defun ende-chat-config--model-id (value configuration)
+  "Resolve and validate model ID VALUE in CONFIGURATION."
+  (setq value (ende-chat-config--resolve-string value configuration))
   (unless (ende-valid-model-id-p value)
     (ende-chat-config--error
      "model ID must be 1 to 512 characters without controls or line/paragraph separators"))
   value)
 
-(defun ende-chat-config--model-choice (entry)
-  "Parse ENTRY into one model choice in a named role."
-  (unless (and (ende-chat-config--proper-list-p entry)
-               (stringp (car entry)) (not (string-blank-p (car entry))))
-    (ende-chat-config--error "models expects entries starting with a nonblank model ID"))
-  (let* ((model (ende-chat-config--model-id (car entry)))
+(defun ende-chat-config--model-choice (entry configuration)
+  "Parse ENTRY into one model choice in a named role's CONFIGURATION."
+  (unless (ende-chat-config--proper-list-p entry)
+    (ende-chat-config--error "models expects a list for each model"))
+  (let* ((model (ende-chat-config--model-id (car entry) configuration))
          (options (cdr entry))
          (choice (list :model model)))
+    (when (string-blank-p model)
+      (ende-chat-config--error "models expects entries starting with a nonblank model ID"))
     (unless (cl-evenp (length options))
       (ende-chat-config--error "model %S expects option/value pairs" model))
     (cl-loop for (key value) on options by #'cddr do
@@ -419,16 +422,17 @@ in its fifth field.  Never mutate a grant inherited from another scope."
                (ende-chat-config--error "model %S repeats %s" model key))
              (if (eq key :provider)
                  (ende-chat-config--provider-name value)
-               (unless (and (stringp value) (not (string-blank-p value)))
+               (setq value (ende-chat-config--resolve-string value configuration))
+               (when (string-blank-p value)
                  (ende-chat-config--error "model %S expects a nonblank string for %s" model key)))
              (setq choice (plist-put choice key value)))
     (plist-put choice :model-source (ende-chat-config--location ende-chat-config--current-form))))
 
-(defun ende-chat-config--model-choices (arguments)
-  "Parse model choices and an optional trailing shared provider in ARGUMENTS."
+(defun ende-chat-config--model-choices (arguments configuration)
+  "Parse model choices and optional provider from ARGUMENTS in CONFIGURATION."
   (let ((seen (make-hash-table :test #'equal)) choices)
     (while (consp (car arguments))
-      (let* ((choice (ende-chat-config--model-choice (pop arguments)))
+      (let* ((choice (ende-chat-config--model-choice (pop arguments) configuration))
              (model (plist-get choice :model)))
         (when (gethash model seen)
           (ende-chat-config--error "duplicate model ID %S" model))
@@ -647,6 +651,36 @@ STACK contains the canonical filenames currently being expanded."
       (cons (cons name value) (assq-delete-all name definitions))
     (cons (cons name value) definitions)))
 
+(defun ende-chat-config--define-string (form configuration)
+  "Install a literal string or explicit path from FORM in CONFIGURATION."
+  (unless (and (= (length form) 3) (not (memq (cadr form) '(nil t))))
+    (ende-chat-config--error "define expects a name and a string or (path STRING)"))
+  (let* ((name (ende-chat-config--name (cadr form) "string"))
+         (value (pcase (caddr form)
+                  ((pred stringp) (caddr form))
+                  (`(path ,(and (pred stringp) path))
+                   ;; Imports have already been expanded; use the chat's directory.
+                   (condition-case failure
+                       (expand-file-name path default-directory)
+                     (error (ende-chat-config--error "cannot expand path: %s"
+                                                     (error-message-string failure)))))
+                  (_ (ende-chat-config--error "define %s expects a string or (path STRING)" name)))))
+    (plist-put configuration :strings
+               (ende-chat-config--put name value (plist-get configuration :strings)))))
+
+(defun ende-chat-config--resolve-string (value configuration)
+  "Return a literal string or the definition of VALUE in CONFIGURATION."
+  (cond
+   ((stringp value) value)
+   ((and (symbolp value) (not (keywordp value)) (not (memq value '(nil t))))
+    (or (ende-chat-config--lookup value (plist-get configuration :strings))
+        (ende-chat-config--error "undefined string: %s" value)))
+   (t (ende-chat-config--error "expected a string or a defined name"))))
+
+(defun ende-chat-config--resolve-strings (values configuration)
+  "Resolve string VALUES in CONFIGURATION."
+  (mapcar (lambda (value) (ende-chat-config--resolve-string value configuration)) values))
+
 (defun ende-chat-config--canonical-root (path)
   "Expand and canonicalize existing directory PATH."
   (unless (stringp path)
@@ -732,7 +766,7 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
                (cdr form-part)
                (memq (car form-part) '(include exclude)))
           (setq rules-seen t)
-          (dolist (value (cdr form-part))
+          (dolist (value (ende-chat-config--resolve-strings (cdr form-part) configuration))
             (let ((include (eq (car form-part) 'include))
                   (pattern (ende-chat-config--resource-pattern value type name)))
               (if include (push value includes) (push value excludes))
@@ -756,7 +790,8 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
               (:root
                (when root-seen
                  (ende-chat-config--error "resource %s repeats :root" name))
-               (when (and (stringp value) (file-remote-p value))
+               (setq value (ende-chat-config--resolve-string value configuration))
+               (when (file-remote-p value)
                  (ende-chat-config--error
                   "resource :root must be a local directory (%s)" name))
                (setq resource-root
@@ -848,8 +883,8 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
      "host command executable must be a bare name or local absolute path: %S"
      program)))
 
-(defun ende-chat-config--host-command-rules (rules)
-  "Validate and normalize host command RULES."
+(defun ende-chat-config--host-command-rules (rules configuration)
+  "Resolve, validate and normalize host command RULES in CONFIGURATION."
   (cond
    ((equal rules '(:unrestricted)) :unrestricted)
    ((or (null rules) (memq :unrestricted rules))
@@ -859,16 +894,16 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
     (let (open fixed prefix)
       (dolist (rule rules)
         (cond
-         ((stringp rule)
-          (ende-chat-config--host-command-program rule)
-          (push rule open))
+         ((or (stringp rule) (symbolp rule))
+          (let ((program (ende-chat-config--resolve-string rule configuration)))
+            (ende-chat-config--host-command-program program)
+            (push program open)))
          ((and (ende-chat-config--proper-list-p rule)
                (memq (car rule) '(:fixed-args :prefix-args))
                (cdr rule)
-               (cl-every #'stringp (cdr rule))
                (or (eq (car rule) :fixed-args)
                    (cdr (cdr rule))))
-          (let ((argv (cdr rule)))
+          (let ((argv (ende-chat-config--resolve-strings (cdr rule) configuration)))
             (ende-chat-config--host-command-program (car argv))
             (if (eq (car rule) :fixed-args)
                 (push argv fixed)
@@ -1010,10 +1045,11 @@ Only ADDITIVE assignments may target previously assigned tools."
     (ende-chat-config--error "configuration form must be a list: %S" form))
   (pcase (car form)
     ('root
-     (unless (and (= (length form) 2) (stringp (cadr form)))
+     (unless (= (length form) 2)
        (ende-chat-config--error "root expects one path string"))
      (plist-put configuration :root
-                (ende-chat-config--canonical-root (cadr form))))
+                (ende-chat-config--canonical-root
+                 (ende-chat-config--resolve-string (cadr form) configuration))))
     ('skills
      (unless (and (= (length form) 2) (memq (cadr form) '(t nil)))
        (ende-chat-config--error "skills expects t or nil"))
@@ -1022,10 +1058,12 @@ Only ADDITIVE assignments may target previously assigned tools."
      (unless (= (length form) 2)
        (ende-chat-config--error "podman-image expects one image string"))
      (plist-put configuration :podman-image
-                (ende-chat-config--podman-image (cadr form))))
+                (ende-chat-config--podman-image
+                 (ende-chat-config--resolve-string (cadr form) configuration))))
     ('podman-args
      (plist-put configuration :podman-args
-                (ende-chat-config--podman-args (cdr form))))
+                (ende-chat-config--podman-args
+                 (ende-chat-config--resolve-strings (cdr form) configuration))))
     ('spawn-agent-config
      (unless (and (cdr form) (not (memq nil (cdr form))))
        (ende-chat-config--error "spawn-agent-config expects one or more role IDs"))
@@ -1035,29 +1073,31 @@ Only ADDITIVE assignments may target previously assigned tools."
                          (cdr form)))))
     ((or 'purpose 'system-prompt)
      (unless role (ende-chat-config--error "%s belongs inside agent-config" (car form)))
-     (unless (and (= (length form) 2) (stringp (cadr form))
-                  (not (string-blank-p (cadr form))))
-       (ende-chat-config--error "%s expects one nonblank string" (car form)))
-     (plist-put configuration (if (eq (car form) 'purpose) :purpose :system-prompt)
-                (cadr form)))
+     (let ((value (and (= (length form) 2)
+                       (ende-chat-config--resolve-string (cadr form) configuration))))
+       (unless (and value (not (string-blank-p value)))
+         (ende-chat-config--error "%s expects one nonblank string" (car form)))
+       (plist-put configuration (if (eq (car form) 'purpose) :purpose :system-prompt) value)))
     ('provider
      (unless (= (length form) 2)
        (ende-chat-config--error "provider expects a configured provider name"))
      (plist-put configuration :provider (ende-chat-config--provider-name (cadr form))))
     ('model
-     (let ((model (ende-chat-config--model-id (cadr form))) (options (cddr form)))
+     (let ((model (ende-chat-config--model-id (cadr form) configuration))
+           (options (cddr form)) effort)
        (when options
          (unless role (ende-chat-config--error "model options belong inside agent-config"))
-         (unless (and (= (length options) 2) (eq (car options) :reasoning-effort)
-                      (stringp (cadr options)) (not (string-blank-p (cadr options))))
+         (setq effort (and (= (length options) 2) (eq (car options) :reasoning-effort)
+                           (ende-chat-config--resolve-string (cadr options) configuration)))
+         (unless (and effort (not (string-blank-p effort)))
            (ende-chat-config--error "model accepts only :reasoning-effort and a nonblank string")))
        ;; Replacing a model replaces its options, including an omitted effort.
        (setf (plist-get configuration :model) model
-             (plist-get configuration :reasoning-effort) (cadr options))
+             (plist-get configuration :reasoning-effort) effort)
        configuration))
     ('models
      (unless role (ende-chat-config--error "models belongs inside agent-config"))
-     (plist-put configuration :models (ende-chat-config--model-choices (cdr form))))
+     (plist-put configuration :models (ende-chat-config--model-choices (cdr form) configuration)))
     ('group (ende-chat-config--define-group form configuration))
     ('resource (ende-chat-config--define-resource form configuration))
     ('tools
@@ -1097,7 +1137,7 @@ Only ADDITIVE assignments may target previously assigned tools."
          configuration)))
     ('restrict-host-commands
      (plist-put configuration :host-command-policy
-                (ende-chat-config--host-command-rules (cdr form))))
+                (ende-chat-config--host-command-rules (cdr form) configuration)))
     ((or 'set-tool-resources 'add-tool-resources)
      (ende-chat-config--assign-resources form configuration declarations))
     ('clear-tool-resources
@@ -1111,7 +1151,7 @@ Only ADDITIVE assignments may target previously assigned tools."
   (let* ((form (ende-chat-config--form-value source))
          (operation (car form))
          (key (pcase operation
-                ((or 'group 'resource 'agent-config)
+                ((or 'define 'group 'resource 'agent-config)
                  (cons operation (cadr form)))
                 ((or 'root 'skills 'podman-image 'podman-args 'spawn-agent-config
                      'purpose 'system-prompt 'restrict-host-commands 'models)
@@ -1134,11 +1174,12 @@ Only ADDITIVE assignments may target previously assigned tools."
 
 (defun ende-chat-config--apply-forms (forms configuration &optional role)
   "Apply ordinary FORMS to CONFIGURATION in an Org block or named ROLE.
-Stage definitions, root and image first for forward references, then apply
-other forms in source order.
+Collect strings before resolving groups, resources, root and image for
+forward references.  Apply remaining forms in source order.
 Duplicate declarations are local to this evaluation, not inherited state."
   (let ((declarations (make-hash-table :test #'equal))
-        (sources (plist-get configuration :sources)))
+        (sources (plist-get configuration :sources))
+        staged remaining)
     (condition-case failure
         (progn
           (dolist (source forms)
@@ -1151,15 +1192,16 @@ Duplicate declarations are local to this evaluation, not inherited state."
               (unless (assoc (ende-chat-config--form-file source) sources)
                 (push (cons (ende-chat-config--form-file source)
                             (ende-chat-config--form-line source)) sources))
-              (when (memq (car form) '(group resource root podman-image))
-                (setq configuration
-                      (ende-chat-config--apply-form form configuration role declarations)))))
-          (dolist (source forms)
+              (pcase (car form)
+                ('define
+                 (setq configuration (ende-chat-config--define-string form configuration)))
+                ((or 'group 'resource 'root 'podman-image) (push source staged))
+                (_ (push source remaining)))))
+          (dolist (source (nconc (nreverse staged) (nreverse remaining)))
             (let ((ende-chat-config--current-form source)
                   (form (ende-chat-config--form-value source)))
-              (unless (memq (car form) '(group resource root podman-image))
-                (setq configuration
-                      (ende-chat-config--apply-form form configuration role declarations))))))
+              (setq configuration
+                    (ende-chat-config--apply-form form configuration role declarations)))))
       (error
        (error "%s (in %s)" (error-message-string failure)
               (if role (format "agent-config %s" role) "block"))))
@@ -1168,7 +1210,7 @@ Duplicate declarations are local to this evaluation, not inherited state."
 (defun ende-chat-config--empty ()
   "Return fresh resolver state, including activation and grant provenance."
   (list :root nil :skills nil :podman-image nil :podman-args nil
-        :groups nil :resources nil :provider nil :model nil
+        :strings nil :groups nil :resources nil :provider nil :model nil
         :active-targets nil :excluded-tools nil :mcp-tools nil
         :host-command-policy nil
         :grants nil :revoked-resources nil))
@@ -1259,12 +1301,10 @@ Duplicate declarations are local to this evaluation, not inherited state."
 (defun ende-chat-config--normalize-named-policy
     (name body registry-names visible)
   "Normalize isolated named agent policy NAME with symbolic REGISTRY-NAMES.
-Copy only group and resource definitions from VISIBLE."
+Copy only string, group and resource definitions from VISIBLE."
   (let ((configuration (ende-chat-config--empty)))
-    (setf (plist-get configuration :groups)
-          (copy-tree (plist-get visible :groups))
-          (plist-get configuration :resources)
-          (copy-tree (plist-get visible :resources)))
+    (dolist (key '(:strings :groups :resources))
+      (setf (plist-get configuration key) (copy-tree (plist-get visible key))))
     (setq configuration (ende-chat-config--apply-forms body configuration name))
     (condition-case failure
         (let ((policy (ende-chat-config--finalize-policy configuration)))
