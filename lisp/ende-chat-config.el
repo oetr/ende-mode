@@ -58,6 +58,21 @@
 (defvar ende-chat-config--import-bytes-left 0
   "Remaining source budget for the current resolution.")
 
+(defconst ende-chat-config--max-list-depth 32
+  "Maximum number of list definitions on an active expansion chain.")
+
+(defconst ende-chat-config--max-list-items 65536
+  "Maximum cumulative number of strings spliced per configuration resolution.")
+
+(defconst ende-chat-config--max-list-bytes (* 4 1024 1024)
+  "Maximum cumulative byte size of strings spliced per configuration resolution.")
+
+(defvar ende-chat-config--list-items-left 0
+  "Remaining string count budget for the current resolution.")
+
+(defvar ende-chat-config--list-bytes-left 0
+  "Remaining string byte budget for the current resolution.")
+
 (defcustom ende-mcp-catalog-file (expand-file-name "ende/mcp-servers.ende" user-emacs-directory)
   "User-owned local data file defining MCP servers, never an Org setting.
 Each form is (mcp-server NAME (stdio PROGRAM ARG...) (cwd PATH)),
@@ -652,9 +667,10 @@ STACK contains the canonical filenames currently being expanded."
     (cons (cons name value) definitions)))
 
 (defun ende-chat-config--define-string (form configuration)
-  "Install a literal string or explicit path from FORM in CONFIGURATION."
+  "Install a string, path or pending list from FORM in CONFIGURATION."
   (unless (and (= (length form) 3) (not (memq (cadr form) '(nil t))))
-    (ende-chat-config--error "define expects a name and a string or (path STRING)"))
+    (ende-chat-config--error
+     "define expects a name and a string, (path STRING) or (list VALUE...)"))
   (let* ((name (ende-chat-config--name (cadr form) "string"))
          (value (pcase (caddr form)
                   ((pred stringp) (caddr form))
@@ -664,22 +680,56 @@ STACK contains the canonical filenames currently being expanded."
                        (expand-file-name path default-directory)
                      (error (ende-chat-config--error "cannot expand path: %s"
                                                      (error-message-string failure)))))
-                  (_ (ende-chat-config--error "define %s expects a string or (path STRING)" name)))))
+                  ;; Keep the source until forward references can be resolved.
+                  ((and `(list . ,_) (pred proper-list-p)) ende-chat-config--current-form)
+                  (_ (ende-chat-config--error
+                      "define %s expects a string, (path STRING) or (list VALUE...)" name)))))
     (plist-put configuration :strings
                (ende-chat-config--put name value (plist-get configuration :strings)))))
 
-(defun ende-chat-config--resolve-string (value configuration)
-  "Return a literal string or the definition of VALUE in CONFIGURATION."
+(defun ende-chat-config--string-value (value configuration &optional stack)
+  "Return a string or list for VALUE in CONFIGURATION.
+STACK holds the list names currently being expanded."
   (cond
    ((stringp value) value)
    ((and (symbolp value) (not (keywordp value)) (not (memq value '(nil t))))
-    (or (ende-chat-config--lookup value (plist-get configuration :strings))
-        (ende-chat-config--error "undefined string: %s" value)))
+    (let ((entry (assq value (plist-get configuration :strings))))
+      (unless entry (ende-chat-config--error "undefined string: %s" value))
+      (when (ende-chat-config--form-p (cdr entry))
+        (when (memq value stack)
+          (ende-chat-config--error "string list cycle: %s" value))
+        (when (>= (length stack) ende-chat-config--max-list-depth)
+          (ende-chat-config--error "string list depth exceeds %d" ende-chat-config--max-list-depth))
+        (let* ((ende-chat-config--current-form (cdr entry))
+               (form (ende-chat-config--form-value ende-chat-config--current-form)))
+          ;; Freeze each list once in its defining scope, including empty lists.
+          (setcdr entry (ende-chat-config--resolve-strings
+                         (cdr (caddr form)) configuration (cons value stack)))))
+      (cdr entry)))
    (t (ende-chat-config--error "expected a string or a defined name"))))
 
-(defun ende-chat-config--resolve-strings (values configuration)
-  "Resolve string VALUES in CONFIGURATION."
-  (mapcar (lambda (value) (ende-chat-config--resolve-string value configuration)) values))
+(defun ende-chat-config--resolve-string (value configuration)
+  "Return one literal or defined string for VALUE in CONFIGURATION."
+  (let ((resolved (ende-chat-config--string-value value configuration)))
+    (unless (stringp resolved)
+      (ende-chat-config--error "expected a single string, not list %s" value))
+    resolved))
+
+(defun ende-chat-config--resolve-strings (values configuration &optional stack)
+  "Resolve VALUES in CONFIGURATION, splicing named lists in order.
+STACK holds the list names currently being expanded."
+  (let (strings)
+    (dolist (value values (nreverse strings))
+      (let ((resolved (ende-chat-config--string-value value configuration stack)))
+        (if (stringp resolved)
+            (push resolved strings)
+          (dolist (string resolved)
+            (when (or (< (cl-decf ende-chat-config--list-items-left) 0)
+                      (< (cl-decf ende-chat-config--list-bytes-left (string-bytes string)) 0))
+              (ende-chat-config--error
+               "string list expansion exceeds %d items or %d bytes"
+               ende-chat-config--max-list-items ende-chat-config--max-list-bytes))
+            (push string strings)))))))
 
 (defun ende-chat-config--canonical-root (path)
   "Expand and canonicalize existing directory PATH."
@@ -763,10 +813,11 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
       (let ((form-part (pop tail)))
         (cond
          ((and (ende-chat-config--proper-list-p form-part)
-               (cdr form-part)
                (memq (car form-part) '(include exclude)))
           (setq rules-seen t)
-          (dolist (value (ende-chat-config--resolve-strings (cdr form-part) configuration))
+          (dolist (value (or (ende-chat-config--resolve-strings (cdr form-part) configuration)
+                             (ende-chat-config--error "%s needs a pattern in resource %s"
+                                                      (car form-part) name)))
             (let ((include (eq (car form-part) 'include))
                   (pattern (ende-chat-config--resource-pattern value type name)))
               (if include (push value includes) (push value excludes))
@@ -900,11 +951,12 @@ Grants are (RESOURCE . TARGET) pairs, keyed by tool."
             (ende-chat-config--host-command-program program)
             (push program open)))
          ((and (ende-chat-config--proper-list-p rule)
-               (memq (car rule) '(:fixed-args :prefix-args))
-               (cdr rule)
-               (or (eq (car rule) :fixed-args)
-                   (cdr (cdr rule))))
+               (memq (car rule) '(:fixed-args :prefix-args)))
           (let ((argv (ende-chat-config--resolve-strings (cdr rule) configuration)))
+            (unless argv
+              (ende-chat-config--error "%s needs a command" (car rule)))
+            (when (and (eq (car rule) :prefix-args) (null (cdr argv)))
+              (ende-chat-config--error ":prefix-args needs a command and at least one argument"))
             (ende-chat-config--host-command-program (car argv))
             (if (eq (car rule) :fixed-args)
                 (push argv fixed)
@@ -1180,7 +1232,7 @@ Only ADDITIVE assignments may target previously assigned tools."
 
 (defun ende-chat-config--apply-forms (forms configuration &optional role)
   "Apply ordinary FORMS to CONFIGURATION in an Org block or named ROLE.
-Collect strings before resolving groups, resources, root and image for
+Resolve strings and lists before groups, resources, root and image for
 forward references.  Apply remaining forms in source order.
 Duplicate declarations are local to this evaluation, not inherited state."
   (let ((declarations (make-hash-table :test #'equal))
@@ -1203,6 +1255,10 @@ Duplicate declarations are local to this evaluation, not inherited state."
                  (setq configuration (ende-chat-config--define-string form configuration)))
                 ((or 'group 'resource 'root 'podman-image) (push source staged))
                 (_ (push source remaining)))))
+          ;; Validate even unused lists before applying any policy.
+          (dolist (entry (plist-get configuration :strings))
+            (when (ende-chat-config--form-p (cdr entry))
+              (ende-chat-config--string-value (car entry) configuration)))
           (dolist (source (nconc (nreverse staged) (nreverse remaining)))
             (let ((ende-chat-config--current-form source)
                   (form (ende-chat-config--form-value source)))
@@ -1307,9 +1363,11 @@ Duplicate declarations are local to this evaluation, not inherited state."
 (defun ende-chat-config--normalize-named-policy
     (name body registry-names visible)
   "Normalize isolated named agent policy NAME with symbolic REGISTRY-NAMES.
-Copy only string, group and resource definitions from VISIBLE."
+Copy only string, list, group and resource definitions from VISIBLE."
   (let ((configuration (ende-chat-config--empty)))
-    (dolist (key '(:strings :groups :resources))
+    ;; Expanded lists are immutable and can be shared across roles.
+    (setf (plist-get configuration :strings) (copy-alist (plist-get visible :strings)))
+    (dolist (key '(:groups :resources))
       (setf (plist-get configuration key) (copy-tree (plist-get visible key))))
     (setq configuration (ende-chat-config--apply-forms body configuration name))
     (condition-case failure
@@ -1523,6 +1581,8 @@ PARENT-TABLE supplies ancestry.  Optionally reuse TREE's BLOCKS-BY-NODE index."
   "Resolve policy and visible agents for HEADLINE in TREE using PARENT-TABLE.
 Optionally reuse TREE's BLOCKS-BY-NODE index."
   (let* ((ende-chat-config--mcp-catalog-cache (list nil))
+         (ende-chat-config--list-items-left ende-chat-config--max-list-items)
+         (ende-chat-config--list-bytes-left ende-chat-config--max-list-bytes)
          (scopes (ende-chat-config--resolve-scopes tree parent-table headline blocks-by-node))
          (configuration (car scopes))
          (definitions (cdr scopes))
@@ -1540,7 +1600,9 @@ without config blocks or after `clear-tools'; resource grants cannot disable
 them.  Definitions need not be used.  An explicit root is required only when
 an active tool needs a project.  Invalid forms or
 active tools without required resources or roots signal errors before dispatch."
-  (let ((ende-chat-config--mcp-catalog-cache (list nil)))
+  (let ((ende-chat-config--mcp-catalog-cache (list nil))
+        (ende-chat-config--list-items-left ende-chat-config--max-list-items)
+        (ende-chat-config--list-bytes-left ende-chat-config--max-list-bytes))
     (ende-chat-config--finalize-policy
      (car (ende-chat-config--resolve-scopes tree parent-table headline)))))
 

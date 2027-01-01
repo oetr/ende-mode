@@ -307,6 +307,99 @@
       (should (equal (plist-get (plist-get policy :host-command-policy) :open)
                      '("/usr/bin/make"))))))
 
+(ert-deftest ende-test/chat-config-string-lists-share-options-only-where-used ()
+  (let* ((named (ende-test--agent-environment
+                 '(podman-args more "--shm-size=1g")
+                 '(agent-config worker (podman-args local)
+                                (define local (list base opt)))
+                 '(agent-config reviewer (podman-args more))
+                 '(agent-config idle)
+                 '(define more (list base "--env=A=two words"))
+                 '(define base (list "--read-only=true" opt))
+                 '(define opt "--env=B=1")))
+         (literal (ende-test--agent-environment
+                   '(podman-args "--read-only=true" "--env=B=1" "--env=A=two words" "--shm-size=1g")
+                   '(agent-config worker
+                                  (podman-args "--read-only=true" "--env=B=1" "--env=B=1"))
+                   '(agent-config reviewer
+                                  (podman-args "--read-only=true" "--env=B=1" "--env=A=two words"))
+                   '(agent-config idle))))
+    (should (equal named literal))
+    (should-not (plist-get (alist-get 'idle (plist-get named :registry)) :podman-args))))
+
+(ert-deftest ende-test/chat-config-string-lists-match-literal-policy ()
+  (ende-mcp-test--with-catalog '((mcp-server docs (stdio "/not-an-executable")))
+    (let* ((common '((root ".") (tools read_file run_host_command)
+                     (set-tool-resources read_file :resources files)))
+           (named (apply #'ende-test--agent-environment
+                         '(resource files (include files "README") (exclude private))
+                         '(restrict-host-commands
+                           (:fixed-args check "two words") (:prefix-args build))
+                         '(tools (mcp docs docs)) '(clear-tools (mcp docs removed))
+                         '(define files (list "*.el" "*.org"))
+                         '(define private (list "private/*" "*.key"))
+                         '(define check (list "check" directory)) '(define directory (path "."))
+                         '(define build (list "make" "test"))
+                         '(define docs (list "lookup" "delete" "write" "read"))
+                         '(define removed (list "delete" "write"))
+                         common))
+           (literal (apply #'ende-test--agent-environment
+                           '(resource files (include "*.el" "*.org" "README")
+                                      (exclude "private/*" "*.key"))
+                           `(restrict-host-commands
+                             (:fixed-args "check" ,(expand-file-name ".") "two words")
+                             (:prefix-args "make" "test"))
+                           '(tools (mcp docs "lookup" "delete" "write" "read"))
+                           '(clear-tools (mcp docs "delete" "write"))
+                           common)))
+      (should (equal named literal))
+      (should (equal (ende-chat-config-capabilities named) (ende-chat-config-capabilities literal)))
+      (should (equal (json-encode (ende-tool-definitions (plist-get named :access-policy)))
+                     (json-encode (ende-tool-definitions (plist-get literal :access-policy))))))))
+
+(ert-deftest ende-test/chat-config-string-lists-respect-scope-and-clear-options ()
+  (with-temp-buffer
+    (org-mode)
+    (insert (ende-test--chat-config-block
+             '((define args (list "--env=BASE=1")) (podman-args args)
+               (agent-config worker (define args (list "--env=LOCAL=1")) (podman-args args))
+               (agent-config reviewer (podman-args args))))
+            "* Branch\n" (ende-test--chat-config-block '((define args (list))))
+            "** Nested\n" (ende-test--chat-config-block '((podman-args args)))
+            "* Sibling\n" (ende-test--chat-config-block '((podman-args args))))
+    (let ((doc (ende-chat--build-document)))
+      (pcase-dolist (`(,title ,expected) '(("Nested" nil) ("Sibling" ("--env=BASE=1"))))
+        (let* ((env (ende-chat--environment doc (ende-test--chat-headline doc title)))
+               (registry (plist-get env :registry)))
+          (should (equal (plist-get (plist-get env :access-policy) :podman-args) expected))
+          (should (equal (plist-get (alist-get 'reviewer registry) :podman-args) expected))
+          (should (equal (plist-get (alist-get 'worker registry) :podman-args)
+                         '("--env=LOCAL=1"))))))))
+
+(ert-deftest ende-test/chat-config-string-lists-reject-invalid-definitions-and-uses ()
+  (ende-mcp-test--with-catalog '((mcp-server docs (stdio "/not-an-executable")))
+    (dolist (form '((define bad (list missing)) (define bad (list 42))
+                    (define bad (list "a" . "b")) (define bad (list (concat "a" "b")))
+                    (define command "git") (define alias command)
+                    (model command) (restrict-host-commands command)
+                    (restrict-host-commands (:fixed-args empty))
+                    (restrict-host-commands (:prefix-args command empty))
+                    (resource files (include "*") (include empty))
+                    (resource files (include "*") (exclude empty))
+                    (tools (mcp docs empty)) (podman-args (list "--env=A=1"))
+                    (agent-config worker (define bad (list "--entrypoint=sh")) (podman-args bad))))
+      (ert-info ((format "Rejected form: %S" form))
+        (should-error (ende-test--agent-environment
+                       '(define command (list "git")) '(define empty (list)) form))))))
+
+(ert-deftest ende-test/chat-config-string-lists-bound-repeated-expansion ()
+  (let ((forms '((define a0 (list "")))))
+    (dotimes (index 18)
+      (let ((previous (intern (format "a%d" index))))
+        (push `(define ,(intern (format "a%d" (1+ index))) (list ,previous ,previous)) forms)))
+    (let ((failure (should-error (apply #'ende-test--agent-environment forms))))
+      (should (string-match-p "expansion" (error-message-string failure))))))
+
 (ert-deftest ende-test/chat-config-string-definitions-reject-invalid-values-and-uses ()
   (dolist (forms '(((define)) ((define :key "a")) ((define t "a")) ((define nil "a"))
                    ((define key "a" "b")) ((define key (concat "a" "b")))
@@ -333,6 +426,8 @@
                             "(root \".\") (root \".\")"
                             "(tools read_file)"
                             "(define key (path 1))" "(root missing)"
+                            "(define unused (list missing))"
+                            "(define a (list b)) (define b (list a))"
                             "(define key \"a\") (define key \"b\")"
                             "(agent-config worker (restrict-host-commands (:fixed-args \"git\" missing)))"
                             "(agent-config worker (unknown))"
