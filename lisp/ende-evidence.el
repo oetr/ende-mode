@@ -435,26 +435,37 @@ Retain references even for text already delivered in STARTUP-RANGES."
               (mapconcat #'ende-evidence--row (ende-evidence--plan items ranges) "\n")
               "\nEnd of assigned evidence.\n\n"))))
 
-(defun ende-evidence--caller (&optional tool)
-  "Return the current work-phase chat or agent, requiring its grant for TOOL."
+(defun ende-evidence--caller (&optional tool noerror)
+  "Return the current work-phase chat or agent, requiring its grant for TOOL.
+With NOERROR, return nil when evidence is unavailable."
   (let ((job (ende-queue-live-job-by-id ende-tools--execution-owner)))
-    (unless (and job (ende-job-current-p job) (memq (ende-job-type job) '(chat agent))
-                 (eq (ende-job-request-phase job) 'work) (eq ende-tools--request-phase 'work)
-                 (or (not tool) (memq tool (plist-get (ende-job-access-policy job) :active-tools))))
-      (error "Evidence is not available in this job or phase"))
-    job))
+    (if (and job (ende-job-current-p job) (memq (ende-job-type job) '(chat agent))
+             (eq (ende-job-request-phase job) 'work) (eq ende-tools--request-phase 'work)
+             (or (not tool) (memq tool (plist-get (ende-job-access-policy job) :active-tools))))
+        job
+      (unless noerror (error "Evidence is not available in this job or phase")))))
 
 (defun ende-evidence-inline-only-p (job)
-  "Whether JOB must receive output inline rather than capture evidence."
+  "Whether JOB must omit explicit evidence destinations."
   (and (eq (ende-job-type job) 'agent)
        (not (ende-chat-config-spawn-roles (ende-job-access-policy job)))))
 
 (defun ende-evidence-capture-writer (label arguments)
-  "Bind LABEL, ARGUMENTS' invocation, and owner now for a completed capture.
-Spawned agents may capture only when their policy permits delegation.
+  "Bind LABEL and ARGUMENTS for an explicit evidence destination."
+  (let ((job (ende-evidence--caller)))
+    (when (ende-evidence-inline-only-p job)
+      (error "This agent cannot delegate; omit destination for inline output"))
+    (ende-evidence--writer job label arguments)))
+
+(defun ende-evidence-overflow-writer (arguments)
+  "Bind ARGUMENTS for inline overflow only if the caller can read it back."
+  (when-let* ((job (ende-evidence--caller 'read_evidence t)))
+    (ende-evidence--writer job (symbol-name ende-tools--access-tool) arguments)))
+
+(defun ende-evidence--writer (job label arguments)
+  "Bind JOB, LABEL and ARGUMENTS' invocation now for a completed capture.
 The writer accepts streams, receipt metadata and an optional observed window."
-  (let* ((job (ende-evidence--caller))
-         (generation (or (ende-job-execution-generation job) 0))
+  (let* ((generation (or (ende-job-execution-generation job) 0))
          (entry ende-tools--call-entry)
          (call (and entry (plist-get (ende-transcript-entry-data entry) :call)))
          (file (ende-evidence--call-store job call))
@@ -462,8 +473,6 @@ The writer accepts streams, receipt metadata and an optional observed window."
          (tool ende-tools--access-tool) (name (symbol-name tool))
          (limit (when (member name ende-tools--browse-names) (ende-tools--browse-byte-limit name)))
          (invocation (ende-observation-invocation name arguments)) (label (ende-observation-field label)))
-    (when (ende-evidence-inline-only-p job)
-      (error "This agent cannot delegate; omit destination for inline output"))
     (lambda (streams metadata &optional window)
       (unless (ende-job-execution-current-p job generation)
         (error "Evidence capture no longer belongs to a current job execution"))

@@ -63,6 +63,7 @@
 (declare-function ende-stream-capture-append "ende-stream" (capture chunk))
 (declare-function ende-stream-text-string "ende-stream" (text))
 (declare-function ende-evidence-capture-writer "ende-evidence" (label arguments))
+(declare-function ende-evidence-overflow-writer "ende-evidence" (arguments))
 
 (defcustom ende-tools-max-listed-files 200
   "Maximum records returned by a file or visiting-buffer listing."
@@ -3583,7 +3584,10 @@ Preserve metadata for DEST and notify CALLBACK."
                    arguments "timeout" 300 3600))
          (dest (ende-tools--capture-destination arguments))
          (include (ende-tools--enum arguments "include_local_changes" '(t :false :json-false)))
-         (deliver (ende-tools--command-callback dest callback))
+         (overflow (when (and job (not dest))
+                     (require 'ende-evidence)
+                     (ende-evidence-overflow-writer arguments)))
+         (deliver (ende-tools--command-callback dest callback overflow))
          (sandbox (and owner (ende-sandbox-for-owner owner)))
          (reservation nil)
          (prepare nil))
@@ -3592,7 +3596,8 @@ Preserve metadata for DEST and notify CALLBACK."
     (when (string-match-p (string 0) command)
       (error "command must be a string without NUL characters"))
     (if (or assigned (ende-tools--argument arguments "changesets") (eq include t))
-        (ende-tools--candidate-command arguments root command cwd timeout dest callback swarm assigned)
+        ;; Explicit capture precedes the snapshot receipt; fit inline output after it.
+        (ende-tools--candidate-command arguments root command cwd timeout dest (if dest callback deliver) swarm assigned)
       (unless sandbox
         (let ((image (plist-get ende-tools--access-config :podman-image))
               (podman-args (plist-get ende-tools--access-config :podman-args))
@@ -3633,24 +3638,70 @@ Preserve metadata for DEST and notify CALLBACK."
       (require 'ende-evidence)
       (cons limit (ende-evidence-capture-writer label arguments)))))
 
-(defun ende-tools--command-callback (destination callback)
-  "Deliver ordinary output to CALLBACK, or just a receipt for DESTINATION."
-  (if (not destination) callback
-    (let ((writer (cdr destination)))
+(defconst ende-tools--sandbox-inline-bytes 8192
+  "Byte budget for a successful inline sandbox response, including its envelope.")
+
+(defun ende-tools--sandbox-result-bytes (value)
+  "Measure VALUE with the same envelope and encoding as the command reply."
+  (string-bytes (ende-tools--json-encode-tool-result (ende-tool--success-result 'run_sandbox_command value))))
+
+(defun ende-tools--json-string-payload-bytes (text)
+  "Measure escaped TEXT in bytes, excluding the two JSON quotes."
+  (- (ende-tools--browse-json-bytes text) 2))
+
+(defun ende-tools--stream-preview (text budget)
+  "Fit both ends of TEXT in BUDGET bytes of JSON string payload."
+  (or (ende-tools--fit-window
+       0 (min budget (length text))
+       (lambda (n)
+         (if (= n (length text)) text
+           (concat (substring text 0 (/ (1+ n) 2)) "\n…\n" (substring text (- (length text) (/ n 2))))))
+       (lambda (preview) (<= (ende-tools--json-string-payload-bytes preview) budget)))
+      ""))
+
+(defun ende-tools--sandbox-preview (receipt)
+  "Shorten the inline streams in fresh RECEIPT, retaining all candidate fields."
+  (let ((stdout (plist-get receipt :stdout)) (stderr (plist-get receipt :stderr)))
+    (setf (plist-get receipt :stdout) "" (plist-get receipt :stderr) "" (plist-get receipt :truncated) t)
+    ;; Split the available bytes, letting each stream use the other's spare room.
+    (let* ((room (max 0 (- ende-tools--sandbox-inline-bytes (ende-tools--sandbox-result-bytes receipt))))
+           (half (/ room 2))
+           (reserve (if (>= (length stdout) half) half (min half (ende-tools--json-string-payload-bytes stdout))))
+           (err (ende-tools--stream-preview stderr (- room reserve)))
+           (out (ende-tools--stream-preview stdout (- room (ende-tools--json-string-payload-bytes err)))))
+      (setf (plist-get receipt :stdout) out (plist-get receipt :stderr) err)
+      (unless (equal out stdout) (setf (plist-get receipt :stdout_truncated) t))
+      (unless (equal err stderr) (setf (plist-get receipt :stderr_truncated) t))
+      receipt)))
+
+(defun ende-tools--command-output (value writer inline)
+  "Return a capture receipt from WRITER, keeping INLINE sandbox output that fits."
+  (let* ((stdout (ende-browse-unicode-text (plist-get value :stdout)))
+         (stderr (ende-browse-unicode-text (plist-get value :stderr)))
+         (fields (if inline (copy-sequence value)
+                   (list :exit_code (plist-get value :exit_code)
+                         :process_ok (ende-tools--json-boolean-value (plist-get value :process_ok))))))
+    (when inline
+      (setf (plist-get fields :stdout) stdout (plist-get fields :stderr) stderr))
+    (if (and inline (<= (+ (length stdout) (length stderr)) ende-tools--sandbox-inline-bytes)
+             (<= (ende-tools--sandbox-result-bytes fields) ende-tools--sandbox-inline-bytes))
+        fields
+      (let* ((streams (list (list "stdout" stdout (eq (plist-get value :stdout_truncated) t))
+                            (list "stderr" stderr (eq (plist-get value :stderr_truncated) t))))
+             (receipt (funcall writer streams fields)))
+        (if inline (ende-tools--sandbox-preview receipt) receipt)))))
+
+(defun ende-tools--command-callback (destination callback &optional overflow)
+  "Deliver output to CALLBACK, using DESTINATION or an inline OVERFLOW writer."
+  (let ((writer (or (cdr destination) overflow)) (inline (not destination)))
+    (if (not writer) callback
       (lambda (value error)
         (when writer
           (let ((publish writer))
             (setq writer nil)
-            (unless error
+            (when (and (not error) (or (not inline) (eq (plist-get value :exit_code) 0)))
               (condition-case caught
-                  (setq value
-                        (funcall publish
-                                 (list (list "stdout" (ende-browse-unicode-text (plist-get value :stdout))
-                                             (eq (plist-get value :stdout_truncated) t))
-                                       (list "stderr" (ende-browse-unicode-text (plist-get value :stderr))
-                                             (eq (plist-get value :stderr_truncated) t)))
-                                 (list :exit_code (plist-get value :exit_code)
-                                       :process_ok (ende-tools--json-boolean-value (plist-get value :process_ok)))))
+                  (setq value (ende-tools--command-output value publish inline))
                 ((error quit) (setq error (error-message-string caught)))))
             (funcall callback (unless error value) error)))))))
 
@@ -4487,7 +4538,9 @@ The returned record belongs to the family and must not be modified."
          "Use this as the normal tool for builds, tests, linters, repository "
          "inspection, temporary diagnostics, and changes intended to stay "
          "in that workspace; use dedicated project mutation tools for desired "
-         "host-project edits.")
+         "host-project edits. Successful inline replies over 8 KiB return a preview. "
+         "Use read_evidence with evidence.id and stream stdout or stderr for retained output. "
+         "Clipped describes the capture, not the preview.")
  (apply-partially #'ende-tools--capture-parameters ende-tools--run-sandbox-command-schema)
  #'ende-tools--run-sandbox-command
  '(:resource-kind file :requires-resources nil :async t))
