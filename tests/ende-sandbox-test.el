@@ -1521,6 +1521,44 @@
         (should (equal (seq-take (member (car args) argv) (length expected))
                        expected))))))
 
+(defun ende-test--sandbox-shell (command &optional no-bash)
+  "Run COMMAND with the real exec argv minus Podman.
+With NO-BASH, substitute a non-executable file for the image's Bash."
+  (let ((sandbox (ende-sandbox--create :workspace default-directory :container "test"))
+        (spawn (symbol-function 'ende-sandbox--spawn))
+        result failure)
+    (cl-letf (((symbol-function 'ende-sandbox--podman-prefix) #'ignore)
+              ((symbol-function 'ende-sandbox--spawn)
+               (lambda (box argv &rest args)
+                 (should (equal (seq-take argv 4) '("exec" "--workdir" "/workspace" "test")))
+                 (let ((shell (nthcdr 4 argv)))
+                   (when no-bash
+                     (setq shell (cl-substitute "/dev/null" "/bin/bash" shell :test #'equal)))
+                   (apply spawn box shell args)))))
+      (unwind-protect
+          (progn
+            (ende-sandbox--exec sandbox command "." 5
+                                (lambda (value error) (setq result value failure error)))
+            (ende-test--wait-for (lambda () (or result failure)) :timeout 6)
+            (should-not failure)
+            result)
+        (ende-sandbox--cancel-process sandbox)))))
+
+(ert-deftest ende-test/sandbox-shell-bash-expands-braces-once ()
+  (skip-unless (file-executable-p "/bin/bash"))
+  (let ((result (ende-test--sandbox-shell
+                 (concat "dir='two words'; printf '<%s>' \"$dir\"/{a,b} '{a,b}' '$dir'; "
+                         "printf failed >&2; exit 127"))))
+    (should (equal (plist-get result :stdout) "<two words/a><two words/b><{a,b}><$dir>"))
+    (should (equal (plist-get result :stderr) "failed"))
+    (should (= (plist-get result :exit_code) 127))
+    (should-not (plist-get result :process_ok))))
+
+(ert-deftest ende-test/sandbox-shell-falls-back-without-executable-bash ()
+  (let ((result (ende-test--sandbox-shell "printf '%s' \"$0\"" t)))
+    (should (plist-get result :process_ok))
+    (should (equal (plist-get result :stdout) "/bin/sh"))))
+
 (ert-deftest ende-test/sandbox-startup-error-describes-status-and-output ()
   (dolist (entry
            '(((125 "" "Error: image not known\n" nil nil nil)

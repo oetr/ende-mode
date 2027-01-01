@@ -838,7 +838,10 @@ When INVALIDATE is non-nil, make it unavailable to its owner immediately."
      sandbox
      (append (ende-sandbox--podman-prefix sandbox)
              (list "exec" "--workdir" container-cwd container
-                   "/bin/sh" "-c" command))
+                   ;; Check the preferred shell ($0) inside the image, before running COMMAND.
+                   "/bin/sh" "-c"
+                   "if [ -x \"$0\" ]; then exec \"$0\" \"$@\"; else exec /bin/sh \"$@\"; fi"
+                   "/bin/bash" "-c" "--" command))
      timeout
      (lambda (code stdout stderr stdout-truncated stderr-truncated timed-out)
        (unless (ende-sandbox-closing sandbox)
