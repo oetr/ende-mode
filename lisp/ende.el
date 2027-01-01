@@ -155,7 +155,9 @@
   '(("config" top-level
      "config FILE... — Prepend configuration files to this body. Paths are relative to the buffer directory, or the importing file's directory for nested imports. Duplicate declarations are errors.")
     ("define" top-level
-     "define NAME VALUE — Bind NAME to a literal string or (path STRING) throughout this block, including imports. Use NAME in string positions except import filenames. Descendants and agent-config bodies can override it.")
+     "define NAME VALUE — Bind NAME to a string, (path STRING) or (list ITEM...) throughout this block, including imports. Import filenames must be literal. Descendants and agent-config bodies can override NAME.")
+    ("list" rule
+     "list [ITEM...] — Inside define, combine literal strings and named strings or lists in order. Use the list name in podman-args, include, exclude, :fixed-args, :prefix-args or MCP tool selections. Each string stays separate.")
     ("path" rule
      "path STRING — Inside define, expand STRING to an absolute path relative to the chat buffer's directory, even in imported files. Plain strings stay literal.")
     ("root" top-level "root PATH — Set the configuration root directory.")
@@ -173,7 +175,7 @@
     ("podman-image" top-level
      "podman-image IMAGE — Select a digest-pinned Podman image.")
     ("podman-args" top-level
-     "podman-args [ARG...] — Replace inherited podman run options. Use one --option=value string per argument, e.g. \"--device=nvidia.com/gpu=0\". An empty form clears them. Only use trusted options: they can expose host files and weaken isolation.")
+     "podman-args [ARG...] — Replace inherited Podman run options. Use named lists or individual --option=value strings, e.g. \"--device=nvidia.com/gpu=0\". An empty form clears them. Only use trusted options: they can expose host files and weaken isolation.")
     ("group" top-level "group NAME TOOL... — Define a named tool group.")
     ("resource" top-level "resource NAME ... — Define a named file or URL resource.")
     ("tools" top-level "tools NAME... — Activate one or more tools or tool groups.")
@@ -187,8 +189,8 @@
      "add-tool-resources TOOL... :resources RESOURCE... — Extend resource assignments. May follow set-tool-resources or another add-tool-resources for the same tool.")
     ("clear-tool-resources" top-level
      "clear-tool-resources — Clear resource assignments.")
-    ("include" rule "include PATTERN — Allow paths or URLs matching PATTERN.")
-    ("exclude" rule "exclude PATTERN — Exclude paths or URLs matching PATTERN.")
+    ("include" rule "include PATTERN... — Allow paths or URLs matching any listed pattern.")
+    ("exclude" rule "exclude PATTERN... — Exclude paths or URLs matching any listed pattern.")
     (":type" option ":type TYPE — Select resource type: file or url.")
     (":root" option ":root PATH — Set the root directory for a file resource.")
     (":allow-private-addresses" option
@@ -198,9 +200,9 @@
     (":project-git" option
      ":project-git — Allow git at the project root instead of other git rules. Accept common global flags and at most one -C . or -C ROOT. Reject repository and config overrides. Subcommands and their arguments are unrestricted; this is not isolation.")
     (":fixed-args" option
-     ":fixed-args COMMAND ARG... — Allow only this exact host-command argv.")
+     ":fixed-args COMMAND [ARG...] — Allow only this exact host-command argv.")
     (":prefix-args" option
-     ":prefix-args COMMAND ARG... — Allow host-command argv beginning with this prefix.")
+     ":prefix-args COMMAND ARG... — Allow host-command argv beginning with this prefix. After list expansion, at least one argument must follow the command.")
     ("file" value "file — A local file or directory resource.")
     ("url" value "url — A URL resource.")
     ("t" value "t — Enable the associated boolean option.")
