@@ -4208,8 +4208,6 @@ Advance the in-memory list cursor only after its complete batch commits."
       (when (and pending
                  (equal (org-element-property :raw-value pending) "Agent: Reply")
                  (equal (ende-chat--property document pending :reply-to) question-id))
-        (unless (ende-chat--find-by-property document ende-chat-id-property question-id)
-          (error "Recovery request's question no longer exists"))
         (ende-chat--check-archive-store metadata)
         (when (and (not (plist-get metadata :reply-only)) (ende-chat--reply-only-p))
           (error "Inspect the expanded recovery file separately from this reply-only document"))
@@ -4244,7 +4242,7 @@ Advance the in-memory list cursor only after its complete batch commits."
                ((error quit) nil)))
         (progn
           (delete-file file)
-          (message "ende: recovered interrupted work for %s" request-id))
+          (message "ende: recovered agent work for %s" request-id))
       (if (not (plist-get metadata :reply-only)) (ende-chat--recovery-inspection-buffer request-id transcript)
         (display-buffer (ende-chat--archive-view (format "*ende-chat-recovery:%s*" request-id) (nth 2 recovery)
                                                  (plist-get metadata :tool-store-file)
@@ -4252,11 +4250,13 @@ Advance the in-memory list cursor only after its complete batch commits."
                                                    (or (and source-file (file-name-directory source-file)) default-directory))))))))
 
 (defun ende-chat-recover-work ()
-  "Inspect or safely materialize a leftover interrupted agent snapshot."
+  "Recover an interrupted chat or a finished answer that could not be placed.
+Insert the saved work only at a matching pending reply.  Otherwise, display
+it for read-only inspection and keep the recovery file."
   (interactive)
   (let ((files (ende-chat--recovery-files)))
     (if (null files)
-        (message "ende: no interrupted agent work found")
+        (message "ende: no agent work to recover")
       (let ((file (completing-read "Recover agent work: " files nil t)))
         (ende-chat--recover-one-file file)))))
 
@@ -4527,6 +4527,8 @@ For `context', require a pending slot and check metadata outside its root."
          (question (ende-chat--find-by-property document ende-chat-id-property
                                                 (plist-get instruction :question-id))))
     (unless question (signal 'ende-chat-invalid-identity '("Chat question no longer exists")))
+    (when (and (eq (ende-job-type job) 'chat) (not (eq (ende-chat--effective-role document question) 'user)))
+      (signal 'ende-chat-invalid-identity '("Chat question no longer has the user role")))
     (unless (and (or (and (= (length request-headlines) 1)
                           (eq headline (car request-headlines)))
                      (and (not (eq (ende-job-type job) 'chat-compact)) (> frontier 0)))

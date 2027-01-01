@@ -709,9 +709,19 @@
                  (should (equal (ende-queue-ui--job-status job) "Ready for recovery"))
                  (should (length= warnings 1))
                  (should (string-search "M-x ende-chat-recover-work" (car warnings)))
-                 (let ((file (plist-get (ende-job-instruction job) :recovery-file)))
+                 (let ((file (plist-get (ende-job-instruction job) :recovery-file)) viewer)
                    (should (string-search (file-name-nondirectory file) (car warnings)))
-                   (should (string-search "Generated answer" (cadr (ende-chat--read-recovery-file file))))))))))))))
+                   (unwind-protect
+                       (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) file))
+                                 ((symbol-function 'display-buffer) (lambda (buffer &rest _) (setq viewer buffer))))
+                         (ende-chat-recover-work)
+                         (should (equal before (buffer-string)))
+                         (should (file-exists-p file))
+                         (should (buffer-live-p viewer))
+                         (with-current-buffer viewer
+                           (should buffer-read-only)
+                           (should (string-search "Generated answer" (buffer-string)))))
+                     (when (buffer-live-p viewer) (kill-buffer viewer)))))))))))))
 
 (ert-deftest ende-test/chat-damaged-reply-keeps-delegation-but-grants-no-history ()
   (ende-test--reset)
