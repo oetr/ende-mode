@@ -218,11 +218,11 @@ ARCHIVE_CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror $(CFLAGS)
 ARCHIVE_LIBS = -lsqlite3 -lzstd -lnettle
 .PHONY: archive
 archive: lisp/ende-archive-codec.so lisp/ende-archive-worker
-lisp/ende-archive-codec.so: lisp/ende-archive-storage.c lisp/ende-archive-module.c lisp/ende-archive-query.c \
-		lisp/ende-archive-storage.h lisp/ende-archive-query.h
+lisp/ende-archive-codec.so: native/ende-archive-storage.c native/ende-archive-module.c native/ende-archive-query.c \
+		native/ende-archive-storage.h native/ende-archive-query.h
 	$(CC) $(ARCHIVE_CFLAGS) -fPIC -shared -o $@ $(filter %.c,$^) $(ARCHIVE_LIBS)
-lisp/ende-archive-worker: lisp/ende-archive-storage.c lisp/ende-archive-worker.c lisp/ende-archive-storage.h
-	$(CC) $(ARCHIVE_CFLAGS) -o $@ lisp/ende-archive-storage.c lisp/ende-archive-worker.c $(ARCHIVE_LIBS)
+lisp/ende-archive-worker: native/ende-archive-storage.c native/ende-archive-worker.c native/ende-archive-storage.h
+	$(CC) $(ARCHIVE_CFLAGS) -o $@ $(filter %.c,$^) $(ARCHIVE_LIBS)
 
 override export ARCHIVE := $(value ARCHIVE)
 .PHONY: archive-inspect archive-migrate archive-switch
