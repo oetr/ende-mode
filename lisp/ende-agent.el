@@ -248,25 +248,28 @@ CALLBACK receives a background handle or the synchronous final answer."
                  (ende-agent--decode-spawn arguments (plist-get (ende-job-profile parent) :api)
                                            (ende-job-swarm parent))))
       (when task-id (ende-swarm-board-check parent task-id))
-      ;; A :queued observer can settle the child before publication returns.
-      (let (published early)
+      ;; A :queued observer can settle the child or invalidate its assignment.
+      (let (ready early)
         (cl-labels ((settle (child)
-                      (cond
-                       ((not published) (setq early child))
-                       ((ende-job-live-p parent)
+                      (if (not ready) (setq early child)
                         (when task-id (ende-swarm-board-settle parent task-id child))
-                        (ende-image--handoff child entry)
-                        (if background
-                            (ende-swarm-post
-                             parent (format "#%d %s: %s. Retrieve with agent_result."
-                                            (ende-job-id child) (ende-job-state child) title))
-                          (funcall callback (ende-agent--terminal-answer
-                                             (ende-agent--child-terminal-event child)) nil))))))
-          (setq published (ende-agent--make-child parent title task role model ids calls #'settle changesets))
-          (when (ende-job-live-p parent)
-            (when task-id (ende-swarm-board-assign parent task-id published))
-            (when early (settle early))
-            (when background (funcall callback (ende-swarm-handle published) nil))))))
+                        (when (ende-job-live-p parent)
+                          (ende-image--handoff child entry)
+                          (if background
+                              (ende-swarm-post
+                               parent (format "#%d %s: %s. Retrieve with agent_result."
+                                              (ende-job-id child) (ende-job-state child) title))
+                            (funcall callback (ende-agent--terminal-answer
+                                               (ende-agent--child-terminal-event child)) nil))))))
+          (let ((child (ende-agent--make-child parent title task role model ids calls #'settle changesets)))
+            (when (ende-job-live-p parent)
+              (unwind-protect
+                  (progn
+                    (when task-id (ende-swarm-board-assign parent task-id child))
+                    (setq ready t))
+                (unless ready (ende-queue-cancel-ids (list (ende-job-id child)))))
+              (when early (settle early))
+              (when background (funcall callback (ende-swarm-handle child) nil)))))))
     nil))
 
 (defun ende-agent--startup-call-schema (api)
@@ -303,7 +306,7 @@ CALLBACK receives a background handle or the synchronous final answer."
                                          (:items . ((:type . "string") (:minLength . 1)))
                                          (:description . "Assign these published IDs as the tester's fixed verification candidate.")))))
                    ,@(when (plist-get configuration :swarm-assign-tasks)
-                       '((:task_id . ((:type . "string") (:description . "Bind a ready swarm_board task to this assignment.")))))
+                       '((:task_id . ((:type . "string") (:description . "Bind a ready child of your board assignment.")))))
                    (:evidence_ids . ((:type . "array") (:items . ((:type . "string") (:minLength . 1)))
                                      (:maxItems . ,ende-evidence-max-attachments)
                                      (:description . "Distinct short IDs from your own list_evidence. Grants read-only access to these frozen text items, not their sources.")))

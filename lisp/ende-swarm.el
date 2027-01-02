@@ -24,12 +24,14 @@
     (let* ((can-spawn (ende-chat-config-spawn-roles policy))
            (permissions (ende-swarm-permissions policy child))
            (messages (alist-get 'message permissions))
-           (assign (and can-spawn (not child)))
+           (main (and can-spawn (not child)))
+           (plan (or (alist-get 'goals permissions) (alist-get 'tasks permissions)))
+           (assign (and can-spawn plan t))
            (tools (append (when (or can-spawn (remove 'parent messages)) '(list_agents))
                           (when can-spawn '(agent_result wait_agents cancel_agent))
                           (when messages '(send_agent_message))
-                          (when (or assign (and child (alist-get 'read permissions))) '(swarm_board))
-                          (when (and assign (plist-get (ende-job-instruction job) :swarm-recovery))
+                          (when (or main (and child (or plan (alist-get 'read permissions)))) '(swarm_board))
+                          (when (and main (plist-get (ende-job-instruction job) :swarm-recovery))
                             '(swarm_history)))))
       (ende-plist-merge policy (list :swarm-permissions permissions :swarm-tools tools :swarm-assign-tasks assign
                                      :active-tools (append (plist-get policy :active-tools) tools))))))
@@ -134,7 +136,7 @@
   (if-let* ((run (plist-get (ende-job-instruction job) :swarm-recovery)))
       (let ((policy (ende-job-access-policy job)) (buffer (current-buffer))
             (generation (ende-job-execution-generation job)))
-        (unless (memq 'swarm_board (plist-get policy :swarm-tools))
+        (unless (and (ende-swarm-board--root job) (ende-chat-config-spawn-roles policy))
           (user-error "Swarm recovery requires an enabled spawn role"))
         (cl-labels ((finish (result)
                       (when (ende-job-execution-current-p job generation)
@@ -266,7 +268,8 @@
   "List archived workers or read a page from the selected run per ARGS."
   (let* ((job (ende-swarm--owner)) (run (plist-get (ende-job-instruction job) :swarm-recovery))
          (id (ende-tools--argument args "agent_id")))
-    (unless (and run (ende-swarm-board--root job) (eq (ende-job-request-phase job) 'work))
+    (unless (and run (ende-swarm-board--root job) (eq (ende-job-request-phase job) 'work)
+                 (memq 'swarm_history (plist-get (ende-job-access-policy job) :swarm-tools)))
       (error "Only the resuming Main may read swarm history"))
     (if id
         (progn
