@@ -1116,6 +1116,17 @@ operation's scopes; an empty scope list disables that operation."
               (copy-tree (or (assq (car default) (cdr swarm)) default)))
             (alist-get preset ende-chat-config--swarm-presets))))
 
+(defun ende-swarm-scope-matches-p (scopes relation role)
+  "Return non-nil if SCOPES grant RELATION to a target with ROLE.
+Callers must first restrict targets to the same Swarm.  Direct children
+also match subtree grants, including their role filters."
+  (cl-some (lambda (scope)
+             (let ((kind (if (consp scope) (car scope) scope)))
+               (and (or (symbolp scope) (memq role (cdr scope)))
+                    (or (eq kind 'all) (eq kind relation)
+                        (and (eq kind 'subtree) (eq relation 'children))))))
+           scopes))
+
 (defun ende-chat-config--swarm-filter (operation scope)
   "Validate and canonicalize role-filtered SCOPE for OPERATION."
   (unless (and (memq (car scope) '(children siblings subtree))

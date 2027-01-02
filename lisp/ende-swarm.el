@@ -5,8 +5,8 @@
 
 ;;; Commentary:
 
-;; One mailbox per family member.  Only direct children can be waited on;
-;; a message may also travel up one edge.  All state changes happen on the
+;; One mailbox per family member.  Messaging follows the sender's scopes;
+;; only direct children can be managed.  All state changes happen on the
 ;; editor thread, including scheduler admission of a waiting continuation.
 
 ;;; Code:
@@ -22,12 +22,15 @@
   "Extend POLICY for JOB, or for its prospective CHILD, without granting roles."
   (if (not (ende-job-swarm job)) policy
     (let* ((can-spawn (ende-chat-config-spawn-roles policy))
-           (tools (append (when can-spawn '(list_agents agent_result wait_agents cancel_agent))
-                          (when (or can-spawn child) '(send_agent_message))
+           (permissions (ende-swarm-permissions policy child))
+           (messages (alist-get 'message permissions))
+           (tools (append (when (or can-spawn (remove 'parent messages)) '(list_agents))
+                          (when can-spawn '(agent_result wait_agents cancel_agent))
+                          (when messages '(send_agent_message))
                           (when (and can-spawn (not child))
                             (if (plist-get (ende-job-instruction job) :swarm-recovery)
                                 '(swarm_board swarm_history) '(swarm_board))))))
-      (ende-plist-merge policy (list :swarm-tools tools
+      (ende-plist-merge policy (list :swarm-permissions permissions :swarm-tools tools
                                      :active-tools (append (plist-get policy :active-tools) tools))))))
 
 (cl-defstruct (ende-swarm--mailbox (:constructor ende-swarm--new-mailbox))
@@ -209,16 +212,40 @@
           ((funcall (if all #'cl-every #'cl-some) #'ende-job-terminal-p children) (funcall done))
           (t (ende-swarm-suspend job children all done)))))
 
+(defun ende-swarm--contact-p (job target)
+  "Return non-nil if JOB may send a message to TARGET now."
+  (and (ende-job-live-p target) (not (eq job target))
+       (eq (ende-job-family job) (ende-job-family target))
+       (let* ((scopes (alist-get 'message (plist-get (ende-job-access-policy job) :swarm-permissions)))
+              (parent (ende-job-parent job)) (owner (ende-job-parent target))
+              (relation (cond ((eq target parent) 'parent)
+                              ((eq owner job) 'children)
+                              ((eq owner parent) 'siblings)
+                              ((cl-loop for ancestor = owner then (ende-job-parent ancestor)
+                                        while ancestor thereis (eq ancestor job)) 'subtree)
+                              (t 'other))))
+         ;; Main can be both the caller's parent and the family root.
+         (or (and (eq target (ende-job-family-root (ende-job-family job))) (memq 'root scopes))
+             (ende-swarm-scope-matches-p scopes relation (plist-get (ende-job-instruction target) :role))))))
+
 (defun ende-swarm--list (args _root)
-  "List the caller's assignments in publication order from ARGS."
-  (ende-tools--assert-properties args '("after") "list_agents")
+  "List the caller's assignments or live message contacts per ARGS."
+  (ende-tools--assert-properties args '("after" "scope") "list_agents")
   (let* ((job (ende-swarm--owner)) (after (gethash "after" args 0))
+         (contacts (pcase (gethash "scope" args "children")
+                     ("children" nil) ("contacts" t) (_ (error "Expected children or contacts scope"))))
          (members (ende-job-family-members (ende-job-family job))))
     (unless (natnump after) (error "Expected nonnegative after ID"))
     (list :agents
-          (vconcat (cl-loop for child in members
-                            when (and (eq (ende-job-parent child) job) (> (ende-job-id child) after))
-                            collect (ende-swarm-handle child) into rows
+          (vconcat (cl-loop for member in members
+                            when (and (> (ende-job-id member) after)
+                                      (if contacts (ende-swarm--contact-p job member)
+                                        (eq (ende-job-parent member) job)))
+                            collect (if contacts
+                                        (list :agent_id (ende-job-id member)
+                                              :role (symbol-name (or (plist-get (ende-job-instruction member) :role) 'main))
+                                              :title (ende-job-title member))
+                                      (ende-swarm-handle member)) into rows
                             until (= (length rows) 32) finally return rows)))))
 
 (defun ende-swarm--result (args _root)
@@ -262,13 +289,15 @@
     (ende-swarm-handle child)))
 
 (defun ende-swarm--message (args _root)
-  "Deliver ARGS to a direct child or the caller's parent, never a sibling."
+  "Deliver ARGS to one authorized contact, defaulting to the parent."
   (ende-tools--assert-properties args '("agent_id" "message") "send_agent_message")
   (let* ((job (ende-swarm--owner)) (id (gethash "agent_id" args :parent))
-         (target (if (eq id :parent) (ende-job-parent job) (ende-swarm--child job id)))
+         (target (if (eq id :parent) (ende-job-parent job)
+                   (and (integerp id) (ende-queue-retained-job-by-id id))))
          (text (ende-tools--required-string args "message")))
-    (unless (and (ende-job-live-p target) (<= (length text) 1024) (not (string-blank-p text)))
-      (error "Expected live parent or child and 1 to 1024 characters"))
+    (unless (ende-swarm--contact-p job target) (error "Expected a permitted live message contact"))
+    (unless (and (<= (length text) 1024) (not (string-blank-p text)))
+      (error "Expected a nonblank message of 1 to 1024 characters"))
     (list :event_id (ende-swarm-post target (format "Message from #%d: %s" (ende-job-id job) text) t))))
 
 (let* ((id '((:type . "integer") (:minimum . 1)))
@@ -283,8 +312,10 @@
      (:properties . ((:after . ,id) (:agent_id . ,id) (:entry . ,position) (:offset . ,position)
                      (:count . ((:type . "integer") (:minimum . 1) (:maximum . 8192))))))
    #'ende-swarm--history options)
-  (ende-tool-register 'list_agents "List up to 32 direct children. Resume after the last agent_id."
-                      `((:type . "object") (:properties . ((:after . ,id))) (:additionalProperties . :json-false))
+  (ende-tool-register 'list_agents
+                      "List up to 32 direct children (default) or use scope=contacts for permitted live message targets (ID, role, title only). Resume after the last agent_id."
+                      `((:type . "object") (:additionalProperties . :json-false)
+                        (:properties . ((:after . ,id) (:scope . ((:type . "string") (:enum . ["children" "contacts"]))))))
                       #'ende-swarm--list options)
   (ende-tool-register 'agent_result "Read a completed direct child's report and verification receipt. Resume at next_offset."
                       `((:type . "object") (:required . ["agent_id"]) (:additionalProperties . :json-false)
@@ -292,7 +323,8 @@
                       #'ende-swarm--result options)
   (ende-tool-register 'cancel_agent "Cancel a direct child and its subtree."
                       (ende-tools--schema-object `((:agent_id . ,id))) #'ende-swarm--cancel options)
-  (ende-tool-register 'send_agent_message "Send data to a live direct child; omit agent_id to contact your parent."
+  (ende-tool-register 'send_agent_message
+                      "Send data to one live agent allowed by your message scopes. Omit agent_id for your parent if allowed; use list_agents scope=contacts for other targets."
                       `((:type . "object") (:required . ["message"]) (:additionalProperties . :json-false)
                         (:properties . ((:agent_id . ,id) (:message . ((:type . "string") (:minLength . 1) (:maxLength . 1024))))))
                       #'ende-swarm--message options)
