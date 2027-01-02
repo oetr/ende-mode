@@ -1097,6 +1097,75 @@ Only ADDITIVE assignments may target previously assigned tools."
                      tool (delete-dups (append current grants)) assignments)))))
         (plist-put configuration :grants assignments)))))
 
+(defconst ende-chat-config--swarm-presets
+  '((main (message children) (read all) (goals all) (tasks all) (verify all) (accept all))
+    (lead (message parent children) (read self subtree)
+          (goals subtree) (tasks subtree) (verify subtree) (accept subtree))
+    (worker (message parent children) (read self) (goals) (tasks) (verify) (accept))
+    (reviewer (message parent children) (read self siblings)
+              (goals) (tasks) (verify siblings) (accept)))
+  "Default operation scopes by Swarm preset, in presentation order.")
+
+(defun ende-swarm-permissions (policy child)
+  "Return the Swarm operation alist for normalized access POLICY.
+A CHILD defaults to worker, otherwise main.  Each override replaces one
+operation's scopes; an empty scope list disables that operation."
+  (let* ((swarm (plist-get policy :swarm-policy))
+         (preset (or (car swarm) (if child 'worker 'main))))
+    (mapcar (lambda (default)
+              (copy-tree (or (assq (car default) (cdr swarm)) default)))
+            (alist-get preset ende-chat-config--swarm-presets))))
+
+(defun ende-chat-config--swarm-filter (operation scope)
+  "Validate and canonicalize role-filtered SCOPE for OPERATION."
+  (unless (and (memq (car scope) '(children siblings subtree))
+               (not (memq operation '(goals tasks)))
+               (ende-chat-config--proper-list-p scope) (cdr scope) (not (memq nil (cdr scope))))
+    (ende-chat-config--error "invalid swarm %s role filter: %S" operation scope))
+  (dolist (role (cdr scope)) (ende-chat-config--name role "agent config"))
+  (let ((roles (ende-chat-config--capability-set (cdr scope))))
+    (unless (= (length roles) (length (cdr scope)))
+      (ende-chat-config--error "duplicate role in swarm %s filter: %S" operation scope))
+    (cons (car scope) roles)))
+
+(defun ende-chat-config--swarm-scopes (operation scopes)
+  "Validate override SCOPES for OPERATION and return them in canonical order."
+  (let ((allowed (pcase operation
+                   ('message '(parent children siblings subtree root all))
+                   ('read '(self parent children siblings subtree root all))
+                   ((or 'goals 'tasks) '(children subtree all))
+                   ((or 'verify 'accept) '(children siblings subtree all))
+                   (_ (ende-chat-config--error "unknown swarm operation: %S" operation))))
+        grants)
+    (unless (equal scopes '(none))
+      (dolist (scope scopes)
+        (let ((relation (if (consp scope) (car scope) scope)))
+          (unless (memq relation allowed)
+            (ende-chat-config--error "invalid swarm %s scope: %S" operation scope))
+          (when (assq relation grants)
+            (ende-chat-config--error "duplicate swarm %s scope: %s" operation relation))
+          (push (cons relation (if (consp scope)
+                                   (ende-chat-config--swarm-filter operation scope)
+                                 scope)) grants))))
+    (cl-loop for relation in allowed for grant = (alist-get relation grants)
+             when grant collect grant)))
+
+(defun ende-chat-config--swarm-policy (arguments role)
+  "Parse swarm ARGUMENTS in named ROLE or the main chat scope."
+  (let* ((preset (car arguments))
+         (defaults (alist-get preset ende-chat-config--swarm-presets))
+         overrides)
+    (unless (and defaults (if role (not (eq preset 'main)) (eq preset 'main)))
+      (ende-chat-config--error "swarm expects %s" (if role "lead, worker or reviewer" "main")))
+    (dolist (entry (cdr arguments))
+      (unless (and (ende-chat-config--proper-list-p entry) (cdr entry))
+        (ende-chat-config--error "swarm expects (OPERATION SCOPE...) not %S" entry))
+      (when (assq (car entry) overrides)
+        (ende-chat-config--error "duplicate swarm operation: %s" (car entry)))
+      (push (cons (car entry) (ende-chat-config--swarm-scopes (car entry) (cdr entry))) overrides))
+    (cons preset (cl-loop for (operation) in defaults for entry = (assq operation overrides)
+                          when entry collect entry))))
+
 (defun ende-chat-config--apply-form (form configuration role declarations)
   "Apply FORM to CONFIGURATION with local DECLARATIONS for ROLE or an Org scope."
   (unless (ende-chat-config--proper-list-p form)
@@ -1122,6 +1191,8 @@ Only ADDITIVE assignments may target previously assigned tools."
      (plist-put configuration :podman-args
                 (ende-chat-config--podman-args
                  (ende-chat-config--resolve-strings (cdr form) configuration))))
+    ('swarm
+     (plist-put configuration :swarm-policy (ende-chat-config--swarm-policy (cdr form) role)))
     ('spawn-agent-config
      (unless (and (cdr form) (not (memq nil (cdr form))))
        (ende-chat-config--error "spawn-agent-config expects one or more role IDs"))
@@ -1211,7 +1282,7 @@ Only ADDITIVE assignments may target previously assigned tools."
          (key (pcase operation
                 ((or 'define 'group 'resource 'agent-config)
                  (cons operation (cadr form)))
-                ((or 'root 'skills 'podman-image 'podman-args 'spawn-agent-config
+                ((or 'root 'skills 'podman-image 'podman-args 'spawn-agent-config 'swarm
                      'purpose 'system-prompt 'restrict-host-commands 'models)
                  operation))))
     (when (and role (memq operation '(purpose provider model models)))
@@ -1340,6 +1411,8 @@ Duplicate declarations are local to this evaluation, not inherited state."
         (setq configuration (ende-chat-config--validate-grant-types configuration))
         (let ((policy (ende-chat-config--normalize configuration)))
           (ende-chat-config--validate-access policy configuration)
+          (when-let* ((swarm (plist-get configuration :swarm-policy)))
+            (setf (plist-get policy :swarm-policy) swarm))
           policy))
     (error
      (error "%s%s" (error-message-string failure)
@@ -1350,14 +1423,17 @@ Duplicate declarations are local to this evaluation, not inherited state."
                                    sources ", "))
               "")))))
 
-(defun ende-chat-config--validate-spawn-roles (policy names)
-  "Return POLICY after checking its delegation allowlist against visible NAMES."
+(defun ende-chat-config--validate-roles (policy names)
+  "Check POLICY's delegation allowlist and Swarm filters against visible NAMES."
   (let ((roles (plist-get policy :spawn-roles)))
+    (when (and (memq 'spawn_agent (plist-get policy :active-tools)) (null roles))
+      (ende-chat-config--error "active spawn_agent requires spawn-agent-config"))
+    (dolist (override (cdr (plist-get policy :swarm-policy)))
+      (dolist (scope (cdr override))
+        (when (consp scope) (setq roles (append (cdr scope) roles)))))
     (dolist (role roles)
       (unless (memq role names)
-        (ende-chat-config--error "unknown agent-config %s" role)))
-    (when (and (memq 'spawn_agent (plist-get policy :active-tools)) (null roles))
-      (ende-chat-config--error "active spawn_agent requires spawn-agent-config")))
+        (ende-chat-config--error "unknown agent-config %s" role))))
   policy)
 
 (defun ende-chat-config--normalize-named-policy
@@ -1375,7 +1451,7 @@ Copy only string, list, group and resource definitions from VISIBLE."
           (dolist (key '(:models :system-prompt))
             (when-let* ((value (plist-get configuration key)))
               (setf (plist-get policy key) value)))
-          (ende-chat-config--validate-spawn-roles policy registry-names))
+          (ende-chat-config--validate-roles policy registry-names))
       (error
        (error "%s (in agent-config %s)" (error-message-string failure) name)))))
 
@@ -1493,6 +1569,8 @@ With INFERENCE, include explicit provider and effort settings in model choices."
       ,@(when-let* ((model (plist-get policy :model)))
           `((model ,model ,@(when-let* ((effort (plist-get policy :reasoning-effort)))
                               (list :reasoning-effort effort)))))
+      ,@(when-let* ((permissions (cl-remove-if-not #'cdr (plist-get policy :swarm-permissions))))
+          `((swarm ,@permissions)))
       ,@(when-let* ((roles (ende-chat-config-spawn-roles policy)))
           `((spawn-agent-config ,@roles))))))
 
@@ -1589,7 +1667,7 @@ Optionally reuse TREE's BLOCKS-BY-NODE index."
          (configuration (car scopes))
          (definitions (cdr scopes))
          (registry (ende-chat-config--agent-registry definitions configuration))
-         (policy (ende-chat-config--validate-spawn-roles
+         (policy (ende-chat-config--validate-roles
                   (ende-chat-config--finalize-policy configuration) (mapcar #'car registry))))
     (list :access-policy policy :registry registry)))
 
