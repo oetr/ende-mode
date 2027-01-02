@@ -26,11 +26,12 @@
            (messages (alist-get 'message permissions))
            (main (and can-spawn (not child)))
            (plan (or (alist-get 'goals permissions) (alist-get 'tasks permissions)))
+           (board (or plan (alist-get 'read permissions) (alist-get 'verify permissions) (alist-get 'accept permissions)))
            (assign (and can-spawn plan t))
            (tools (append (when (or can-spawn (remove 'parent messages)) '(list_agents))
                           (when can-spawn '(agent_result wait_agents cancel_agent))
                           (when messages '(send_agent_message))
-                          (when (or main (and child (or plan (alist-get 'read permissions)))) '(swarm_board))
+                          (when (or main (and child board)) '(swarm_board))
                           (when (and main (plist-get (ende-job-instruction job) :swarm-recovery))
                             '(swarm_history)))))
       (ende-plist-merge policy (list :swarm-permissions permissions :swarm-tools tools :swarm-assign-tasks assign

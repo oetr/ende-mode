@@ -231,7 +231,7 @@ Count parents as prerequisites so both kinds of chain use one worklist."
     (or (member state ende-swarm-board--removed) (equal state "committed")
         (and (equal state "accepted")
              (or (plist-get task :parent_id) (not (eq (plist-get board :require_commits) t))
-                 (length= (plist-get task :write_paths) 0))))))
+                 (and (length= (plist-get task :write_paths) 0) (not (plist-get task :child-writes))))))))
 
 (defun ende-swarm-board--progress (board tasks)
   "Count outcomes for TASKS on BOARD, e.g. one parent's direct children."
@@ -264,11 +264,29 @@ Count parents as prerequisites so both kinds of chain use one worklist."
                  (error "Cannot plan beneath delivered or resolved work"))))
     (ende-swarm-board--publish job next)))
 
+(defun ende-swarm-board--delivery (tasks task)
+  "Combine TASK's own publications with accepted child selections from TASKS."
+  (let* ((children (cl-loop for child across tasks
+                            when (and (equal (plist-get child :parent_id) (plist-get task :id))
+                                      (equal (plist-get child :state) "accepted")) collect child))
+         (inherited (seq-mapcat (lambda (child) (plist-get child :changesets)) children))
+         (sets (delete-dups (append (plist-get task :published) inherited)))
+         (writes (or (consp inherited)
+                     (cl-loop for child in children thereis (or (length> (plist-get child :write_paths) 0)
+                                                               (plist-get child :child-writes))))))
+    (ende-plist-merge task (list :changesets (vconcat sets) :child-writes writes))))
+
 (defun ende-swarm-board--replace (job board task fields)
   "Publish TASK with updated FIELDS on JOB's BOARD."
   (let ((tasks (copy-sequence (plist-get board :tasks))) (next (ende-plist-merge task fields)))
-    (when (equal (plist-get next :state) "running") (cl-remf next :snapshot))
+    (pcase (plist-get next :state)
+      ("running" (dolist (key '(:snapshot :slot :published :child-writes)) (cl-remf next key)))
+      ("delivered" (setq next (ende-swarm-board--delivery tasks next))))
     (aset tasks (cl-position task tasks :test #'eq) next)
+    ;; A lead can deliver before its children are accepted.  Publish both rows together.
+    (when-let* (((equal (plist-get next :state) "accepted")) (id (plist-get next :parent_id))
+                (parent (ende-swarm-board--task board id)) ((equal (plist-get parent :state) "delivered")))
+      (aset tasks (cl-position parent tasks :test #'eq) (ende-swarm-board--delivery tasks parent)))
     (ende-swarm-board--publish job (plist-put (copy-sequence board) :tasks tasks))))
 
 (defun ende-swarm-board--waiting (board task &optional index)
@@ -341,47 +359,73 @@ Count parents as prerequisites so both kinds of chain use one worklist."
      job board task
      (if (eq (ende-job-state child) 'completed)
          (list :state "delivered"
-               :changesets (vconcat (or (plist-get (ende-job-instruction child) :changesets)
-                                        (delete-dups
-                                         (cl-loop for (result) in (ende-swarm-board--results child "publish_changes")
-                                                  for id = (gethash "changeset" result) when (stringp id) collect id)))))
+               :published (or (plist-get (ende-job-instruction child) :changesets)
+                              (cl-loop for (result) in (ende-swarm-board--results child "publish_changes")
+                                       for id = (gethash "changeset" result) when (stringp id) collect id)))
        (ende-swarm-board--failure task (format "Agent %s; retry or revise the assignment" (ende-job-state child)))))))
 
+(defun ende-swarm-board--review-check (job board task operation)
+  "Require JOB's OPERATION grant on BOARD for another agent's TASK."
+  (unless (and (not (eql (plist-get task :owner) (ende-job-id job)))
+               (funcall (ende-swarm-board--scope-filter job board operation) task)
+               (or (eq operation 'verify) (plist-get task :parent_id) (ende-swarm-board--root job)))
+    (error "Not permitted to %s this task" operation)))
+
+(defun ende-swarm-board--receipt (slot snapshot ids &optional tester)
+  "Require SLOT's current verification of IDS at SNAPSHOT.
+An assigned TESTER may record a pass while running, but acceptance must
+wait for completion.  A promoted Main receipt remains valid."
+  (let ((candidate (ende-tools-swarm-candidate slot)))
+    (unless (and (stringp snapshot) (equal snapshot (plist-get candidate :snapshot))
+                 (not (memq (ende-job-state slot) '(failed cancelled skipped)))
+                 (if tester
+                     (and (eql (plist-get candidate :tester) (ende-job-id tester))
+                          (equal (plist-get candidate :status) "verified"))
+                   (or (ende-tools-swarm-verified slot snapshot)
+                       (and (ende-swarm-board--root slot) (equal (plist-get candidate :status) "accepted"))))
+                 (seq-every-p (lambda (id) (seq-contains-p (plist-get candidate :changesets) id)) ids))
+      (error "Provide the current verified snapshot testing these changesets"))))
+
 (defun ende-swarm-board--verify (job board task args)
-  "Record Main's verification of delivered TASK on JOB's BOARD from ARGS."
+  "Record JOB's verification of delivered TASK on BOARD from ARGS."
+  (ende-swarm-board--review-check job board task 'verify)
   (unless (member (plist-get task :state) '("delivered" "verified")) (error "Verify only delivered tasks"))
   (let* ((pass (ende-tools--argument args "pass")) (verification (ende-tools--activity-text args "verification" 320 t))
-         (published (plist-get task :changesets)) (snapshot (ende-tools--argument args "snapshot"))
+         (published (plist-get task :published)) (snapshot (ende-tools--argument args "snapshot"))
+         (slot (ende-tools--candidate-owner job)) (current (plist-get task :changesets))
          (ids (if (ende-tools--argument args "changesets")
-                  (ende-swarm-board--strings args "changesets" 50 80 t) published)))
+                  (ende-swarm-board--strings args "changesets" 50 80 t) current)))
     (unless (memq pass '(t :false :json-false)) (error "Specify pass true or false"))
-    (when (and (eq pass t)
-               (cl-loop for child across (plist-get board :tasks)
-                        thereis (and (equal (plist-get child :parent_id) (plist-get task :id))
-                                     (not (ende-swarm-board--done-p board child)))))
-      (error "Resolve child tasks before passing the parent"))
-    (unless (seq-every-p (lambda (id) (seq-contains-p published id)) ids)
+    (unless (seq-every-p (lambda (id) (or (seq-contains-p published id) (seq-contains-p current id))) ids)
       (error "Select changesets published by this attempt"))
-    (when (and (eq pass t) (or snapshot (length> ids 0)))
-      (let ((candidate (gethash :candidate (ende-job-swarm job))))
-        (unless (and (stringp snapshot) (equal snapshot (plist-get candidate :snapshot))
-                     (or (equal (plist-get candidate :status) "accepted") (ende-tools-swarm-verified job snapshot))
-                     (seq-every-p (lambda (id) (seq-contains-p (plist-get candidate :changesets) id)) ids))
-          (error "Provide the current verified snapshot testing these changesets"))))
+    (when (eq pass t)
+      (when (and published (not (seq-some (lambda (id) (seq-contains-p published id)) ids)))
+        (error "Select at least one publication from this attempt"))
+      (dolist (child (ende-swarm-board--descendants (ende-swarm-board--children (plist-get board :tasks))
+                                                   (plist-get task :id)))
+        (unless (ende-swarm-board--done-p board child) (error "Resolve child tasks before passing the parent"))
+        (unless (seq-every-p (lambda (id) (seq-contains-p ids id)) (plist-get child :changesets))
+          (error "Include all accepted child changesets")))
+      (when (or snapshot (length> ids 0))
+        (ende-swarm-board--receipt slot snapshot ids (unless (eq slot job) job))))
     (ende-swarm-board--replace job board task
                                (append (list :verification verification)
                                        (if (eq pass t)
                                            (append (list :state "verified" :changesets ids)
-                                                   (when snapshot (list :snapshot snapshot)))
+                                                   (when snapshot (list :snapshot snapshot :slot (ende-job-id slot))))
                                          (ende-swarm-board--failure task verification))))))
 
 (defun ende-swarm-board--accept (job board task)
   "Accept verified TASK on JOB's BOARD after any required promotion."
+  (ende-swarm-board--review-check job board task 'accept)
   (unless (equal (plist-get task :state) "verified") (error "Accept only verified tasks"))
   (when-let* ((snapshot (plist-get task :snapshot)))
-    (let ((candidate (gethash :candidate (ende-job-swarm job))))
-      (unless (and (equal (plist-get candidate :snapshot) snapshot) (equal (plist-get candidate :status) "accepted"))
-        (error "Use accept_changes on the verified snapshot first; reverify if superseded"))))
+    (let ((slot (ende-queue-retained-job-by-id (plist-get task :slot))))
+      (unless (and slot (eq (ende-job-family slot) (ende-job-family job))) (error "Missing verification receipt"))
+      (ende-swarm-board--receipt slot snapshot (plist-get task :changesets))
+      (unless (or (plist-get task :parent_id)
+                  (and (eq slot job) (equal (plist-get (ende-tools-swarm-candidate job) :status) "accepted")))
+        (error "Use accept_changes on Main's verified snapshot first; reverify if superseded"))))
   (let ((since (if-let* ((tr (ende-job-transcript job))) (ende-transcript-next-id tr) 0)))
     (ende-swarm-board--replace job board task (list :state "accepted" :since since))))
 
@@ -394,7 +438,8 @@ Count parents as prerequisites so both kinds of chain use one worklist."
 
 (defun ende-swarm-board--commit (job board task args)
   "Record Main's observed Git HEAD for accepted TASK on JOB's BOARD from ARGS."
-  (unless (equal (plist-get task :state) "accepted") (error "Commit only accepted tasks"))
+  (unless (and (not (plist-get task :parent_id)) (equal (plist-get task :state) "accepted"))
+    (error "Commit only accepted top-level tasks"))
   (let ((commit (ende-swarm-board--commit-id args)) head)
     (pcase-dolist (`(,result . ,call) (ende-swarm-board--results job "run_host_command" (plist-get task :since)))
       (let* ((args (json-parse-string (plist-get call :arguments))) (command (gethash "command" args)))
@@ -560,7 +605,7 @@ assignment or previous candidate can satisfy a new run's obligations."
 (defun ende-swarm-board--row (board task index visible children)
   "Render TASK on BOARD with full INDEX but only VISIBLE links and CHILDREN."
   (let ((row (copy-sequence task)) (sets (plist-get task :changesets)))
-    (cl-remf row :since)
+    (dolist (key '(:since :slot :published :child-writes)) (cl-remf row key))
     (when (length> sets 50)
       (setf (plist-get row :total_changesets) (length sets) (plist-get row :changesets) (seq-take sets 50)))
     (dolist (key '(:parent_id :replacement))
@@ -613,7 +658,7 @@ assignment or previous candidate can satisfy a new run's obligations."
     (unless (cond ((equal action "list") (ende-swarm-board--scopes job 'read))
                   ((or (member action '("init" "complete")) (and (equal action "block") (not id)))
                    (and (ende-swarm-board--root job) (memq 'all (ende-swarm-board--scopes job 'goals))))
-                  ((member action '("verify" "accept" "commit")) (ende-swarm-board--root job))
+                  ((equal action "commit") (ende-swarm-board--root job))
                   (t t))
       (error "Not permitted to %s on this swarm board" action))
     (if (equal action "list")
@@ -656,10 +701,12 @@ assignment or previous candidate can satisfy a new run's obligations."
            "update adds tasks or replaces pending/failed/blocked specs, keeping attempts. "
            "parent_id defaults to your assignment (top level for Main); criteria defines a subgoal. deps name siblings. "
            "Spawn direct children by task_id after dependencies resolve; two retries. "
-           "Main: verify with pass and verification after resolving children. "
-           "Published changes need the latest verified snapshot (optionally select changesets), "
-           "then accept_changes before accept. "
-           "commit records full Git ID confirmed by Main's inline git rev-parse HEAD after acceptance. "
+           "Within your scopes, verify others' deliveries with pass and verification after resolving children. "
+           "Use your current verified snapshot for published work. Optional changesets must keep all accepted child IDs "
+           "and at least one own publication if any. Assigned testers must finish before accept. "
+           "Nested acceptance is local. Only Main may accept top-level work, after accept_changes "
+           "on Main's verified snapshot for changes. Only Main may commit a top-level branch with the full Git ID "
+           "confirmed by inline git rev-parse HEAD after acceptance. "
            "cancel, supersede with a sibling, or block by task_id and reason. "
            "Main only: block without task_id when stranded; complete needs evidence per criterion in order.")
    `((:type . "object")
