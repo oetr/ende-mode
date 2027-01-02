@@ -182,6 +182,29 @@
     (unless (plist-get reply :ok) (error "%s" (plist-get reply :error)))
     (plist-get reply :result)))
 
+(ert-deftest ende-swarm-routine-pages-yield-to-urgent-events-and-open-goals ()
+  (ende-swarm-queue-test--with-jobs
+    (let* ((main (ende-swarm-queue-test--root 'a 2))
+           (child (ende-swarm-queue-test--child main 'worker)))
+      (setf (ende-job-request-phase main) 'work
+            (ende-job-access-policy main) (ende-swarm-policy main '(:active-tools (spawn_agent) :spawn-roles (worker)))
+            (ende-job-access-policy child) (ende-swarm-policy main nil t))
+      (ende-swarm-queue-test--tool main 'swarm_board :action "init" :goal "Check" :criteria ["Correct"]
+                                    :tasks [(:id "T" :title "Test")])
+      (let ((board (ende-swarm-board-export main)))
+        (dotimes (i 17)
+          (ende-swarm-queue-test--tool child 'send_agent_message :category "proposal" :message (format "Review %d" i)))
+        (should (equal board (ende-swarm-board-export main)))
+        (should (string-search (ende-swarm-board-pending main) (ende-swarm-events main t))))
+      (dolist (category '("question" "decision"))
+        (ende-swarm-queue-test--tool child 'send_agent_message :category category :message category))
+      (cl-flet ((page () (cl-loop for line in (split-string (ende-swarm-events main) "\n")
+                                  when (string-match "^E[0-9]+ [^:]+: \\(.*\\)$" line) collect (match-string 1 line))))
+        (should (equal (page) (append '("question" "decision") (cl-loop for i below 14 collect (format "Review %d" i)))))
+        (should (equal (page) '("Review 14" "Review 15" "Review 16"))))
+      (should-not (ende-swarm-events main))
+      (should-not (ende-swarm-events child)))))
+
 (ert-deftest ende-swarm-message-contacts-follow-the-senders-role-filter ()
   (ende-swarm-queue-test--with-jobs
     (org-mode)
@@ -204,7 +227,8 @@
         (should (equal (ende-swarm-queue-test--tool qa 'list_agents :scope "contacts")
                        `(:agents [(:agent_id ,id :role "worker" :title "Fix")])))
         (should (equal (ende-swarm-queue-test--tool qa 'list_agents :scope "contacts" :after id) '(:agents [])))
-        (should-error (ende-swarm-queue-test--tool qa 'send_agent_message :message "No parent grant"))
+        (should-error (ende-swarm-queue-test--tool qa 'send_agent_message :category "progress" :message "No parent grant"))
+        (should-error (ende-swarm-queue-test--tool qa 'send_agent_message :agent_id id :category "other" :message "Bad"))
         (should-error (ende-swarm-queue-test--tool qa 'send_agent_message :agent_id (ende-job-id quiet) :message "Guessed"))
         (should-not (member "send_agent_message"
                             (ende-test--tool-definition-names (ende-tool-definitions (ende-job-access-policy quiet)))))
@@ -212,6 +236,7 @@
         (let ((ende-tools--execution-owner (ende-job-id quiet)))
           (should-not (plist-get (ende-tool-call 'send_agent_message (json-parse-string "{\"message\":\"No\"}")
                                                  nil (ende-job-access-policy worker)) :ok)))
+        (should-not (gethash :recent (ende-job-swarm main)))
         (ende-swarm-queue-test--tool qa 'send_agent_message :agent_id id :message "Check input")
         (should (string-search "Check input" (ende-swarm-events worker)))
         (dolist (job (list main qa quiet worker)) (should-not (ende-swarm-events job)))
