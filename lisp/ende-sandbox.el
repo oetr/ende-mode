@@ -31,6 +31,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'ende-project)
+(require 'ende-file)
 (require 'ende-worker)
 (declare-function ende-job-id "ende-queue" (job))
 (declare-function ende-job-family "ende-queue" (job))
@@ -78,24 +79,6 @@
   "Return OWNER's sandbox, if one has been created."
   (gethash owner ende-sandbox--by-owner))
 
-(defun ende-sandbox--tmpfs-p (directory)
-  "Return non-nil when DIRECTORY is on a tmpfs mount."
-  (let ((mount nil)
-        (mount-length -1))
-    (with-temp-buffer
-      (insert-file-contents "/proc/mounts")
-      (dolist (line (split-string (buffer-string) "\n" t))
-        (let* ((fields (split-string line "[ \t]+"))
-               (point (nth 1 fields)))
-          (when (and point
-                     (or (string= directory point)
-                         (file-in-directory-p
-                          directory (file-name-as-directory point)))
-                     (> (length point) mount-length))
-            (setq mount (nth 2 fields)
-                  mount-length (length point))))))
-    (equal mount "tmpfs")))
-
 (defun ende-sandbox--delete-tree (path)
   "Remove PATH recursively without following symbolic links."
   (when (or (file-exists-p path) (file-symlink-p path))
@@ -130,7 +113,7 @@
   (let ((key (cons (ende-sandbox-family-owner owner) (ende-project-normalize-root root))))
     (or (gethash key ende-sandbox--stores)
         (progn
-          (unless (ende-sandbox--tmpfs-p (file-truename ende-sandbox--root))
+          (unless (ende-file-tmpfs-p (file-truename ende-sandbox--root))
             (error "Sandbox snapshots require tmpfs"))
           (puthash key (make-temp-file (expand-file-name "ende-store-" ende-sandbox--root) t)
                    ende-sandbox--stores)))))
@@ -159,7 +142,7 @@ A TEMPORARY command workspace cannot replace the persistent workspace."
          (sandbox nil))
     (unless (and (file-directory-p ende-sandbox--root)
                  (file-writable-p ende-sandbox--root)
-                 (ende-sandbox--tmpfs-p (file-truename ende-sandbox--root)))
+                 (ende-file-tmpfs-p (file-truename ende-sandbox--root)))
       (error "a writable tmpfs at /dev/shm is required for run_sandbox_command"))
     (setq base (make-temp-file prefix t))
     (unwind-protect

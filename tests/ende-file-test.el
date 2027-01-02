@@ -32,6 +32,23 @@
 (require 'cl-lib)
 (require 'ende-file)
 
+(ert-deftest ende-file-ram-verifies-innermost-mount ()
+  (cl-letf (((symbol-function 'file-readable-p) (lambda (_) t))
+            ((symbol-function 'insert-file-contents-literally)
+             (lambda (file)
+               (should (equal file "/proc/self/mountinfo"))
+               (insert "1 0 0:1 / / rw - ext4 root rw\n"
+                       "2 1 0:2 / /tmp rw - tmpfs ram rw\n"
+                       "3 2 0:3 / /tmp/on\\040disk rw - ext4 disk rw\n"))))
+    (should (ende-file-tmpfs-p "/tmp/sub"))
+    (should-not (ende-file-tmpfs-p "/tmp/on disk/nested"))
+    (should-not (ende-file-tmpfs-p "/tmp-other"))))
+
+(ert-deftest ende-file-ram-never-falls-back-to-disk ()
+  (cl-letf (((symbol-function 'ende-file-tmpfs-p) (lambda (_) nil))
+            ((symbol-function 'make-temp-file) (lambda (&rest _) (ert-fail "Wrote to disk"))))
+    (should-error (ende-file-ram-temp "ende-test-") :type 'user-error)))
+
 (ert-deftest ende-test/new-files-are-complete-and-exclusive ()
   (let* ((directory (make-temp-file "ende-file-" t))
          (path (expand-file-name "new" directory))

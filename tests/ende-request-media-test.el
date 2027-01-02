@@ -24,7 +24,7 @@
 
 (ert-deftest ende-request-media-check-and-prepare-reuse-exact-captures ()
   :tags '(integration)
-  (skip-unless (ignore-errors (ende-request--media-directory)))
+  (skip-unless (ignore-errors (ende-file-ram-directory)))
   (ende-test--with-capture-job (job)
     (let* ((ende-request--media-files nil)
            (profile (list :job-id (ende-job-id job) :model "fixture" :api 'openai-responses
@@ -79,7 +79,7 @@
 
 (ert-deftest ende-request-media-batch-uses-request-lifetime-not-first-job ()
   :tags '(integration)
-  (skip-unless (ignore-errors (ende-request--media-directory)))
+  (skip-unless (ignore-errors (ende-file-ram-directory)))
   (ende-test--with-capture-job (job)
     (let* ((ende-request--media-files nil)
            (profile (list :job-id (ende-job-id job) :model "batch" :batch-endpoint "/chat/completions"))
@@ -104,7 +104,7 @@
         (ende-request--clear-media)))))
 
 (ert-deftest ende-request-media-shares-only-within-job-until-last-worker-stops ()
-  (skip-unless (ignore-errors (ende-request--media-directory)))
+  (skip-unless (ignore-errors (ende-file-ram-directory)))
   (ende-test--with-capture-job (job)
     (let ((ende-request--media-files nil)
           (other (ende--make-job :id 43 :state 'running))
@@ -140,7 +140,7 @@
 (ert-deftest ende-request-media-falls-back-to-inline-without-ram-or-budget ()
   (let ((messages (list (list "user" (ende-request-media-test--audio))))
         (ende-request--media-files nil))
-    (cl-letf (((symbol-function 'ende-request--media-directory) (lambda () nil)))
+    (cl-letf (((symbol-function 'ende-file-ram-directory) (lambda () nil)))
       (should (equal (ende-request--worker-input messages nil) (list messages nil nil))))
     (let ((ende-request--media-byte-limit 1))
       (should (equal (ende-request--worker-input messages nil) (list messages nil nil))))

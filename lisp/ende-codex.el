@@ -34,6 +34,7 @@
 (require 'subr-x)
 (require 'url-util)
 (require 'ende-core)
+(require 'ende-file)
 (require 'ende-controls)
 (require 'ende-curl)
 (require 'ende-protocol)
@@ -490,7 +491,7 @@ PAYLOAD supplies optional updated scopes and earliest refresh time."
           (setq stderr-buffer
                 (generate-new-buffer " *ende-openai-refresh-stderr*"))
           (setf (ende-codex--refresh-flight-stderr-buffer flight) stderr-buffer)
-          (setq headers-file (make-temp-file "ende-openai-headers-"))
+          (setq headers-file (ende-file-ram-temp "ende-openai-headers-"))
           (setf (ende-codex--refresh-flight-headers-file flight) headers-file)
           (set-file-modes headers-file #o600)
           (setq stderr-process

@@ -34,6 +34,7 @@
 (require 'subr-x)
 (require 'url-parse)
 (require 'ende-core)
+(require 'ende-file)
 (require 'ende-transport)
 (require 'ende-worker)
 (require 'ende-url)
@@ -181,7 +182,7 @@ Return nil when there are no authentication or extra headers."
             (complete nil))
         (unwind-protect
             (progn
-              (setq file (make-temp-file "ende-curl-" nil ".conf"))
+              (setq file (ende-file-ram-temp "ende-curl-" ".conf"))
               (set-file-modes file #o600)
               (with-temp-file file
                 (insert contents "\n"))
@@ -364,7 +365,7 @@ being re-signaled to the caller."
         (progn
           (ende-validate-resource-options)
           (ende-curl--validated-url profile url)
-          (setq headers-file (make-temp-file "ende-headers-"))
+          (setq headers-file (ende-file-ram-temp "ende-headers-"))
           (set-file-modes headers-file #o600)
           (setq config-file (ende-curl--config profile internal-headers))
           (setq stderr-process

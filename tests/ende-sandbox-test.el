@@ -113,7 +113,7 @@
        (executable-find "podman")
        (file-directory-p "/dev/shm")
        (file-writable-p "/dev/shm")
-       (ende-sandbox--tmpfs-p (file-truename "/dev/shm"))))
+       (ende-file-tmpfs-p (file-truename "/dev/shm"))))
 
 (defun ende-test--sandbox-call (name arguments root configuration owner)
   "Call tool NAME and wait for its async or synchronous result."
@@ -804,7 +804,7 @@
          (sandbox nil))
     (unless (and (file-directory-p "/dev/shm")
                  (file-writable-p "/dev/shm")
-                 (ende-sandbox--tmpfs-p (file-truename "/dev/shm")))
+                 (ende-file-tmpfs-p (file-truename "/dev/shm")))
       (delete-directory root t)
       (ert-skip "a writable /dev/shm tmpfs is required"))
     (unwind-protect

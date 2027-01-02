@@ -31,6 +31,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'ende-core)
+(require 'ende-file)
 (require 'ende-transport)
 (require 'ende-content)
 (require 'ende-dedup)
@@ -40,7 +41,6 @@
 (require 'ende-provider-config)
 
 (declare-function ende-queue-live-job-by-id "ende-queue" (id))
-(declare-function ende-sandbox--tmpfs-p "ende-sandbox" (directory))
 (declare-function ende--validate-messages "ende-operations" (messages))
 (declare-function ende-responses-worker-profile "ende-codex" (builder profile))
 (declare-function ende-responses-worker-body "ende-codex" (messages profile))
@@ -114,16 +114,9 @@ Unowned files count against the same budget until the last reader leaves.")
 (add-hook 'ende-queue-abort-functions #'ende-request--clear-media)
 (add-hook 'kill-emacs-hook #'ende-request--shutdown-media)
 
-(defun ende-request--media-directory ()
-  "Return a verified RAM directory for private worker inputs, or nil."
-  (require 'ende-sandbox)
-  (let ((directory (file-truename "/dev/shm")))
-    (and (file-directory-p directory) (file-writable-p directory)
-         (ende-sandbox--tmpfs-p directory) directory)))
-
 (defun ende-request--store-media (job bytes digest)
   "Stage BYTES with DIGEST for JOB, without inheriting buffer write hooks."
-  (when-let* ((directory (ende-request--media-directory))
+  (when-let* ((directory (ende-file-ram-directory))
               (available (nth 2 (file-system-info directory)))
               ((<= (length bytes) available)))
     (let* ((file-name-handler-alist nil)
@@ -548,19 +541,20 @@ use the captured bytes, never the original tool paths."
                        (stop)
                        (when finished (ende-request-retained-release wire lifecycle))))
           (condition-case failure
-              (progn
-                (setq file (make-temp-file (expand-file-name "ende-request-" (ende-curl-local-directory))))
+              (let* ((default-directory (ende-curl-local-directory))
+                     (temporary-file-directory (ende-file-ram-directory)))
+                (setq file (make-temp-file "ende-request-"))
                 (setq wire (ende-request--retain (list :file file) lifecycle)
                       release-wire (ende-request-retained-read wire))
                 (when (and finalization (not retained))
-                  (setq full-file (make-temp-file (expand-file-name "ende-request-full-" (ende-curl-local-directory)))
+                  (setq full-file (make-temp-file "ende-request-full-")
                         retained (ende-request--retain (list :full-file full-file) lifecycle)))
                 (setq release-source (ende-request-retained-read retained)
                       release-baseline (ende-request-retained-read baseline))
                 (when receive
                   (condition-case err
                       (progn
-                        (setq capture-file (make-temp-file (expand-file-name "ende-capture-" (ende-curl-local-directory))))
+                        (setq capture-file (make-temp-file "ende-capture-"))
                         (ende-transport-session-add-canceller lifecycle (lambda () (delete-file capture-file))))
                     (error (funcall capture-failed err) (setq receive nil))))
                 (when responses

@@ -28,6 +28,46 @@
 
 ;;; Code:
 
+(require 'seq)
+
+(defun ende-file-tmpfs-p (directory)
+  "Return non-nil if canonical local DIRECTORY is on a verified tmpfs.
+Use the innermost mount, including overmounts of subdirectories."
+  (let ((default-directory "/") (path (file-name-as-directory directory))
+        (depth 0) tmpfs)
+    (when (file-readable-p "/proc/self/mountinfo")
+      (with-temp-buffer
+        (insert-file-contents-literally "/proc/self/mountinfo")
+        (dolist (line (split-string (buffer-string) "\n" t))
+          (let* ((fields (split-string line " " t))
+                 (mount (file-name-as-directory
+                         (replace-regexp-in-string
+                          "\\\\[0-7]\\{3\\}" (lambda (s) (string (string-to-number (substring s 1) 8)))
+                          (nth 4 fields) t t))))
+            (when (and (>= (length mount) depth) (string-prefix-p mount path))
+              ;; Ambiguous stacked mounts cannot establish the backing store.
+              (setq tmpfs (and (> (length mount) depth)
+                               (equal (cadr (member "-" (nthcdr 6 fields))) "tmpfs"))
+                    depth (length mount)))))))
+    tmpfs))
+
+(defun ende-file-ram-directory ()
+  "Return writable tmpfs for private request files, never disk storage.
+Prefer the configured local temporary directory.  Swap is OS policy."
+  (let ((default-directory "/"))
+    (or (seq-some (lambda (dir)
+                    (when (and (stringp dir) (file-name-absolute-p dir) (not (file-remote-p dir)))
+                      (let ((path (file-truename dir)))
+                        (and (file-accessible-directory-p path) (file-writable-p path)
+                             (ende-file-tmpfs-p path) (file-name-as-directory path)))))
+                  (list temporary-file-directory "/dev/shm"))
+        (user-error "Ende request files require writable tmpfs in temporary-file-directory or /dev/shm"))))
+
+(defun ende-file-ram-temp (prefix &optional suffix)
+  "Make a private request file with basename PREFIX and optional SUFFIX."
+  (let ((temporary-file-directory (ende-file-ram-directory)))
+    (make-temp-file prefix nil suffix)))
+
 (defun ende-file-sqlite-files (filename)
   "Return FILENAME and its SQLite auxiliary filenames."
   (mapcar (lambda (suffix) (concat filename suffix)) '("" "-wal" "-shm" "-journal")))
