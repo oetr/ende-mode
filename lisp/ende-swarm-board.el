@@ -13,6 +13,7 @@
 (require 'cl-lib)
 (require 'ende-queue)
 (require 'ende-tools)
+(require 'ende-chat-config)
 (require 'ende-swarm-store)
 
 (defconst ende-swarm-board--max-attempts 3 "First assignment plus two retries.")
@@ -105,6 +106,51 @@ Require a nonempty array when REQUIRED."
   (or (if index (gethash id index)
         (cl-find id (plist-get board :tasks) :test #'equal :key (lambda (task) (plist-get task :id))))
       (error "Unknown task: %s" id)))
+
+(defun ende-swarm-board--assignment (job board)
+  "Return JOB's current assignment on its family BOARD, if any."
+  (seq-find (lambda (task) (and (eql (plist-get task :owner) (ende-job-id job))
+                                (equal (plist-get task :state) "running")))
+            (plist-get board :tasks)))
+
+(defun ende-swarm-board--scopes (job operation)
+  "Return JOB's actual grants for OPERATION."
+  (alist-get operation (plist-get (ende-job-access-policy job) :swarm-permissions)))
+
+(defun ende-swarm-board--owner (job task)
+  "Resolve TASK's retained owner only within JOB's family."
+  (when-let* ((handle (plist-get task :owner)) (agent (ende-queue-retained-job-by-id handle))
+              ((eq (ende-job-family agent) (ende-job-family job))))
+    agent))
+
+(defun ende-swarm-board--scope-filter (job board operation)
+  "Return a predicate granting JOB's OPERATION on BOARD rows.
+Pass nil instead of a row to check access to the root goal."
+  (let* ((scopes (ende-swarm-board--scopes job operation))
+         (root (ende-job-family-root (ende-job-family job)))
+         (parent (ende-job-parent job))
+         (own (and parent (ende-swarm-board--assignment job board)))
+         (id (plist-get own :id))
+         (above (and parent (not (eq parent root)) (ende-swarm-board--assignment parent board)))
+         (below (make-hash-table :test #'eq)))
+    (when (and id (or (memq 'subtree scopes) (assq 'subtree scopes)))
+      (let ((children (ende-swarm-board--children (plist-get board :tasks))))
+        (dolist (task (ende-swarm-board--descendants children id)) (puthash task t below))))
+    (lambda (task)
+      (let* ((owner (ende-swarm-board--owner job task))
+             (relation
+              (cond
+               ((not task) (cond ((eq job root) 'self) ((eq parent root) 'parent) (t 'root)))
+               ((eq task own) 'self)
+               ((and (or id (eq job root)) (equal (plist-get task :parent_id) id)) 'children)
+               ((or (eq job root) (gethash task below)) 'subtree)
+               ((eq task above) 'parent)
+               ;; Shared task parent IDs alone do not prove a sibling assignment.
+               ((and owner (not (eq owner job)) (eq (ende-job-parent owner) parent)
+                     (or above (eq parent root)) (equal (plist-get task :parent_id) (plist-get above :id))) 'siblings)
+               (t 'other))))
+        (or (and (not task) (memq 'root scopes))
+            (ende-swarm-scope-matches-p scopes relation (and owner (plist-get (ende-job-instruction owner) :role))))))))
 
 (defun ende-swarm-board--validate (tasks)
   "Reject invalid hierarchies, sibling links and cycles in TASKS.
@@ -366,11 +412,16 @@ Count parents as prerequisites so both kinds of chain use one worklist."
       (error "Supply evidence for each criterion in order"))
     (ende-swarm-board--publish job (ende-plist-merge board (list :state "completed" :evidence evidence)))))
 
+(defun ende-swarm-board--summary (job)
+  "Return the family-wide summary only if JOB may see the whole board."
+  (when (memq 'all (ende-swarm-board--scopes job 'read)) (gethash :summary (ende-job-swarm job))))
+
 (defun ende-swarm-board-pending (job)
   "Return compact guidance only when JOB is Main with an unfinished board."
   (when (equal (plist-get (ende-swarm-board--board job) :state) "active")
-    (concat (gethash :summary (ende-job-swarm job))
-            ". Use swarm_board list. Continue actionable work; complete with evidence or explicitly block with reason.")))
+    (concat (or (ende-swarm-board--summary job) "Swarm work remains")
+            (when (ende-swarm-board--scopes job 'read) ". Use swarm_board list")
+            ". Continue actionable work; complete with evidence or explicitly block with reason.")))
 
 (defun ende-swarm-board-stalled-p (job)
   "Count one premature final by JOB; report three without board progress."
@@ -447,51 +498,70 @@ assignment or previous candidate can satisfy a new run's obligations."
                  (aset tasks pos (ende-swarm-board--restore-task task item (and covered (gethash task covered)))))
         (ende-swarm-board--publish job board)))))
 
-(defun ende-swarm-board--row (board task index)
-  "Return a bounded public row for TASK on BOARD using INDEX."
+(defun ende-swarm-board--row (board task index visible children)
+  "Render TASK on BOARD with full INDEX but only VISIBLE links and CHILDREN."
   (let ((row (copy-sequence task)) (sets (plist-get task :changesets)))
     (cl-remf row :since)
     (when (length> sets 50)
       (setf (plist-get row :total_changesets) (length sets) (plist-get row :changesets) (seq-take sets 50)))
-    (when-let* ((dep (ende-swarm-board--waiting board task index))) (setf (plist-get row :waiting_for) dep))
+    (dolist (key '(:parent_id :replacement))
+      (unless (gethash (plist-get row key) visible) (cl-remf row key)))
+    (setf (plist-get row :deps) (vconcat (seq-filter (lambda (id) (gethash id visible)) (plist-get task :deps))))
+    (when-let* ((dep (ende-swarm-board--waiting board task index)))
+      (if (gethash dep visible) (setf (plist-get row :waiting_for) dep) (setf (plist-get row :waiting) t)))
+    (when-let* ((subtasks (gethash (plist-get task :id) children)))
+      (setf (plist-get row :progress) (ende-swarm-board--progress board subtasks)))
     row))
 
-(defun ende-swarm-board--page (board args)
-  "Return a bounded page of BOARD according to ARGS."
-  (let* ((id (ende-tools--argument args "task_id")) (all (plist-get board :tasks)) (total (length all))
-         (start (ende-tools--bounded-integer args "start_index" 0 total 0))
-         (index (ende-swarm-board--index all))
-         (page (if id (vector (ende-swarm-board--task board id index)) (seq-subseq all start (min total (+ start 8)))))
-         (tasks (mapcar (lambda (task) (ende-swarm-board--row board task index)) page))
-         (header (copy-sequence board)))
+(defun ende-swarm-board--page (job board args readable)
+  "Page JOB's BOARD per ARGS, selecting only rows allowed by READABLE."
+  (let* ((id (ende-tools--argument args "task_id")) (parent (ende-tools--argument args "parent_id"))
+         (all (or (plist-get board :tasks) [])) (rows (vconcat (seq-filter readable all)))
+         (visible (ende-swarm-board--index rows)) (children (ende-swarm-board--children rows))
+         (selected (cond ((and id parent) (error "Use task_id or parent_id, not both"))
+                         (id (list (ende-swarm-board--task board id visible)))
+                         (parent (ende-swarm-board--task board parent visible) (gethash parent children))
+                         ((ende-swarm-board--root job) (gethash nil children))
+                         (t rows)))
+         (total (length selected)) (start (ende-tools--bounded-integer args "start_index" 0 total 0))
+         (index (if (= (length rows) (length all)) visible (ende-swarm-board--index all)))
+         (tasks (mapcar (lambda (task) (ende-swarm-board--row board task index visible children))
+                        (seq-subseq selected start (min total (+ start 8)))))
+         (header (and (funcall readable nil) (copy-sequence board))))
     (cl-remf header :tasks)
     (cl-labels ((build (n)
                   (append header (list :total total :tasks (vconcat (seq-take tasks n)))
-                          (when (and (not id) (< (+ start n) total)) (list :next_index (+ start n))))))
+                          (when (< (+ start n) total) (list :next_index (+ start n))))))
       (or (ende-tools--fit-window (min 1 (length tasks)) (length tasks) #'build
                                   (lambda (result) (<= (ende-tools--browse-response-bytes 'swarm_board result) 32768)))
           (error "Task too large to list")))))
 
 (defconst ende-swarm-board--actions
-  '(("list" "task_id" "start_index") ("init" "goal" "criteria" "require_commits" "tasks") ("update" "tasks")
+  '(("list" "task_id" "parent_id" "start_index") ("init" "goal" "criteria" "require_commits" "tasks") ("update" "tasks")
     ("verify" "task_id" "pass" "verification" "changesets" "snapshot") ("accept" "task_id") ("commit" "task_id" "commit")
     ("cancel" "task_id" "reason") ("supersede" "task_id" "reason" "replacement") ("block" "task_id" "reason")
     ("complete" "evidence")))
 
 (defun ende-swarm-board--tool (args _root)
-  "Execute Main's swarm board request in ARGS."
-  (let* ((job (ende-queue-live-job-by-id ende-tools--execution-owner)) (swarm (ende-swarm-board--root job))
+  "Execute the live caller's swarm board request in ARGS."
+  (let* ((job (ende-queue-live-job-by-id ende-tools--execution-owner)) (swarm (ende-job-swarm job))
+         (policy (and job (ende-job-access-policy job)))
          (action (ende-tools--required-string args "action")) (op (assoc action ende-swarm-board--actions)))
     (unless (and swarm (ende-job-current-p job) (eq (ende-job-request-phase job) 'work)
-                 (eq ende-tools--request-phase 'work))
-      (error "swarm_board requires the live swarm Main in its work phase"))
+                 (eq ende-tools--request-phase 'work) (memq 'swarm_board (plist-get policy :swarm-tools))
+                 (memq 'swarm_board (plist-get policy :active-tools)))
+      (error "swarm_board requires an enabled, live swarm caller in its work phase"))
+    (unless (if (equal action "list") (ende-swarm-board--scopes job 'read) (ende-swarm-board--root job))
+      (error "Not permitted to %s on this swarm board" action))
     (unless op (error "Unknown swarm_board action"))
     (ende-tools--assert-properties args (cons "action" (cdr op)) "swarm_board")
     (when-let* ((items (ende-tools--argument args "tasks")) ((vectorp items)))
       (cl-loop for item across items do
                (ende-tools--assert-properties item '("id" "title" "deps" "write_paths") "task")))
     (if (equal action "list")
-        (if-let* ((board (gethash :board swarm))) (ende-swarm-board--page board args) '(:state "uninitialized"))
+        (let* ((board (gethash :board swarm)) (readable (ende-swarm-board--scope-filter job board 'read)))
+          (if (and (not board) (funcall readable nil)) '(:state "uninitialized")
+            (ende-swarm-board--page job board args readable)))
       (if (equal action "init")
           (progn
             (when (gethash :board swarm) (error "Swarm goal already initialized"))
@@ -508,7 +578,7 @@ assignment or previous candidate can satisfy a new run's obligations."
             ((or "cancel" "supersede") (ende-swarm-board--retire job board task action args))
             ("block" (ende-swarm-board--block job board task args))
             ("complete" (ende-swarm-board--complete job board args)))))
-      (list :summary (gethash :summary swarm)))))
+      (list :summary (or (ende-swarm-board--summary job) "Swarm board updated")))))
 
 (let* ((id '((:type . "string") (:pattern . "^[A-Za-z0-9_-]{1,32}$")))
        (text '((:type . "string") (:minLength . 1) (:maxLength . 320)))
@@ -522,8 +592,10 @@ assignment or previous candidate can satisfy a new run's obligations."
                                                 (:description . "Literal project-relative file names, not grants."))))))))
   (ende-tool-register
    'swarm_board
-   (concat "Main only. init once with goal, criteria, tasks (Git commits for write tasks if require_commits). "
-           "update adds tasks or replaces pending/failed/blocked specs, keeping attempts. list by task_id or start_index. "
+   (concat "list visible tasks (Main defaults to top level), one task_id or direct children of parent_id. "
+           "Resume at start_index=next_index. Progress counts visible children; waiting signals a hidden blocker. "
+           "Main only: init once with goal, criteria, tasks (Git commits for write tasks if require_commits). "
+           "update adds tasks or replaces pending/failed/blocked specs, keeping attempts. "
            "Spawn by task_id after dependencies resolve; two retries. verify a delivery with pass and verification; "
            "published changes need the latest verified snapshot (optionally select changesets), "
            "then accept_changes before accept. "
@@ -535,7 +607,7 @@ assignment or previous candidate can satisfy a new run's obligations."
                      (:goal . ((:type . "string") (:minLength . 1) (:maxLength . 512)))
                      (:criteria . ,criteria) (:require_commits . ((:type . "boolean")))
                      (:tasks . ((:type . "array") (:minItems . 1) (:maxItems . 32) (:items . ,task)))
-                     (:task_id . ,id) (:start_index . ((:type . "integer") (:minimum . 0)))
+                     (:task_id . ,id) (:parent_id . ,id) (:start_index . ((:type . "integer") (:minimum . 0)))
                      (:pass . ((:type . "boolean"))) (:verification . ,text) (:snapshot . ,text)
                      (:changesets . ((:type . "array") (:minItems . 1) (:maxItems . 50)
                                      (:items . ((:type . "string") (:minLength . 1) (:maxLength . 80)))))

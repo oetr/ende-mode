@@ -302,7 +302,7 @@ CALLBACK receives a background handle or the synchronous final answer."
                          (:changesets . ((:type . "array") (:minItems . 1) (:maxItems . 50)
                                          (:items . ((:type . "string") (:minLength . 1)))
                                          (:description . "Assign these published IDs as the tester's fixed verification candidate.")))))
-                   ,@(when (memq 'swarm_board (plist-get configuration :swarm-tools))
+                   ,@(when (plist-get configuration :swarm-assign-tasks)
                        '((:task_id . ((:type . "string") (:description . "Bind a ready swarm_board task to this assignment.")))))
                    (:evidence_ids . ((:type . "array") (:items . ((:type . "string") (:minLength . 1)))
                                      (:maxItems . ,ende-evidence-max-attachments)

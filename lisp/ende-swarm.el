@@ -24,13 +24,14 @@
     (let* ((can-spawn (ende-chat-config-spawn-roles policy))
            (permissions (ende-swarm-permissions policy child))
            (messages (alist-get 'message permissions))
+           (assign (and can-spawn (not child)))
            (tools (append (when (or can-spawn (remove 'parent messages)) '(list_agents))
                           (when can-spawn '(agent_result wait_agents cancel_agent))
                           (when messages '(send_agent_message))
-                          (when (and can-spawn (not child))
-                            (if (plist-get (ende-job-instruction job) :swarm-recovery)
-                                '(swarm_board swarm_history) '(swarm_board))))))
-      (ende-plist-merge policy (list :swarm-permissions permissions :swarm-tools tools
+                          (when (or assign (and child (alist-get 'read permissions))) '(swarm_board))
+                          (when (and assign (plist-get (ende-job-instruction job) :swarm-recovery))
+                            '(swarm_history)))))
+      (ende-plist-merge policy (list :swarm-permissions permissions :swarm-tools tools :swarm-assign-tasks assign
                                      :active-tools (append (plist-get policy :active-tools) tools))))))
 
 (cl-defstruct (ende-swarm--mailbox (:constructor ende-swarm--new-mailbox))

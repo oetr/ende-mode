@@ -24,14 +24,18 @@
   "Read task ID as seen by Main."
   (aref (plist-get (ende-swarm-board-test--call "list" :task_id id) :tasks) 0))
 
-(defun ende-swarm-board-test--spawn (main id)
-  "Exercise publication and settlement of MAIN's assignment ID."
+(defun ende-swarm-board-test--child (parent role task &optional settle)
+  "Publish TASK to PARENT's ROLE with optional SETTLE callback."
+  (ende-job-publish-child
+   parent (list 'agent :profile (ende-job-profile parent) :instruction (list :role role :task task)
+                :prepare #'ende-agent-private-target :delegated-settlement settle)
+   (ende-job-next-child-path parent)))
+
+(defun ende-swarm-board-test--spawn (main id &optional role)
+  "Exercise publication and settlement of MAIN's assignment ID to ROLE."
   (ende-swarm-board-check main id)
-  (let ((child (ende-job-publish-child
-                main (list 'agent :profile (ende-job-profile main) :instruction (list :role 'worker :task id)
-                           :prepare #'ende-agent-private-target
-                           :delegated-settlement (lambda (job) (ende-swarm-board-settle main id job)))
-                (ende-job-next-child-path main))))
+  (let ((child (ende-swarm-board-test--child main (or role 'worker) id
+                                             (lambda (job) (ende-swarm-board-settle main id job)))))
     (ende-swarm-board-assign main id child)
     (ende-process-next)
     (should (ende-job-current-p child))
@@ -114,11 +118,8 @@
                                    (:id "work" :title "Implement" :parent_id "team")
                                    (:id "later" :title "Review" :parent_id "work")]))
     (let* ((lead (ende-swarm-board-test--spawn main "team")) observed
-           (worker (ende-job-publish-child
-                    lead (list 'agent :profile (ende-job-profile lead) :instruction '(:role worker :task "Work")
-                               :prepare #'ende-agent-private-target
-                               :delegated-settlement (lambda (_) (setq observed (ende-swarm-board--board main))))
-                    (ende-job-next-child-path lead)))
+           (worker (ende-swarm-board-test--child lead 'worker "Work"
+                                                   (lambda (_) (setq observed (ende-swarm-board--board main)))))
            (initial (ende-swarm-board--board main)))
       (ende-process-next)
       (should (ende-job-current-p worker))
@@ -224,6 +225,125 @@
       (ende-swarm-board-test--call "commit" :task_id "x" :commit sha)
       (ende-swarm-board-test--call "complete" :evidence ["Checked"])
       (should-not (ende-swarm-board-pending main)))))
+
+(defun ende-swarm-board-test--ids (page)
+  "Return the task IDs in PAGE in display order."
+  (mapcar (lambda (row) (plist-get row :id)) (plist-get page :tasks)))
+
+(ert-deftest ende-swarm-board-list-filters-before-counting-and-paging ()
+  (ende-swarm-board-test--with-main
+    (ende-swarm-board--publish
+     main (ende-swarm-board--plan
+           (ende-swarm-board--goal '(:goal "Private goal" :criteria ["Private criteria"]))
+           (vconcat [(:id "team" :title "Ship" :criteria ["Tested"])
+                     (:id "private" :title "Private branch") (:id "nested" :title "Test" :parent_id "0")]
+                    (cl-loop for i below 9 collect (list :id (number-to-string i) :title "Work" :parent_id "team")))))
+    (let ((page (ende-swarm-board-test--call "list")))
+      (should (equal (ende-swarm-board-test--ids page) '("team" "private")))
+      (should (= (plist-get page :total) 2))
+      (should (= (plist-get (plist-get (aref (plist-get page :tasks) 0) :progress) :total) 9))
+      (should (equal (plist-get (ende-swarm-board-test--task "nested") :parent_id) "0")))
+    (let* ((child (ende-swarm-board-test--spawn main "team" 'team))
+           (ende-tools--execution-owner (ende-job-id child)))
+      (setf (ende-job-request-phase child) 'work
+            (ende-job-access-policy child) (ende-swarm-policy main nil t))
+      (let ((page (ende-swarm-board-test--call "list")))
+        (should (equal (ende-swarm-board-test--ids page) '("team")))
+        (should-not (plist-get (aref (plist-get page :tasks) 0) :progress))
+        (should (equal (plist-get (aref (plist-get page :tasks) 0) :criteria) ["Tested"])))
+      (should-error (ende-swarm-board-test--call "list" :task_id "0"))
+      (setf (ende-job-access-policy child) (ende-swarm-policy main '(:swarm-policy (lead)) t))
+      (let* ((page (ende-swarm-board-test--call "list"))
+             (rest (ende-swarm-board-test--call "list" :start_index (plist-get page :next_index))))
+        (should (equal (plist-get page :total) 11))
+        (should (equal (append (ende-swarm-board-test--ids page) (ende-swarm-board-test--ids rest))
+                       '("team" "nested" "0" "1" "2" "3" "4" "5" "6" "7" "8")))
+        (should-not (plist-get rest :next_index))
+        (should-not (string-match-p "[Pp]rivate" (json-encode page))))
+      (should (equal (ende-swarm-board-test--ids (ende-swarm-board-test--call "list" :parent_id "0")) '("nested")))
+      (should-error (ende-swarm-board-test--call "list" :parent_id "0" :task_id "nested"))
+      (should-error (ende-swarm-board-test--call "list" :task_id "private"))
+      (should-error (ende-swarm-board-test--call "list" :parent_id "private"))
+      (should-error (ende-swarm-board-test--call "cancel" :task_id "0" :reason "No")))))
+
+(ert-deftest ende-swarm-board-review-is-limited-to-the-actual-parents-assignments ()
+  (ende-swarm-board-test--with-main
+    (ende-swarm-board--publish
+     main (ende-swarm-board--plan (ende-swarm-board--goal '(:goal "Root" :criteria ["Checked"]))
+                                  [(:id "team" :title "Ship") (:id "other" :title "Elsewhere")
+                                   (:id "todo" :title "Not assigned" :parent_id "team")
+                                   (:id "work" :title "Test" :parent_id "team")]))
+    (ende-job-finish (ende-swarm-board-test--spawn main "other" 'writer) "Done")
+    (let* ((lead (ende-swarm-board-test--spawn main "team"))
+           (worker (ende-swarm-board-test--child lead 'writer "Write"))
+           (qa (ende-swarm-board-test--child lead 'qa "Review"))
+           (board (ende-swarm-board--board main)) (ende-tools--execution-owner (ende-job-id qa)))
+      (ende-process-next)
+      (should (ende-job-current-p qa))
+      (ende-job-finish worker "Done")
+      (ende-swarm-board--replace main board (ende-swarm-board--task board "work")
+                                 (list :state "delivered" :attempt 1 :owner (ende-job-id worker)))
+      (let ((ende-tools--execution-owner (ende-job-id lead)))
+        (setf (ende-job-request-phase lead) 'work
+              (ende-job-access-policy lead)
+              (ende-swarm-policy main '(:swarm-policy (lead (read self (subtree writer)))) t))
+        (let ((page (ende-swarm-board-test--call "list")))
+          (should (equal (ende-swarm-board-test--ids page) '("team" "work")))
+          (should (= (plist-get (plist-get (aref (plist-get page :tasks) 0) :progress) :total) 1))))
+      (setf (ende-job-request-phase qa) 'work)
+      (cl-labels ((page (swarm)
+                    (setf (ende-job-access-policy qa) (ende-swarm-policy lead (list :swarm-policy swarm) t))
+                    (ende-swarm-board-test--call "list")))
+        (should-not (ende-swarm-board-test--ids (page '(lead))))
+        (let ((review (page '(reviewer))))
+          (should (equal (ende-swarm-board-test--ids review) '("work")))
+          (should-not (plist-get (aref (plist-get review :tasks) 0) :parent_id))
+          (should-error (ende-swarm-board-test--call "list" :parent_id "team")))
+        (should-not (ende-swarm-board-test--ids (page '(reviewer (read (siblings worker))))))
+        (should (equal (ende-swarm-board-test--ids (page '(reviewer (read (siblings writer))))) '("work")))
+        (should (equal (ende-swarm-board-test--ids (page '(worker (read parent)))) '("team")))
+        (should (equal (plist-get (page '(worker (read root))) :goal) "Root"))
+        (should (equal (ende-swarm-board-test--ids (page '(worker (read all)))) '("team" "other" "todo" "work")))))))
+
+(ert-deftest ende-swarm-board-rechecks-the-live-policy-not-the-dispatch-policy ()
+  (ende-swarm-board-test--with-main
+    (ende-swarm-board-test--call "init" :goal "Private goal" :criteria ["Private criteria"]
+                                 :tasks [(:id "private" :title "Prepare")
+                                         (:id "work" :title "Build" :deps ["private"])])
+    (ende-job-finish (ende-swarm-board-test--spawn main "private" 'planner) "Done")
+    (ende-swarm-board-test--call "verify" :task_id "private" :pass t :verification "Ready")
+    (ende-swarm-board-test--call "accept" :task_id "private")
+    (let* ((worker (ende-swarm-board-test--spawn main "work"))
+           (full (ende-job-access-policy main)) (spawn '(:active-tools (spawn_agent) :spawn-roles (worker)))
+           (args (json-parse-string "{\"action\":\"list\"}")))
+      (cl-labels ((dispatch () (ende-tool-call 'swarm_board args nil full))
+                  (fields (policy) (alist-get :properties (ende-agent--spawn-parameters policy 'openai-responses))))
+        (setf (ende-job-access-policy main)
+              (ende-swarm-policy main (append spawn '(:swarm-policy (main (read (children worker)))))))
+        (let ((page (plist-get (dispatch) :result)))
+          (should (equal (ende-swarm-board-test--ids page) '("work")))
+          (should (= (plist-get page :total) 1))
+          (should-not (string-match-p "[Pp]rivate" (json-encode page)))
+          (should-not (string-search (gethash :summary (ende-job-swarm main)) (ende-swarm-board-pending main))))
+        (setf (ende-job-access-policy main) (ende-swarm-policy main (append spawn '(:swarm-policy (main (read))))))
+        (should-not (plist-get (dispatch) :ok))
+        (setf (ende-job-access-policy main) (ende-swarm-policy main nil))
+        (should-not (plist-get (dispatch) :ok))
+        (setf (ende-job-access-policy main) full)
+        (let ((ende-tools--execution-owner (ende-job-id worker)))
+          (setf (ende-job-request-phase worker) 'work
+                (ende-job-access-policy worker) (ende-swarm-policy main '(:swarm-policy (worker (read))) t))
+          (should-not (memq 'swarm_board (plist-get (ende-job-access-policy worker) :swarm-tools)))
+          (should-not (plist-get (dispatch) :ok))
+          (setf (ende-job-access-policy worker) (ende-swarm-policy main spawn t))
+          (should (alist-get :task_id (fields full)))
+          (should-not (alist-get :task_id (fields (ende-job-access-policy worker))))
+          (should (equal (ende-swarm-board-test--ids (plist-get (dispatch) :result)) '("work")))
+          (setf (ende-job-request-phase worker) 'compact)
+          (should-not (plist-get (dispatch) :ok))
+          (setf (ende-job-request-phase worker) 'work)
+          (ende-job-finish worker "Done")
+          (should-not (plist-get (dispatch) :ok)))))))
 
 (ert-deftest ende-swarm-board-list-pages-do-not-reset-stalls-or-change-tool-schemas ()
   (ende-swarm-board-test--with-main
