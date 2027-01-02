@@ -5855,8 +5855,8 @@ wire preparation still verifies the captured sources when it encodes REQUEST."
                                (and (listp body) (cl-find :source body :key (lambda (p) (plist-get p :type))))))
                            request)))
         (funcall send)
-      (ende-worker-run
-       'ende-request #'ende-request-check-sources (list request) (list (cons 'ende-max-request-chars ende-max-request-chars))
+      (ende-request-check-sources-async
+       request (ende-job-id job)
        (lambda (valid failure)
          (when (ende-job-execution-current-p job generation)
            (ende--call-with-job-error

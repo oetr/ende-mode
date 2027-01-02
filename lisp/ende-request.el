@@ -39,6 +39,8 @@
 (require 'ende-worker)
 (require 'ende-provider-config)
 
+(declare-function ende-queue-live-job-by-id "ende-queue" (id))
+(declare-function ende-sandbox--tmpfs-p "ende-sandbox" (directory))
 (declare-function ende--validate-messages "ende-operations" (messages))
 (declare-function ende-responses-worker-profile "ende-codex" (builder profile))
 (declare-function ende-responses-worker-body "ende-codex" (messages profile))
@@ -83,6 +85,123 @@
      lifecycle (lambda () (ende-request-retained-release retained lifecycle)))
     retained))
 
+(defconst ende-request--media-byte-limit (* 64 1024 1024))
+(defconst ende-request--media-file-limit 128)
+
+(defvar ende-request--media-files nil
+  "Retained captures across live jobs and in-flight request workers.
+Unowned files count against the same budget until the last reader leaves.")
+
+(defun ende-request--release-media (readers)
+  "Release READERS and forget collected media files."
+  (mapc #'funcall readers)
+  (setq ende-request--media-files
+        (cl-delete-if-not #'ende-request-retained-source ende-request--media-files)))
+
+(defun ende-request--clear-media (&optional job event)
+  "On settlement EVENT release JOB's media, or all owners on queue abort."
+  (when (or (not event) (eq (plist-get event :type) :settled))
+    (dolist (entry ende-request--media-files)
+      (ende-request-retained-release entry (or job (ende-request-retained-owner entry))))
+    (ende-request--release-media nil)))
+
+(defun ende-request--shutdown-media ()
+  "Remove even files whose worker callbacks cannot run at Emacs exit."
+  (dolist (entry ende-request--media-files)
+    (ende-ignore-errors #'delete-file (plist-get (ende-request-retained-source entry) :file))))
+
+(add-hook 'ende-job-event-functions #'ende-request--clear-media)
+(add-hook 'ende-queue-abort-functions #'ende-request--clear-media)
+(add-hook 'kill-emacs-hook #'ende-request--shutdown-media)
+
+(defun ende-request--media-directory ()
+  "Return a verified RAM directory for private worker inputs, or nil."
+  (require 'ende-sandbox)
+  (let ((directory (file-truename "/dev/shm")))
+    (and (file-directory-p directory) (file-writable-p directory)
+         (ende-sandbox--tmpfs-p directory) directory)))
+
+(defun ende-request--store-media (job bytes digest)
+  "Stage BYTES with DIGEST for JOB, without inheriting buffer write hooks."
+  (when-let* ((directory (ende-request--media-directory))
+              (available (nth 2 (file-system-info directory)))
+              ((<= (length bytes) available)))
+    (let* ((file-name-handler-alist nil)
+           (file (make-temp-file (expand-file-name "ende-media-" directory)))
+           (coding-system-for-write 'no-conversion) (buffer-file-format nil) (create-lockfiles nil)
+           (write-region-annotate-functions nil) (write-region-post-annotation-function nil)
+           stored)
+      (unwind-protect
+          (progn
+            (write-region bytes nil file nil 'silent)
+            (let ((entry (make-ende-request-retained
+                          :owner job :source (list :file file :size (length bytes) :digest digest))))
+              (push entry ende-request--media-files)
+              (setq stored entry)))
+        (unless stored (ende-ignore-errors #'delete-file file))))))
+
+(defun ende-request--media-file (job bytes)
+  "Retain BYTES for JOB or return nil to send them through the pipe.
+Without a live JOB, only the preparing worker holds the file."
+  (let ((size (length bytes)) (digest (secure-hash 'sha256 bytes)))
+    (or (and job
+             (cl-loop for entry in ende-request--media-files
+                      for source = (ende-request-retained-source entry)
+                      when (and (eq job (ende-request-retained-owner entry))
+                                (equal digest (plist-get source :digest))
+                                (file-regular-p (plist-get source :file))) return entry))
+        (when (and (< (length ende-request--media-files) ende-request--media-file-limit)
+                   (<= (+ size (cl-loop for entry in ende-request--media-files
+                                        sum (plist-get (ende-request-retained-source entry) :size)))
+                       ende-request--media-byte-limit))
+          (ignore-errors (ende-request--store-media job bytes digest))))))
+
+(defun ende-request--worker-input (messages job-id &optional batch)
+  "Return (INPUT REFERENCES RELEASE) for one worker reading MESSAGES.
+Only the separate position table carries host-generated filenames.  BATCH
+members have no individual JOB-ID here, so never use the group owner's cache."
+  (let ((job (and (not batch) job-id (fboundp 'ende-queue-live-job-by-id)
+                  (ende-queue-live-job-by-id job-id)))
+        references readers)
+    (cl-labels
+        ((pack (items &optional member)
+           (cl-loop for message in items for i from 0
+                    for content = (ende-content-body message)
+                    for parts = content do
+                    (when (consp content)
+                      (cl-loop for part in content for j from 0
+                               for data = (plist-get part :data)
+                               when (and (memq (plist-get part :type) '(:image :audio))
+                                         (stringp data) (not (multibyte-string-p data))) do
+                               (when-let* ((entry (ende-request--media-file job data)))
+                                 (push (ende-request-retained-read entry) readers)
+                                 (push (list member i j (ende-request-retained-source entry)) references)
+                                 (when (eq content parts) (setq parts (copy-sequence content)))
+                                 (setf (nth j parts) (plist-put (copy-sequence part) :data nil)))))
+                    collect (cond ((eq content parts) message)
+                                  ((stringp (car message)) (cons (car message) parts))
+                                  (t (plist-put (copy-sequence message) :content parts))))))
+      (condition-case err
+          (let ((input (if batch
+                           (cl-loop for member in messages for index from 0
+                                    collect (plist-put (copy-sequence member) :messages
+                                                       (pack (plist-get member :messages) index)))
+                         (pack messages))))
+            (list input references (and readers (apply-partially #'ende-request--release-media readers))))
+        ((error quit) (ende-request--release-media readers) (signal (car err) (cdr err)))))))
+
+(defun ende-request--restore-media (messages references)
+  "Restore captured bytes at REFERENCES in the worker's private MESSAGES."
+  (pcase-dolist (`(,member ,i ,j ,source) references)
+    (let* ((items (if member (plist-get (nth member messages) :messages) messages))
+           (part (nth j (ende-content-body (nth i items))))
+           (file (plist-get source :file))
+           (bytes (and (not (file-symlink-p file)) (file-regular-p file)
+                       (ende-artifact--read-bytes file (plist-get source :size)))))
+      (unless (and bytes (equal (secure-hash 'sha256 bytes) (plist-get source :digest)))
+        (error "Captured media changed during request preparation"))
+      (setf (plist-get part :data) bytes))))
+
 (defun ende-request-resolve-messages (messages)
   "Resolve deferred sources in MESSAGES and validate their actual size."
   (let ((resolved (ende-content-resolve-messages messages)))
@@ -91,9 +210,23 @@
       (ende--validate-messages resolved))
     resolved))
 
-(defun ende-request-check-sources (messages)
-  "Check MESSAGES before a preliminary provider call; return no file bytes."
+(defun ende-request-check-sources (messages &optional references)
+  "Restore REFERENCES and check MESSAGES before a preliminary provider call."
+  (ende-request--restore-media messages references)
   (and (ende-request-resolve-messages messages) t))
+
+(defun ende-request-check-sources-async (messages job-id callback register)
+  "Check JOB-ID's MESSAGES with worker CALLBACK and cancellation REGISTER."
+  (pcase-let ((`(,input ,references ,release) (ende-request--worker-input messages job-id)))
+    (condition-case err
+        (ende-worker-run
+         'ende-request #'ende-request-check-sources (list input references)
+         (list (cons 'ende-max-request-chars ende-max-request-chars))
+         (lambda (valid failure)
+           (when release (funcall release))
+           (funcall callback valid failure))
+         register)
+      ((error quit) (when release (funcall release)) (signal (car err) (cdr err))))))
 
 (defun ende-request--auto-truncation-p (profile)
   "Return non-nil when PROFILE lets the provider drop earlier literals."
@@ -185,10 +318,11 @@ Return wire bytes, body, optional debug record and tool audio positions."
       (error (funcall failed err)))))
 
 (defun ende-request--write (library builder messages profile file full-file debug preparation finalization replay
-                                    &optional capture-file)
-  "Write the request to FILE and return payload-free diagnostics.
+                                    &optional capture-file references)
+  "Restore REFERENCES and write the request to FILE, returning diagnostics.
 If supplied, CAPTURE-FILE receives the original bytes for recording."
   (require library)
+  (ende-request--restore-media messages references)
   (condition-case failure
       (pcase-let* ((capture (and capture-file (make-ende-request-capture :file capture-file)))
                    (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
@@ -282,7 +416,7 @@ CURRENT-P optionally checks that an asynchronous result still owns its attempt.
 WORKER-FAILED optionally handles a pre-delivery worker failure instead of
 settling LIFECYCLE.  Input errors, quits and CALLBACK errors never use it.
 File attachments enter the worker as source descriptors; media tool results
-carry the already captured bytes, never a path to reopen."
+use the captured bytes, never the original tool paths."
   (unless (ende-transport-session-input-valid-p lifecycle) (cl-return-from ende-request-prepare nil))
   (let* ((replay (and retained t))
          (turn (ende-transport-recording lifecycle))
@@ -335,7 +469,7 @@ carry the already captured bytes, never a path to reopen."
                 (ende-request--capture-prepared receive capture-failed data capture)
                 (funcall callback data body record))))
           (when release-baseline (funcall release-baseline)))
-      (let* (file wire full-file capture-file release-wire release-source
+      (let* (file wire full-file capture-file release-wire release-source release-media
              (bindings (list (cons 'ende-debugging-enabled (and debug t))
                              (cons 'ende-dedup-enabled ende-dedup-enabled)
                              (cons 'ende-max-request-chars ende-max-request-chars)
@@ -356,6 +490,7 @@ carry the already captured bytes, never a path to reopen."
                (unless finished
                  (setq finished t cancel nil)
                  (when timer (cancel-timer timer))
+                 (when release-media (funcall release-media))
                  (when release-wire (funcall release-wire))
                  (when release-source (funcall release-source))
                  (when release-baseline (funcall release-baseline))
@@ -435,15 +570,21 @@ carry the already captured bytes, never a path to reopen."
                   (setq messages (mapcar (lambda (message) (ende-content-preflight-audio message profile)) messages)
                         profile (ende-responses-worker-profile builder profile)
                         builder #'ende-responses-worker-body))
-                (setq timer (run-at-time limit nil (lambda () (setq expired t) (stop))))
-                (ende-worker-run
-                 'ende-request #'ende-request--write
-                 (list library builder messages profile file full-file debug preparation finalization replay capture-file) bindings
-                 #'finish
-                 (lambda (function)
-                   (setq cancel function)
-                   (when (and function (ende-transport-session-terminal lifecycle))
-                     (funcall function)))))
+                (let ((input messages) references)
+                  (unless replay
+                    (pcase-setq `(,input ,references ,release-media)
+                      (ende-request--worker-input messages (plist-get profile :job-id)
+                                                  (eq builder 'ende-openrouter-batch--body))))
+                  (setq timer (run-at-time limit nil (lambda () (setq expired t) (stop))))
+                  (ende-worker-run
+                   'ende-request #'ende-request--write
+                   (list library builder input profile file full-file debug preparation finalization replay
+                         capture-file references) bindings
+                   #'finish
+                   (lambda (function)
+                     (setq cancel function)
+                     (when (and function (ende-transport-session-terminal lifecycle))
+                       (funcall function))))))
             ((ende-request-history-unavailable ende-content-input-error ende-artifact-validation-error user-error)
              (finish (list :input-error (error-message-string failure)) nil))
             ((error quit)
