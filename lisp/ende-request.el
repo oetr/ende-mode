@@ -44,12 +44,13 @@
 (declare-function ende--validate-messages "ende-operations" (messages))
 (declare-function ende-responses-worker-profile "ende-codex" (builder profile))
 (declare-function ende-responses-worker-body "ende-codex" (messages profile))
+(declare-function ende-responses-worker-segment "ende-codex" (messages profile snapshot))
 
 (define-error 'ende-request-history-unavailable
   "Native reasoning history unavailable: restore the chat store and enable replay, or start a fresh context with a visible handoff")
 
 (cl-defstruct ende-request-retained
-  source owner (readers 0) debug-origin)
+  source owner (readers 0) debug-origin release-parent)
 
 (defun ende-request-retained--collect (retained)
   "Release RETAINED's source only after its owner and worker readers leave."
@@ -58,6 +59,9 @@
     (when-let* ((source (ende-request-retained-source retained))
                 (file (or (plist-get source :full-file) (plist-get source :file))))
       (ende-ignore-errors #'delete-file file))
+    (when-let* ((release (ende-request-retained-release-parent retained)))
+      (setf (ende-request-retained-release-parent retained) nil)
+      (funcall release))
     (setf (ende-request-retained-source retained) nil
           (ende-request-retained-debug-origin retained) nil)))
 
@@ -244,13 +248,23 @@ Return wire bytes, body, optional debug record and tool audio positions."
           (lambda (row id)
             (unless audio-rows (setq audio-rows (make-hash-table :test #'eq)))
             (puthash row id audio-rows)))
-         (body (funcall builder (if dedup (ende-dedup-messages messages) messages) profile))
+         (input (if dedup (ende-dedup-messages messages) messages))
+         ;; Debug preparation can change settings after the builder returns.
+         (plan (and (not debug) (eq builder 'ende-responses-worker-body)
+                    (eq (car finalization) 'ende-responses-ws-finalize)
+                    (ende-responses-worker-segment input profile (nth 2 finalization))))
+         (segment (nth 1 plan))
+         (matched (nth 2 plan))
+         (prior (and matched (plist-get (nth 2 finalization) :source)))
+         (base (or (plist-get (plist-get prior :segment) :rows) 0))
+         (body (if plan (car plan) (funcall builder input profile)))
          ;; Identify generated rows before finalization copies them.  Neither
          ;; user-written labels nor matching audio bytes establish provenance.
          (audio (if replay (plist-get messages :tool-audio)
-                  (when audio-rows
-                    (cl-loop for row in (alist-get :input body) for index from 0
-                             for id = (gethash row audio-rows) when id collect (cons index id)))))
+                  (append (plist-get prior :tool-audio)
+                          (when audio-rows
+                            (cl-loop for row in (alist-get :input body) for index from base
+                                     for id = (gethash row audio-rows) when id collect (cons index id))))))
          (prepared (when debug
                      (if replay
                          (cons body preparation)
@@ -260,13 +274,14 @@ Return wire bytes, body, optional debug record and tool audio positions."
          (full-body (when finalization
                       (if replay body (ende-provider-config-copy body))))
          (body (if finalization
-                   (apply (car finalization) body (cdr finalization))
+                   (apply (car finalization) body (if matched (append (cdr finalization) (list matched))
+                                                    (cdr finalization)))
                  body))
          (data (encode-coding-string (json-encode body) 'utf-8))
          (record (when debug
                    (ende-debug-record-request data body messages profile
                                               (car debug) (cadr debug) (cdr prepared)))))
-    (list (if finalization (list :data data :full-body full-body :debug-preparation (cdr prepared)) data)
+    (list (if finalization (list :data data :full-body full-body :segment segment :debug-preparation (cdr prepared)) data)
           body record audio)))
 
 (cl-defstruct ende-request-capture file entries (end 0) error)
@@ -321,19 +336,21 @@ If supplied, CAPTURE-FILE receives the original bytes for recording."
                    (ende-artifact--observe-original (and capture (apply-partially #'ende-request--capture-bytes capture)))
                    (`(,data ,body ,record ,audio) (ende-request--encode builder messages profile debug preparation finalization replay))
                    (origin (and finalization (plist-get data :debug-preparation)))
+                   (segment (and finalization (plist-get data :segment)))
                    (offset (when (and audio finalization)
-                             (- (length (alist-get :input (plist-get data :full-body)))
+                             (- (or (plist-get segment :rows) (length (alist-get :input (plist-get data :full-body))))
                                 (length (alist-get :input body)))))
                    (coding-system-for-write 'no-conversion))
         (when (and finalization full-file)
           (write-region (encode-coding-string (ende-worker--print (plist-get data :full-body)) 'utf-8)
                         nil full-file nil 'silent))
         (when (and finalization capture)
-          (ende-request--capture-bytes capture :logical (encode-coding-string (json-encode (plist-get data :full-body)) 'utf-8-unix)))
+          (let ((logical (ende-request--join-input (plist-get data :full-body) (plist-get segment :files))))
+            (ende-request--capture-bytes capture :logical (encode-coding-string (json-encode logical) 'utf-8-unix))))
         (when finalization (setq data (plist-get data :data)))
         (write-region data nil file nil 'silent)
         (list :bytes (length data) :body (list (assq :tools body))
-              :tool-audio audio :input-offset (or offset 0)
+              :segment segment :tool-audio audio :input-offset (or offset 0)
               :capture capture :debug-preparation origin :debug-record record))
     ((ende-request-history-unavailable ende-content-input-error ende-artifact-validation-error user-error)
      (list :input-error (error-message-string failure)))))
@@ -485,6 +502,13 @@ use the captured bytes, never the original tool paths."
                  (when timer (cancel-timer timer))
                  (when release-media (funcall release-media))
                  (when release-wire (funcall release-wire))
+                 (when-let* ((segment (plist-get result :segment)))
+                   (setf (plist-get (ende-request-retained-source retained) :segment) segment)
+                   ;; Transfer the worker's reader before releasing the baseline.
+                   ;; Its connection may already have closed during preparation.
+                   (when (plist-get segment :files)
+                     (setf (ende-request-retained-release-parent retained) release-baseline)
+                     (setq release-baseline nil)))
                  (when release-source (funcall release-source))
                  (when release-baseline (funcall release-baseline))
                  (let ((stale (or (and current-p (not (funcall current-p)))
@@ -585,14 +609,23 @@ use the captured bytes, never the original tool paths."
              (when cancel (funcall cancel))
              (finish nil failure t))))))))
 
+(defun ende-request--read-body (file)
+  "Read one immutable logical body or input segment from FILE."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents file))
+    (goto-char (point-min))
+    (read (current-buffer))))
+
+(defun ende-request--join-input (body files)
+  "Prepend input from newest-first FILES to the private logical BODY."
+  (dolist (file files body)
+    (setf (alist-get :input body)
+          (nconc (alist-get :input (ende-request--read-body file)) (alist-get :input body)))))
+
 (defun ende-request--retained-body (data _profile)
   "Read the complete logical request retained in DATA."
   (if-let* ((file (plist-get data :full-file)))
-      (with-temp-buffer
-        (let ((coding-system-for-read 'utf-8-unix))
-          (insert-file-contents file))
-        (goto-char (point-min))
-        (read (current-buffer)))
+      (ende-request--join-input (ende-request--read-body file) (plist-get (plist-get data :segment) :files))
     (plist-get data :full-body)))
 
 (defun ende-request-reprepare (lifecycle library retained profile debug callback finalization

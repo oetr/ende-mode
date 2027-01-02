@@ -394,6 +394,12 @@ Follow `json-encode' list disambiguation, sharing immutable string values."
   "Return logical BODY's input as an array, even when empty."
   (vconcat (cdr (cl-find-if (lambda (entry) (ende-controls--matching-key-p entry "input")) body))))
 
+(defun ende-responses-ws--output-matches-p (input offset output)
+  "Check that INPUT from OFFSET begins with the entire prior OUTPUT."
+  (and (<= (+ offset (length output)) (length input))
+       (cl-loop for item across output for i from offset
+                always (ende-protocol-json-equal-p item (ende-responses-ws--normalized (aref input i))))))
+
 (defun ende-responses-ws--prefix (settings input snapshot)
   "Return the reusable length of INPUT under SETTINGS, or nil for a full send."
   (let ((id (plist-get snapshot :response-id)))
@@ -408,15 +414,15 @@ Follow `json-encode' list disambiguation, sharing immutable string values."
              (cl-loop for item across expected for i from 0
                       always (ende-protocol-json-equal-p (ende-responses-ws--normalized item)
                                                          (ende-responses-ws--normalized (aref input i))))
-             (cl-loop for item across output for i from (length expected)
-                      always (ende-protocol-json-equal-p item (ende-responses-ws--normalized (aref input i))))
+             (ende-responses-ws--output-matches-p input (length expected) output)
              prefix)))))
 
-(defun ende-responses-ws-finalize (body properties &optional snapshot)
-  "Select input from immutable SNAPSHOT and frame BODY using PROPERTIES."
+(defun ende-responses-ws-finalize (body properties &optional snapshot matched)
+  "Frame BODY using PROPERTIES and immutable SNAPSHOT.
+MATCHED is the length to omit in a verified incremental input segment."
   (let* ((settings (ende-responses-ws--settings body))
          (input (ende-responses-ws--input body))
-         (prefix (ende-responses-ws--prefix settings input snapshot)))
+         (prefix (or matched (ende-responses-ws--prefix settings input snapshot))))
     (append (list (cons :type "response.create")) settings
             (when prefix (list (cons :previous_response_id (plist-get snapshot :response-id))))
             (list (cons :input (if prefix (substring input prefix) input)))

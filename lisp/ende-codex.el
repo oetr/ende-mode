@@ -1619,6 +1619,10 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
 
 (defun ende-codex--request-messages (messages &optional profile)
   "Convert internal MESSAGES to Responses API input objects."
+  (ende-codex--request-rows (ende-content-provider-messages messages nil profile) profile))
+
+(defun ende-codex--request-rows (messages profile)
+  "Encode already projected provider MESSAGES for PROFILE."
   (cl-mapcan
    (lambda (message)
      (if (and (consp message) (stringp (car message)))
@@ -1670,7 +1674,7 @@ instead of returning separate JSON fields.  Never search arbitrary prose."
                          (observe ende-request--observe-tool-audio))
                (funcall observe row id))
              (list row)))))))
-   (ende-content-provider-messages messages nil profile)))
+   messages))
 
 (defun ende-codex--reasoning-summary-key (json)
   "Return the identity of a reasoning-summary part in JSON."
@@ -1692,6 +1696,73 @@ Send the resulting wire schema, not a second copy of the raw definitions."
   (let ((body (copy-alist (plist-get profile :responses-template))))
     (setf (alist-get :input body) (ende-codex--request-messages messages profile))
     body))
+
+(defun ende-responses--projection-message (message)
+  "Return MESSAGE with captured media replaced by their byte identities.
+Return nil for file inputs: those still require signature checks, conversion
+and capture of the originals for recording."
+  (let ((content (ende-content-body message)))
+    (if (not (consp content)) message
+      (catch 'external
+        (let ((parts
+               (cl-loop for part in content
+                        if (memq (plist-get part :type) '(:image :audio))
+                        collect (let ((data (plist-get part :data)))
+                                  (unless (and (stringp data) (not (multibyte-string-p data)))
+                                    (throw 'external nil))
+                                  (plist-put (copy-sequence part) :data (secure-hash 'sha256 data)))
+                        else collect part)))
+          (if (stringp (car message)) (cons (car message) parts)
+            (plist-put (copy-sequence message) :content parts)))))))
+
+(defun ende-responses--projection-keys (messages profile count)
+  "Fingerprint the effective adapter inputs at COUNT and end of MESSAGES.
+Include the loaded adapter's source signature and media admission settings,
+which are not part of PROFILE's wire template."
+  (catch 'external
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert (ende-worker--print
+               (list (ende-worker--source-signature) (plist-get profile :responses-template)
+                     (plist-get profile :api) (plist-get profile :service)
+                     (and (plist-member profile :image-input) (list (plist-get profile :image-input)))
+                     (and (plist-member profile :audio-input) (list (plist-get profile :audio-input)))) t))
+      (let (prefix)
+        (cl-loop for message in messages for i from 0
+                 when (eql count i) do (setq prefix (secure-hash 'sha256 (current-buffer)))
+                 do (insert (ende-worker--print (or (ende-responses--projection-message message)
+                                                   (throw 'external nil)) t)))
+        (let ((key (secure-hash 'sha256 (current-buffer))))
+          (cons (if (eql count (length messages)) key prefix) key))))))
+
+(defun ende-responses-worker-segment (messages profile snapshot)
+  "Return (BODY INDEX MATCHED) for a file-backed Responses request.
+Check the projection after deduplication and grouping, before Base64.  A
+miss falls back to the full normalized comparison, not a forced full send."
+  (let* ((projected (ende-content-provider-messages messages nil profile))
+         (source (plist-get snapshot :source))
+         (old (plist-get source :segment))
+         (count (plist-get old :count))
+         (files (plist-get old :files))
+         (output (plist-get snapshot :output))
+         (id (plist-get snapshot :response-id))
+         (body (copy-alist (plist-get profile :responses-template)))
+         (keys (ende-responses--projection-keys projected profile count))
+         rows matched)
+    ;; Rebase periodically to bound file count and reader depth.
+    (when (and (car keys) (< (length files) 31) (stringp id) (not (string-empty-p id))
+               (equal (plist-get old :key) (car keys)))
+      (setq rows (ende-codex--request-rows (nthcdr count projected) profile))
+      (when (ende-responses-ws--output-matches-p (vconcat rows) 0 output)
+        (setq matched (length output))))
+    (unless matched (setq rows (ende-codex--request-rows projected profile)))
+    (setf (alist-get :input body) rows)
+    (list body
+          (when keys
+            (list :key (cdr keys) :count (length projected)
+                  :rows (+ (if matched (plist-get old :rows) 0) (length rows))
+                  :files (when matched (cons (plist-get source :full-file) files))))
+          matched)))
 
 (defun ende-responses--tool-definitions (definitions)
   "Convert Chat Completions DEFINITIONS to flat Responses API tools."
