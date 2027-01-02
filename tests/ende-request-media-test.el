@@ -148,7 +148,8 @@
 
 (ert-deftest ende-request-media-incremental-replay-outlives-predecessor ()
   :tags '(integration)
-  (let* ((profile '(:api openai-responses :model "music" :codex-session-id "stable-key"))
+  (let* ((profile '(:api openai-responses :model "music-λ" :codex-session-id "stable-key"
+                                :parameters (:custom (:input [] :items [nil :json-false "雪"]))))
          (prefix (list '("user" . "λ") (list "user" (ende-request-media-test--audio))))
          (output (ende-protocol-json-read-string "[{\"type\":\"function_call\",\"call_id\":\"ear\",\"name\":\"listen_audio\"}]"))
          (next (append prefix (list (list :role "assistant" :protocol-items (cons 'openai-responses (append output nil)))

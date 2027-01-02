@@ -1750,7 +1750,7 @@ miss falls back to the full normalized comparison, not a forced full send."
          (keys (ende-responses--projection-keys projected profile count))
          rows matched)
     ;; Rebase periodically to bound file count and reader depth.
-    (when (and (car keys) (< (length files) 31) (stringp id) (not (string-empty-p id))
+    (when (and (car keys) (< (length files) 32) (stringp id) (not (string-empty-p id))
                (equal (plist-get old :key) (car keys)))
       (setq rows (ende-codex--request-rows (nthcdr count projected) profile))
       (when (ende-responses-ws--output-matches-p (vconcat rows) 0 output)
@@ -1758,10 +1758,10 @@ miss falls back to the full normalized comparison, not a forced full send."
     (unless matched (setq rows (ende-codex--request-rows projected profile)))
     (setf (alist-get :input body) rows)
     (list body
-          (when keys
+          (when (and keys (or rows matched))
             (list :key (cdr keys) :count (length projected)
                   :rows (+ (if matched (plist-get old :rows) 0) (length rows))
-                  :files (when matched (cons (plist-get source :full-file) files))))
+                  :files (when matched files)))
           matched)))
 
 (defun ende-responses--tool-definitions (definitions)

@@ -306,6 +306,59 @@ Return wire bytes, body, optional debug record and tool audio positions."
                     for bytes = (cdr (assoc path entries)) when bytes
                     collect (list i j path (or (plist-get part :media-type) "text/plain") bytes))))
 
+(defun ende-request--write-segment (file body segment)
+  "Save BODY's template and new JSON input rows in FILE for SEGMENT.
+The Lisp header preserves adapter settings for recovery.  Store byte ranges
+into compact JSON so recording can read the original rows without another
+round of parsing, encoding and spooling the entire logical request."
+  (let* ((template (copy-alist body))
+         (input (assq :input template))
+         (rows (vconcat (cdr input)))
+         (json-encoding-pretty-print nil))
+    (setcdr input [])
+    (let* ((header (encode-coding-string (ende-worker--print template) 'utf-8-unix))
+           (shell (encode-coding-string (json-encode template) 'utf-8-unix))
+           ;; Locate the empty array by construction, never by searching
+           ;; arbitrary user strings or nested schemas for a key or marker.
+           (head (seq-take template (1+ (cl-position input template))))
+           (at (- (string-bytes (json-encode head)) 2)) ; before ]}
+           (bytes (encode-coding-string (json-encode rows) 'utf-8-unix))
+           (start (+ (length header) at))
+           (end (+ start (- (length bytes) 2))))
+      (unless (equal (substring shell (1- at) (1+ at)) "[]")
+        (error "Unexpected Responses input encoding"))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert header (substring shell 0 (1- at)) bytes (substring shell (1+ at)))
+        (let ((coding-system-for-write 'no-conversion))
+          (write-region (point-min) (point-max) file nil 'silent)))
+      (push (list file (length header) start end) (plist-get segment :files)))))
+
+(defun ende-request--segment-data (segment &optional input-only)
+  "Read SEGMENT's logical bytes, or parse its rows for INPUT-ONLY recovery."
+  (pcase-let* ((files (plist-get segment :files))
+               (`(,file ,header ,first ,last) (car files))
+               (comma nil))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (if input-only (insert "[")
+        (insert-file-contents-literally file nil header first))
+      (pcase-dolist (`(,path ,_ ,start ,end) (reverse files))
+        (when (< start end)
+          (goto-char (point-max))
+          (when comma (insert ","))
+          (setq comma t)
+          (unless (= (- end start) (cadr (insert-file-contents-literally path nil start end)))
+            (error "Incomplete Responses recovery segment"))))
+      (goto-char (point-max))
+      (if input-only
+          (progn
+            (insert "]")
+            (goto-char (point-min))
+            (append (ende-protocol-json-for-request (ende-protocol-json-read-buffer)) nil))
+        (insert-file-contents-literally file nil last)
+        (buffer-string)))))
+
 (defun ende-request--capture-prepared (receive failed data capture)
   "Deliver prepared DATA and original CAPTURE to RECEIVE while files are live."
   (when receive
@@ -317,11 +370,14 @@ Return wire bytes, body, optional debug record and tool audio positions."
                  (entries (mapcar (lambda (entry)
                                     (cons (car entry) (if spool (substring spool (cadr entry) (cddr entry)) (cdr entry))))
                                   (ende-request-capture-entries capture)))
-                 (logical (or (alist-get :logical entries)
+                 (segment (and (listp data) (plist-get data :segment)))
+                 (logical (or (and segment (ende-request--segment-data segment))
+                              (alist-get :logical entries)
                               (and (listp data) (plist-get data :full-body)
                                    (encode-coding-string (json-encode (plist-get data :full-body)) 'utf-8-unix))))
                  (wire (cond ((stringp data) data) ((plist-get data :data))
                              (t (ende-artifact--read-bytes (plist-get data :file))))))
+            (when segment (push (cons :logical logical) entries))
             (funcall receive wire logical entries)))
       (error (funcall failed err)))))
 
@@ -342,11 +398,12 @@ If supplied, CAPTURE-FILE receives the original bytes for recording."
                                 (length (alist-get :input body)))))
                    (coding-system-for-write 'no-conversion))
         (when (and finalization full-file)
-          (write-region (encode-coding-string (ende-worker--print (plist-get data :full-body)) 'utf-8)
-                        nil full-file nil 'silent))
-        (when (and finalization capture)
-          (let ((logical (ende-request--join-input (plist-get data :full-body) (plist-get segment :files))))
-            (ende-request--capture-bytes capture :logical (encode-coding-string (json-encode logical) 'utf-8-unix))))
+          (if segment (ende-request--write-segment full-file (plist-get data :full-body) segment)
+            (write-region (encode-coding-string (ende-worker--print (plist-get data :full-body)) 'utf-8)
+                          nil full-file nil 'silent)))
+        (when (and finalization capture (not segment) (not (and replay (plist-get messages :segment))))
+          (ende-request--capture-bytes capture :logical
+                                       (encode-coding-string (json-encode (plist-get data :full-body)) 'utf-8-unix)))
         (when finalization (setq data (plist-get data :data)))
         (write-region data nil file nil 'silent)
         (list :bytes (length data) :body (list (assq :tools body))
@@ -506,7 +563,7 @@ use the captured bytes, never the original tool paths."
                    (setf (plist-get (ende-request-retained-source retained) :segment) segment)
                    ;; Transfer the worker's reader before releasing the baseline.
                    ;; Its connection may already have closed during preparation.
-                   (when (plist-get segment :files)
+                   (when (cdr (plist-get segment :files))
                      (setf (ende-request-retained-release-parent retained) release-baseline)
                      (setq release-baseline nil)))
                  (when release-source (funcall release-source))
@@ -549,7 +606,11 @@ use the captured bytes, never the original tool paths."
                            (ende-diagnostics-record 'prep-ready context :transport 'worker
                                                     :bytes (plist-get result :bytes)
                                                     :elapsed (and started (max 0 (- (float-time) started))))
-                           (ende-request--capture-prepared receive capture-failed (list :file file) (plist-get result :capture))
+                           (ende-request--capture-prepared
+                            receive capture-failed
+                            (list :file file :segment (and retained
+                                                           (plist-get (ende-request-retained-source retained) :segment)))
+                            (plist-get result :capture))
                            (funcall callback
                                   (if finalization
                                       (append (list :file file :bytes (plist-get result :bytes)
@@ -609,23 +670,18 @@ use the captured bytes, never the original tool paths."
              (when cancel (funcall cancel))
              (finish nil failure t))))))))
 
-(defun ende-request--read-body (file)
-  "Read one immutable logical body or input segment from FILE."
-  (with-temp-buffer
-    (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents file))
-    (goto-char (point-min))
-    (read (current-buffer))))
-
-(defun ende-request--join-input (body files)
-  "Prepend input from newest-first FILES to the private logical BODY."
-  (dolist (file files body)
-    (setf (alist-get :input body)
-          (nconc (alist-get :input (ende-request--read-body file)) (alist-get :input body)))))
-
 (defun ende-request--retained-body (data _profile)
   "Read the complete logical request retained in DATA."
   (if-let* ((file (plist-get data :full-file)))
-      (ende-request--join-input (ende-request--read-body file) (plist-get (plist-get data :segment) :files))
+      (with-temp-buffer
+        (let* ((segment (plist-get data :segment))
+               (header (cadar (plist-get segment :files)))
+               (coding-system-for-read 'utf-8-unix))
+          (insert-file-contents file nil 0 header)
+          (goto-char (point-min))
+          (let ((body (read (current-buffer))))
+            (when segment (setf (alist-get :input body) (ende-request--segment-data segment t)))
+            body)))
     (plist-get data :full-body)))
 
 (defun ende-request-reprepare (lifecycle library retained profile debug callback finalization
