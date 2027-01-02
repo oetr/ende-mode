@@ -241,6 +241,27 @@
                          '(:error :partial-result)))
           (should-not (gethash 1 ende-responses-ws--connections)))))))
 
+(ert-deftest ende-responses-ws-normalized-prefix ()
+  (let* ((old '((:model . "m") (:stream . t) (:tools . [(:name "read" :strict :json-false)])
+                (:input . [((:role . "user") (:content . "λ"))])))
+         (output (ende-protocol-json-read-string "[{\"id\":\"out\",\"args\":[false,null,1]}]"))
+         (snapshot (list :source (list :full-body old) :output output :response-id "first"))
+         (body '(("tools" . [((:strict . :json-false) (:name . "read"))]) (:model . "m")
+                 (:input . (((:content . "λ") (:role . "user"))
+                            ((:args . [:json-false nil 1.0]) (:id . "out"))
+                            ((:role . "user") (:content . "next")))))))
+    (cl-labels ((frame (body) (ende-responses-ws-finalize body nil snapshot)))
+      (should (equal (alist-get :previous_response_id (frame body)) "first"))
+      (should (equal (json-encode (alist-get :input (frame body))) "[{\"role\":\"user\",\"content\":\"next\"}]"))
+      (dolist (field '(settings input output))
+        (let* ((changed (copy-tree body t)) (input (alist-get :input changed)))
+          (pcase field
+            ('settings (setf (alist-get :strict (aref (cdar changed) 0)) nil))
+            ('input (setf (alist-get :content (car input)) "μ"))
+            ('output (aset (alist-get :args (cadr input)) 0 nil)))
+          (should-not (alist-get :previous_response_id (frame changed)))
+          (should (= (length (alist-get :input (frame changed))) 3)))))))
+
 (ert-deftest ende-responses-ws-conversation-continuity ()
   :tags '(integration)
   (ende-responses-ws-test--with-server

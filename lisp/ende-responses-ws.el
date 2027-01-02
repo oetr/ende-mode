@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'map)
 (require 'ende-websocket)
 (require 'ende-curl)
 (require 'ende-request)
@@ -192,7 +193,7 @@ replay-normalized OUTPUT commit a successful continuation before callbacks."
         (let* ((retained (ende-responses-ws-request-logical-request request))
                (chain (make-ende-responses-ws-chain
                        :response-id response-id :logical-request retained
-                       :output (ende-protocol-json-read-string (json-encode (vconcat output))))))
+                       :output (ende-responses-ws--normalized (vconcat output)))))
           (setf (ende-request-retained-owner retained) chain
                 (ende-responses-ws-connection-chain connection) chain)))
       (setf (ende-responses-ws-connection-active connection) nil)
@@ -366,44 +367,60 @@ continuation to call with fresh validated handshake headers."
                            request 'timeout "Responses request deadline exceeded" 'request)))
       (when (ende-responses-ws--live-p request) request))))
 
+(defun ende-responses-ws--normalized (value)
+  "Return the parsed JSON shape of request VALUE for prefix comparisons.
+Follow `json-encode' list disambiguation, sharing immutable string values."
+  (cond
+   ((eq value json-false) :false)
+   ((eq value json-null) nil)
+   ((or (eq value t) (numberp value) (stringp value)) value)
+   ((symbolp value) (ende-controls--json-key-name value))
+   ((or (hash-table-p value) (json-alist-p value) (json-plist-p value))
+    (let ((object (make-hash-table :test #'equal)))
+      (map-do (lambda (key item)
+                (puthash (ende-controls--json-key-name key)
+                         (ende-responses-ws--normalized item) object)) value)
+      object))
+   (t (cl-map 'vector #'ende-responses-ws--normalized value))))
+
 (defun ende-responses-ws--settings (body)
-  "Copy parsed logical BODY's settings, excluding transport-owned fields."
-  (let ((settings (copy-hash-table body)))
-    (dolist (key '("type" "input" "previous_response_id" "stream" "background" "stream_options"))
-      (remhash key settings))
-    settings))
+  "Return logical BODY's settings in wire order, excluding transport fields."
+  (cl-remove-if (lambda (entry)
+                  (member (ende-controls--json-key-name (car entry))
+                          '("type" "input" "previous_response_id" "stream" "background" "stream_options")))
+                body))
+
+(defun ende-responses-ws--input (body)
+  "Return logical BODY's input as an array, even when empty."
+  (vconcat (cdr (cl-find-if (lambda (entry) (ende-controls--matching-key-p entry "input")) body))))
+
+(defun ende-responses-ws--prefix (settings input snapshot)
+  "Return the reusable length of INPUT under SETTINGS, or nil for a full send."
+  (let ((id (plist-get snapshot :response-id)))
+    (when (and (stringp id) (not (string-empty-p id)))
+      (let* ((previous (ende-request--retained-body (plist-get snapshot :source) nil))
+             (expected (ende-responses-ws--input previous))
+             (output (plist-get snapshot :output))
+             (prefix (+ (length expected) (length output))))
+        (and (<= prefix (length input))
+             (ende-protocol-json-equal-p (ende-responses-ws--normalized settings)
+                                         (ende-responses-ws--normalized (ende-responses-ws--settings previous)))
+             (cl-loop for item across expected for i from 0
+                      always (ende-protocol-json-equal-p (ende-responses-ws--normalized item)
+                                                         (ende-responses-ws--normalized (aref input i))))
+             (cl-loop for item across output for i from (length expected)
+                      always (ende-protocol-json-equal-p item (ende-responses-ws--normalized (aref input i))))
+             prefix)))))
 
 (defun ende-responses-ws-finalize (body properties &optional snapshot)
   "Select input from immutable SNAPSHOT and frame BODY using PROPERTIES."
-  (let ((body (cl-remove-if
-               (lambda (entry)
-                 (member (ende-controls--json-key-name (car entry))
-                         '("type" "previous_response_id" "stream" "background" "stream_options"))) body)))
-    (let* ((full (ende-protocol-json-read-string (json-encode body)))
-           (input (gethash "input" full))
-           (previous (when snapshot
-                       (ende-protocol-json-read-string
-                        (json-encode (ende-request--retained-body (plist-get snapshot :source) nil)))))
-           (expected (and previous (gethash "input" previous)))
-           (output (plist-get snapshot :output))
-           (prefix (+ (length expected) (length output)))
-           (id (plist-get snapshot :response-id))
-           (continue
-            (and (stringp id) (not (string-empty-p id))
-                 (ende-protocol-json-equal-p (ende-responses-ws--settings full)
-                                            (ende-responses-ws--settings previous))
-                 (<= prefix (length input))
-                 (cl-loop for index below (length expected)
-                          always (ende-protocol-json-equal-p (aref expected index) (aref input index)))
-                 (cl-loop for index below (length output)
-                          always (ende-protocol-json-equal-p
-                                  (aref output index) (aref input (+ (length expected) index)))))))
-      (setq body (cl-remove-if (lambda (entry) (equal (ende-controls--json-key-name (car entry)) "input")) body))
-      (append (list (cons :type "response.create")) body
-              (when continue (list (cons :previous_response_id id)))
-              (list (cons :input (ende-protocol-json-for-request
-                                 (if continue (substring input prefix) (vconcat input)))))
-              (when (plist-get properties :stream) (list (cons :stream t)))))))
+  (let* ((settings (ende-responses-ws--settings body))
+         (input (ende-responses-ws--input body))
+         (prefix (ende-responses-ws--prefix settings input snapshot)))
+    (append (list (cons :type "response.create")) settings
+            (when prefix (list (cons :previous_response_id (plist-get snapshot :response-id))))
+            (list (cons :input (if prefix (substring input prefix) input)))
+            (when (plist-get properties :stream) (list (cons :stream t))))))
 
 (defun ende-responses-ws-finalization (request)
   "Return serializable transport finalization arguments for REQUEST."
