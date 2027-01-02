@@ -85,6 +85,60 @@
       (should (equal (plist-get (ende-swarm-board-test--task "run") :waiting_for) "later"))
       (should (ende-swarm-board-check main "later")))))
 
+(ert-deftest ende-swarm-board-plan-keeps-sibling-obligations-and-stable-parents ()
+  (let* ((plan (ende-swarm-board--plan nil [(:id "work" :title "Work" :parent_id "team")
+                                            (:id "team" :title "Ship" :criteria ["Tested"])]))
+         (board (ende-swarm-board--plan plan [(:id "test" :title "Test" :deps ["fix"])
+                                              (:id "fix" :title "Fix")
+                                              (:id "other" :title "Check" :parent_id "team")] "work"))
+         (children (ende-swarm-board--children (plist-get board :tasks))))
+    (should (equal (mapcar (lambda (task) (plist-get task :id)) (ende-swarm-board--descendants children "team"))
+                   '("work" "test" "fix" "other")))
+    (dolist (bad '([(:id "x" :title "Missing" :parent_id "absent")]
+                   [(:id "x" :title "Cycle" :parent_id "y") (:id "y" :title "Cycle" :parent_id "x")]
+                   [(:id "x" :title "Other team" :parent_id "team" :deps ["fix"])]
+                   [(:id "x" :title "No criteria" :criteria [])]
+                   [(:id "x" :title "Repeated" :criteria ["ok" "ok"])]
+                   [(:id "work" :title "Move")]
+                   [(:id "work" :title "Promote" :parent_id "team" :criteria ["Tested"])]
+                   [(:id "team" :title "Demote")]))
+      (should-error (ende-swarm-board--plan board bad)))
+    (should (equal (plist-get (ende-swarm-board--task board "work") :parent_id) "team"))))
+
+(ert-deftest ende-swarm-board-retirement-precedes-nested-settlement ()
+  (ende-swarm-board-test--with-main
+    (ende-swarm-board--publish
+     main (ende-swarm-board--plan (ende-swarm-board--goal '(:goal "Ship" :criteria ["Tested"]))
+                                  [(:id "team" :title "Work") (:id "next" :title "Alternative")
+                                   (:id "check" :title "Check" :deps ["team"])
+                                   (:id "work" :title "Implement" :parent_id "team")
+                                   (:id "later" :title "Review" :parent_id "work")]))
+    (let* ((lead (ende-swarm-board-test--spawn main "team")) observed
+           (worker (ende-job-publish-child
+                    lead (list 'agent :profile (ende-job-profile lead) :instruction '(:role worker :task "Work")
+                               :prepare #'ende-agent-private-target
+                               :delegated-settlement (lambda (_) (setq observed (ende-swarm-board--board main))))
+                    (ende-job-next-child-path lead)))
+           (initial (ende-swarm-board--board main)))
+      (ende-process-next)
+      (should (ende-job-current-p worker))
+      (ende-swarm-board--replace main initial (ende-swarm-board--task initial "work")
+                                 (list :state "running" :attempt 1 :owner (ende-job-id worker)))
+      (let* ((board (ende-swarm-board--board main)) (task (ende-swarm-board--task board "team")))
+        (should-error (ende-swarm-board--retire main board task "supersede" '(:replacement "work" :reason "Move")))
+        (should (eq board (ende-swarm-board--board main)))
+        (should (ende-job-live-p worker))
+        (ende-swarm-board--retire main board task "supersede" '(:replacement "next" :reason "Revise")))
+      (should (eq (ende-job-state lead) 'cancelled))
+      (should (eq (ende-job-state worker) 'cancelled))
+      (should (eq observed (ende-swarm-board--board main)))
+      (should (equal (plist-get (ende-swarm-board--task observed "check") :deps) ["next"]))
+      (dolist (id '("team" "work" "later"))
+        (let ((task (ende-swarm-board--task observed id)))
+          (should (equal (plist-get task :state) (if (equal id "team") "superseded" "cancelled")))
+          (should-not (plist-get task :owner))))
+      (should-error (ende-swarm-board--plan observed [(:id "new" :title "Revive")] "work")))))
+
 (ert-deftest ende-swarm-board-delivery-needs-verification-and-acceptance ()
   (ende-swarm-board-test--with-main
     (ende-swarm-board-test--call "init" :goal "Choose" :criteria ["Compared" "Recommended"]
@@ -232,6 +286,36 @@
       (should (ende-swarm-board-check main "x"))
       (should-not (plist-get (ende-swarm-board-test--task "x") :commit))
       (should-error (ende-swarm-board-check main "y")))))
+
+(ert-deftest ende-swarm-board-recovery-follows-top-level-commit-proof ()
+  (let ((sha (make-string 40 ?a)) json)
+    (ende-swarm-board-test--with-main
+      (ende-swarm-board--publish
+       main `(:state "active" :goal "Ship" :criteria ["Tested"] :require_commits t
+              :tasks [(:id "leaf" :title "Fix" :parent_id "part" :attempt 3 :state "accepted" :verification "Fixed"
+                       :write_paths ["a"] :owner 42 :snapshot "private" :changesets ["private"])
+                      (:id "part" :title "Build" :criteria ["Built"] :parent_id "team" :attempt 2
+                       :state "accepted" :verification "Built")
+                      (:id "team" :title "Team" :attempt 1 :state "committed" :commit ,sha :verification "Passed")
+                      (:id "other" :title "Other" :attempt 1 :state "running")
+                      (:id "claim" :title "Nested" :parent_id "other" :attempt 1 :state "committed"
+                       :commit ,sha :verification "Not enough")]))
+      (setq json (ende-swarm-board-export main))
+      (should-not (string-match-p "private\\|owner" json)))
+    (dolist (same '(t nil))
+      (ende-swarm-board-test--with-main
+        (ende-swarm-board-restore main json same)
+        (let* ((board (ende-swarm-board--board main)) (children (ende-swarm-board--children (plist-get board :tasks)))
+               (part (ende-swarm-board--task board "part")) (leaf (ende-swarm-board--task board "leaf")))
+          (should (equal (plist-get part :criteria) ["Built"]))
+          (should (equal (plist-get part :parent_id) "team"))
+          (should (equal (plist-get part :state) (if same "accepted" "pending")))
+          (should (= (plist-get part :attempt) 2))
+          (should (equal (plist-get leaf :state) (if same "accepted" "blocked")))
+          (should (= (plist-get leaf :attempt) 3))
+          (should (= (plist-get (ende-swarm-board--progress board (gethash "part" children)) :resolved) (if same 1 0)))
+          (should (equal (plist-get (ende-swarm-board--task board "claim") :state) "pending"))
+          (should-not (plist-get (ende-swarm-board--task board "claim") :commit)))))))
 
 (provide 'ende-swarm-board-test)
 ;;; ende-swarm-board-test.el ends here

@@ -61,62 +61,96 @@ Require a nonempty array when REQUIRED."
           :criteria (ende-swarm-board--strings args "criteria" 8 160 t)
           :require_commits (if (eq commits t) t :json-false))))
 
-(defun ende-swarm-board--spec (item)
-  "Return only validated planning fields from ITEM."
-  (let ((deps (ende-swarm-board--strings item "deps" 32 32))
-        (paths (ende-swarm-board--strings item "write_paths" 16 256)))
+(defun ende-swarm-board--spec (item &optional default-parent)
+  "Return validated planning fields from ITEM, under DEFAULT-PARENT if omitted."
+  (let* ((keys (mapcar #'ende-tools--property-name (ende-tools--object-keys item)))
+         (parent (if (member "parent_id" keys) (ende-swarm-board--id (ende-tools--argument item "parent_id"))
+                   default-parent))
+         (deps (ende-swarm-board--strings item "deps" 32 32))
+         (paths (ende-swarm-board--strings item "write_paths" 16 256)))
     (mapc #'ende-swarm-board--id deps)
     (mapc #'ende-tools--strict-relative-path paths)
-    (list :id (ende-swarm-board--id (ende-tools--argument item "id"))
-          :title (ende-tools--activity-text item "title" 120 t) :deps deps :write_paths paths)))
+    (append (list :id (ende-swarm-board--id (ende-tools--argument item "id"))
+                  :title (ende-tools--activity-text item "title" 120 t) :deps deps :write_paths paths)
+            (when parent (list :parent_id parent))
+            (when (member "criteria" keys) (list :criteria (ende-swarm-board--strings item "criteria" 8 160 t))))))
 
-(defun ende-swarm-board--task (board id)
-  "Look up ID on BOARD or signal an error."
+(defun ende-swarm-board--index (tasks &optional positions)
+  "Index TASKS by unique ID, storing vector offsets instead of rows if POSITIONS."
+  (let ((index (make-hash-table :test #'equal)))
+    (cl-loop for task across tasks for i from 0 for id = (plist-get task :id) do
+             (when (gethash id index) (error "Duplicate task: %s" id))
+             (puthash id (if positions i task) index))
+    index))
+
+(defun ende-swarm-board--children (tasks)
+  "Index TASKS in board order by parent ID, with nil for top-level rows."
+  (let ((children (make-hash-table :test #'equal)))
+    (cl-loop for i downfrom (1- (length tasks)) to 0 for task = (aref tasks i) do
+             (push task (gethash (plist-get task :parent_id) children)))
+    children))
+
+(defun ende-swarm-board--descendants (children id)
+  "Return the descendants of ID in preorder from validated CHILDREN."
+  (let ((todo (gethash id children)) rows)
+    (while todo
+      (let ((task (pop todo)))
+        (push task rows)
+        (setq todo (append (gethash (plist-get task :id) children) todo))))
+    (nreverse rows)))
+
+(defun ende-swarm-board--task (board id &optional index)
+  "Look up ID on BOARD or signal an error, using INDEX if supplied."
   (ende-swarm-board--id id)
-  (or (cl-find id (plist-get board :tasks) :test #'equal :key (lambda (task) (plist-get task :id)))
+  (or (if index (gethash id index)
+        (cl-find id (plist-get board :tasks) :test #'equal :key (lambda (task) (plist-get task :id))))
       (error "Unknown task: %s" id)))
 
 (defun ende-swarm-board--validate (tasks)
-  "Reject duplicate IDs, missing dependencies and cycles in TASKS.
-Use a worklist so a long chain does not consume the Lisp stack."
-  (let ((index (make-hash-table :test #'equal)) (counts (make-hash-table :test #'equal))
+  "Reject invalid hierarchies, sibling links and cycles in TASKS.
+Count parents as prerequisites so both kinds of chain use one worklist."
+  (let ((index (ende-swarm-board--index tasks)) (counts (make-hash-table :test #'equal))
         (dependents (make-hash-table :test #'equal)) ready)
-    (cl-loop for task across tasks for id = (plist-get task :id) do
-             (when (gethash id index) (error "Duplicate task: %s" id))
-             (puthash id task index))
-    (cl-loop for task across tasks for id = (plist-get task :id) for deps = (plist-get task :deps) do
-             (when-let* ((replacement (plist-get task :replacement)))
-               (unless (and (gethash replacement index) (not (equal id replacement)))
-                 (error "Invalid replacement for %s" id)))
-             (puthash id (length deps) counts)
-             (when (zerop (length deps)) (push id ready))
-             (cl-loop for dep across deps do
-                      (unless (gethash dep index) (error "%s needs missing task %s" id dep))
-                      (when (and (member (plist-get (gethash dep index) :state) ende-swarm-board--removed)
-                                 (not (member (plist-get task :state) ende-swarm-board--removed)))
-                        (error "%s still needs %s; update dependencies or supersede it" id dep))
-                      (push id (gethash dep dependents))))
+    (cl-loop for task across tasks for id = (plist-get task :id) for parent = (plist-get task :parent_id)
+             for deps = (plist-get task :deps) for replacement = (plist-get task :replacement)
+             for needs = (append deps (and parent (list parent))) do
+             (dolist (peer (append deps (and replacement (list replacement))))
+               (unless (and (gethash peer index) (not (equal id peer))
+                            (equal parent (plist-get (gethash peer index) :parent_id)))
+                 (error "%s needs a distinct sibling task, not %s" id peer)))
+             (puthash id (length needs) counts)
+             (unless needs (push id ready))
+             (dolist (dep needs)
+               (unless (gethash dep index) (error "%s needs missing parent %s" id dep))
+               (when (and (member (plist-get (gethash dep index) :state) ende-swarm-board--removed)
+                          (not (member (plist-get task :state) ende-swarm-board--removed)))
+                 (error "%s still needs %s; update dependencies or supersede it" id dep))
+               (push id (gethash dep dependents))))
     (while ready
       (let ((id (pop ready)))
         (remhash id counts)
         (dolist (next (gethash id dependents))
           (when (zerop (cl-decf (gethash next counts))) (push next ready)))))
-    (unless (zerop (hash-table-count counts)) (error "Task dependency cycle")))
+    (unless (zerop (hash-table-count counts)) (error "Task parent or dependency cycle")))
   tasks)
 
-(defun ende-swarm-board--plan (board items)
-  "Apply new or revised planning ITEMS to BOARD atomically."
+(defun ende-swarm-board--plan (board items &optional default-parent)
+  "Apply planning ITEMS to BOARD atomically, defaulting to DEFAULT-PARENT."
   (unless (and (vectorp items) (<= 1 (length items) 32)) (error "Provide 1-32 tasks per call"))
-  (let ((tasks (copy-sequence (or (plist-get board :tasks) []))) seen added)
+  (let* ((tasks (copy-sequence (or (plist-get board :tasks) [])))
+         (positions (ende-swarm-board--index tasks t)) seen added)
     (cl-loop for item across items do
-             (ende-tools--assert-properties item '("id" "title" "deps" "write_paths") "task")
-             (let* ((spec (ende-swarm-board--spec item)) (id (plist-get spec :id))
-                    (pos (cl-position id tasks :key (lambda (task) (plist-get task :id)) :test #'equal))
+             (ende-tools--assert-properties item '("id" "title" "deps" "write_paths" "parent_id" "criteria") "task")
+             (let* ((spec (ende-swarm-board--spec item default-parent)) (id (plist-get spec :id))
+                    (pos (gethash id positions))
                     (old (and pos (aref tasks pos))) (attempt (or (plist-get old :attempt) 0))
                     (task (append spec (list :attempt attempt :state "pending"))))
                (when (member id seen) (error "Duplicate task: %s" id))
                (push id seen)
                (cond ((not old) (push task added))
+                     ((or (not (equal (plist-get old :parent_id) (plist-get task :parent_id)))
+                          (not (eq (null (plist-get old :criteria)) (null (plist-get task :criteria)))))
+                      (error "Cannot change parent or goal kind of %s" id))
                      ((and (member (plist-get old :state) '("pending" "failed" "blocked"))
                            (< attempt ende-swarm-board--max-attempts)) (aset tasks pos task))
                      (t (error "Task %s cannot be replanned" id)))))
@@ -127,20 +161,26 @@ Use a worklist so a long chain does not consume the Lisp stack."
   (let ((state (plist-get task :state)))
     (or (member state ende-swarm-board--removed) (equal state "committed")
         (and (equal state "accepted")
-             (not (and (eq (plist-get board :require_commits) t) (length> (plist-get task :write_paths) 0)))))))
+             (or (plist-get task :parent_id) (not (eq (plist-get board :require_commits) t))
+                 (length= (plist-get task :write_paths) 0))))))
+
+(defun ende-swarm-board--progress (board tasks)
+  "Count outcomes for TASKS on BOARD, e.g. one parent's direct children."
+  (let ((resolved 0) (running 0) (delivered 0) (blocked 0))
+    (seq-doseq (task tasks)
+      (when (ende-swarm-board--done-p board task) (cl-incf resolved))
+      (pcase (plist-get task :state)
+        ("running" (cl-incf running)) ("delivered" (cl-incf delivered)) ("blocked" (cl-incf blocked))))
+    (list :total (length tasks) :resolved resolved :running running :delivered delivered :blocked blocked)))
 
 (defun ende-swarm-board--publish (job board)
   "Install BOARD for JOB and refresh its bounded dashboard summary."
-  (let ((swarm (ende-swarm-board--root job)) (tasks (plist-get board :tasks))
-        (resolved 0) (running 0) (delivered 0) (blocked 0))
-    (cl-loop for task across tasks do
-             (when (ende-swarm-board--done-p board task) (cl-incf resolved))
-             (pcase (plist-get task :state)
-               ("running" (cl-incf running)) ("delivered" (cl-incf delivered)) ("blocked" (cl-incf blocked))))
+  (let ((swarm (ende-swarm-board--root job)) (stats (ende-swarm-board--progress board (plist-get board :tasks))))
     (unless (equal board (gethash :board swarm)) (puthash :board-stalls 0 swarm))
     (puthash :board board swarm)
     (puthash :summary (format "Swarm %s: %d/%d resolved, %d running, %d delivered, %d blocked"
-                              (plist-get board :state) resolved (length tasks) running delivered blocked) swarm)
+                              (plist-get board :state) (plist-get stats :resolved) (plist-get stats :total)
+                              (plist-get stats :running) (plist-get stats :delivered) (plist-get stats :blocked)) swarm)
     (ende-swarm-board-checkpoint job "running")))
 
 (defun ende-swarm-board--replace (job board task fields)
@@ -150,9 +190,9 @@ Use a worklist so a long chain does not consume the Lisp stack."
     (aset tasks (cl-position task tasks :test #'eq) next)
     (ende-swarm-board--publish job (plist-put (copy-sequence board) :tasks tasks))))
 
-(defun ende-swarm-board--waiting (board task)
-  "Return the first unfinished dependency ID of TASK on BOARD."
-  (seq-find (lambda (id) (not (ende-swarm-board--done-p board (ende-swarm-board--task board id))))
+(defun ende-swarm-board--waiting (board task &optional index)
+  "Return TASK's first unfinished dependency ID on BOARD, using optional INDEX."
+  (seq-find (lambda (id) (not (ende-swarm-board--done-p board (ende-swarm-board--task board id index))))
             (plist-get task :deps)))
 
 (defun ende-swarm-board-check (job task-id)
@@ -266,28 +306,40 @@ Use a worklist so a long chain does not consume the Lisp stack."
     (puthash :head head (ende-job-swarm job))
     (ende-swarm-board--replace job board task (list :state "committed" :commit commit))))
 
+(defconst ende-swarm-board--durable-fields
+  '(:id :title :parent_id :criteria :deps :write_paths :attempt :state :verification :reason :replacement :commit)
+  "Portable task metadata.  Job, transcript and sandbox identities are run-local.")
+
+(defun ende-swarm-board--portable (task)
+  "Copy TASK without run-local state."
+  (cl-loop for key in ende-swarm-board--durable-fields
+           for value = (plist-get task key) when value append (list key value)))
+
 (defun ende-swarm-board--retire (job board task action args)
-  "Cancel or supersede TASK on JOB's BOARD per ACTION and ARGS."
+  "Retire TASK and its branch on JOB's BOARD per ACTION and ARGS."
   (when (ende-swarm-board--done-p board task) (error "Cannot retire a resolved task"))
   (let* ((id (plist-get task :id)) (reason (ende-tools--activity-text args "reason" 320 t))
          (replacement (and (equal action "supersede") (ende-tools--required-string args "replacement")))
-         (owner (and (equal (plist-get task :state) "running") (plist-get task :owner)))
-         (tasks (copy-sequence (plist-get board :tasks))))
+         (tasks (copy-sequence (plist-get board :tasks))) (positions (ende-swarm-board--index tasks t))
+         (children (ende-swarm-board--children tasks)) owners)
+    (dolist (item (cons task (ende-swarm-board--descendants children id)))
+      (unless (member (plist-get item :state) ende-swarm-board--removed)
+        (when (equal (plist-get item :state) "running") (push (plist-get item :owner) owners))
+        (aset tasks (gethash (plist-get item :id) positions)
+              (ende-plist-merge (ende-swarm-board--portable item)
+                                (if (and (eq item task) replacement)
+                                    (list :state "superseded" :reason reason :replacement replacement)
+                                  (list :state "cancelled" :reason reason))))))
     (when replacement
-      (when (or (equal id replacement)
-                (member (plist-get (ende-swarm-board--task board replacement) :state) ende-swarm-board--removed))
-        (error "Select a different, non-retired replacement")))
-    (cl-loop for item across tasks for pos from 0 for deps = (plist-get item :deps) do
-             (cond ((eq item task)
-                    (aset tasks pos (ende-plist-merge
-                                     item (append (list :state (if replacement "superseded" "cancelled") :reason reason)
-                                                  (when replacement (list :replacement replacement))))))
-                   ((and replacement (seq-contains-p deps id))
-                    (let ((revised (cl-substitute replacement id (append deps nil) :test #'equal)))
-                      (aset tasks pos (plist-put (copy-sequence item) :deps (vconcat (delete-dups revised))))))))
+      (when (member (plist-get (ende-swarm-board--task board replacement) :state) ende-swarm-board--removed)
+        (error "Select a non-retired replacement"))
+      (cl-loop for item across tasks for pos from 0 for deps = (plist-get item :deps)
+               when (seq-contains-p deps id) do
+               (let ((revised (cl-substitute replacement id (append deps nil) :test #'equal)))
+                 (aset tasks pos (plist-put (copy-sequence item) :deps (vconcat (delete-dups revised)))))))
     ;; Cancellation can synchronously re-enter settlement.
     (ende-swarm-board--publish job (plist-put (copy-sequence board) :tasks (ende-swarm-board--validate tasks)))
-    (when owner (ende-queue-cancel-ids (list owner)))))
+    (when owners (ende-queue-cancel-ids owners))))
 
 (defun ende-swarm-board--block (job board task args)
   "Record a blocker from ARGS on TASK or explicitly stop JOB's BOARD."
@@ -297,10 +349,11 @@ Use a worklist so a long chain does not consume the Lisp stack."
           (when (or (ende-swarm-board--done-p board task) (equal (plist-get task :state) "running"))
             (error "Cannot block running or resolved work"))
           (ende-swarm-board--replace job board task (list :state "blocked" :reason reason)))
-      (when (cl-some (lambda (item)
-                       (not (or (ende-swarm-board--done-p board item) (equal (plist-get item :state) "blocked")
-                                (ende-swarm-board--waiting board item)))) (plist-get board :tasks))
-        (error "Resolve or explicitly block actionable tasks first"))
+      (let ((index (ende-swarm-board--index (plist-get board :tasks))))
+        (when (cl-some (lambda (item)
+                         (not (or (ende-swarm-board--done-p board item) (equal (plist-get item :state) "blocked")
+                                  (ende-swarm-board--waiting board item index)))) (plist-get board :tasks))
+          (error "Resolve or explicitly block actionable tasks first")))
       (ende-swarm-board--publish job (ende-plist-merge board (list :state "blocked" :reason reason))))))
 
 (defun ende-swarm-board--complete (job board args)
@@ -324,17 +377,11 @@ Use a worklist so a long chain does not consume the Lisp stack."
   (when (ende-swarm-board-pending job)
     (>= (cl-incf (gethash :board-stalls (ende-job-swarm job) 0)) 3)))
 
-(defconst ende-swarm-board--durable-fields
-  '(:id :title :deps :write_paths :attempt :state :verification :reason :replacement :commit)
-  "Portable task metadata.  Job, transcript and sandbox identities are run-local.")
-
 (defun ende-swarm-board-export (job)
   "Return JOB's family board as checkpoint JSON, or nil before initialization."
   (when-let* ((swarm (ende-job-swarm job)) (board (gethash :board swarm)))
-    (let ((tasks (cl-loop for task across (plist-get board :tasks) collect
-                          (cl-loop for key in ende-swarm-board--durable-fields
-                                   for value = (plist-get task key) when value append (list key value)))))
-      (ende-tools--browse-json (ende-plist-merge board (list :version 1 :tasks (vconcat tasks)))))))
+    (let ((tasks (vconcat (mapcar #'ende-swarm-board--portable (plist-get board :tasks)))))
+      (ende-tools--browse-json (ende-plist-merge board (list :version 1 :tasks tasks))))))
 
 (defun ende-swarm-board-checkpoint (job status)
   "Save JOB's portable board and last confirmed Git HEAD with STATUS."
@@ -343,30 +390,45 @@ Use a worklist so a long chain does not consume the Lisp stack."
         (ende-swarm-store-checkpoint job (ende-swarm-board-export job) (gethash :head swarm) status)
       (error (display-warning 'ende (format "Swarm checkpoint failed: %s" (error-message-string err)))))))
 
-(defun ende-swarm-board--restore-task (item same-head-p)
-  "Reconstruct a task from ITEM, trusting prior commits only if SAME-HEAD-P."
-  (let* ((spec (ende-swarm-board--spec item))
-         (attempt (ende-tools--bounded-integer item "attempt" nil ende-swarm-board--max-attempts 0))
-         (state (ende-tools--required-string item "state"))
-         (base (append spec (list :attempt attempt))))
-    (when (and (zerop attempt) (member state '("running" "delivered" "failed" "verified" "accepted" "committed")))
-      (error "Task state requires an assignment"))
-    (append
-     base
-     (cond
-      ((member state ende-swarm-board--removed)
-       (append (list :state state :reason (ende-tools--activity-text item "reason" 320 t))
-               (when (equal state "superseded")
-                 (list :replacement (ende-swarm-board--id (ende-tools--argument item "replacement"))))))
-      ((and (equal state "committed") same-head-p)
-       (list :state state :commit (ende-swarm-board--commit-id item)
-             :verification (ende-tools--activity-text item "verification" 320 t)))
-      ((member state '("pending" "running" "failed" "blocked" "delivered" "verified" "accepted" "committed"))
-       (cond ((>= attempt ende-swarm-board--max-attempts)
-              '(:state "blocked" :reason "Interrupted with no attempts left; supersede or report the blocker"))
-             ((zerop attempt) '(:state "pending"))
-             (t '(:state "pending" :reason "Reassign and verify against the current project"))))
-      (t (error "Invalid task state in swarm checkpoint"))))))
+(defun ende-swarm-board--checkpoint-task (item)
+  "Read ITEM's portable task fields before reconciling its branch."
+  (let ((spec (ende-swarm-board--spec item))
+        (attempt (ende-tools--bounded-integer item "attempt" nil ende-swarm-board--max-attempts 0))
+        (state (ende-tools--required-string item "state")))
+    (append spec (list :attempt attempt :state state)
+            (cond
+             ((member state ende-swarm-board--removed)
+              (append (list :reason (ende-tools--activity-text item "reason" 320 t))
+                      (when (equal state "superseded")
+                        (list :replacement (ende-swarm-board--id (ende-tools--argument item "replacement"))))))
+             ((member state '("running" "delivered" "failed" "verified" "accepted" "committed"))
+              (when (zerop attempt) (error "Task state requires an assignment")))
+             ((not (member state '("pending" "blocked"))) (error "Invalid task state in swarm checkpoint"))))))
+
+(defun ende-swarm-board--committed (board)
+  "Return the set of rows covered by complete top-level commits on BOARD."
+  (let ((children (ende-swarm-board--children (plist-get board :tasks))) (covered (make-hash-table :test #'eq)))
+    (dolist (root (gethash nil children))
+      (when (equal (plist-get root :state) "committed")
+        (let ((rows (ende-swarm-board--descendants children (plist-get root :id))))
+          (when (cl-every (lambda (task) (ende-swarm-board--done-p board task)) rows)
+            (dolist (task (cons root rows)) (puthash task t covered))))))
+    covered))
+
+(defun ende-swarm-board--restore-task (task item proven)
+  "Restore TASK from ITEM, preserving only work PROVEN by a top-level commit."
+  (let ((attempt (plist-get task :attempt)))
+    (cond
+     ((member (plist-get task :state) ende-swarm-board--removed) task)
+     (proven
+      (ende-plist-merge task (append (list :verification (ende-tools--activity-text item "verification" 320 t))
+                                     (if (plist-get task :parent_id) '(:state "accepted")
+                                       (list :commit (ende-swarm-board--commit-id item))))))
+     ((>= attempt ende-swarm-board--max-attempts)
+      (ende-plist-merge
+       task '(:state "blocked" :reason "Interrupted with no attempts left; supersede or report the blocker")))
+     ((zerop attempt) (plist-put task :state "pending"))
+     (t (ende-plist-merge task '(:state "pending" :reason "Reassign and verify against the current project"))))))
 
 (defun ende-swarm-board-restore (job json same-head-p)
   "Reopen JSON on fresh swarm Main JOB for a new assessment of the goal.
@@ -378,25 +440,29 @@ assignment or previous candidate can satisfy a new run's obligations."
     (let* ((saved (json-parse-string json)) (items (gethash "tasks" saved)))
       (unless (and (eql (gethash "version" saved) 1) (vectorp items) (length> items 0))
         (error "Invalid swarm checkpoint"))
-      (let ((board (ende-swarm-board--goal saved))
-            (tasks (vconcat (mapcar (lambda (item) (ende-swarm-board--restore-task item same-head-p)) items))))
-        (ende-swarm-board--publish job (plist-put board :tasks (ende-swarm-board--validate tasks)))))))
+      (let* ((tasks (vconcat (mapcar #'ende-swarm-board--checkpoint-task items)))
+             (board (plist-put (ende-swarm-board--goal saved) :tasks (ende-swarm-board--validate tasks)))
+             (covered (and same-head-p (ende-swarm-board--committed board))))
+        (cl-loop for task across tasks for item across items for pos from 0 do
+                 (aset tasks pos (ende-swarm-board--restore-task task item (and covered (gethash task covered)))))
+        (ende-swarm-board--publish job board)))))
 
-(defun ende-swarm-board--row (board task)
-  "Return a bounded public row for TASK on BOARD."
+(defun ende-swarm-board--row (board task index)
+  "Return a bounded public row for TASK on BOARD using INDEX."
   (let ((row (copy-sequence task)) (sets (plist-get task :changesets)))
     (cl-remf row :since)
     (when (length> sets 50)
       (setf (plist-get row :total_changesets) (length sets) (plist-get row :changesets) (seq-take sets 50)))
-    (when-let* ((dep (ende-swarm-board--waiting board task))) (setf (plist-get row :waiting_for) dep))
+    (when-let* ((dep (ende-swarm-board--waiting board task index))) (setf (plist-get row :waiting_for) dep))
     row))
 
 (defun ende-swarm-board--page (board args)
   "Return a bounded page of BOARD according to ARGS."
   (let* ((id (ende-tools--argument args "task_id")) (all (plist-get board :tasks)) (total (length all))
          (start (ende-tools--bounded-integer args "start_index" 0 total 0))
-         (page (if id (vector (ende-swarm-board--task board id)) (seq-subseq all start (min total (+ start 8)))))
-         (tasks (mapcar (lambda (task) (ende-swarm-board--row board task)) page))
+         (index (ende-swarm-board--index all))
+         (page (if id (vector (ende-swarm-board--task board id index)) (seq-subseq all start (min total (+ start 8)))))
+         (tasks (mapcar (lambda (task) (ende-swarm-board--row board task index)) page))
          (header (copy-sequence board)))
     (cl-remf header :tasks)
     (cl-labels ((build (n)
@@ -421,6 +487,9 @@ assignment or previous candidate can satisfy a new run's obligations."
       (error "swarm_board requires the live swarm Main in its work phase"))
     (unless op (error "Unknown swarm_board action"))
     (ende-tools--assert-properties args (cons "action" (cdr op)) "swarm_board")
+    (when-let* ((items (ende-tools--argument args "tasks")) ((vectorp items)))
+      (cl-loop for item across items do
+               (ende-tools--assert-properties item '("id" "title" "deps" "write_paths") "task")))
     (if (equal action "list")
         (if-let* ((board (gethash :board swarm))) (ende-swarm-board--page board args) '(:state "uninitialized"))
       (if (equal action "init")
