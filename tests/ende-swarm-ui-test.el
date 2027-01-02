@@ -209,6 +209,32 @@
       (should (string-search "Output ready." (buffer-string)))
       (should (string-search "Check fixtures" (buffer-string))))))
 
+(ert-deftest ende-test/swarm-dashboard-orders-task-branches-and-counts-direct-children ()
+  (ende-test--with-swarm-dashboard (root _child)
+    (let ((state (ende-job-swarm root))
+          (tasks [(:id "old" :parent_id "web" :state "cancelled" :title "Old layout")
+                  (:id "web" :parent_id "team" :state "running" :title "Site")
+                  (:id "team" :state "running" :title "Release" :criteria ["PRIVATE_CRITERIA"])
+                  (:id "audit" :state "pending" :title "Audit")
+                  (:id "docs" :parent_id "team" :state "accepted" :title "Guide" :write_paths ["PRIVATE_PATH"])]))
+      (puthash :board (list :require_commits t :tasks tasks) state)
+      (ende-swarm-open)
+      (search-backward "Tasks:")
+      (ende-queue-ui-toggle-entry)
+      (search-forward (concat "\n    team [running] Release (1/2 resolved)\n"
+                              "      web [running] Site (1/1 resolved)\n"
+                              "        old [cancelled] Old layout\n"
+                              "      docs [accepted] Guide\n"
+                              "    audit [pending] Audit\n"))
+      (should-not (string-search "PRIVATE_" (buffer-string)))
+      (search-backward "docs")
+      (puthash :board (list :require_commits t :tasks
+                            (vconcat tasks [(:id "new" :parent_id "web" :state "pending" :title "New layout")]))
+               state)
+      (ende-queue-ui--clock (current-buffer))
+      (should (looking-at "docs "))
+      (search-backward "Site (1/2 resolved)"))))
+
 (ert-deftest ende-test/swarm-dashboard-messages-show-full-events-without-consuming-mail ()
   (ende-test--with-swarm-dashboard (root child)
     (let* ((body (concat (make-string 220 ?a) " at 3.14. Next sentence!\nLast line"))

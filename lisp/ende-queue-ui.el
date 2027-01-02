@@ -33,6 +33,7 @@
 (require 'text-property-search)
 (require 'ende-queue)
 (require 'ende-queue-source)
+(require 'ende-swarm-board)
 (require 'ende-compact)
 (require 'ende-recorder)
 (require 'ende-render)
@@ -439,12 +440,31 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                           'wrap-prefix "      ")
               nil nil (list 'event id header number)))))
 
+(defun ende-queue-ui--swarm-task-tree (id board)
+  "Insert swarm ID's BOARD in preorder with each parent's direct child progress."
+  (let ((children (ende-swarm-board--children (plist-get board :tasks)))
+        (depths (make-hash-table :test #'equal))
+        (indent-limit 8))
+    (dolist (task (ende-swarm-board--descendants children nil))
+      (let* ((task-id (plist-get task :id))
+             (depth (1+ (gethash (plist-get task :parent_id) depths -1))))
+        (puthash task-id depth depths)
+        (ende-queue-ui--line
+         (concat (make-string (+ 4 (* 2 (min depth indent-limit))) ?\s)
+                 (when (> depth indent-limit) (format "…[%d] " depth))
+                 (propertize task-id 'face 'font-lock-function-name-face)
+                 " [" (plist-get task :state) "] " (plist-get task :title)
+                 (when-let* ((subtasks (gethash task-id children))
+                             (stats (ende-swarm-board--progress board subtasks)))
+                   (format " (%d/%d resolved)" (plist-get stats :resolved) (plist-get stats :total))))
+         nil nil (list 'task id task-id))))))
+
 (defun ende-queue-ui--swarm-tasks (root)
   "Insert ROOT's progress and, when expanded, its board tasks."
   (let* ((id (ende-job-id root))
          (state (ende-job-swarm root))
          (expanded (ende-queue-ui--expanded-p root 'tasks))
-         (tasks (plist-get (gethash :board state) :tasks))
+         (board (gethash :board state))
          (summary (or (gethash :summary state) "–"))
          (integration (gethash :integration state)))
     (ende-queue-ui--line
@@ -460,12 +480,8 @@ If the job is hidden or gone, use a visible ancestor or the old row index."
                                      (_ 'font-lock-constant-face))))))
      nil nil (list 'tasks id))
     (when expanded
-      (if (length> tasks 0)
-          (cl-loop for task across tasks for task-id = (plist-get task :id) do
-                   (ende-queue-ui--line
-                    (concat "    " (propertize task-id 'face 'font-lock-function-name-face)
-                            " [" (plist-get task :state) "] " (plist-get task :title))
-                    nil nil (list 'task id task-id)))
+      (if (length> (plist-get board :tasks) 0)
+          (ende-queue-ui--swarm-task-tree id board)
         (ende-queue-ui--line "    No tasks yet." nil 'ende-render-subdued-face (list 'task id))))))
 
 (defun ende-queue-ui--swarm-messages (root)
