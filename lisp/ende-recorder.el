@@ -669,21 +669,41 @@ Retain only Org identifiers and agent role from INSTRUCTION, never job state."
     (ende-recorder--execute db "INSERT OR IGNORE INTO attachments VALUES (?,?,?,?,?,?)"
                     (vector request index part path media (ende-recorder--blob db bytes)))))
 
+(defun ende-recorder--body-blocks (bytes)
+  "Return (BLOCK-SIZE . DIGESTS) for complete blocks of BYTES.
+At 32 bytes per 64 KiB, even the largest native field needs under
+one MiB of prefix data.  Always send the partial last block literally."
+  (let* ((size (* 64 1024)) (count (/ (length bytes) size))
+         (digests (make-string (* count 32) 0)))
+    (dotimes (i count)
+      (store-substring digests (* i 32) (secure-hash 'sha256 bytes (* i size) (* (1+ i) size) t)))
+    (cons size digests)))
+
+(defun ende-recorder--body-prefix (old current bytes)
+  "Return a reusable prefix length for BYTES with OLD and CURRENT indexes."
+  (if (stringp old)
+      (* 4096 (/ (ende-protocol-common-byte-prefix old bytes) 4096))
+    (let ((blocks (if (stringp current) (ende-recorder--body-blocks bytes) current)))
+      (if (= (car old) (car blocks))
+          (* (car blocks) (/ (ende-protocol-common-byte-prefix (cdr old) (cdr blocks)) 32))
+        0))))
+
 (defun ende-recorder--body-delta (run bytes)
-  "Freeze a delta against RUN's last complete request, if worth sharing.
-Retain at most one MiB per active run, never an oversized media body.
-Round down to 4 KiB boundaries so tiny appends don't accumulate a new
-chunk reference on every turn.  The archive still addresses whole bodies."
+  "Freeze (PREFIX . HEADER) for BYTES against RUN's last complete request.
+Keep bytes up to one MiB and only block digests for larger requests.
+Round down to 4 KiB boundaries or complete blocks so tiny appends don't
+accumulate a new chunk reference on every turn.  The archive still
+addresses whole bodies."
   (when-let* ((input (gethash run ende-recorder--inputs)))
     (let* ((old (ende-recorder--input-body input))
-           (body (and (not (multibyte-string-p bytes)) (<= 4096 (length bytes) (* 1024 1024))
-                      (cons bytes (secure-hash 'sha256 bytes)))))
+           (body (and (not (multibyte-string-p bytes)) (<= 4096 (length bytes) #x7fffffff)
+                      (cons (if (<= (length bytes) (* 1024 1024)) bytes (ende-recorder--body-blocks bytes))
+                            (secure-hash 'sha256 bytes)))))
       (setf (ende-recorder--input-body input) body)
       (when (and body old)
-        (let ((prefix (* 4096 (/ (ende-protocol-common-byte-prefix (car old) bytes) 4096))))
+        (let ((prefix (ende-recorder--body-prefix (car old) (car body) bytes)))
           (when (> prefix 0)
-            (cons :delta (concat (bindat-pack (bindat-type uint 32) prefix)
-                                 (cdr old) (cdr body) (substring bytes prefix)))))))))
+            (cons prefix (concat (bindat-pack (bindat-type uint 32) prefix) (cdr old) (cdr body)))))))))
 
 (defun ende-recorder-prepared (turn wire logical attachments)
   "Record immutable WIRE and LOGICAL bytes and original ATTACHMENTS for TURN."
@@ -691,11 +711,15 @@ chunk reference on every turn.  The archive still addresses whole bodies."
          (run (ende-recorder-turn-run turn))
          ;; On a continuation socket the logical request, not the small wire
          ;; envelope, contains the history.  Never change the actual send.
-         (delta (ende-recorder--body-delta run (or logical wire))))
+         (bytes (or logical wire))
+         (delta (ende-recorder--body-delta run bytes)))
     (ende-recorder--write
      run (lambda (db)
-           (let ((full (or (and (eq db :packet) (eq ende-recorder--transaction-version 3) delta)
-                           (ende-recorder--blob db (or logical wire)))))
+           ;; The FIFO needs the original bytes for fallback writes.  Don't
+           ;; also retain a copy of the tail, which can itself contain media.
+           (let ((full (if (and delta (eq db :packet) (eq ende-recorder--transaction-version 3))
+                           (cons :delta (concat (cdr delta) (substring bytes (car delta))))
+                         (ende-recorder--blob db bytes))))
              (ende-recorder--execute db "UPDATE attempts SET prepared=?1,logical=coalesce(?2,?1) WHERE id=?3"
                                      (vector (if logical (ende-recorder--blob db wire) full)
                                              (and logical full) attempt)))

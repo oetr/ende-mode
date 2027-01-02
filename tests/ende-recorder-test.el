@@ -138,6 +138,34 @@
                              (list changed changed) (list prefix prefix))))
         (should-not (ende-recorder-test--rows "PRAGMA foreign_key_check"))))))
 
+(ert-deftest ende-recorder/large-logical-requests-share-only-unchanged-prefixes ()
+  (ende-recorder-test--with-archive
+    (let* ((run (ende-recorder-start-run 1 'chat nil nil))
+           (media (concat (unibyte-string 0 128 255) (make-string (* 2 1024 1024) ?a)))
+           (first (concat media "first")) (next (concat media "next"))
+           (edit (copy-sequence next)) (reset (copy-sequence next))
+           (send (symbol-function 'ende-worker-send)) (traffic 0))
+      (aset edit (+ (* 1024 1024) 37) ?b)
+      (aset reset 0 ?x)
+      (ende-recorder-prepared (ende-recorder--begin run nil nil nil) "initial" first nil)
+      (ende-recorder-test--await)
+      (cl-letf (((symbol-function 'ende-worker-send)
+                 (lambda (process packet &optional eof)
+                   (cl-incf traffic (length packet)) (funcall send process packet eof))))
+        (let ((ende-recorder--draining t))
+          (ende-recorder-prepared (ende-recorder--begin run nil nil nil) "socket" next nil)
+          (ende-recorder-prepared (ende-recorder--begin run nil nil nil) edit nil nil)
+          (ende-recorder-prepared (ende-recorder--begin run nil nil nil) reset nil nil)
+          (ende-recorder-finish-run run "completed"))
+        (ende-recorder--drain)
+        (ende-recorder-test--await))
+      ;; One full reset and roughly half the edited request, not three bodies.
+      (should (< (length reset) traffic (* 2 (length media))))
+      (should (equal (ende-recorder-test--rows
+                      "SELECT w.bytes,l.bytes FROM attempts a JOIN blobs w ON a.prepared=w.hash
+                         JOIN blobs l ON a.logical=l.hash ORDER BY a.rowid")
+                     (list (list "initial" first) (list "socket" next) (list edit edit) (list reset reset)))))))
+
 (ert-deftest ende-recorder/queued-input-prefixes-survive-rollback-and-native-edits ()
   (ende-recorder-test--with-archive
     (let* ((a (ende-recorder-start-run 1 'chat nil nil))
